@@ -33,6 +33,9 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     ``diag(K)`` added, also in the refinements' proximal term; ``_closure_direct_sparse.status[0]``
     counts those refactors), ``closure_ds_threads`` (threads per world block),
     ``closure_ds_bc`` (update columns per pass) and ``closure_ds_timing`` (per-world phase times).
+    ``closure_direct_contacts="elim"`` adds contact rows to it: their responses come from the
+    closure factor and ``closure_direct_contact_sweeps`` (default 16) sweeps solve them
+    (``closure_ds_contact_warps`` and ``closure_ds_contact_rows_per_warp`` shape the response phase).
     The sparse direct solve is correct on either mass solve, but on large looped mechanisms the dense Cholesky
     mass solve dominates the step (the Hoberman flower at resolution 2, one world: 199 ms per frame against
     2.37 ms with ``mass_solve="articulated_body"``), so pair it with the articulated-body solve there. Past the
