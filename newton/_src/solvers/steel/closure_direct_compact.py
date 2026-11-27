@@ -4,7 +4,8 @@
 """Compact contact rows for the sparse direct closure solve (``closure_direct_contacts="elim"``).
 
 The contact rows' responses ``Y = K^-1 J^T`` come from the closure factor, so a contact impulse moves the velocity
-along the closures' (regularized) constraint manifold; the closure rows are not swept again. Only the contact and
+along the closures' (regularized) constraint manifold; the closure rows are not swept again, but the sweep adds the
+closures' reaction to their impulses (``-W J_c dv``, see :func:`get_compact_pgs_kernel`). Only the contact and
 friction rows are stored, in a compact layout:
 
 - ``J`` on its support. A contact row on body ``b`` is nonzero only on ``b``'s DOF root path, so it is stored by depth
@@ -27,6 +28,7 @@ import numpy as np
 import warp as wp
 
 from ...geometry.flags import ShapeFlags
+from .closure_direct_sparse import CLOSURE_FLOATS
 from .friction import FRICTION_PAIR_CUDA, contact_tangent_basis
 from .friction_patches import WARP_DETERMINISM_OFF, FrictionPatches
 from .kernels import (
@@ -348,7 +350,9 @@ def ds_compact_contact_restitution(
 
 
 @cache
-def get_compact_pgs_kernel(D: int, C: int, KS: int, KZ: int, NA: int, M_D: int, SIDES: int) -> wp.Kernel:
+def get_compact_pgs_kernel(
+    D: int, C: int, KS: int, KZ: int, NA: int, M_D: int, SIDES: int, KL: int, MAXR: int, KJ: int, CF: int
+) -> wp.Kernel:
     """Projected Gauss-Seidel over a world's compact contact rows, one warp per world.
 
     The update is the dense matrix-free sweep's for contact and friction rows (``_get_pgs_solve_mf_gs_kernel`` with
@@ -356,6 +360,11 @@ def get_compact_pgs_kernel(D: int, C: int, KS: int, KZ: int, NA: int, M_D: int, 
     tangent pair solved on the Coulomb disk of its (patch-pooled) normal load at its first tangent row; an exactly
     stationary sweep ends the launch once friction is on. ``J v`` and ``J_i Y_j`` run on the row's support, ``v += Y
     dlambda`` over the world's DOFs with the next row's ``Y`` prefetched into registers.
+
+    The sweep's velocity change ``dv = K^-1 J_n^T lambda_n`` also loads the closure rows: with ``K = H + J_c^T W J_c``
+    it splits as ``H dv = J_n^T lambda_n + J_c^T (-W J_c dv)``, so each closure row's impulse gains ``-W J_c dv``
+    (from the closure solve's scaled rows ``sqrt(W) J_c`` and ``sqrt(W)``). The accumulated impulses then satisfy
+    ``H (v_out - v_hat) = J^T lambda`` over all rows, which the outputs that read them (``body_parent_f``) rely on.
     """
     E = (D + 31) // 32
     CONTACT = int(PGS_CONSTRAINT_TYPE_CONTACT)
@@ -492,11 +501,35 @@ def get_compact_pgs_kernel(D: int, C: int, KS: int, KZ: int, NA: int, M_D: int, 
         }}
         if (iter >= friction_start_iteration && __ballot_sync(MASK, iteration_changed != 0) == 0u) break;
     }}
+    // Write v and keep the sweep's velocity change dv in s_v.
     for (int d = lane; d < {D}; d += 32) {{
         const int gd = dofi[d];
-        if (gd >= 0) v_out.data[gd] = s_v[d];
+        float dv = 0.0f;
+        if (gd >= 0) {{
+            dv = s_v[d] - v_out.data[gd];
+            v_out.data[gd] = s_v[d];
+        }}
+        s_v[d] = dv;
     }}
     for (int r = lane; r < nc; r += 32) impulses.data[wrow + r] = s_lam[r];
+    __syncwarp();
+    // The closure rows' share of the contact impulses, one row per lane: lambda_c -= W J_c dv, with sqrt(W) J_c and
+    // sqrt(W) from the closure solve.
+    const int kbase = world_closure_start.data[world];
+    const float* Jb = &closure_J.data[(size_t)world * {KL * MAXR * KJ}];
+    const float* SW = &closure_sw.data[(size_t)world * {KL * MAXR}];
+    for (int i = lane; i < {KL * MAXR}; i += 32) {{
+        const int kl = i / {MAXR}, r = i - kl * {MAXR};
+        const int k = kbase + kl;
+        const int slot = connect_slot.data[k];
+        if (r >= rows_local.data[kl] || slot < 0 || geom_closure.data[(size_t)k * {CF} + 7] == 0.0f) continue;
+        const float* Jk = Jb + (size_t)i * {KJ};
+        const int* sd = &sup_dof.data[kl * {KJ}];
+        const int ns = sup_count.data[kl];
+        float dot = 0.0f;
+        for (int a = 0; a < ns; a++) dot += Jk[a] * s_v[sd[a]];
+        impulses.data[(size_t)world * {M_D} + slot + r] -= SW[i] * dot;
+    }}
 #endif
 """
 
@@ -521,6 +554,14 @@ def get_compact_pgs_kernel(D: int, C: int, KS: int, KZ: int, NA: int, M_D: int, 
         omega: float,
         regularize: int,
         friction_start_iteration: int,
+        world_closure_start: wp.array[int],
+        connect_slot: wp.array[int],
+        geom_closure: wp.array2d[float],
+        rows_local: wp.array[int],
+        sup_count: wp.array[int],
+        sup_dof: wp.array[int],
+        closure_J: wp.array2d[float],
+        closure_sw: wp.array2d[float],
         v_out: wp.array[float],
         impulses: wp.array2d[float],
     ): ...
@@ -544,6 +585,14 @@ def get_compact_pgs_kernel(D: int, C: int, KS: int, KZ: int, NA: int, M_D: int, 
         omega: float,
         regularize: int,
         friction_start_iteration: int,
+        world_closure_start: wp.array[int],
+        connect_slot: wp.array[int],
+        geom_closure: wp.array2d[float],
+        rows_local: wp.array[int],
+        sup_count: wp.array[int],
+        sup_dof: wp.array[int],
+        closure_J: wp.array2d[float],
+        closure_sw: wp.array2d[float],
         v_out: wp.array[float],
         impulses: wp.array2d[float],
     ):
@@ -568,11 +617,19 @@ def get_compact_pgs_kernel(D: int, C: int, KS: int, KZ: int, NA: int, M_D: int, 
             omega,
             regularize,
             friction_start_iteration,
+            world_closure_start,
+            connect_slot,
+            geom_closure,
+            rows_local,
+            sup_count,
+            sup_dof,
+            closure_J,
+            closure_sw,
             v_out,
             impulses,
         )
 
-    name = f"closure_ds_compact_pgs_{D}_{C}_{KS}_{KZ}_{NA}_{M_D}_{SIDES}"
+    name = f"closure_ds_compact_pgs_{D}_{C}_{KS}_{KZ}_{NA}_{M_D}_{SIDES}_{KL}_{MAXR}_{KJ}"
     compact_pgs.__name__ = name
     compact_pgs.__qualname__ = name
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(compact_pgs)
@@ -656,7 +713,9 @@ def launch_restitution(solver, dt: float) -> None:
 def launch_sweeps(solver, rhs: wp.array, iterations: int, friction_start_iteration: int) -> None:
     """Contact PGS on the compact rows after the sparse direct closure solve."""
     buf = solver._closure_direct_sparse
-    kernel = get_compact_pgs_kernel(buf.D, buf.C, buf.KS, buf.KZ, buf.NA, buf.M_D, buf.sides)
+    kernel = get_compact_pgs_kernel(
+        buf.D, buf.C, buf.KS, buf.KZ, buf.NA, buf.M_D, buf.sides, buf.KL, buf.MAXR, buf.KJ, CLOSURE_FLOATS
+    )
     wp.launch_tiled(
         kernel,
         dim=[buf.W],
@@ -679,6 +738,14 @@ def launch_sweeps(solver, rhs: wp.array, iterations: int, friction_start_iterati
             float(solver._relaxation),
             int(solver._regularization_enabled),
             int(min(friction_start_iteration, iterations)),
+            buf.world_closure_start,
+            solver._connect_slot,
+            buf.geom_closure,
+            buf.rows_local,
+            buf.sup_count,
+            buf.sup_dof,
+            buf.Jw,
+            buf.swrow,
         ],
         outputs=[solver._v_out, solver._impulses],
         block_dim=32,

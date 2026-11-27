@@ -5114,7 +5114,11 @@ def _build_landing_four_bar(device, worlds=2):
 
 
 def _four_bar_drop(device, overrides, iterations, steps=240):
-    """Drop the floating four-bar; return the solver, the body origins [m] per step and the last normal impulses."""
+    """Drop the floating four-bar; return the solver, the body origins [m] per step and the last step's impulses.
+
+    The impulses are per world: ``"contact"`` the normal rows', ``"closure"`` the loop-closure rows'; ``"parent_f"``
+    is the last step's ``body_parent_f`` [N, N m].
+    """
     model = _build_landing_four_bar(device)
     with kernel_overrides(overrides):
         solver = SolverSteel(
@@ -5129,17 +5133,21 @@ def _four_bar_drop(device, overrides, iterations, steps=240):
     control = model.control()
     pipe = newton.CollisionPipeline(model)
     contacts = pipe.contacts()
+    observables = solver.observables({SolverSteel.ObservableKind.BODY_PARENT_F}, contacts=contacts)
     trajectory = []
     for _ in range(steps):
         state_0.clear_forces()
         pipe.collide(state_0, contacts)
-        solver.step(state_0, state_1, control, contacts, 1.0 / 120.0)
+        solver.step(state_0, state_1, control, contacts, 1.0 / 120.0, observables=observables)
         state_0, state_1 = state_1, state_0
         trajectory.append(state_0.body_q.numpy()[:, :3].copy())
-    rows = solver._constraint_count.numpy()
-    normals = solver._row_type.numpy() == PGS_CONSTRAINT_TYPE_CONTACT
-    impulses = [solver._impulses.numpy()[w, : rows[w]][normals[w, : rows[w]]] for w in range(len(rows))]
-    return solver, np.asarray(trajectory), impulses
+    rows, types, impulses = solver._constraint_count.numpy(), solver._row_type.numpy(), solver._impulses.numpy()
+    last = {
+        kind: [impulses[w, : rows[w]][types[w, : rows[w]] == row_type] for w in range(len(rows))]
+        for kind, row_type in (("contact", PGS_CONSTRAINT_TYPE_CONTACT), ("closure", PGS_CONSTRAINT_TYPE_CONNECT))
+    }
+    last["parent_f"] = observables.body_parent_f.numpy()
+    return solver, np.asarray(trajectory), last
 
 
 def test_sparse_direct_contact_elim_matches_the_serial_sweep(test, device):
@@ -5149,19 +5157,26 @@ def test_sparse_direct_contact_elim_matches_the_serial_sweep(test, device):
     sweeps the contact rows with responses through the closure factor. Through the landing the body origins agree to
     2 mm (the serial sweep at 64 iterations is 0.5 mm off) and at rest to 0.1 mm. The four feet share the weight
     indeterminately, so only their total impulse is compared (to 2%), and every foot must carry load: every contact
-    row of every world is solved, including the first one past the closure rows.
+    row of every world is solved, including the first one past the closure rows. At rest the closure rows' impulses
+    (1%) and ``body_parent_f`` (5%) match too: they carry the closure's reaction to the contact impulses.
     """
-    _, serial, serial_impulses = _four_bar_drop(device, {}, iterations=256)
-    solver, elim, elim_impulses = _four_bar_drop(device, _SPARSE_ELIM, iterations=2)
+    _, serial, serial_last = _four_bar_drop(device, {}, iterations=256)
+    solver, elim, elim_last = _four_bar_drop(device, _SPARSE_ELIM, iterations=2)
     buf = solver._closure_direct_sparse
     np.testing.assert_array_equal(buf.status.numpy(), 0)
     deviation = np.linalg.norm(elim - serial, axis=2).max(axis=1)
     test.assertLess(deviation.max(), 2.0e-3)
     test.assertLess(deviation[-1], 1.0e-4)
-    for w, (a, b) in enumerate(zip(elim_impulses, serial_impulses, strict=True)):
+    for w, (a, b) in enumerate(zip(elim_last["contact"], serial_last["contact"], strict=True)):
         test.assertEqual(len(a), 4, msg=f"world {w}")
         test.assertTrue(np.all(a > 0.0), msg=f"world {w}: {a}")
         test.assertAlmostEqual(a.sum(), b.sum(), delta=2.0e-2 * b.sum(), msg=f"world {w}")
+    # At rest the feet load the closure: the contact impulses' share on the closure rows must reach their impulses
+    # and the parent wrenches (without it the closure impulses are ~1e-4 of the serial ones).
+    for w, (a, b) in enumerate(zip(elim_last["closure"], serial_last["closure"], strict=True)):
+        test.assertLess(np.linalg.norm(a - b), 1.0e-2 * np.linalg.norm(b), msg=f"world {w}: {a} vs {b}")
+    f_elim, f_serial = elim_last["parent_f"], serial_last["parent_f"]
+    test.assertLess(np.linalg.norm(f_elim - f_serial), 5.0e-2 * np.linalg.norm(f_serial))
 
 
 def _contact_ladder(device, offsets, constraint_max=128):
@@ -5199,9 +5214,10 @@ def test_sparse_direct_contact_responses_match_float64(test, device):
     """elim: each contact row's response Y = K^-1 J^T and diagonal J Y through the closure factor, against float64.
 
     ``K`` is assembled densely in float64 from the solve's own closure rows, weights and mass matrix; the contact rows
-    are unpacked from the compact layout (J by depth along the contact body's root path).
+    are unpacked from the compact layout (J by depth along the contact body's root path). The step's impulses on
+    all rows, closures included, must also account for its velocity change: ``H (v_out - v_hat) = J^T lambda``.
     """
-    from newton._src.solvers.steel import closure_direct_sparse  # noqa: PLC0415
+    from newton._src.solvers.steel import closure_direct_compact, closure_direct_sparse  # noqa: PLC0415
 
     model, solver = _contact_ladder(device, offsets=[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)])
     buf = solver._closure_direct_sparse
@@ -5212,16 +5228,25 @@ def test_sparse_direct_contact_responses_match_float64(test, device):
     pipe = newton.CollisionPipeline(model)
     contacts = pipe.contacts()
     cap = {}
-    original = closure_direct_sparse.launch_solve
+    original, original_sweeps = closure_direct_sparse.launch_solve, closure_direct_compact.launch_sweeps
 
     def wrapped(s, rhs, n, dt):
+        cap["v_hat"] = s._v_out.numpy().copy()
         original(s, rhs, n, dt)
-        for name in ("Jw", "qrow", "Ha"):
+        for name in ("Jw", "swrow", "Ha"):
             cap[name] = getattr(buf, name).numpy().copy()
         cap["diag"] = s._diag.numpy().copy()
         cap["count"] = s._constraint_count.numpy().copy()
 
-    with mock.patch.object(closure_direct_sparse, "launch_solve", wrapped):
+    def wrapped_sweeps(s, *args):
+        original_sweeps(s, *args)
+        cap["v_out"] = s._v_out.numpy().copy()
+        cap["impulses"] = s._impulses.numpy().copy()
+
+    with (
+        mock.patch.object(closure_direct_sparse, "launch_solve", wrapped),
+        mock.patch.object(closure_direct_compact, "launch_sweeps", wrapped_sweeps),
+    ):
         for _ in range(3):
             state.clear_forces()
             pipe.collide(state, contacts)
@@ -5230,27 +5255,38 @@ def test_sparse_direct_contact_responses_match_float64(test, device):
     np.testing.assert_array_equal(buf.status.numpy(), 0)
     plan, D, KL, MAXR, KJ = buf.plan, buf.D, buf.KL, buf.MAXR, buf.KJ
     sup_dof, sup_count = buf.sup_dof.numpy().reshape(KL, KJ), buf.sup_count.numpy()
+    slots = solver._connect_slot.numpy()[buf.world_closure_start.numpy()[:, None] + np.arange(KL)]
+    dofs = solver._world_dof_indices.numpy()
     checked = 0
     for w in range(buf.W):
         Ha = cap["Ha"][w].astype(np.float64)
-        K = np.zeros((D, D))
+        H = np.zeros((D, D))
         for d in range(D):
             for s in range(int(plan.na[d])):
                 a = int(plan.ancestors[d, s])
-                K[d, a] = K[a, d] = Ha[d, s]
+                H[d, a] = H[a, d] = Ha[d, s]
+        K = H.copy()
+        # J^T lambda over every row; the closure rows are stored scaled by sqrt(W).
+        generalized_impulse = np.zeros(D)
         Jt = cap["Jw"][w].astype(np.float64).reshape(KL, MAXR, KJ)
+        sw = cap["swrow"][w].astype(np.float64).reshape(KL, MAXR)
         for k in range(KL):
             for r in range(buf.rows_local.numpy()[k]):
                 j = np.zeros(D)
                 j[sup_dof[k, : sup_count[k]]] = Jt[k, r, : sup_count[k]]
                 K += np.outer(j, j)
+                if sw[k, r] > 0.0:  # a row with zero weight (no Jacobian) carries no impulse
+                    generalized_impulse += j / sw[k, r] * cap["impulses"][w, slots[w, k] + r]
         for r, (j, y_gpu) in _compact_rows_JY(buf, cap["count"], w).items():
+            generalized_impulse += j * cap["impulses"][w, r]
             if not j.any():
                 continue
             y = np.linalg.solve(K, j)
             test.assertLess(np.linalg.norm(y_gpu - y) / np.linalg.norm(y), 2.0e-3, msg=f"world {w} row {r}")
             test.assertAlmostEqual(cap["diag"][w, r] - solver._cfm, j @ y, delta=2.0e-3 * (j @ y))
             checked += 1
+        momentum = H @ (cap["v_out"][dofs[w]] - cap["v_hat"][dofs[w]]).astype(np.float64)
+        test.assertLess(np.linalg.norm(generalized_impulse - momentum), 1.0e-2 * np.linalg.norm(momentum))
     test.assertGreater(checked, 4)
 
 
