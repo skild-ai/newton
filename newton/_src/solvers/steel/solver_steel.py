@@ -2964,7 +2964,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._articulated_contact_response = articulated_contact_response
         if nesterov_momentum is None:
             # The sparse direct solve's compact contact rows run their own plain sweep, so its default is off;
-            # requesting momentum explicitly is rejected when the rows are built.
+            # requesting momentum explicitly is rejected at construction.
             elim = self._kernel_overrides.get("closure_direct_contacts", "off") == "elim"
             nesterov_momentum = model.device.is_cuda and not elim
         self._nesterov_momentum = bool(nesterov_momentum)
@@ -3464,6 +3464,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._status_readback_stream = None
         if self._adhesion_enabled:
             allocate_contact_adhesion(self)
+        if self._closure_ds_compact:
+            self._check_ds_compact_support()
 
     def _refresh_shape_materials(self) -> None:
         """Copy the model's current friction and restitution coefficients into the solver's fixed buffers."""
@@ -11155,8 +11157,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._sparse_diagonal_row_dof.fill_(-1)
         if self._closure_ds_compact:
             # Compact contact rows are indexed from the first slot past the world's closure rows.
-            if contacts is not None and contacts.rigid_contact_max > 0:
-                self._check_ds_compact_support(contacts)
             wp.launch(
                 snapshot_dense_contact_row_start,
                 dim=self._world_count,
@@ -13345,10 +13345,13 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=model.device,
             )
 
-    def _check_ds_compact_support(self, contacts: Contacts) -> None:
-        """Reject the contact options the sparse direct solve's compact contact rows do not implement."""
-        if getattr(self, "_ds_compact_checked", False):
-            return
+    def _check_ds_compact_support(self) -> None:
+        """Reject the contact options the sparse direct solve's compact contact rows do not implement.
+
+        Runs at construction, so an unsupported combination never reaches a step (or a CUDA graph capture of one).
+        Mesh recovery contacts need textured SDF meshes, which the model fixes at finalize.
+        """
+        texture_sdfs = self.model._texture_sdf_data
         unsupported = [
             name
             for name, enabled in (
@@ -13359,13 +13362,15 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ("nesterov_momentum", self._nesterov_momentum),
                 ("joint friction rows", bool(self._joint_friction_warp_kernels)),
                 ("joint velocity limits", self._enable_joint_velocity_limits),
-                ("mesh recovery contacts", contacts._mesh_recovery_contacts is not None),
+                (
+                    "mesh recovery contacts (textured SDF meshes)",
+                    texture_sdfs is not None and texture_sdfs.shape[0] > 0,
+                ),
             )
             if enabled
         ]
         if unsupported:
             raise NotImplementedError(f"closure_direct_contacts='elim' does not support {', '.join(unsupported)}")
-        self._ds_compact_checked = True
 
     def _launch_mf_gs_phase(
         self,

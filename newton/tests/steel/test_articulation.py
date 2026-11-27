@@ -5341,6 +5341,22 @@ def test_sparse_direct_contact_elim_is_translation_invariant(test, device):
     test.assertGreater(loaded, 0)
 
 
+def test_sparse_direct_contact_elim_rejects_unsupported_options_at_construction(test, device):
+    """elim: options the compact contact rows do not implement are rejected by the constructor.
+
+    Checked at the first contact step instead, the error would come from inside the step, which may be the one being
+    captured into a CUDA graph.
+    """
+    model = _build_landing_four_bar(device)
+    for options in (
+        {"nesterov_momentum": True},
+        {"friction_mode": "bisection", "friction_anchor_beta": 0.0},
+        {"enable_joint_velocity_limits": True},
+    ):
+        with kernel_overrides(_SPARSE_ELIM), test.assertRaisesRegex(NotImplementedError, "elim"):
+            SolverSteel(model, iterations=2, articulation_constraint_max=256, **options)
+
+
 class TestSteelRevoluteLoop(unittest.TestCase):
     pass
 
@@ -5382,6 +5398,7 @@ for _name in (
     "test_sparse_direct_contact_elim_matches_the_serial_sweep",
     "test_sparse_direct_contact_responses_match_float64",
     "test_sparse_direct_contact_elim_is_translation_invariant",
+    "test_sparse_direct_contact_elim_rejects_unsupported_options_at_construction",
 ):
     add_function_test(TestSteelSparseDirectClosureSolve, _name, globals()[_name], devices=get_cuda_test_devices())
 for _name, _func in (
