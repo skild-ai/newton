@@ -301,7 +301,8 @@ def test_contact_unit_sweep(test, device):
     pipeline = newton.CollisionPipeline(model, deterministic=True)
     results = {}
     for enabled in (True, False):
-        with kernel_overrides({"contact_unit_sweep": enabled}):
+        # The rods' crossing contacts couple two articulations; without pinch blocks both sweeps solve the same rows.
+        with kernel_overrides({"contact_unit_sweep": enabled, "coupled_block": False}):
             solver = newton.solvers.SolverSteel(
                 model, articulation_constraint_max=640, iterations=64, deterministic=wp.DeterministicMode.RUN_TO_RUN
             )
@@ -317,6 +318,29 @@ def test_contact_unit_sweep(test, device):
 
 
 add_function_test(TestSteelRod, "test_contact_unit_sweep", test_contact_unit_sweep, devices=get_cuda_test_devices())
+
+
+def test_pinch_block_converges_the_coupled_contacts(test, device):
+    """Solving rod-on-rod contacts as exact pinch blocks changes the convergence, not the converged contact solution."""
+    from newton._src.solvers.steel._testing import kernel_overrides  # noqa: PLC0415
+
+    model = _crossing_rods(device)
+    positions = {}
+    for block in (False, True):
+        with kernel_overrides({"coupled_block": block}):
+            solver, state, _ = _settle(model, 20, iterations=200)
+        test.assertEqual(solver._contact_unit_sweep.block, block)
+        positions[block] = state.body_q.numpy()[:, :3]
+        test.assertTrue(np.all(np.isfinite(positions[block])))
+    np.testing.assert_allclose(positions[True], positions[False], atol=2.0e-4)
+
+
+add_function_test(
+    TestSteelRod,
+    "test_pinch_block_converges_the_coupled_contacts",
+    test_pinch_block_converges_the_coupled_contacts,
+    devices=get_cuda_test_devices(),
+)
 
 
 def test_coupled_contact_passes(test, device):
