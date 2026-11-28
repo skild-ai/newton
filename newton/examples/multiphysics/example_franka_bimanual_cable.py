@@ -334,11 +334,13 @@ class Example:
         self.frame_dt = 1.0 / self.fps
         self.sim_time = 0.0
         self.world_count = max(1, int(args.world_count))
-        # Under the immediate response eight substeps of six iterations hold both grasps; the propagation response's
-        # split sweep needs 32 iterations for add_rod's light segments (24 lost arm A's grasp in 445 of 1,024 wrap
-        # worlds; 32 holds every world, 2% slower) and runs faster from cable_solver.ARM_PROPAGATION_WORLDS worlds.
-        # The knot keeps the immediate response by default at any world count; both responses hold every grip (300 of
-        # 300 runs each, about 22 ms per frame immediate and 16 ms propagation at one world).
+        # The immediate response solves each gripper's jaw contacts as one exact pinch block, so a few sweeps hold the
+        # grasps. Lowest budgets over 256 worlds whose cables start 1 um apart: twist 3x2 (2x3 lost 5 worlds), wrap
+        # 4x2 (three substeps lost 2 to 3 worlds at any iteration count), knot 2x4 (5 of 5 runs; 2x3 lost 1). The
+        # presets keep one step of margin. The propagation response's split sweep needs 32 iterations for add_rod's
+        # light segments (24 lost arm A's grasp in 445 of 1,024 wrap worlds) and runs faster from
+        # cable_solver.ARM_PROPAGATION_WORLDS worlds. The knot keeps the immediate response by default at any world
+        # count.
         if args.contact_response is None and args.task == "knot" and self.native:
             args.contact_response = "immediate"
         if self.native and args.task == "knot" and args.contact_response == "propagation":
@@ -346,7 +348,7 @@ class Example:
         elif self.native and cable_solver.arm_contact_response(args, self.world_count) == "propagation":
             native_substeps, native_iterations = 8, 32
         else:
-            native_substeps, native_iterations = 8, 6
+            native_substeps, native_iterations = {"twist": (3, 3), "wrap": (4, 3), "knot": (3, 4)}[args.task]
         self.sim_substeps = (
             int(args.substeps) if args.substeps is not None else (native_substeps if self.native else 10)
         )
@@ -1476,7 +1478,10 @@ class Example:
         parser.add_argument("--mujoco-iterations", type=int, default=100, help="MuJoCo solver iterations.")
         parser.add_argument("--mujoco-ls-iterations", type=int, default=20, help="MuJoCo line-search iterations.")
         parser.add_argument(
-            "--coupled-contact-passes", type=int, default=4, help="Native Steel: extra jaw-contact passes."
+            "--coupled-contact-passes",
+            type=int,
+            default=0,
+            help="Native Steel: extra jaw-contact passes (the immediate response's pinch blocks solve them exactly).",
         )
         parser.add_argument(
             "--no-graph-capture",

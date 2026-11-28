@@ -7847,7 +7847,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             and self._friction_mode == "fixed_normal"
             and not self._joint_friction_warp_kernels
             and not self._contact_compliance
-            and not self._nesterov_momentum
             and not self._paired_factor_coordinates
             and self._paired_factor_solve_kernel is None
             and not self._local_internal_fast_path
@@ -7858,7 +7857,11 @@ class SolverSteel(SolverBase, CouplingInterface):
             and self._row_schedule == "interleaved"
         ):
             return
-        self._contact_unit_sweep = ContactUnitSweep(self, coupled_passes=self._coupled_contact_passes)
+        self._contact_unit_sweep = ContactUnitSweep(
+            self,
+            coupled_passes=self._coupled_contact_passes,
+            block=bool(self._kernel_overrides.get("coupled_block", True)),
+        )
 
     def _allocate_mf_gs_momentum_scratch(self) -> None:
         mf_rows = self._mf_meta_packed.shape[1] // 4
@@ -9846,7 +9849,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             _contact_compliance.prepare_rows(self, contacts, dt)
         if self._immediate_colors is not None:
             self._immediate_colors.prepare(self, contacts)
-        if self._contact_unit_sweep is not None and self._contact_unit_sweep.coupled_passes:
+        if self._contact_unit_sweep is not None and (
+            self._contact_unit_sweep.coupled_passes or self._contact_unit_sweep.block
+        ):
             self._contact_unit_sweep.flag_coupled(self, contacts)
         self._pack_mf_meta(self._mf_rhs)
         friction_start = self._friction_start_iteration(self._iterations)
@@ -19724,12 +19729,18 @@ def _get_pgs_solve_mf_gs_kernel(
     # Nesterov momentum with O'Donoghue-Candes restart; per-world scratch holds
     # [lam_prev dense][lam_prev mf][e dense][e mf].
     momentum_init = momentum_sweep = ""
+    # Converged with rounding drift pending: rebuild exactly and sweep once more before stopping.
+    settle_exit = ""
     if inner_momentum:
         # Dense and free row capacities can exceed the available registers. Keep
         # their histories in per-world scratch; velocity history is per lane.
         momentum_init = f"""
     float previous_velocity[{ELEMS_PER_LANE}];
     bool projected_limit = false;
+    // An extrapolation since the last exact rebuild leaves rounding drift in the velocity; the sweep that ends the
+    // launch (its last, or the one that finds nothing to change) must start from velocities rebuilt exactly.
+    bool drift = false;
+    bool settle = false;
     float* mom_prev_d = &momentum_scratch.data[{offset64("world", "momentum_scratch.shape[1]")}];
     float* mom_prev_m = mom_prev_d + {M_D};
     float* mom_e_d = mom_prev_m + {M_MF};
@@ -19770,13 +19781,24 @@ def _get_pgs_solve_mf_gs_kernel(
             restart="global_iter == friction_start_iteration",
         )
         momentum_init += declarations
+        settle_exit = (
+            "            if (drift && m_mf == 0 && !__any_sync(MASK, projected_limit) && iter + 1 < iterations) "
+            "{ settle = true; continue; }"
+        )
         momentum_sweep = f"""
         if ({inner_guard}) {{
             {update}
-            // The retained dense matrix and entry impulses determine the whole velocity
-            // while no stateless clamp has acted. Round once, including on fast-spinning bodies.
+            // The retained dense matrix and entry impulses determine the whole velocity while no stateless clamp
+            // has acted. The extrapolation moved the velocity by its affine image already; rebuild it from the
+            // impulses (one full pass in double precision) when rounding erased or exceeded an increment, and before
+            // the sweep that ends the launch once any sweep extrapolated, so it starts from velocities consistent
+            // with its impulses.
             const bool dense_affine = m_mf == 0 && !__any_sync(MASK, projected_limit);
-            if (beta != 0.0f && dense_affine) {{
+            drift |= beta != 0.0f;
+            const bool final_sweep = settle || iter == iterations - 1;
+            settle = false;
+            if (dense_affine && ((beta != 0.0f && __any_sync(MASK, reapply_impulses)) || (drift && final_sweep))) {{
+                drift = false;
                 for (int d = lane; d < {D}; d += 32) {{
                     const int dof = world_dof_indices.data[dof_map_base + d];
                     if (dof < 0) continue;
@@ -20059,7 +20081,10 @@ def _get_pgs_solve_mf_gs_kernel(
 
         // An exactly stationary sweep is a fixed point once friction rows are active; later
         // sweeps are redundant.
-        if (global_iter >= friction_start_iteration && __ballot_sync(MASK, iteration_changed != 0) == 0u) break;
+        if (global_iter >= friction_start_iteration && __ballot_sync(MASK, iteration_changed != 0) == 0u) {{
+{settle_exit}
+            break;
+        }}
     }}
 
     for (int d = lane; d < {D}; d += 32) {{
