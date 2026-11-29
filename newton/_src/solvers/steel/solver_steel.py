@@ -2518,10 +2518,13 @@ class SolverSteel(SolverBase, CouplingInterface):
                 including captured ones; read them with :meth:`constraint_row_watermarks`.
             coupled_contact_passes: Extra passes in every Gauss-Seidel iteration over the contacts
                 between two responding articulations, such as a gripper jaw on a rod. A light body
-                squeezed between heavy ones converges slowly under uniform sweeps; revisiting only
-                those contacts holds a grasp with fewer iterations. Applies to the fused rod contact
-                sweep of the immediate response (rod worlds use it in either ``solve_mode``); ignored
-                otherwise. Must be non-negative.
+                squeezed between heavy ones converges slowly under uniform sweeps. That sweep solves
+                these contacts exactly, grouped by grasp (each gripper's contacts on what it holds), as
+                pinch blocks on their Delassus matrix at every sweep boundary; extra passes add revisits on
+                top. Up to 64 coupled contacts per world fit the blocks; more are a capacity loss of the
+                world (:meth:`check_constraint_capacity`). Applies to the fused rod contact sweep of the
+                immediate response (rod worlds use it in either ``solve_mode``); ignored otherwise. Must be
+                non-negative.
             drive_mode: Joint drive formulation. ``"augmented"`` integrates drives
                 implicitly in the mass matrix. ``"rows"`` adds one dense PGS row per driven DOF (positive ``joint_target_ke`` or
                 ``joint_target_kd``) whose impulse

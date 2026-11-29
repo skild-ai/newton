@@ -311,8 +311,9 @@ def _sweep_snippet(M: int, D: int, depth: int, momentum: bool = False, block: in
             + ";\n    for (int i = lane; i < m; i += 32) { mom_prev[i] = s_lam[i]; mom_e[i] = 0.0f; }\n"
             + momentum_decl
         )
+        # No extrapolation after the launch's last sweep: the step must end on a swept iterate.
         momentum_step = f"""
-                    {{
+                    if (iter < iterations) {{
                         {momentum_update}
                     }}"""
 
@@ -340,14 +341,17 @@ def _sweep_snippet(M: int, D: int, depth: int, momentum: bool = False, block: in
     float* bG = block_scratch.data + (size_t)world * {GCAP};
     if (lane == 0) {{
         int k = 0;
-        for (int v = 0; v < s_units && k < {KMAX}; ++v) {{
+        bool overflow = false;
+        for (int v = 0; v < s_units; ++v) {{
             const int code = s_unit[v];
             const int row = code & 0xFFFFF;
             const float tag = op.data[(size_t)(off + row) * {OP_WIDTH} + 7];
             if ((code >> 20) == {_CONTACT} && tag != 0.0f) {{
                 bool seen = false;
                 for (int q = 0; q < k; ++q) seen |= s_bn[q] == row;
-                if (!seen) {{
+                // A coupled contact past the blocks' capacity is a capacity loss of the world.
+                if (!seen && k == {KMAX}) overflow = true;
+                if (!seen && k < {KMAX}) {{
                     // Insertion by group (the lighter body), keeping row order within a group.
                     const int id = (int)tag;
                     int q = k++;
@@ -368,6 +372,7 @@ def _sweep_snippet(M: int, D: int, depth: int, momentum: bool = False, block: in
             }}
         }}
         s_ng = k > 0 ? g : 0;
+        if (overflow) row_dropped_dense.data[world] = 1;
     }}
     __syncwarp();
     const int ngroups = s_ng;
@@ -618,6 +623,7 @@ def get_sweep_kernel(
         coupled_passes: int,
         momentum: wp.array2d[float],
         block_scratch: wp.array2d[float],
+        row_dropped_dense: wp.array[wp.int32],
         v_out: wp.array[float],
     ): ...
 
@@ -642,6 +648,7 @@ def get_sweep_kernel(
         coupled_passes: int,
         momentum: wp.array2d[float],
         block_scratch: wp.array2d[float],
+        row_dropped_dense: wp.array[wp.int32],
         v_out: wp.array[float],
     ):
         world, _lane = wp.tid()
@@ -667,6 +674,7 @@ def get_sweep_kernel(
             coupled_passes,
             momentum,
             block_scratch,
+            row_dropped_dense,
             v_out,
         )
 
@@ -730,8 +738,9 @@ class ContactUnitSweep:
     @staticmethod
     def fits(rows: int, dofs: int) -> bool:
         """Whether a world's rows and DOFs fit the sweep's registers and static shared memory."""
-        # s_v, s_lam, s_type, s_parent and the doubled unit list, inside 48 KiB.
-        shared = 4 * dofs + rows * (4 + 1 + 2 + 8) + 16
+        # s_v, s_lam, s_type, s_parent and the doubled unit list, plus the pinch blocks' contact lists and group
+        # residuals (their matrices live in global scratch), inside 48 KiB.
+        shared = 4 * dofs + rows * (4 + 1 + 2 + 8) + 16 + 4 * (4 * 64 + 2) + 8 * ContactUnitSweep.BLOCK_ROWS
         return 0 < dofs <= ContactUnitSweep.MAX_DOFS and 0 < rows and shared <= 48 * 1024
 
     # Rows of one pinch group (32 contacts); a world keeps up to 64 coupled contacts' group matrices in its scratch.
@@ -824,6 +833,7 @@ class ContactUnitSweep:
                 self.coupled_passes,
                 self.momentum_scratch,
                 self.block_scratch,
+                solver._row_dropped_dense,
             ],
             outputs=[solver._v_out],
             block_dim=32,

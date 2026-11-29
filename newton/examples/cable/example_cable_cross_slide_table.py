@@ -414,8 +414,11 @@ class Example:
         fps = 60
         self.frame_dt = 1.0 / fps
         self.sim_time = 0.0
+        # Steel's budgets are the lowest that track the path in three repeats of the full rectangle: propagation
+        # 6x64 (157 ms per frame; 6x48 drifts), immediate 10x64 (10x48 passes at 418 ms, 6x64 drifts). Hard contacts
+        # around this friction-driven pulley loop condition the sweep badly; these budgets are still high.
         self.sim_substeps, sim_iterations = cable_solver.budget(
-            args, 10, 192 if self.clamps.steel else 5, propagation=(10, 64)
+            args, 10, 64 if self.clamps.steel else 5, propagation=(6, 64)
         )
         self.sim_dt = self.frame_dt / self.sim_substeps
 

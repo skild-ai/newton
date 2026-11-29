@@ -1,0 +1,1 @@
+Add rolling friction (`steel:condim` 6) to articulated contacts in `SolverSteel`, under both contact responses: cable and robot links get a rolling pair after their sliding pair, bounded by the shapes' rolling coefficient times the normal load. `free_rigid_rolling_friction` still applies to free bodies only.

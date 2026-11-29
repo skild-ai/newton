@@ -73,16 +73,15 @@ def pipeline_options(args):
     return {}
 
 
-ARM_PROPAGATION_WORLDS = 256
-"""World count from which the arm-and-cable examples default to the propagation response: below it the immediate
-response's exact rows hold a grasp at a small budget and run faster; from it the propagation response, at a larger
-budget, runs faster and in less memory."""
+def arm_contact_response(args):
+    """Resolve ``--contact-response`` for an arm-and-cable example: the user's choice, else the immediate response.
 
-
-def arm_contact_response(args, world_count, threshold=ARM_PROPAGATION_WORLDS):
-    """Resolve ``--contact-response`` for an arm-and-cable example: the user's choice, else by world count."""
+    The immediate response solves each grasp as an exact pinch block and holds it at a few sweeps; over 1,024
+    jittered worlds it runs about twice as fast as the propagation response's preset (pick-and-place 24 ms against
+    43 ms per frame, bimanual twist 46 against 95, wrap 69 against 96), so it is the default at every world count.
+    """
     if getattr(args, "contact_response", None) is None:
-        args.contact_response = "propagation" if world_count >= threshold else "immediate"
+        args.contact_response = "immediate"
     return args.contact_response
 
 

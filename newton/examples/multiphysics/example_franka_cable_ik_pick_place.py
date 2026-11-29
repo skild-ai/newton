@@ -60,8 +60,6 @@ FRANKA_Q = [
 # Cable: 19 capsule segments spaced 0.02 m (20 nodes), radius 0.005 m, per IsaacLab.
 CABLE_CENTER = wp.vec3(0.5, 0.0, 0.256)
 CABLE_LENGTH = 0.38
-# The world count from which the propagation response is the default (see Example.__init__).
-_PROPAGATION_WORLDS = 1024
 CABLE_CONTACT_KE = 1.0e3
 CABLE_CONTACT_KD = 1.0e-1
 
@@ -119,14 +117,10 @@ class Example:
         self.frame_dt = 1.0 / self.fps
         # The immediate response solves the jaw contacts as one exact pinch block: two substeps of two iterations
         # hold the thin cable through the carry in every one of 256 worlds whose cables start 1 um apart, and the
-        # preset keeps one step of margin (two of four). The propagation
-        # response's split sweep needs eight of forty (eight of sixteen lost 752 of 1,024; forty none). At forty it
-        # is faster only from 1,024 worlds (43 ms per frame against 54 ms; at 512 worlds 39 ms against 30 ms).
-        world_count = int(args.world_count)
-        if (
-            self.native_cable
-            and cable_solver.arm_contact_response(args, world_count, threshold=_PROPAGATION_WORLDS) == "propagation"
-        ):
+        # preset keeps one step of margin (two of four). It is the default at every world count (see
+        # cable_solver.arm_contact_response). The propagation response's split sweep needs eight of forty (eight of
+        # sixteen lost 752 of 1,024; forty none).
+        if self.native_cable and cable_solver.arm_contact_response(args) == "propagation":
             native_substeps, native_iterations = 8, 40
         else:
             native_substeps, native_iterations = 2, 4
@@ -633,9 +627,7 @@ class Example:
     @staticmethod
     def create_parser():
         parser = cable_solver.create_parser(baseline="coupled")
-        # The jaws pinch a light cable between two articulations: the immediate response's exact Gauss-Seidel holds
-        # it at a small budget, the propagation response's split sweep at a larger one that runs faster from
-        # _PROPAGATION_WORLDS worlds, so the default follows the world count.
+        # None resolves to the immediate response (cable_solver.arm_contact_response).
         parser.set_defaults(contact_response=None)
         newton.examples.add_coupled_view_args(parser)
         newton.examples.add_world_count_arg(parser)
