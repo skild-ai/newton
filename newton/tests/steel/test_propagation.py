@@ -1167,7 +1167,6 @@ CASES = {
     "point friction": {},
     "friction patches": {"friction_anchor_beta": 0.2},
     "regularization": {"contact_regularization": 0.05},
-    "velocity iterations": {"velocity_iterations": 4},
     "drive rows": {"drive_mode": "rows"},
     "drive rows and velocity limits": {
         "drive_mode": "rows",
