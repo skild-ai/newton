@@ -20,11 +20,13 @@ Which contacts form a block (``pblock_mark`` .. ``pblock_group``), always under 
   the Franka cable tasks over 256 jittered worlds, two seeds: every value from 0.01 to 0.2 passes twist, wrap and
   pick-and-place; 0.5 loses 46 to 55 wrap worlds and 0.7 or more breaks all three (a grasp then splits off its
   weakly coupled contacts, such as two links on one finger). COUPLING = 0.05 sits a factor 4 inside that range.
-- A component is a block only if it holds a pinch: two contacts pressing one body from opposite sides with
+- A component is a block only if it holds a pinch: two contacts pressing one body from opposite sides that couple by
   c >= PINCH. (Steel's speculative rows carry load at a small positive gap, so the gap is no test of pressing.) In
   the grasp tasks every grasp holds such a pair at c >= 0.6 (twist: all of its 2.8 million opposed pairs); cables
   pressed together in a bundle couple at 0.1 to 0.6 (6 of 2,792 pairs above), where the plain sweep already
-  contracts by c^2 <= 0.36 per sweep. PINCH = 0.7 keeps the grasps and leaves the bundle to the sweep.
+  contracts by c^2 <= 0.36 per sweep. PINCH = 0.7 keeps the grasps and leaves the bundle to the sweep. Known limit:
+  with several contacts per jaw on a light body that can rotate, each pair's c includes that rotation and reads
+  lower than the squeeze (a 4 g box held by two-point pads: 0.5 to 0.65), so such a pinch keeps the plain sweep.
 - At most KMAX candidates and NBODY bodies per world are searched (STATUS_CANDIDATES_FULL past that, counted) and
   KG contacts per block; a pinch past KG keeps the plain sweep (STATUS_OVERFLOW, warned about by
   SolverSteel.check_constraint_capacity).
@@ -51,6 +53,8 @@ from .kernels import (
     propagation_row_type_of,
     propagation_row_unit,
 )
+
+wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 
 KMAX = 64  # coupled contacts per world
 KG = 32  # contacts per group
@@ -280,7 +284,8 @@ def pblock_group(
 ):
     """Grasps: connected components of the candidates' coupling graph, joined where two contacts' normal rows couple
     by |G_pq| / sqrt(G_pp G_qq) >= coupling. A component is a pinch block when it presses some body from opposite
-    sides (a squeezed link, not a cable resting on one finger). A component past KG contacts keeps the plain sweep and
+    sides strongly (|G_pq| / sqrt(G_pp G_qq) >= pinch: a light link between heavy jaws, not a cable resting on one
+    finger). A component past KG contacts keeps the plain sweep and
     sets STATUS_OVERFLOW; one with a body pair no closed form covers keeps it and sets STATUS_NO_CLOSED_FORM."""
     world = wp.tid()
     k = cand_n[world]
@@ -331,7 +336,7 @@ def pblock_group(
             if _find(uf, world, p) == root:
                 size += 1
                 for q in range(p + 1, k):
-                    if (opposed[world, p, q] & 2) != 0 and _find(uf, world, q) == root:
+                    if squeezed == 0 and (opposed[world, p, q] & 2) != 0 and _find(uf, world, q) == root:
                         d = wp.sqrt(wp.max(gnn[world, p, p] * gnn[world, q, q], 0.0))
                         if d > 0.0 and wp.abs(gnn[world, p, q]) >= pinch * d:
                             squeezed = 1
@@ -745,6 +750,8 @@ def pblock_warp_solve_kernel():
     float* s_u = s_u_all + wid * {NB};
     float* s_l0 = s_l0_all + wid * {NB};
     float* s_lam = s_lam_all + wid * {NB};
+    __shared__ float s_dp_all[{WARP_WORLDS} * {NBODY} * 6];
+    float* s_dp = s_dp_all + wid * {NBODY} * 6;
     const float* Gw = G.data + (size_t)world * {GCAP};
     const float* RF = rowf.data + (size_t)world * {3 * KMAX} * {ROWW};
     const int* RI = rowi.data + (size_t)world * {3 * KMAX} * 6;
@@ -784,8 +791,10 @@ def pblock_warp_solve_kernel():
             float* s_x = s_lam;
             float* s_y = s_y_all + wid * {NB};
             float* s_g = s_g_all + wid * {NB};
-            // Lipschitz constant: power iteration on H = G + diag(creg).
-            for (int a = lane; a < n; a += 32) s_g[a] = 1.0f;
+            // Lipschitz constant: power iteration on H = G + diag(creg). Its start must not be symmetric: in a pinch the
+            // largest mode is the squeeze (one normal up, its opposite down), orthogonal to a uniform vector, and a
+            // power iteration from one settles on a smaller eigenvalue and oversteps.
+            for (int a = lane; a < n; a += 32) s_g[a] = 1.0f + 0.37f * (float)((a * 7) % 5);
             __syncwarp();
             float Lmax = 0.0f;
             // Gershgorin: max over rows of sum |H_ab|, an upper bound on the largest eigenvalue of H.
@@ -899,16 +908,35 @@ def pblock_warp_solve_kernel():
             }}
         }}
         __syncwarp();
-        for (int a = lane; a < n; a += 32) {{
-            const float* f = RF + (size_t)(base + a) * {ROWW};
-            const int* q = RI + (base + a) * 6;
-            lam[q[0]] = s_lam[a];
-            const float da = s_lam[a] - s_l0[a];
-            if (da == 0.0f) continue;
-            for (int k = 0; k < 6; ++k) {{
-                atomicAdd(&body_impulses.data[(size_t)q[1] * 6 + k], f[k] * da);
-                atomicAdd(&body_impulses.data[(size_t)q[2] * 6 + k], f[6 + k] * da);
+        for (int a = lane; a < n; a += 32) lam[RI[(base + a) * 6]] = s_lam[a];
+        // The change reaches each body as one sum in row order, written by one lane: deterministic run to run.
+        const int nb = blk_nb.data[world];
+        for (int e = lane; e < nb * 6; e += 32) {{
+            const int jb = e / 6, k = e - jb * 6;
+            float acc = 0.0f;
+            for (int a = 0; a < n; ++a) {{
+                const float da = s_lam[a] - s_l0[a];
+                if (da == 0.0f) continue;
+                const float* f = RF + (size_t)(base + a) * {ROWW};
+                const int* q = RI + (base + a) * 6;
+                if (q[3] == jb) acc += f[k] * da;
+                if (q[4] == jb) acc += f[6 + k] * da;
             }}
+            s_dp[e] = acc;
+            if (acc != 0.0f) body_impulses.data[(size_t)blk_body.data[world * {NBODY} + jb] * 6 + k] += acc;
+        }}
+        __syncwarp();
+        // A free body never enters the tree pass (its pending impulses are flushed, the sweep moves it directly), so
+        // the block moves it here by its own response: T of the body on itself.
+        const float* Tw = T.data + (size_t)world * {NBODY * 6 * NBODY * 6};
+        for (int e = lane; e < nb * 6; e += 32) {{
+            const int jb = e / 6, k = e - jb * 6;
+            const int body = blk_body.data[world * {NBODY} + jb];
+            const int art = body_to_art.data[body];
+            if (free_stride <= 1 || is_free.data[art] == 0) continue;
+            float dv = 0.0f;
+            for (int c = 0; c < 6; ++c) dv += Tw[((jb * 6 + c) * {NBODY} + jb) * 6 + k] * s_dp[jb * 6 + c];
+            body_qd.data[(size_t)body * 6 + k] += dv;
         }}
         __syncwarp();
     }}
@@ -922,9 +950,15 @@ def pblock_warp_solve_kernel():
         blk_gs: wp.array2d[int],
         blk_goff: wp.array2d[int],
         blk_ng: wp.array[int],
+        blk_body: wp.array2d[int],
+        blk_nb: wp.array[int],
         G: wp.array2d[float],
         rowf: wp.array3d[float],
         rowi: wp.array3d[int],
+        T: wp.array(dtype=float, ndim=4),
+        body_to_art: wp.array[int],
+        is_free: wp.array[int],
+        free_stride: int,
         row_parent: wp.array2d[int],
         parent_stride: int,
         max_rows: int,
@@ -942,9 +976,15 @@ def pblock_warp_solve_kernel():
         blk_gs: wp.array2d[int],
         blk_goff: wp.array2d[int],
         blk_ng: wp.array[int],
+        blk_body: wp.array2d[int],
+        blk_nb: wp.array[int],
         G: wp.array2d[float],
         rowf: wp.array3d[float],
         rowi: wp.array3d[int],
+        T: wp.array(dtype=float, ndim=4),
+        body_to_art: wp.array[int],
+        is_free: wp.array[int],
+        free_stride: int,
         row_parent: wp.array2d[int],
         parent_stride: int,
         max_rows: int,
@@ -958,7 +998,7 @@ def pblock_warp_solve_kernel():
     ):
         tile, _t = wp.tid()
         pblock_warp_native(
-            tile, world_count, blk_gs, blk_goff, blk_ng, G, rowf, rowi, row_parent,
+            tile, world_count, blk_gs, blk_goff, blk_ng, blk_body, blk_nb, G, rowf, rowi, T, body_to_art, is_free, free_stride, row_parent,
             parent_stride, max_rows, omega, friction, inner_max, tol, body_qd, impulses, body_impulses,
         )  # fmt: skip
 
@@ -1351,9 +1391,15 @@ class PropagationBlock:
                 self.blk_gs,
                 self.blk_goff,
                 self.blk_ng,
+                self.blk_body,
+                self.blk_nb,
                 self.G,
                 self.rowf,
                 self.rowi,
+                self.T,
+                s._body_to_articulation,
+                self.is_free,
+                int(self.is_free.shape[0]),
                 parent,
                 int(parent.shape[1]),
                 int(s._propagation_impulses.shape[1]),
@@ -1361,9 +1407,8 @@ class PropagationBlock:
                 int(friction),
                 int(self.inner_max),
                 float(self.tol),
-                s._propagation_body_qd,
             ],
-            outputs=[s._propagation_impulses, s._propagation_body_impulses],
+            outputs=[s._propagation_body_qd, s._propagation_impulses, s._propagation_body_impulses],
             block_dim=32 * WARP_WORLDS,
             device=s.model.device,
         )

@@ -7842,6 +7842,20 @@ class SolverSteel(SolverBase, CouplingInterface):
                 block.pinch = float(ko.get("propagation_block_pinch", block.pinch))
                 self._propagation_block = block
 
+    def _propagation_branch(self, condition: wp.array, on_true, on_false) -> None:
+        """Branch the propagation solve on a device flag: a conditional graph node under Warp's capture, a host read
+        when eager. Under a capture Warp does not own (``capture_with_cuda_driver``) it can do neither, so it takes
+        ``on_true``, the pinch-block path, which is correct for every world (a world without a block skips its
+        block work) and only gives up the plain path's speed."""
+        device = self.model.device
+        stream = device.stream
+        if device.captures.get(stream) is None and wp._src.context.runtime.core.wp_cuda_stream_is_capturing(
+            stream.cuda_stream
+        ):
+            on_true()
+            return
+        wp.capture_if(condition, on_true=on_true, on_false=on_false)
+
     def _worlds_can_pinch(self, model) -> bool:
         """Whether some world holds two articulations at least one of which is not a free body (a pinch block's
         bodies). Scenes of one cable per world never form a block and keep the plain propagation sweep."""
@@ -15431,7 +15445,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if iterations <= 0:
             return
         block = self._propagation_block
-        if block is not None and self._propagation_block_branch is None:
+        if block is not None:
             # Pinch blocks: find this solve's candidates and blocks, branching on the device: with no block in any world
             # the solve takes exactly the path it takes without blocks (contracted chains, the fused latency loop).
             self._propagation_rhs_for_block = propagation_rhs
@@ -15451,7 +15465,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 def run():
                     self._propagation_block_branch = active
                     try:
-                        self._launch_propagation_solve(*args, **kwargs)
+                        self._propagation_solve_path(*args, **kwargs)
                     finally:
                         self._propagation_block_branch = None
 
@@ -15459,12 +15473,38 @@ class SolverSteel(SolverBase, CouplingInterface):
 
             def with_candidates():
                 block.prepare(regularize=regularize)
-                wp.capture_if(block.any_block, on_true=branch(True), on_false=branch(False))
+                self._propagation_branch(block.any_block, branch(True), branch(False))
 
             # Stage one only, when no world holds a contact between two articulations.
             block.find_candidates()
-            wp.capture_if(block.any_candidate, on_true=with_candidates, on_false=branch(False))
+            self._propagation_branch(block.any_candidate, with_candidates, branch(False))
+            # The branches have run (eager) or been captured: drop the per-solve references.
+            self._propagation_branch_colored_rows = None
+            self._propagation_rhs_for_block = None
             return
+        self._propagation_solve_path(
+            rhs,
+            propagation_rhs,
+            iterations,
+            regularize=regularize,
+            freeze_drive_rows=freeze_drive_rows,
+            friction_start_iteration=friction_start_iteration,
+            iteration_offset=iteration_offset,
+        )
+
+    def _propagation_solve_path(
+        self,
+        rhs: wp.array,
+        propagation_rhs: wp.array,
+        iterations: int,
+        *,
+        regularize: bool,
+        freeze_drive_rows: bool = False,
+        friction_start_iteration: int = 0,
+        iteration_offset: int = 0,
+    ) -> None:
+        """The propagation iterations themselves (see :meth:`_launch_propagation_solve`); with
+        ``_propagation_block_branch`` set they run the pinch blocks after each tree pass."""
         model = self.model
         if self._propagation_colored:
             colored_rows = (

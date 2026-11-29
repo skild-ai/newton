@@ -19,10 +19,10 @@ from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices
 _PAD = newton.ModelBuilder.ShapeConfig(mu=1.0, gap=0.001, density=0.0)
 
 
-def _gripper(b, x, y, z, *, opening=0.012, squeeze=0.006, pad=0.006, fingers=(-1.0, 1.0), label="g"):
+def _gripper(b, x, y, z, *, opening=0.012, squeeze=0.006, pad=0.006, fingers=(-1.0, 1.0), label="g", tip=False):
     """A hand welded to the world at (x, y, z) with prismatic fingers along +-y whose pad faces are driven to
-    ``opening - squeeze`` from the centre (inside the held object's surface, so they squeeze it). Returns the finger
-    bodies."""
+    ``opening - squeeze`` from the centre (inside the held object's surface, so they squeeze it); with ``tip`` each
+    finger ends in a sphere of radius ``pad`` touching at one point. Returns the finger bodies."""
     hand = b.add_link(xform=wp.transform(wp.vec3(x, y, z + 0.06), wp.quat_identity()), mass=0.65, label=f"{label}_hand")
     joints = [b.add_joint_fixed(-1, hand, parent_xform=wp.transform(wp.vec3(x, y, z + 0.06), wp.quat_identity()))]
     bodies = []
@@ -33,8 +33,12 @@ def _gripper(b, x, y, z, *, opening=0.012, squeeze=0.006, pad=0.006, fingers=(-1
             inertia=wp.mat33(np.eye(3) * 1e-5),
             label=f"{label}_finger{int(side)}",
         )
-        b.add_shape_box(finger, xform=wp.transform(wp.vec3(0.0, side * 0.005, 0.0), wp.quat_identity()),
-                        hx=pad, hy=0.005, hz=pad, cfg=_PAD)  # fmt: skip
+        if tip:
+            b.add_shape_sphere(finger, xform=wp.transform(wp.vec3(0.0, side * pad, 0.0), wp.quat_identity()),
+                               radius=pad, cfg=_PAD)  # fmt: skip
+        else:
+            b.add_shape_box(finger, xform=wp.transform(wp.vec3(0.0, side * 0.005, 0.0), wp.quat_identity()),
+                            hx=pad, hy=0.005, hz=pad, cfg=_PAD)  # fmt: skip
         dof = newton.ModelBuilder.JointDofConfig(
             axis=(0.0, -side, 0.0),
             limit_lower=-0.05,
@@ -112,9 +116,10 @@ def scene_two_grasps(b):
 
 
 def scene_free_box(b):
-    """A light free box (4 g) between the fingers: one block, the box's own response exact. (A box as heavy as the
-    fingers couples them at c of about 0.67, below PINCH, and the plain sweep already converges there.)"""
-    f = _gripper(b, 0.0, 0.0, 0.1, opening=0.022, squeeze=0.010)
+    """A light free box (4 g) between two fingertips: one block, the box's own response exact. (Flat pads touch it at
+    two points a side, and each pair's coupling then counts the box's rotation: see the known limit in
+    propagation_block.)"""
+    f = _gripper(b, 0.0, 0.0, 0.1, opening=0.022, squeeze=0.010, tip=True)
     box = b.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity()), mass=0.004,
                      inertia=wp.mat33(np.eye(3) * 4e-7))  # fmt: skip
     b.add_shape_box(box, hx=0.01, hy=0.014, hz=0.01, cfg=_PAD)
