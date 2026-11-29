@@ -3,9 +3,11 @@
 
 """Pinch blocks of SolverSteel's propagation response: which contacts form a block, and what the blocks converge to.
 
-A pinch block is a connected component of the coupling graph of the contacts between two articulations (see
-``propagation_block``) that presses some body from opposite sides. Each scene below states the blocks it must form
-by their bodies, and checks that with blocks the solve settles where the plain sweep does at 2,000 iterations.
+A contact is a candidate on a moving body that holds most of its normal row's diagonal (alpha > TAU: the body is
+light against what presses it, or presses it against something static), a body whose candidates push it from
+opposite sides is pinched, and the contacts on pinched bodies join into blocks by their coupling (see
+``propagation_block``). Each scene below states the blocks it must form by their moving bodies, and checks that with
+blocks the solve settles where the plain sweep does at 2,000 iterations.
 """
 
 import unittest
@@ -126,6 +128,69 @@ def scene_free_box(b):
     return [{f[0], f[1], box}]
 
 
+def scene_flat_pads(b):
+    """The same box held by flat pads, two contact points a side: one block (alpha counts the box's rotation in both
+    its own response and the contact's, so it stays near 1)."""
+    f = _gripper(b, 0.0, 0.0, 0.1, opening=0.022, squeeze=0.010)
+    box = b.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity()), mass=0.004,
+                     inertia=wp.mat33(np.eye(3) * 4e-7))  # fmt: skip
+    b.add_shape_box(box, hx=0.01, hy=0.014, hz=0.01, cfg=_PAD)
+    return [{f[0], f[1], box}]
+
+
+def _pusher(b, x, y, z, *, press=0.004, mass=0.3, pad=0.006):
+    """A pad on a vertical prismatic joint from a hand welded at (x, y, z + 0.06), driven ``press`` below z."""
+    hand = b.add_link(xform=wp.transform(wp.vec3(x, y, z + 0.06), wp.quat_identity()), mass=0.65)
+    joints = [b.add_joint_fixed(-1, hand, parent_xform=wp.transform(wp.vec3(x, y, z + 0.06), wp.quat_identity()))]
+    pusher = b.add_link(xform=wp.transform(wp.vec3(x, y, z - press), wp.quat_identity()), mass=mass,
+                        inertia=wp.mat33(np.eye(3) * 1e-4))  # fmt: skip
+    b.add_shape_box(pusher, xform=wp.transform(wp.vec3(0.0, 0.0, 0.005), wp.quat_identity()), hx=pad, hy=pad,
+                    hz=0.005, cfg=_PAD)  # fmt: skip
+    dof = newton.ModelBuilder.JointDofConfig(axis=(0.0, 0.0, -1.0), limit_lower=-0.05, limit_upper=0.05,
+                                             target_q=press, target_ke=2500.0, target_kd=30.0, armature=0.01,
+                                             effort_limit=35.0, actuator_mode=newton.JointTargetMode.POSITION)  # fmt: skip
+    joints.append(b.add_joint_prismatic(hand, pusher, parent_xform=wp.transform(wp.vec3(0.0, 0.0, -0.06),
+                  wp.quat_identity()), child_xform=wp.transform_identity(), axis=dof))  # fmt: skip
+    b.add_articulation(joints)
+    return pusher
+
+
+def scene_press_on_table(b):
+    """A pad pressing a cable lying on the ground: the links under it are squeezed between the pad and the static
+    ground (alpha = 1 on the ground side), one block of the pad and those links."""
+    rod = _rod(b, (-0.1, 0.0, 0.008), (1.0, 0.0, 0.0), 0.2, 8)
+    pusher = _pusher(b, 0.0125, 0.0, 0.016)
+    return [{pusher, *_links_touching(rod, 0.0125, 0.006)}]
+
+
+def scene_tripod(b):
+    """Three fingers 120 degrees apart around a light free cylinder: one block. No two normals are more than 120
+    degrees apart, but together they press from all sides (the convex hull of the normals holds the origin)."""
+    hand = b.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.16), wp.quat_identity()), mass=0.65)
+    joints = [b.add_joint_fixed(-1, hand, parent_xform=wp.transform(wp.vec3(0.0, 0.0, 0.16), wp.quat_identity()))]
+    radius, squeeze = 0.01, 0.002
+    fingers = []
+    for k in range(3):
+        a = 2.0 * np.pi * k / 3.0
+        d = np.array([np.cos(a), np.sin(a), 0.0])
+        rest = (radius + 0.004 - squeeze) * d
+        finger = b.add_link(xform=wp.transform(wp.vec3(rest[0], rest[1], 0.1), wp.quat_identity()), mass=0.03,
+                            inertia=wp.mat33(np.eye(3) * 1e-5))  # fmt: skip
+        b.add_shape_sphere(finger, radius=0.004, cfg=_PAD)
+        dof = newton.ModelBuilder.JointDofConfig(axis=tuple(-d), limit_lower=-0.05, limit_upper=0.05,
+                                                 target_q=squeeze, target_ke=2500.0, target_kd=30.0, armature=0.01,
+                                                 effort_limit=35.0, actuator_mode=newton.JointTargetMode.POSITION)  # fmt: skip
+        start = (radius + 0.004) * d
+        joints.append(b.add_joint_prismatic(hand, finger, parent_xform=wp.transform(wp.vec3(start[0], start[1],
+                      -0.06), wp.quat_identity()), child_xform=wp.transform_identity(), axis=dof))  # fmt: skip
+        fingers.append(finger)
+    b.add_articulation(joints)
+    obj = b.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity()), mass=0.004,
+                     inertia=wp.mat33(np.eye(3) * 2e-7))  # fmt: skip
+    b.add_shape_cylinder(obj, radius=radius, half_height=0.01, cfg=_PAD)
+    return [{*fingers, obj}]
+
+
 def scene_articulated_object(b):
     """A two-link hinged object between the fingers (its own articulation): one block."""
     f = _gripper(b, 0.0, 0.0, 0.1, opening=0.022, squeeze=0.010)
@@ -170,9 +235,10 @@ def scene_resting(b):
 
 
 def scene_table(b):
-    """A cable on the ground: one articulation per world, so no block is ever built."""
+    """A cable lying on the ground: every ground contact has alpha = 1, but all push up, so no link is pinched and no
+    contact even becomes a candidate."""
     _rod(b, (-0.1, 0.0, 0.008), (1.0, 0.0, 0.0), 0.2, 8)
-    return None
+    return []
 
 
 SCENES = {
@@ -181,6 +247,9 @@ SCENES = {
     "handover": scene_handover,
     "two_grasps": scene_two_grasps,
     "free_box": scene_free_box,
+    "flat_pads": scene_flat_pads,
+    "press_on_table": scene_press_on_table,
+    "tripod": scene_tripod,
     "articulated_object": scene_articulated_object,
     "no_closed_form": scene_no_closed_form,
     "resting": scene_resting,
@@ -233,7 +302,7 @@ def _blocks(solver):
     rows = pb.blk_row.numpy()[0]
     ba = solver._propagation_body_a.numpy()[0]
     bb = solver._propagation_body_b.numpy()[0]
-    return [{int(x) for p in range(gs[g], gs[g + 1]) for x in (ba[rows[p]], bb[rows[p]])} for g in range(ng)]
+    return [{int(x) for p in range(gs[g], gs[g + 1]) for x in (ba[rows[p]], bb[rows[p]]) if x >= 0} for g in range(ng)]
 
 
 def _check_scene(test, device, scene):
@@ -259,6 +328,9 @@ def _check_scene(test, device, scene):
     test.assertEqual(stats[4], 0.0, scene)  # every pair has a closed form
     if expected:
         test.assertLess(float(pb.probe_error.numpy()[0]), 1.0e-3, scene)  # closed forms against the probe
+    else:
+        # Resting contact never becomes a candidate, so it never wakes the block branch.
+        test.assertEqual(int(pb.any_candidate.numpy()[0]), 0, scene)
     _, ref = _settle(model, 30, 2000, block=False)
     np.testing.assert_allclose(q, ref.body_q.numpy()[:, :3], atol=5.0e-4, err_msg=scene)
 

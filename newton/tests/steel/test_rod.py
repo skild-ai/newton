@@ -398,10 +398,11 @@ add_function_test(
 def test_rod_contacts_form_no_pinch_block(test, device):
     """Rods of equal weight resting on each other form no pinch block under the propagation response.
 
-    A pinch block needs two touching contacts pressing one body from opposite sides whose normal rows couple strongly
-    (a light link between heavy jaws, see propagation_block); rods crossing, laid along each other or a light rod
-    across two others press each body from one side only, so the plain sweep solves them, with the block stage built
-    (two articulations per world) but idle. The grasps that do form blocks are in test_pinch_blocks.
+    A contact is a candidate only on a body that holds most of its normal row's diagonal (a light body against heavy
+    or static partners), and only where such contacts push that body from opposite sides (see propagation_block).
+    Rods crossing or laid along each other split each contact's diagonal about evenly, and a light rod across two
+    others is pushed from below only, so no body is pinched: the block stage is built but never wakes. The grasps that
+    do form blocks are in test_pinch_blocks.
     """
     options = {
         "iterations": 200,
@@ -414,8 +415,8 @@ def test_rod_contacts_form_no_pinch_block(test, device):
         test.assertTrue(np.all(np.isfinite(state.body_q.numpy())), build.__name__)
         block = solver._propagation_block
         test.assertIsNotNone(block, build.__name__)
-        test.assertGreater(int(block.cand_n.numpy()[0]), 0, build.__name__)  # candidates seen
-        test.assertEqual(int(block.blk_ng.numpy()[0]), 0, build.__name__)  # no pinch among them
+        test.assertEqual(int(block.any_candidate.numpy()[0]), 0, build.__name__)
+        test.assertEqual(int(block.blk_ng.numpy()[0]), 0, build.__name__)
 
 
 add_function_test(
@@ -783,14 +784,19 @@ def _pushed_cable_penetration(device, momentum, iterations=8, steps=60, dt=1.0 /
     pipeline = newton.CollisionPipeline(model)
     contacts = pipeline.contacts()
     model.rigid_contact_max = contacts.rigid_contact_max
-    solver = newton.solvers.SolverSteel(
-        model,
-        iterations=iterations,
-        articulation_constraint_max=64,
-        propagation_constraint_max=512,
-        nesterov_momentum=None if momentum else False,
-        **_PROPAGATION,
-    )
+    from newton._src.solvers.steel._testing import kernel_overrides  # noqa: PLC0415
+
+    # The pusher presses links down onto the ground as it sweeps them, which pinch blocks solve whole; this measures
+    # what momentum alone recovers, so the blocks stay off.
+    with kernel_overrides({"propagation_block": False}):
+        solver = newton.solvers.SolverSteel(
+            model,
+            iterations=iterations,
+            articulation_constraint_max=64,
+            propagation_constraint_max=512,
+            nesterov_momentum=None if momentum else False,
+            **_PROPAGATION,
+        )
     a, b, control = model.state(), model.state(), model.control()
     joint = int(np.flatnonzero(model.joint_child.numpy() == pusher)[0])
     q0, v0 = int(model.joint_q_start.numpy()[joint]), int(model.joint_qd_start.numpy()[joint])

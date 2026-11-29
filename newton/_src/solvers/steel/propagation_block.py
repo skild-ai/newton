@@ -12,26 +12,34 @@ contact model) and runs a second tree pass, over the articulations it touched, t
 
 Which contacts form a block (``pblock_mark`` .. ``pblock_group``), always under the propagation response:
 
-- Candidates: contacts between bodies of two different articulations, at least one of them not a free body.
+- Candidates (pblock_mark): a contact is a candidate on a moving body b when b holds more than TAU of its normal
+  row's diagonal, alpha = J_b R_b J_b^T / (J_a R_a J_a^T + J_b R_b J_b^T) with R a body's own response. For a link
+  of mass m between jaws of mass M, alpha = M / (M + m), the coupling a sweep converges at; a static or kinematic
+  partner gives alpha = 1, so a finger pressing a cable onto a table counts. Contacts within one articulation keep
+  their exact pair rows. TAU = 0.75 is a mass ratio of 3 (to be swept, as COUPLING was).
+- Opposition (pblock_mark_box, pblock_candidates): a body is pinched when its candidates push it from opposite sides,
+  the shortest vector in the convex hull of their unit normals being shorter than OPPOSE = 0.5: two normals more than
+  120 degrees apart, a tripod at 120 degrees, flat pads on both sides however many points each touches. Steel's
+  speculative rows carry load at a small positive gap, so the gap is no test of pressing. Each row first widens its
+  body's box of normal components with order-independent atomics; a body whose box rules out opposite sides (a cable
+  resting on a table: every normal up) drops its contacts there, so resting contact never enters the candidate list
+  or wakes the block branch. The convex-hull test, FW_STEPS of Frank-Wolfe with an exact line search (an upper bound
+  after every step), runs per world only on the bodies left.
 - Their bodies' twist responses T in closed form: an arm's cached pair responses, a rod chain's backward records
   (kernels._refine_chain_row), a free body's own response; bodies of different articulations do not respond to each
-  other. A component with a pair none of these covers keeps the plain sweep (STATUS_NO_CLOSED_FORM, reported).
-- Components of the coupling graph: two candidates join where their normal rows couple by c >= COUPLING. Measured on
-  the Franka cable tasks over 256 jittered worlds, two seeds: every value from 0.01 to 0.2 passes twist, wrap and
-  pick-and-place; 0.5 loses 46 to 55 wrap worlds and 0.7 or more breaks all three (a grasp then splits off its
-  weakly coupled contacts, such as two links on one finger). COUPLING = 0.05 sits a factor 4 inside that range.
-- A component is a block only if it holds a pinch: two contacts pressing one body from opposite sides that couple by
-  c >= PINCH. (Steel's speculative rows carry load at a small positive gap, so the gap is no test of pressing.) In
-  the grasp tasks every grasp holds such a pair at c >= 0.6 (twist: all of its 2.8 million opposed pairs); cables
-  pressed together in a bundle couple at 0.1 to 0.6 (6 of 2,792 pairs above), where the plain sweep already
-  contracts by c^2 <= 0.36 per sweep. PINCH = 0.7 keeps the grasps and leaves the bundle to the sweep. Known limit:
-  with several contacts per jaw on a light body that can rotate, each pair's c includes that rotation and reads
-  lower than the squeeze (a 4 g box held by two-point pads: 0.5 to 0.65), so such a pinch keeps the plain sweep.
+  other, and static bodies do not respond. A component with a pair none of these covers keeps the plain sweep
+  (STATUS_NO_CLOSED_FORM, reported).
+- Components of the coupling graph of the contacts on pinched bodies: two join where their normal rows couple by
+  c >= COUPLING (never through a static body, which has no response). Measured on the Franka cable tasks over 256
+  jittered worlds, two seeds: every value from 0.01 to 0.2 passes twist, wrap and pick-and-place; 0.5 loses 46 to 55
+  wrap worlds and 0.7 or more breaks all three (a grasp then splits off its weakly coupled contacts, such as two
+  links on one finger). COUPLING = 0.05 sits a factor 4 inside that range. A component of two or more contacts is a
+  block.
 - At most KMAX candidates and NBODY bodies per world are searched (STATUS_CANDIDATES_FULL past that, counted) and
   KG contacts per block; a pinch past KG keeps the plain sweep (STATUS_OVERFLOW, warned about by
   SolverSteel.check_constraint_capacity).
 
-A solve with no candidate in any world runs one marking kernel and otherwise the exact path it takes without blocks
+A solve with no candidate in any world runs the marking kernels and otherwise the exact path it takes without blocks
 (the fused latency loop): the solver branches on the device (wp.capture_if). A unit-wrench probe
 of the tree pass, exact for any tree, is the test reference for T (newton/tests/steel/_pinch_probe.py).
 """
@@ -64,7 +72,9 @@ STATUS_OVERFLOW = 1
 STATUS_NO_CLOSED_FORM = 2
 STATUS_CANDIDATES_FULL = 4  # more candidates or bodies than a world's search holds: the rest were not searched
 COUPLING = 0.05  # contacts join a block's component above this coupling (pblock_group)
-PINCH = 0.7  # a component is a block only if a pair pressing one body from opposite sides couples above this  # a block pair neither the arm cache nor the chain records cover: block off for the world
+TAU = 0.75  # a contact is a candidate on a moving body that holds more than this share of its normal row's diagonal
+OPPOSE = 0.5  # a body is pinched when the shortest vector in the convex hull of its candidates' normals is shorter
+FW_STEPS = 8  # Frank-Wolfe steps of that shortest-vector search (an upper bound after every step)
 
 
 @wp.func
@@ -92,6 +102,56 @@ def _local_body(bodies: wp.array2d[int], nb: int, world: int, body: int):
     return -1
 
 
+@wp.func
+def _row_side(
+    J_a: wp.array3d[float],
+    J_b: wp.array3d[float],
+    row_contact: wp.array2d[int],
+    cu: wp.array[float],
+    world: int,
+    i: int,
+    side: int,
+):
+    if side == 0:
+        return propagation_row_J(J_a, row_contact, cu, world, i, 0)
+    return propagation_row_J(J_b, row_contact, cu, world, i, 1)
+
+
+@wp.func
+def _moving(body: int, body_to_art: wp.array[int]):
+    # Warp evaluates both operands of ``and``: index only a valid body.
+    if body < 0:
+        return False
+    return body_to_art[body] >= 0
+
+
+@wp.func
+def _row_normal(
+    J_a: wp.array3d[float],
+    J_b: wp.array3d[float],
+    row_contact: wp.array2d[int],
+    cu: wp.array[float],
+    world: int,
+    i: int,
+    side: int,
+):
+    """The unit direction a contact's normal impulse pushes the body on ``side`` (its row's linear part)."""
+    Jx = _row_side(J_a, J_b, row_contact, cu, world, i, side)
+    n = wp.vec3(Jx[0], Jx[1], Jx[2])
+    length = wp.length(n)
+    if length > 0.0:
+        n = n / length
+    return n
+
+
+@wp.kernel(enable_backward=False)
+def pblock_box_reset(box: wp.array2d[float]):
+    b = wp.tid()
+    for k in range(3):
+        box[b, k] = 2.0
+        box[b, 3 + k] = -2.0
+
+
 @wp.kernel(enable_backward=False)
 def pblock_mark(
     count_in: wp.array[int],
@@ -102,55 +162,198 @@ def pblock_mark(
     body_a: wp.array2d[int],
     body_b: wp.array2d[int],
     body_to_art: wp.array[int],
-    is_free: wp.array[int],
+    J_a: wp.array3d[float],
+    J_b: wp.array3d[float],
+    cu: wp.array[float],
+    body_response: wp.array3d[float],
+    tau: float,
     # outputs
-    cand_row: wp.array2d[int],
-    cand_n: wp.array[int],
-    status: wp.array[int],
-    any_candidate: wp.array[int],
+    row_flag: wp.array2d[int],
+    box: wp.array2d[float],
 ):
-    """Candidate contacts, one thread per row: a contact (with its two tangents) between two bodies of different
-    articulations, at least one of them not a free body. Contacts within one articulation keep their exact pair rows
-    (propagation_same_articulation_rows); between two free bodies each row's response is already exact."""
+    """One thread per row: on which of its moving bodies a contact is a candidate, and those bodies' normal boxes.
+
+    A contact is a candidate on a moving body b when b holds more than ``tau`` of its normal row's diagonal,
+    alpha = J_b R_b J_b^T / (J_a R_a J_a^T + J_b R_b J_b^T) with R a body's own response: b is light against what
+    presses it (alpha = M / (M + m) for a link of mass m between jaws of mass M), and a static or kinematic partner
+    counts as infinitely heavy (alpha = 1). Contacts within one articulation keep their exact pair rows. Each candidate
+    widens its body's box of normal components (order-independent atomics): a body can be pressed from opposite sides
+    only if, on every axis, some normal reaches at most OPPOSE and some at least -OPPOSE (pblock_mark_box)."""
     world, i = wp.tid()
     count = wp.min(count_in[world], max_rows)
     if i >= count:
         return
+    row_flag[world, i] = 0
     if not _is_contact_head(row_type, row_parent, row_contact, world, i, count):
         return
     ba = body_a[world, i]
     bb = body_b[world, i]
-    if ba < 0 or bb < 0:
+    ma = _moving(ba, body_to_art)
+    mb = _moving(bb, body_to_art)
+    if not ma and not mb:
         return
-    aa = body_to_art[ba]
-    ab = body_to_art[bb]
-    if aa < 0 or ab < 0 or aa == ab:
+    if ma and mb:
+        if body_to_art[ba] == body_to_art[bb]:
+            return
+    ga = float(0.0)
+    gb = float(0.0)
+    if ma:
+        Ja = _row_side(J_a, J_b, row_contact, cu, world, i, 0)
+        ga = wp.dot(Ja, _response_apply(body_response, ba, Ja))
+    if mb:
+        Jb = _row_side(J_a, J_b, row_contact, cu, world, i, 1)
+        gb = wp.dot(Jb, _response_apply(body_response, bb, Jb))
+    total = ga + gb
+    if total <= 0.0:
         return
-    if is_free.shape[0] > 1 and is_free[aa] != 0 and is_free[ab] != 0:
+    flag = int(0)
+    for x in range(2):
+        bx = ba
+        gx = ga
+        if x == 1:
+            bx = bb
+            gx = gb
+        if gx > tau * total:
+            flag = flag | (1 << x)
+            n = _row_normal(J_a, J_b, row_contact, cu, world, i, x)
+            for k in range(3):
+                wp.atomic_min(box, bx, k, n[k])
+                wp.atomic_max(box, bx, 3 + k, n[k])
+    row_flag[world, i] = flag
+
+
+@wp.func
+def _box_opposes(box: wp.array2d[float], body: int):
+    ok = True
+    for k in range(3):
+        if box[body, k] > OPPOSE or box[body, 3 + k] < -OPPOSE:
+            ok = False
+    return ok
+
+
+@wp.kernel(enable_backward=False)
+def pblock_mark_box(
+    count_in: wp.array[int],
+    max_rows: int,
+    body_a: wp.array2d[int],
+    body_b: wp.array2d[int],
+    box: wp.array2d[float],
+    body_to_art: wp.array[int],
+    # in/out
+    row_flag: wp.array2d[int],
+    # outputs
+    cand_row: wp.array2d[int],
+    cand_n: wp.array[int],
+    status: wp.array[int],
+):
+    """Which flagged contacts join the world's candidate list: those on a body whose normal box admits opposite sides
+    (it may be pinched), and those between two moving bodies (a light link on one finger next to a pinched link, which
+    a grasp's block must keep with it). A contact on static geometry whose body is pushed from one side only (a cable
+    resting on a table) never joins, so resting contact neither fills the list nor wakes the block branch."""
+    world, i = wp.tid()
+    count = wp.min(count_in[world], max_rows)
+    if i >= count:
+        return
+    flag = row_flag[world, i]
+    if flag == 0:
+        return
+    keep = int(0)
+    # A flagged side is a moving body; Warp evaluates both operands of ``and``, so test the flag first.
+    ba = body_a[world, i]
+    bb = body_b[world, i]
+    if (flag & 1) != 0:
+        if _box_opposes(box, ba) or _moving(bb, body_to_art):
+            keep = keep | 1
+    if (flag & 2) != 0:
+        if _box_opposes(box, bb) or _moving(ba, body_to_art):
+            keep = keep | 2
+    row_flag[world, i] = keep
+    if keep == 0:
         return
     slot = wp.atomic_add(cand_n, world, 1)
     if slot < KMAX:
         cand_row[world, slot] = i
     else:
         wp.atomic_or(status, world, STATUS_CANDIDATES_FULL)
-    any_candidate[0] = 1
+
+
+@wp.func
+def _hull_distance(
+    cand_row: wp.array2d[int],
+    k: int,
+    row_flag: wp.array2d[int],
+    body_a: wp.array2d[int],
+    body_b: wp.array2d[int],
+    J_a: wp.array3d[float],
+    J_b: wp.array3d[float],
+    row_contact: wp.array2d[int],
+    cu: wp.array[float],
+    world: int,
+    body: int,
+):
+    """An upper bound on the shortest vector in the convex hull of ``body``'s candidate normals (Frank-Wolfe with an
+    exact line search from the first normal): below OPPOSE the body is pressed from opposite sides. Two normals more
+    than 120 degrees apart, a tripod at 120 degrees and flat pads on both sides all reach it; normals that all point
+    one way stay near 1."""
+    v = wp.vec3(0.0)
+    started = int(0)
+    for step in range(FW_STEPS + 1):
+        best = float(1.0e30)
+        nbest = v
+        for q in range(k):
+            r = cand_row[world, q]
+            f = row_flag[world, r]
+            for y in range(2):
+                by = body_a[world, r]
+                if y == 1:
+                    by = body_b[world, r]
+                if (f & (1 << y)) != 0 and by == body:
+                    n = _row_normal(J_a, J_b, row_contact, cu, world, r, y)
+                    if started == 0:
+                        v = n
+                        started = 1
+                    d = wp.dot(v, n)
+                    if d < best:
+                        best = d
+                        nbest = n
+        if started == 0:
+            return float(1.0)
+        if step == FW_STEPS or wp.dot(v, v) - best <= 1.0e-7:
+            break
+        dv = nbest - v
+        dd = wp.dot(dv, dv)
+        if dd <= 0.0:
+            break
+        t = wp.clamp(-wp.dot(v, dv) / dd, 0.0, 1.0)
+        v = v + t * dv
+    return wp.length(v)
 
 
 @wp.kernel(enable_backward=False)
 def pblock_candidates(
     body_a: wp.array2d[int],
     body_b: wp.array2d[int],
+    body_to_art: wp.array[int],
+    J_a: wp.array3d[float],
+    J_b: wp.array3d[float],
+    row_contact: wp.array2d[int],
+    cu: wp.array[float],
     nbody_cap: int,
+    row_flag: wp.array2d[int],
     # in/out
     cand_row: wp.array2d[int],
     cand_n: wp.array[int],
     status: wp.array[int],
     # outputs
+    pinched: wp.array2d[int],
+    cand_core: wp.array2d[int],
     blk_body: wp.array2d[int],
     blk_nb: wp.array[int],
+    any_candidate: wp.array[int],
 ):
-    """Each world's candidates in row order (the marking appends them in any order) and their bodies, up to
-    nbody_cap; a candidate past the cap leaves the candidates and sets STATUS_CANDIDATES_FULL."""
+    """Each world's candidates, those pressing a pinched body (_hull_distance < OPPOSE: the core) first, each group in
+    row order, and the moving bodies of the contacts kept, up to nbody_cap (STATUS_CANDIDATES_FULL past it). Sets
+    ``any_candidate`` when a world keeps a core contact and another."""
     world = wp.tid()
     k = wp.min(cand_n[world], KMAX)
     for p in range(1, k):
@@ -160,34 +363,93 @@ def pblock_candidates(
             cand_row[world, q] = cand_row[world, q - 1]
             q -= 1
         cand_row[world, q] = r
+    # The pinched bodies, each tested once: pinched[world, 2 p + x] is 1 when side x of candidate p presses one.
+    for p in range(k):
+        r = cand_row[world, p]
+        f = row_flag[world, r]
+        for x in range(2):
+            slot = 2 * p + x
+            pinched[world, slot] = 0
+            bx = body_a[world, r]
+            if x == 1:
+                bx = body_b[world, r]
+            if (f & (1 << x)) == 0:
+                continue
+            seen = int(-1)
+            for q in range(p):
+                rq = cand_row[world, q]
+                for y in range(2):
+                    by = body_a[world, rq]
+                    if y == 1:
+                        by = body_b[world, rq]
+                    if seen < 0 and (row_flag[world, rq] & (1 << y)) != 0 and by == bx:
+                        seen = 2 * q + y
+            if seen < 0 and x == 1 and (f & 1) != 0 and body_a[world, r] == bx:
+                seen = 2 * p
+            if seen >= 0:
+                pinched[world, slot] = pinched[world, seen]
+            elif _hull_distance(cand_row, k, row_flag, body_a, body_b, J_a, J_b, row_contact, cu, world, bx) < OPPOSE:
+                pinched[world, slot] = 1
+    # The core first (it must not lose its bodies to the cap), then the others; pinched[] is reused as the order.
+    order = int(0)
+    for core_pass in range(2):
+        for p in range(k):
+            core = int(0)
+            if pinched[world, 2 * p] != 0 or pinched[world, 2 * p + 1] != 0:
+                core = 1
+            if (core_pass == 0 and core == 1) or (core_pass == 1 and core == 0):
+                cand_core[world, order] = p | (core << 16)
+                order += 1
     nb = int(0)
     kept = int(0)
+    cores = int(0)
     flags = status[world]
-    for p in range(k):
+    for o in range(k):
+        p = cand_core[world, o] & 0xFFFF
+        core = cand_core[world, o] >> 16
         r = cand_row[world, p]
         ba = body_a[world, r]
         bb = body_b[world, r]
-        ja = _local_body(blk_body, nb, world, ba)
-        jb = _local_body(blk_body, nb, world, bb)
+        ja = int(-1)
+        jb = int(-1)
         need = int(0)
-        if ja < 0:
-            need += 1
-        if jb < 0:
-            need += 1
+        if _moving(ba, body_to_art):
+            ja = _local_body(blk_body, nb, world, ba)
+            if ja < 0:
+                need += 1
+        if _moving(bb, body_to_art):
+            jb = _local_body(blk_body, nb, world, bb)
+            if jb < 0 and bb != ba:
+                need += 1
         if nb + need > nbody_cap:
             flags = flags | STATUS_CANDIDATES_FULL
             continue
-        if ja < 0:
+        if _moving(ba, body_to_art) and ja < 0:
             blk_body[world, nb] = ba
             nb += 1
-        if jb < 0 and bb != ba:
+        if _moving(bb, body_to_art) and jb < 0 and bb != ba:
             blk_body[world, nb] = bb
             nb += 1
-        cand_row[world, kept] = r
+        # Kept candidates go to pinched[] (free now) as row | core << 30, then back in row order below.
+        pinched[world, kept] = r | (core << 30)
+        cores += core
         kept += 1
+    # Row order within the kept candidates (the blocks' rows follow it), with each one's core flag beside it.
+    for p in range(1, kept):
+        v = pinched[world, p]
+        q = p
+        while q > 0 and (pinched[world, q - 1] & 0x3FFFFFFF) > (v & 0x3FFFFFFF):
+            pinched[world, q] = pinched[world, q - 1]
+            q -= 1
+        pinched[world, q] = v
+    for p in range(kept):
+        cand_row[world, p] = pinched[world, p] & 0x3FFFFFFF
+        cand_core[world, p] = pinched[world, p] >> 30
     cand_n[world] = kept
     blk_nb[world] = nb
     status[world] = flags
+    if cores >= 1 and kept >= 2:
+        any_candidate[0] = 1
 
 
 @wp.kernel(enable_backward=False)
@@ -205,11 +467,9 @@ def pblock_couple(
     T: wp.array(dtype=float, ndim=4),
     # outputs
     gnn: wp.array3d[float],
-    opposed: wp.array3d[int],
 ):
-    """For two candidate contacts p and q: their normal rows' entry of G (gnn), and in ``opposed`` bit 0 whether they
-    share a body and bit 1 whether they press it from opposite sides (their normal forces
-    on it more than 120 degrees apart)."""
+    """For two candidate contacts p and q: their normal rows' entry of G. Only moving bodies respond, so two contacts
+    never couple through a static one."""
     world, p, q = wp.tid()
     k = cand_n[world]
     if p >= k or q >= k or q < p:
@@ -218,7 +478,6 @@ def pblock_couple(
     rp = cand_row[world, p]
     rq = cand_row[world, q]
     value = float(0.0)
-    opp = int(0)
     for x in range(2):
         bx = body_a[world, rp]
         if x == 1:
@@ -237,16 +496,8 @@ def pblock_couple(
                     for kk in range(6):
                         acc += Jr[kk] * T[world, jy * 6 + c, jx, kk]
                     value += acc * Js[c]
-            if bx == by and p != q:
-                opp = opp | 1
-                fx = wp.vec3(Jr[0], Jr[1], Jr[2])
-                fy = wp.vec3(Js[0], Js[1], Js[2])
-                if wp.dot(fx, fy) < -0.5 * wp.length(fx) * wp.length(fy):
-                    opp = opp | 2
     gnn[world, p, q] = value
     gnn[world, q, p] = value
-    opposed[world, p, q] = opp
-    opposed[world, q, p] = opp
 
 
 @wp.func
@@ -262,9 +513,8 @@ def pblock_group(
     cand_row: wp.array2d[int],
     cand_n: wp.array[int],
     gnn: wp.array3d[float],
-    opposed: wp.array3d[int],
+    cand_core: wp.array2d[int],
     coupling: float,
-    pinch: float,
     uf: wp.array2d[int],
     body_a: wp.array2d[int],
     body_b: wp.array2d[int],
@@ -281,10 +531,9 @@ def pblock_group(
     status: wp.array[int],
 ):
     """Grasps: connected components of the candidates' coupling graph, joined where two contacts' normal rows couple
-    by |G_pq| / sqrt(G_pp G_qq) >= coupling. A component is a pinch block when it presses some body from opposite
-    sides strongly (|G_pq| / sqrt(G_pp G_qq) >= pinch: a light link between heavy jaws, not a cable resting on one
-    finger). A component past KG contacts keeps the plain sweep and
-    sets STATUS_OVERFLOW; one with a body pair no closed form covers keeps it and sets STATUS_NO_CLOSED_FORM."""
+    by |G_pq| / sqrt(G_pp G_qq) >= coupling. A component of two or more contacts that holds a contact pressing a
+    pinched body is a block; one past KG contacts keeps the plain sweep and sets STATUS_OVERFLOW, one with a body pair no
+    closed form covers keeps it and sets STATUS_NO_CLOSED_FORM."""
     world = wp.tid()
     k = cand_n[world]
     for p in range(k):
@@ -306,16 +555,12 @@ def pblock_group(
         if _find(uf, world, root) != root:
             continue
         size = int(0)
-        squeezed = int(0)
+        core = int(0)
         for p in range(k):
             if _find(uf, world, p) == root:
                 size += 1
-                for q in range(p + 1, k):
-                    if squeezed == 0 and (opposed[world, p, q] & 2) != 0 and _find(uf, world, q) == root:
-                        d = wp.sqrt(wp.max(gnn[world, p, p] * gnn[world, q, q], 0.0))
-                        if d > 0.0 and wp.abs(gnn[world, p, q]) >= pinch * d:
-                            squeezed = 1
-        if size < 2 or squeezed == 0:
+                core += cand_core[world, p]
+        if size < 2 or core == 0:
             continue
         uncovered = int(0)
         for p in range(k):
@@ -323,8 +568,12 @@ def pblock_group(
                 r = cand_row[world, p]
                 ja = _local_body(blk_body, blk_nb[world], world, body_a[world, r])
                 jb = _local_body(blk_body, blk_nb[world], world, body_b[world, r])
-                if no_form[world, ja] != 0 or no_form[world, jb] != 0:
-                    uncovered = 1
+                if ja >= 0:
+                    if no_form[world, ja] != 0:
+                        uncovered = 1
+                if jb >= 0:
+                    if no_form[world, jb] != 0:
+                        uncovered = 1
         if uncovered != 0:
             flags = flags | STATUS_NO_CLOSED_FORM
             continue
@@ -344,21 +593,6 @@ def pblock_group(
     blk_n[world] = n_out
     blk_ng[world] = g
     status[world] = flags
-
-
-@wp.func
-def _row_side(
-    J_a: wp.array3d[float],
-    J_b: wp.array3d[float],
-    row_contact: wp.array2d[int],
-    cu: wp.array[float],
-    world: int,
-    i: int,
-    side: int,
-):
-    if side == 0:
-        return propagation_row_J(J_a, row_contact, cu, world, i, 0)
-    return propagation_row_J(J_b, row_contact, cu, world, i, 1)
 
 
 @wp.kernel(enable_backward=False)
@@ -658,9 +892,9 @@ def pblock_warp_solve_kernel():
             const float* f = RF + (size_t)(base + a) * {ROWW};
             const int* q = RI + (base + a) * 6;
             float u = f[12];
-            const float* va = body_qd.data + (size_t)q[1] * 6;
-            const float* vb = body_qd.data + (size_t)q[2] * 6;
-            for (int k = 0; k < 6; ++k) u += f[k] * va[k] + f[6 + k] * vb[k];
+            // A static side (body -1) does not move.
+            if (q[1] >= 0) for (int k = 0; k < 6; ++k) u += f[k] * body_qd.data[(size_t)q[1] * 6 + k];
+            if (q[2] >= 0) for (int k = 0; k < 6; ++k) u += f[6 + k] * body_qd.data[(size_t)q[2] * 6 + k];
             s_u[a] = u;
             s_l0[a] = lam[q[0]];
             s_lam[a] = s_l0[a];
@@ -924,8 +1158,10 @@ def pblock_activity(
             b = body_a[world, r]
             if x == 1:
                 b = body_b[world, r]
+            if b < 0:
+                continue
             art = body_to_art[b]
-            if sleep_active.shape[0] <= 1 or sleep_active[art] != 0:
+            if art >= 0 and (sleep_active.shape[0] <= 1 or sleep_active[art] != 0):
                 art_active[art] = 1
 
 
@@ -949,7 +1185,10 @@ class PropagationBlock:
         self.cand_row = wp.zeros((w, KMAX), dtype=wp.int32, device=dev)
         self.cand_n = wp.zeros((w,), dtype=wp.int32, device=dev)
         self.gnn = wp.zeros((w, KMAX, KMAX), dtype=wp.float32, device=dev)
-        self.opposed = wp.zeros((w, KMAX, KMAX), dtype=wp.int32, device=dev)
+        self.pinched = wp.zeros((w, 2 * KMAX), dtype=wp.int32, device=dev)
+        self.cand_core = wp.zeros((w, KMAX), dtype=wp.int32, device=dev)
+        self.row_flag = wp.zeros((w, max(int(solver._propagation_max_constraints), 1)), dtype=wp.int32, device=dev)
+        self.box = wp.zeros((max(int(solver.model.body_count), 1), 6), dtype=wp.float32, device=dev)
         self.uf = wp.zeros((w, KMAX), dtype=wp.int32, device=dev)
         self.no_form = wp.zeros((w, NBODY), dtype=wp.int32, device=dev)
         arts = max(int(solver.model.articulation_count), 1)
@@ -957,7 +1196,7 @@ class PropagationBlock:
         free = getattr(solver, "_is_free_rigid", None)
         self.is_free = free if free is not None else wp.zeros((1,), dtype=wp.int32, device=dev)
         self.coupling = COUPLING
-        self.pinch = PINCH
+        self.tau = TAU
         self.any_block = wp.zeros((1,), dtype=wp.int32, device=dev)
         self.any_candidate = wp.zeros((1,), dtype=wp.int32, device=dev)
         self._ones = wp.zeros((1,), dtype=wp.int32, device=dev)
@@ -1000,28 +1239,67 @@ class PropagationBlock:
         self.cand_n.zero_()
         self.status.zero_()
         self.any_candidate.zero_()
+        rows = s._propagation_max_constraints
+        wp.launch(pblock_box_reset, dim=self.box.shape[0], outputs=[self.box], device=dev)
         wp.launch(
             pblock_mark,
-            dim=(w, s._propagation_max_constraints),
+            dim=(w, rows),
             inputs=[
                 s._propagation_constraint_count,
-                s._propagation_max_constraints,
+                rows,
                 s._propagation_row_type,
                 s._propagation_row_parent,
                 s._propagation_row_contact,
                 s._propagation_body_a,
                 s._propagation_body_b,
                 s._body_to_articulation,
-                self.is_free,
+                s._propagation_J_a,
+                s._propagation_J_b,
+                s._contact_units,
+                s._propagation_body_response,
+                float(self.tau),
             ],
-            outputs=[self.cand_row, self.cand_n, self.status, self.any_candidate],
+            outputs=[self.row_flag, self.box],
+            device=dev,
+        )
+        wp.launch(
+            pblock_mark_box,
+            dim=(w, rows),
+            inputs=[
+                s._propagation_constraint_count,
+                rows,
+                s._propagation_body_a,
+                s._propagation_body_b,
+                self.box,
+                s._body_to_articulation,
+            ],
+            outputs=[self.row_flag, self.cand_row, self.cand_n, self.status],
             device=dev,
         )
         wp.launch(
             pblock_candidates,
             dim=w,
-            inputs=[s._propagation_body_a, s._propagation_body_b, NBODY],
-            outputs=[self.cand_row, self.cand_n, self.status, self.blk_body, self.blk_nb],
+            inputs=[
+                s._propagation_body_a,
+                s._propagation_body_b,
+                s._body_to_articulation,
+                s._propagation_J_a,
+                s._propagation_J_b,
+                s._propagation_row_contact,
+                s._contact_units,
+                NBODY,
+                self.row_flag,
+            ],
+            outputs=[
+                self.cand_row,
+                self.cand_n,
+                self.status,
+                self.pinched,
+                self.cand_core,
+                self.blk_body,
+                self.blk_nb,
+                self.any_candidate,
+            ],
             device=dev,
         )
 
@@ -1051,7 +1329,7 @@ class PropagationBlock:
                 s._contact_units,
                 self.T,
             ],
-            outputs=[self.gnn, self.opposed],
+            outputs=[self.gnn],
             device=dev,
         )
         wp.launch(
@@ -1061,9 +1339,8 @@ class PropagationBlock:
                 self.cand_row,
                 self.cand_n,
                 self.gnn,
-                self.opposed,
+                self.cand_core,
                 float(self.coupling),
-                float(self.pinch),
                 self.uf,
                 s._propagation_body_a,
                 s._propagation_body_b,

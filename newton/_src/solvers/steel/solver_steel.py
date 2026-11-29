@@ -7793,8 +7793,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Pinch blocks of the propagation response (see propagation_block): built wherever a world can hold a contact
         # between two articulations, at least one of them not a free body; allocated here, outside any graph capture.
         if self._propagation_active and model.device.is_cuda and self._worlds_can_pinch(model):
-            if self._kernel_overrides.get("propagation_block", True):  # test hook (_testing.kernel_overrides)
+            ko = self._kernel_overrides  # test hooks (_testing.kernel_overrides)
+            if ko.get("propagation_block", True):
                 self._propagation_block = PropagationBlock(self)
+                self._propagation_block.tau = float(ko.get("propagation_block_tau", self._propagation_block.tau))
 
     def _propagation_branch(self, condition: wp.array, on_true, on_false) -> None:
         """Branch the propagation solve on a device flag: a conditional graph node under Warp's capture, a host read
@@ -7811,16 +7813,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         wp.capture_if(condition, on_true=on_true, on_false=on_false)
 
     def _worlds_can_pinch(self, model) -> bool:
-        """Whether some world holds two articulations at least one of which is not a free body (a pinch block's
-        bodies). Scenes of one cable per world never form a block and keep the plain propagation sweep."""
+        """Whether some world holds an articulation that is not a free body: a body of one can be pinched, against
+        another articulation or against static geometry. Scenes of free bodies alone keep the plain sweep."""
         count = int(model.articulation_count)
-        if count < 2 or self._art_to_world is None:
+        if count < 1 or self._art_to_world is None:
             return False
-        world = self._art_to_world.numpy()[:count]
         free = self._is_free_rigid.numpy()[:count] if self._is_free_rigid is not None else np.zeros(count, np.int32)
-        articulated = np.bincount(world[(free == 0) & (world >= 0)], minlength=1)
-        total = np.bincount(world[world >= 0], minlength=1)
-        return bool(np.any((articulated >= 1) & (total >= 2)))
+        return bool(np.any(free == 0))
 
     def _setup_contact_unit_sweep(self, model) -> None:
         """Visit each rod contact as one update when the dense rows are all the fused sweep would see.
