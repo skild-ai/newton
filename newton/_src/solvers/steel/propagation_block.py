@@ -1010,7 +1010,7 @@ class PropagationBlock:
         wp.launch(
             pblock_candidates,
             dim=w,
-            inputs=[s._propagation_body_a, s._propagation_body_b, self.probe_bodies],
+            inputs=[s._propagation_body_a, s._propagation_body_b, NBODY],
             outputs=[self.cand_row, self.cand_n, self.status, self.blk_body, self.blk_nb],
             device=dev,
         )
