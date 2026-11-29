@@ -2344,7 +2344,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         propagation_color_order: Literal["contact", "longest_first", "rotating"] = "contact",
         propagation_interval: int = 1,
         propagation_momentum: bool | None = None,
-        propagation_pinch_blocks: bool = False,
         propagation_weighted_split: bool | None = None,
         friction_combine: Literal["average", "min", "multiply", "max"] = "average",
         restitution_combine: Literal["average", "min", "multiply", "max"] = "average",
@@ -2937,18 +2936,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 the two take disjoint rows: this one the propagation rows, Nesterov the generalized and free-body
                 rows. Nesterov alone on a rod tree's propagation rows carries the move through the tree's pending
                 impulses instead, but does not hold a tied cable's grips as this one does.
-            propagation_pinch_blocks: With ``articulated_contact_response="propagation"``, solve the contacts
-                between two articulations (a gripper's fingers on a cable's links) as pinch blocks. Each sweep
-                solves a contact against the one body it touches, so a light link squeezed between heavy jaws
-                converges at their mass ratio. A pinch block gathers a grasp's contacts, solves them on their
-                exact matrix ``J A^-1 J^T`` right after each tree pass (an accelerated projected gradient, one
-                warp per world, with the sweep's contact model) and runs a second tree pass that carries the
-                change through both articulations. The matrix is assembled in closed form from the cached pair
-                responses of small articulations and the backward records of chain-shaped rods; a world with a
-                pair neither covers keeps its plain sweep. Up to 64 coupled contacts and 16 bodies per world,
-                32 contacts per block; contacts past that also keep the plain sweep (see
-                :meth:`check_constraint_capacity`). It changes how fast the sweeps converge, not their fixed
-                point. CUDA only. Default ``False``.
             propagation_weighted_split: With ``articulated_contact_response="propagation"``, share each joint's
                 mobility among the row-bearing bodies below it in proportion to the normal impulse their rows carry
                 at the start of the step (with contact warm starting, the last step's), instead of evenly; every
@@ -3306,8 +3293,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._propagation_cached_response = bool(propagation_cached_response)
         self._propagation_cached_response_body_max = int(propagation_cached_response_body_max)
         self._propagation_interval = int(propagation_interval)
-        self._propagation_pinch_blocks = bool(propagation_pinch_blocks)
         self._propagation_block = None
+        self._propagation_block_branch = None
+        self._propagation_branch_colored_rows = None
         # Set once the rod trees are known: a pass over everything but them between the interval's full passes.
         self._propagation_partial_pass = False
         if self._propagation_interval < 1:
@@ -7842,22 +7830,29 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._setup_split_momentum(model)
         self._setup_contact_unit_sweep(model)
         self._setup_latency_fused(model)
-        # Pinch blocks of the propagation response; allocated here, outside any graph capture.
-        if self._propagation_active and (
-            self._propagation_pinch_blocks or self._kernel_overrides.get("propagation_block", False)
-        ):
-            if not model.device.is_cuda:
-                raise ValueError("SolverSteel: propagation_pinch_blocks requires a CUDA device")
-            ko = self._kernel_overrides
-            block = PropagationBlock(
-                self,
-                inner_max=int(ko.get("propagation_block_inner", 32)),
-                probe_bodies=int(ko.get("propagation_block_bodies", 16)),
-            )
-            block.g_source = str(ko.get("propagation_block_g", "fast"))
-            block.check = bool(ko.get("propagation_block_check", False))
-            block.inner_kind = str(ko.get("propagation_block_inner_kind", "apgd"))
-            self._propagation_block = block
+        # Pinch blocks of the propagation response (see propagation_block): built wherever a world can hold a contact
+        # between two articulations, at least one of them not a free body; allocated here, outside any graph capture.
+        if self._propagation_active and model.device.is_cuda and self._worlds_can_pinch(model):
+            ko = self._kernel_overrides  # test hooks only (_testing.kernel_overrides)
+            if ko.get("propagation_block", True):
+                block = PropagationBlock(self)
+                block.g_source = str(ko.get("propagation_block_g", "fast"))
+                block.check = bool(ko.get("propagation_block_check", False))
+                block.coupling = float(ko.get("propagation_block_coupling", block.coupling))
+                block.pinch = float(ko.get("propagation_block_pinch", block.pinch))
+                self._propagation_block = block
+
+    def _worlds_can_pinch(self, model) -> bool:
+        """Whether some world holds two articulations at least one of which is not a free body (a pinch block's
+        bodies). Scenes of one cable per world never form a block and keep the plain propagation sweep."""
+        count = int(model.articulation_count)
+        if count < 2 or self._art_to_world is None:
+            return False
+        world = self._art_to_world.numpy()[:count]
+        free = self._is_free_rigid.numpy()[:count] if self._is_free_rigid is not None else np.zeros(count, np.int32)
+        articulated = np.bincount(world[(free == 0) & (world >= 0)], minlength=1)
+        total = np.bincount(world[world >= 0], minlength=1)
+        return bool(np.any((articulated >= 1) & (total >= 2)))
 
     def _setup_contact_unit_sweep(self, model) -> None:
         """Visit each rod contact as one update when the dense rows are all the fused sweep would see.
@@ -14295,6 +14290,9 @@ class SolverSteel(SolverBase, CouplingInterface):
     @property
     def _propagation_tree_activity(self) -> wp.array | None:
         """Per-articulation activity the propagation trees skip on, or ``None`` when every articulation is active."""
+        override = getattr(self, "_propagation_activity_override", None)
+        if override is not None:
+            return override
         return self._dynamics_art_active if self._sleep_skips_dynamics else None
 
     def _propagation_factor(self, state_in: State, state_aug: State, tau: wp.array | None = None) -> None:
@@ -15432,13 +15430,52 @@ class SolverSteel(SolverBase, CouplingInterface):
         """
         if iterations <= 0:
             return
+        block = self._propagation_block
+        if block is not None and self._propagation_block_branch is None:
+            # Pinch blocks: find this solve's candidates and blocks, branching on the device: with no block in any world
+            # the solve takes exactly the path it takes without blocks (contracted chains, the fused latency loop).
+            self._propagation_rhs_for_block = propagation_rhs
+            # Host-side preparation runs once, before the branches: both are captured, only one runs.
+            self._propagation_branch_colored_rows = (
+                self._prepare_colored_sweep(propagation_rhs) if self._propagation_colored else None
+            )
+            args = (rhs, propagation_rhs, iterations)
+            kwargs = {
+                "regularize": regularize,
+                "freeze_drive_rows": freeze_drive_rows,
+                "friction_start_iteration": friction_start_iteration,
+                "iteration_offset": iteration_offset,
+            }
+
+            def branch(active):
+                def run():
+                    self._propagation_block_branch = active
+                    try:
+                        self._launch_propagation_solve(*args, **kwargs)
+                    finally:
+                        self._propagation_block_branch = None
+
+                return run
+
+            def with_candidates():
+                block.prepare(regularize=regularize)
+                wp.capture_if(block.any_block, on_true=branch(True), on_false=branch(False))
+
+            # Stage one only, when no world holds a contact between two articulations.
+            block.find_candidates()
+            wp.capture_if(block.any_candidate, on_true=with_candidates, on_false=branch(False))
+            return
         model = self.model
         if self._propagation_colored:
-            colored_rows = self._prepare_colored_sweep(propagation_rhs)
+            colored_rows = (
+                self._propagation_branch_colored_rows
+                if self._propagation_block_branch is not None
+                else self._prepare_colored_sweep(propagation_rhs)
+            )
         has_internal_rows, has_velocity_limits = self._internal_row_phases()
         contact_then_internal = self._row_schedule == "contact_then_internal"
         refresh_forced = contact_then_internal or has_internal_rows or has_velocity_limits
-        pblock = self._propagation_block
+        pblock = self._propagation_block if self._propagation_block_branch else None
         if self._latency_fused and pblock is None:
             self._launch_latency_fused(
                 rhs,
@@ -15472,10 +15509,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Contracted chains keep v_out until the iterations end, so nothing else may read it in between.
         momentum = self._propagation_momentum
         contracted = self._rod_contracted and not refresh_forced and not momentum and pblock is None
-        if pblock is not None:
-            self._propagation_rhs_for_block = propagation_rhs
-            if not pblock.prepare(regularize=regularize):
-                pblock = None
         if momentum:
             self._momentum_t.fill_(1.0)
             wp.copy(self._momentum_prev, self._propagation_impulses)
@@ -15618,7 +15651,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                     # Each grasp's exact block against the exact twists, then a pass that carries it along both trees.
                     self._snapshot_propagation_cache_twists()
                     pblock.solve(friction=iteration >= friction_start_iteration)
+                    # Only the articulations a block touched move: the others' trees skip the pass.
+                    self._propagation_activity_override = pblock.art_active
                     self._propagation_propagate_impulses()
+                    self._propagation_activity_override = None
             elif self._propagation_partial_pass:
                 # Only the rod trees wait for the block's end: every other articulation propagates each sweep.
                 self._propagation_propagate_impulses(rods=False)

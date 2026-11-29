@@ -374,56 +374,34 @@ def _bridged_rods(device):
     return builder.finalize(device=device)
 
 
-def test_propagation_pinch_block(test, device):
-    """The propagation response's pinch blocks converge to the plain sweep's fixed point, in far fewer iterations.
+def test_rod_contacts_form_no_pinch_block(test, device):
+    """Rods of equal weight resting on each other form no pinch block under the propagation response.
 
-    One rod crossing another touches one link of each (a single-link block); one laid along another touches several
-    (a multi-link block); a light rod across two heavier ones makes one block per heavy rod (two groups in one world).
-    The closed-form G (rod chain records) matches the unit-wrench probe of the tree pass and every block fits. On the
-    single-group scenes the reference is the plain sweep at 2,000 iterations (2,000 and 4,000 agree to 1e-6 m), and
-    with blocks 200 iterations settle within 0.5 mm of it. The bridged rods' pose moves by about a millimetre between
-    runs of the plain sweep itself (atomic sums under a light rod resting on many redundant contacts), so there the
-    test checks the two groups, the capacity and G, and that the light rod still rests on the heavy ones.
+    A pinch block needs two touching contacts pressing one body from opposite sides whose normal rows couple strongly
+    (a light link between heavy jaws, see propagation_block); rods crossing, laid along each other or a light rod
+    across two others press each body from one side only, so the plain sweep solves them, with the block stage built
+    (two articulations per world) but idle. The grasps that do form blocks are in test_pinch_blocks.
     """
-    from newton._src.solvers.steel._testing import kernel_overrides  # noqa: PLC0415
-
     options = {
+        "iterations": 200,
         "solve_mode": "colored",
         "articulated_contact_response": "propagation",
         "propagation_same_articulation_rows": True,
     }
-    for build, kinds in ((_crossing_rods, ("apgd", "gs")), (_stacked_rods, ("apgd", "gs")), (_bridged_rods, ("apgd",))):
-        model = build(device)
-        _, ref_state, _ = _settle(model, 20, iterations=2000, **options)
-        reference = ref_state.body_q.numpy()[:, :3]
-        for kind in kinds:
-            overrides = {
-                "propagation_block_g": "check",
-                "propagation_block_check": True,
-                "propagation_block_inner_kind": kind,
-                "propagation_block_inner": 64,
-            }
-            with kernel_overrides(overrides):
-                solver, state, _ = _settle(model, 20, iterations=200, propagation_pinch_blocks=True, **options)
-            positions = state.body_q.numpy()[:, :3]
-            test.assertTrue(np.all(np.isfinite(positions)))
-            stats = solver._propagation_block.stats.numpy()
-            name = f"{build.__name__} {kind}"
-            test.assertGreater(stats[3], 0.0, name)  # block contacts seen
-            test.assertEqual(stats[2], 0.0, name)  # no overflow
-            test.assertEqual(stats[4], 0.0, name)  # every pair has a closed form
-            test.assertLess(stats[5], 1.0e-3, name)  # closed-form T against the probe
-            test.assertLess(stats[0], 1.0e-4, name)  # G's diagonal against the per-row exact response
-            if build is _bridged_rods:
-                test.assertEqual(int(solver._propagation_block.blk_ng.numpy()[0]), 2, name)
-                light = positions[-4:]  # the light rod's four links, built last
-                np.testing.assert_allclose(light[:, 2], 0.07, atol=5.0e-3, err_msg=name)
-            else:
-                np.testing.assert_allclose(positions, reference, atol=5.0e-4, err_msg=name)
+    for build in (_crossing_rods, _stacked_rods, _bridged_rods):
+        solver, state, _ = _settle(build(device), 20, **options)
+        test.assertTrue(np.all(np.isfinite(state.body_q.numpy())), build.__name__)
+        block = solver._propagation_block
+        test.assertIsNotNone(block, build.__name__)
+        test.assertGreater(int(block.cand_n.numpy()[0]), 0, build.__name__)  # candidates seen
+        test.assertEqual(int(block.blk_ng.numpy()[0]), 0, build.__name__)  # no pinch among them
 
 
 add_function_test(
-    TestSteelRod, "test_propagation_pinch_block", test_propagation_pinch_block, devices=get_cuda_test_devices()
+    TestSteelRod,
+    "test_rod_contacts_form_no_pinch_block",
+    test_rod_contacts_form_no_pinch_block,
+    devices=get_cuda_test_devices(),
 )
 
 

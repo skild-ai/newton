@@ -73,15 +73,16 @@ def pipeline_options(args):
     return {}
 
 
-def arm_contact_response(args):
-    """Resolve ``--contact-response`` for an arm-and-cable example: the user's choice, else the immediate response.
+def arm_contact_response(args, default="propagation"):
+    """Resolve ``--contact-response`` for an arm-and-cable example: the user's choice, else ``default``.
 
-    The immediate response solves each grasp as an exact pinch block and holds it at a few sweeps; over 1,024
-    jittered worlds it runs about twice as fast as the propagation response's preset (pick-and-place 24 ms against
-    43 ms per frame, bimanual twist 46 against 95, wrap 69 against 96), so it is the default at every world count.
+    The propagation response solves each grasp as an exact pinch block after every tree pass and lets the tree carry it along the arm and the cable. Over 1,024 jittered
+    worlds it passes at budgets close to the immediate response's and runs faster at them: bimanual twist 22.8 ms per
+    frame against 46.2, wrap 64 against 68, pick-and-place 8.9 against 24.2. The knot keeps the immediate response
+    (under propagation it needs 8x20, with or without blocks), and so does the ADMM scene, which was not measured.
     """
     if getattr(args, "contact_response", None) is None:
-        args.contact_response = "immediate"
+        args.contact_response = default
     return args.contact_response
 
 

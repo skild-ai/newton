@@ -334,18 +334,20 @@ class Example:
         self.frame_dt = 1.0 / self.fps
         self.sim_time = 0.0
         self.world_count = max(1, int(args.world_count))
-        # The immediate response solves each gripper's jaw contacts as one exact pinch block, so a few sweeps hold the
-        # grasps. Lowest budgets over 256 worlds whose cables start 1 um apart: twist 3x2 (2x3 lost 5 worlds), wrap
-        # 4x2 (three substeps lost 2 to 3 worlds at any iteration count), knot 2x4 (5 of 5 runs; 2x3 lost 1). The
-        # presets keep one step of margin, and the immediate response is the default at every world count (see
-        # cable_solver.arm_contact_response). The propagation response's split sweep needs 32 iterations for
-        # add_rod's light segments (24 lost arm A's grasp in 445 of 1,024 wrap worlds).
+        # Both responses solve each gripper's jaw contacts as one exact pinch block, so a few sweeps hold the grasps.
+        # The propagation response with pinch blocks is the default for twist and wrap: over 1,024 worlds whose cables
+        # start 1 um apart (three seeds), twist holds at 2x4 (2x3 lost 38 of 256 worlds; 2x6 keeps a step of margin:
+        # 22.8 ms per frame, the immediate preset 3x3 takes 46.2) and wrap at 4x12 (5x12 keeps a step of margin: 61 ms
+        # against 68; 4x8 left the cable short of 1.5 turns in up to 32 worlds). The knot keeps the immediate
+        # response: under propagation it needs 8x20. Immediate lowest budgets over 256 worlds: twist 3x2 (2x3 lost 5 worlds), wrap 4x2 (three substeps lost 2 to 3 worlds),
+        # knot 2x4 (5 of 5 runs; 2x3 lost 1); its presets keep one step of margin. The propagation response without
+        # blocks needs 8x32 (the knot 8x20).
         if self.native:
-            cable_solver.arm_contact_response(args)
+            cable_solver.arm_contact_response(args, default="immediate" if args.task == "knot" else "propagation")
         if self.native and args.task == "knot" and args.contact_response == "propagation":
             native_substeps, native_iterations = 8, 20
         elif self.native and args.contact_response == "propagation":
-            native_substeps, native_iterations = 8, 32
+            native_substeps, native_iterations = {"twist": (2, 6), "wrap": (5, 12)}[args.task]
         else:
             native_substeps, native_iterations = {"twist": (3, 3), "wrap": (4, 3), "knot": (3, 4)}[args.task]
         self.sim_substeps = (

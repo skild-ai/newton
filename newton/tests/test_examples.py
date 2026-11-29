@@ -2041,14 +2041,14 @@ for scene, frames in (
             use_viewer=True,
             test_suffix=f"native_steel_{mode}",
         )
-# The propagation response, the example's default from 1,024 worlds, at one world.
+# The immediate response at one world (the example defaults to the propagation response with pinch blocks).
 add_example_test(
     TestMultiphysicsExamples,
     name="multiphysics.example_franka_cable_ik_pick_place",
     devices=cuda_test_devices,
-    test_options={"solver": "steel", "solve-mode": "colored", "contact-response": "propagation", "num-frames": 450},
+    test_options={"solver": "steel", "solve-mode": "colored", "contact-response": "immediate", "num-frames": 450},
     use_viewer=True,
-    test_suffix="native_steel_propagation",
+    test_suffix="native_steel_immediate",
 )
 # The bimanual cable twist with MuJoCo arms and a VBD cable coupled through gripper proxies (with line-search room,
 # since MuJoCo prints a warning when it runs out), and every bimanual task natively under one Steel solver, with

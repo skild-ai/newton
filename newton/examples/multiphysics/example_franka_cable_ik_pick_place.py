@@ -115,13 +115,13 @@ class Example:
         self.sim_time = 0.0
         self.fps = 60
         self.frame_dt = 1.0 / self.fps
-        # The immediate response solves the jaw contacts as one exact pinch block: two substeps of two iterations
-        # hold the thin cable through the carry in every one of 256 worlds whose cables start 1 um apart, and the
-        # preset keeps one step of margin (two of four). It is the default at every world count (see
-        # cable_solver.arm_contact_response). The propagation response's split sweep needs eight of forty (eight of
-        # sixteen lost 752 of 1,024; forty none).
+        # Both responses solve the jaw contacts as one exact pinch block. The propagation response with pinch blocks is
+        # the default: over 1,024 worlds whose cables start 1 um apart (three seeds), two substeps of eight iterations
+        # hold the thin cable through the carry and place it in every world but one to two in one seed, and two of ten
+        # place it in all (8.9 ms per frame; the immediate preset 2x4 takes 24.2). The immediate response holds at two
+        # of two; without blocks the propagation response needs eight of forty.
         if self.native_cable and cable_solver.arm_contact_response(args) == "propagation":
-            native_substeps, native_iterations = 8, 40
+            native_substeps, native_iterations = 2, 10
         else:
             native_substeps, native_iterations = 2, 4
         # A Steel arm coupled to the VBD cable places it within the 1 cm check at 4 substeps of 12 iterations, at
@@ -627,7 +627,7 @@ class Example:
     @staticmethod
     def create_parser():
         parser = cable_solver.create_parser(baseline="coupled")
-        # None resolves to the immediate response (cable_solver.arm_contact_response).
+        # None resolves to the propagation response with pinch blocks (cable_solver.arm_contact_response).
         parser.set_defaults(contact_response=None)
         newton.examples.add_coupled_view_args(parser)
         newton.examples.add_world_count_arg(parser)

@@ -1,0 +1,274 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""Pinch blocks of SolverSteel's propagation response: which contacts form a block, and what the blocks converge to.
+
+A pinch block is a connected component of the coupling graph of the contacts between two articulations (see
+``propagation_block``) that presses some body from opposite sides. Each scene below states the blocks it must form
+by their bodies, and checks that with blocks the solve settles where the plain sweep does at 2,000 iterations.
+"""
+
+import unittest
+
+import numpy as np
+import warp as wp
+
+import newton
+from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices
+
+_PAD = newton.ModelBuilder.ShapeConfig(mu=1.0, gap=0.001, density=0.0)
+
+
+def _gripper(b, x, y, z, *, opening=0.012, squeeze=0.006, pad=0.006, fingers=(-1.0, 1.0), label="g"):
+    """A hand welded to the world at (x, y, z) with prismatic fingers along +-y whose pad faces are driven to
+    ``opening - squeeze`` from the centre (inside the held object's surface, so they squeeze it). Returns the finger
+    bodies."""
+    hand = b.add_link(xform=wp.transform(wp.vec3(x, y, z + 0.06), wp.quat_identity()), mass=0.65, label=f"{label}_hand")
+    joints = [b.add_joint_fixed(-1, hand, parent_xform=wp.transform(wp.vec3(x, y, z + 0.06), wp.quat_identity()))]
+    bodies = []
+    for side in fingers:
+        finger = b.add_link(
+            xform=wp.transform(wp.vec3(x, y + side * (opening - squeeze), z), wp.quat_identity()),
+            mass=0.03,
+            inertia=wp.mat33(np.eye(3) * 1e-5),
+            label=f"{label}_finger{int(side)}",
+        )
+        b.add_shape_box(finger, xform=wp.transform(wp.vec3(0.0, side * 0.005, 0.0), wp.quat_identity()),
+                        hx=pad, hy=0.005, hz=pad, cfg=_PAD)  # fmt: skip
+        dof = newton.ModelBuilder.JointDofConfig(
+            axis=(0.0, -side, 0.0),
+            limit_lower=-0.05,
+            limit_upper=0.05,
+            target_q=squeeze,
+            target_ke=2500.0,
+            target_kd=30.0,
+            armature=0.01,
+            effort_limit=35.0,
+            actuator_mode=newton.JointTargetMode.POSITION,
+        )
+        joints.append(
+            b.add_joint_prismatic(
+                hand,
+                finger,
+                parent_xform=wp.transform(wp.vec3(0.0, side * opening, -0.06), wp.quat_identity()),
+                child_xform=wp.transform_identity(),
+                axis=dof,
+            )
+        )
+        bodies.append(finger)
+    b.add_articulation(joints)
+    return bodies
+
+
+def _rod(b, start, direction, length, segments, radius=0.008):
+    first = b.body_count
+    b.add_rod(rod=newton.Rod.create_straight(start=start, direction=direction, length=length,
+              segment_count=segments, radius=radius), bend_stiffness=2, twist_stiffness=1)  # fmt: skip
+    return list(range(first, b.body_count))
+
+
+def _links_touching(bodies, x, pad, radius=0.008, start=-0.1, length=0.2):
+    """The links of a rod built along +x from ``start`` whose capsules reach a pad spanning x +- pad (a capsule extends
+    one radius past its segment's ends, so a pad near a joint touches both links)."""
+    seg = length / len(bodies)
+    return {
+        b
+        for k, b in enumerate(bodies)
+        if start + k * seg - radius < x + pad and start + (k + 1) * seg + radius > x - pad
+    }
+
+
+def scene_single(b):
+    """One gripper pinching one link of a cable: one block, both fingers and the link."""
+    rod = _rod(b, (-0.1, 0.0, 0.1), (1.0, 0.0, 0.0), 0.2, 8)
+    f = _gripper(b, 0.0125, 0.0, 0.1)
+    return [{f[0], f[1], *_links_touching(rod, 0.0125, 0.006)}]
+
+
+def scene_multi_link(b):
+    """Wide pads across two links: one block holding both links."""
+    rod = _rod(b, (-0.1, 0.0, 0.1), (1.0, 0.0, 0.0), 0.2, 8)
+    f = _gripper(b, 0.0, 0.0, 0.1, pad=0.02)
+    return [{f[0], f[1], *_links_touching(rod, 0.0, 0.02)}]
+
+
+def scene_handover(b):
+    """One link held by two grippers at once: a single block, since both grasps press the same light link."""
+    rod = _rod(b, (-0.1, 0.0, 0.1), (1.0, 0.0, 0.0), 0.2, 8)
+    a = _gripper(b, 0.0045, 0.0, 0.1, pad=0.004, label="a")
+    c = _gripper(b, 0.0205, 0.0, 0.1, pad=0.004, label="b")
+    return [{a[0], a[1], c[0], c[1], *_links_touching(rod, 0.0045, 0.004), *_links_touching(rod, 0.0205, 0.004)}]
+
+
+def scene_two_grasps(b):
+    """Two grippers near the two ends of a long cable (as in the bimanual tasks): two blocks, since the cable couples
+    the grasps far below the join threshold."""
+    rod = _rod(b, (-0.4, 0.0, 0.1), (1.0, 0.0, 0.0), 0.8, 32)
+    a = _gripper(b, -0.3875, 0.0, 0.1, label="a")
+    c = _gripper(b, 0.3875, 0.0, 0.1, label="b")
+    ta = _links_touching(rod, -0.3875, 0.006, start=-0.4, length=0.8)
+    tc = _links_touching(rod, 0.3875, 0.006, start=-0.4, length=0.8)
+    return [{a[0], a[1], *ta}, {c[0], c[1], *tc}]
+
+
+def scene_free_box(b):
+    """A light free box (4 g) between the fingers: one block, the box's own response exact. (A box as heavy as the
+    fingers couples them at c of about 0.67, below PINCH, and the plain sweep already converges there.)"""
+    f = _gripper(b, 0.0, 0.0, 0.1, opening=0.022, squeeze=0.010)
+    box = b.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity()), mass=0.004,
+                     inertia=wp.mat33(np.eye(3) * 4e-7))  # fmt: skip
+    b.add_shape_box(box, hx=0.01, hy=0.014, hz=0.01, cfg=_PAD)
+    return [{f[0], f[1], box}]
+
+
+def scene_articulated_object(b):
+    """A two-link hinged object between the fingers (its own articulation): one block."""
+    f = _gripper(b, 0.0, 0.0, 0.1, opening=0.022, squeeze=0.010)
+    root = b.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity()), mass=0.02,
+                      inertia=wp.mat33(np.eye(3) * 2e-6))  # fmt: skip
+    b.add_shape_box(root, hx=0.01, hy=0.014, hz=0.01, cfg=_PAD)
+    tip = b.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.07), wp.quat_identity()), mass=0.01,
+                     inertia=wp.mat33(np.eye(3) * 1e-6))  # fmt: skip
+    b.add_shape_box(tip, hx=0.004, hy=0.004, hz=0.015, cfg=_PAD)
+    j0 = b.add_joint_free(root)
+    j1 = b.add_joint_revolute(root, tip, parent_xform=wp.transform(wp.vec3(0.0, 0.0, -0.012), wp.quat_identity()),
+                              child_xform=wp.transform(wp.vec3(0.0, 0.0, 0.016), wp.quat_identity()),
+                              axis=(1.0, 0.0, 0.0))  # fmt: skip
+    b.add_articulation([j0, j1])
+    return [{f[0], f[1], root}]
+
+
+def scene_no_closed_form(b):
+    """A two-link object joined by a ball joint between the fingers: its 3-DoF joint is neither a small articulation's
+    cached response nor a rod chain, so its grasp has no closed form and keeps the plain sweep (reported)."""
+    f = _gripper(b, 0.0, 0.0, 0.1, opening=0.022, squeeze=0.010)
+    root = b.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity()), mass=0.02,
+                      inertia=wp.mat33(np.eye(3) * 2e-6))  # fmt: skip
+    b.add_shape_box(root, hx=0.01, hy=0.014, hz=0.01, cfg=_PAD)
+    tip = b.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.07), wp.quat_identity()), mass=0.01,
+                     inertia=wp.mat33(np.eye(3) * 1e-6))  # fmt: skip
+    b.add_shape_box(tip, hx=0.004, hy=0.004, hz=0.015, cfg=_PAD)
+    j0 = b.add_joint_free(root)
+    j1 = b.add_joint_ball(root, tip, parent_xform=wp.transform(wp.vec3(0.0, 0.0, -0.012), wp.quat_identity()),
+                          child_xform=wp.transform(wp.vec3(0.0, 0.0, 0.016), wp.quat_identity()))  # fmt: skip
+    b.add_articulation([j0, j1])
+    del f
+    return "no_closed_form"
+
+
+def scene_resting(b):
+    """A cable resting across one finger, pressed from one side only: no block."""
+    rod = _rod(b, (-0.1, 0.0, 0.122), (1.0, 0.0, 0.0), 0.2, 8)
+    del rod
+    _gripper(b, 0.0, 0.0, 0.1, opening=0.0, squeeze=0.0, fingers=(1.0,), pad=0.012)
+    return []
+
+
+def scene_table(b):
+    """A cable on the ground: one articulation per world, so no block is ever built."""
+    _rod(b, (-0.1, 0.0, 0.008), (1.0, 0.0, 0.0), 0.2, 8)
+    return None
+
+
+SCENES = {
+    "single": scene_single,
+    "multi_link": scene_multi_link,
+    "handover": scene_handover,
+    "two_grasps": scene_two_grasps,
+    "free_box": scene_free_box,
+    "articulated_object": scene_articulated_object,
+    "no_closed_form": scene_no_closed_form,
+    "resting": scene_resting,
+    "table": scene_table,
+}
+
+
+def _build(device, scene):
+    b = newton.ModelBuilder()
+    # Contacts within 2 mm (the builder's default margin, 10 cm, would give every link rows on every finger).
+    b.rigid_gap = 0.002
+    expected = SCENES[scene](b)
+    b.add_ground_plane()
+    return b.finalize(device=device), expected
+
+
+def _settle(model, steps, iterations, block=True, check=False):
+    from newton._src.solvers.steel._testing import kernel_overrides  # noqa: PLC0415
+
+    pipeline = newton.CollisionPipeline(model)
+    overrides = {"propagation_block": block}
+    if check:
+        overrides.update(propagation_block_g="check", propagation_block_check=True)
+    with kernel_overrides(overrides):
+        solver = newton.solvers.SolverSteel(
+            model,
+            iterations=iterations,
+            solve_mode="colored",
+            articulated_contact_response="propagation",
+            propagation_same_articulation_rows=True,
+            enable_joint_limits=True,
+            articulation_constraint_max=256,
+            propagation_constraint_max=1024,
+        )
+    a, b, control, contacts = model.state(), model.state(), model.control(), pipeline.contacts()
+    control.joint_target_q.assign(model.joint_target_q)
+    for _ in range(steps):
+        pipeline.collide(a, contacts)
+        solver.step(a, b, control, contacts, 1.0 / 240.0)
+        a, b = b, a
+    return solver, a
+
+
+def _blocks(solver):
+    """The blocks of world 0 at the last solve, as sets of bodies."""
+    pb = solver._propagation_block
+    ng = int(pb.blk_ng.numpy()[0])
+    gs = pb.blk_gs.numpy()[0]
+    rows = pb.blk_row.numpy()[0]
+    ba = solver._propagation_body_a.numpy()[0]
+    bb = solver._propagation_body_b.numpy()[0]
+    return [{int(x) for p in range(gs[g], gs[g + 1]) for x in (ba[rows[p]], bb[rows[p]])} for g in range(ng)]
+
+
+def _check_scene(test, device, scene):
+    model, expected = _build(device, scene)
+    solver, state = _settle(model, 30, 200, check=True)
+    q = state.body_q.numpy()[:, :3]
+    test.assertTrue(np.all(np.isfinite(q)), scene)
+    if expected is None:
+        test.assertIsNone(solver._propagation_block, scene)
+        return
+    pb = solver._propagation_block
+    test.assertIsNotNone(pb, scene)
+    if expected == "no_closed_form":
+        test.assertEqual(_blocks(solver), [], scene)
+        test.assertGreater(pb.stats.numpy()[4], 0.0, scene)  # reported, not silent
+        _, ref = _settle(model, 30, 2000, block=False)
+        np.testing.assert_allclose(q, ref.body_q.numpy()[:, :3], atol=5.0e-4, err_msg=scene)
+        return
+    got = _blocks(solver)
+    test.assertEqual(sorted(map(sorted, got)), sorted(map(sorted, expected)), scene)
+    stats = pb.stats.numpy()
+    test.assertEqual(stats[2], 0.0, scene)  # no capacity fallback
+    test.assertEqual(stats[4], 0.0, scene)  # every pair has a closed form
+    if expected:
+        test.assertLess(stats[5], 1.0e-3, scene)  # closed-form responses against the probe
+    _, ref = _settle(model, 30, 2000, block=False)
+    np.testing.assert_allclose(q, ref.body_q.numpy()[:, :3], atol=5.0e-4, err_msg=scene)
+
+
+class TestSteelPinchBlocks(unittest.TestCase):
+    pass
+
+
+for _name in SCENES:
+    add_function_test(
+        TestSteelPinchBlocks,
+        f"test_{_name}",
+        lambda test, device, scene=_name: _check_scene(test, device, scene),
+        devices=get_cuda_test_devices(),
+    )
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

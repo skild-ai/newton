@@ -135,8 +135,9 @@ class Example:
         self.world_count = max(1, int(args.world_count))
         if self.native_cable:
             # The immediate response (its pinch block solves the jaw contacts exactly) is the default at every world
-            # count; both responses hold this grasp at the same budget.
-            cable_solver.arm_contact_response(args)
+            # count; both responses hold this grasp at the same budget. Pinch blocks under propagation are unmeasured
+            # here, so this scene keeps the immediate response.
+            cable_solver.arm_contact_response(args, default="immediate")
         self.payload_kind = args.payload_kind or ("vbd-cable" if self.native_cable else "xpbd-chain")
         self.rigid_solver = str(args.rigid_solver)
         self.payload_segments = max(2, int(args.payload_segments))
