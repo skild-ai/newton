@@ -1396,7 +1396,6 @@ def refresh_kernel():
 _CHAIN_PROPAGATE = (
     "\n    #define CHAIN_REC "
     + str(CHAIN_REC)
-    + "\n    #define CONTRACT_KMAX 32"
     + r"""
 #if defined(__CUDA_ARCH__)
     // One warp per chain. Lane s owns the chain's links [s*L, s*L + L): it composes its segment's maps in
@@ -1422,78 +1421,12 @@ _CHAIN_PROPAGATE = (
     const int* meta = joint_meta.data;
     const unsigned FULL = 0xffffffffu;
 
-    #define CTR_SMEM (CONTRACT_KMAX * 90)
-    __shared__ __align__(16) float s_rec[(STAGE_MAX * CHAIN_REC > CTR_SMEM) ? STAGE_MAX * CHAIN_REC : CTR_SMEM];
-    __shared__ int s_link[(STAGE_MAX * 4 > CONTRACT_KMAX) ? STAGE_MAX * 4 : CONTRACT_KMAX];
+    __shared__ __align__(16) float s_rec[STAGE_MAX * CHAIN_REC];
+    __shared__ int s_link[STAGE_MAX * 4];
     __shared__ float s_imp[STAGE_MAX * 6];
     __shared__ float s_u[STAGE_MAX * 6];
     __shared__ float s_v[STAGE_MAX * 6];
     const bool staged = n <= STAGE_MAX;
-    // Contracted iterations (contract_max > 0): a chain with few active links keeps its impulses and only sets its
-    // active links' twists from their sum (see _CONTRACT_PREP); the others propagate as usual.
-    const int Kc = contract_max ? n_active.data[art] : 0;
-    if (Kc > 0 && Kc <= contract_max && 4 * Kc <= n) {
-        const int K = Kc;
-        float* s_P = s_rec;
-        float* s_R = s_rec + CONTRACT_KMAX * 36;
-        float* s_f = s_rec + CONTRACT_KMAX * 72;
-        float* s_a = s_f + CONTRACT_KMAX * 6;
-        float* s_d = s_a + CONTRACT_KMAX * 6;
-        int* s_b = s_link;
-        float* QD = propagation_body_qd.data;
-        for (int i = lane; i < K; i += 32) s_b[i] = active_body.data[js + i];
-        __syncwarp(FULL);
-        for (int e = lane; e < K * 36; e += 32) {
-            s_P[e] = active_P.data[js * 36 + e];
-            s_R[e] = propagation_body_response.data[s_b[e / 36] * 36 + e % 36];
-        }
-        for (int e = lane; e < K * 6; e += 32) s_f[e] = propagation_body_impulses.data[s_b[e / 6] * 6 + e % 6];
-        __syncwarp(FULL);
-        if (lane == 0) {
-            float a[6];
-            #pragma unroll
-            for (int r = 0; r < 6; ++r) { a[r] = s_f[(K - 1) * 6 + r]; s_a[(K - 1) * 6 + r] = a[r]; }
-            for (int i = K - 2; i >= 0; --i) {
-                const float* P = s_P + i * 36;
-                float na[6];
-                #pragma unroll
-                for (int r = 0; r < 6; ++r) {
-                    float v = s_f[i * 6 + r];
-                    #pragma unroll
-                    for (int c = 0; c < 6; ++c) v += P[r * 6 + c] * a[c];
-                    na[r] = v;
-                }
-                #pragma unroll
-                for (int r = 0; r < 6; ++r) { a[r] = na[r]; s_a[i * 6 + r] = na[r]; }
-            }
-            float bv[6] = {0, 0, 0, 0, 0, 0};
-            for (int i = 0; i < K; ++i) {
-                const float* R = s_R + i * 36;
-                float t[6];
-                #pragma unroll
-                for (int r = 0; r < 6; ++r) {
-                    float d = bv[r], rf = bv[r];
-                    #pragma unroll
-                    for (int c = 0; c < 6; ++c) { d += R[r * 6 + c] * s_a[i * 6 + c]; rf += R[r * 6 + c] * s_f[i * 6 + c]; }
-                    s_d[i * 6 + r] = d;
-                    t[r] = rf;
-                }
-                if (i + 1 < K) {
-                    const float* P = s_P + i * 36;
-                    #pragma unroll
-                    for (int r = 0; r < 6; ++r) {
-                        float v = 0.0f;
-                        #pragma unroll
-                        for (int c = 0; c < 6; ++c) v += P[c * 6 + r] * t[c];
-                        bv[r] = v;
-                    }
-                }
-            }
-        }
-        __syncwarp(FULL);
-        for (int e = lane; e < K * 6; e += 32) QD[s_b[e / 6] * 6 + e % 6] = active_qd0.data[js * 6 + e] + s_d[e];
-        return;
-    }
     const float* gcr = propagation_tree_CR.data + js * CHAIN_REC;
     int any = 0;
     if (staged) {
@@ -1901,12 +1834,6 @@ def chain_propagate_kernel(staged: bool = True):
         tree_body_d: wp.array2d[float],
         tree_body_o: wp.array2d[float],
         propagation_tree_u: wp.array[float],
-        n_active: wp.array[int],
-        contract_max: int,
-        active_body: wp.array[int],
-        active_P: wp.array[float],
-        propagation_body_response: wp.array3d[float],
-        active_qd0: wp.array[float],
         propagation_body_impulses: wp.array2d[float],
         propagation_body_qd: wp.array2d[float],
         v_out: wp.array[float],
@@ -1930,12 +1857,6 @@ def chain_propagate_kernel(staged: bool = True):
         tree_body_d: wp.array2d[float],
         tree_body_o: wp.array2d[float],
         propagation_tree_u: wp.array[float],
-        n_active: wp.array[int],
-        contract_max: int,
-        active_body: wp.array[int],
-        active_P: wp.array[float],
-        propagation_body_response: wp.array3d[float],
-        active_qd0: wp.array[float],
         propagation_body_impulses: wp.array2d[float],
         propagation_body_qd: wp.array2d[float],
         v_out: wp.array[float],
@@ -1959,12 +1880,6 @@ def chain_propagate_kernel(staged: bool = True):
             tree_body_d,
             tree_body_o,
             propagation_tree_u,
-            n_active,
-            contract_max,
-            active_body,
-            active_P,
-            propagation_body_response,
-            active_qd0,
             propagation_body_impulses,
             propagation_body_qd,
             v_out,
@@ -2438,12 +2353,6 @@ def chain_propagate_native():
         tree_body_d: wp.array2d[float],
         tree_body_o: wp.array2d[float],
         propagation_tree_u: wp.array[float],
-        n_active: wp.array[int],
-        contract_max: int,
-        active_body: wp.array[int],
-        active_P: wp.array[float],
-        propagation_body_response: wp.array3d[float],
-        active_qd0: wp.array[float],
         propagation_body_impulses: wp.array2d[float],
         propagation_body_qd: wp.array2d[float],
         v_out: wp.array[float],
@@ -2596,341 +2505,6 @@ def chain_world_twists_kernel():
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(
         rod_chain_world_twists
     )
-
-
-# Contracted chains: within one propagation solve a chain's factorization is fixed, so the twists of its
-# contact-active links are an exact linear function of the impulses on those links alone. With the active links
-# p_1 < ... < p_K in walk order, R_i the body response at p_i and P_i = B_{p_i + 1} ... B_{p_{i+1}} the product of
-# the factor's backward maps between consecutive active links, the twist change at p_i is R_i a_i + b_i with
-# a_i = f_i + P_i a_{i+1} (from the tip) and b_{i+1} = P_i^T (b_i + R_i f_i) (from the root); this is the
-# same-articulation chain response of the refine pass extended to every pair. An iteration then costs O(K) small
-# matrix-vector products per chain instead of a pass over all its links, and the full propagation of the summed
-# impulses runs once after the iterations.
-
-# Most active links a contracted chain may have; chains with more keep the full propagation every iteration.
-CONTRACT_MAX = 32
-
-_CONTRACT_PREP = r"""
-#if defined(__CUDA_ARCH__)
-    #define LONG_SPAN 8
-    // One warp per chain: list the active links in walk order (ballot compaction) and compose P_i.
-    const int lane = threadIdx.x & 31;
-    const int tree = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    if (tree >= ntrees) return;
-    const int art = group_to_art.data[tree];
-    if (chain_flag.data[art] == 0) return;
-    const int js = articulation_joint_range.data[2 * art];
-    const int n = articulation_joint_range.data[2 * art + 1] - js;
-    const unsigned FULL = 0xffffffffu;
-    int count = 0;
-    if (articulation_active.data && articulation_active.data[art] == 0) {
-        n_active.data[art] = 0;
-        return;
-    }
-    for (int base = 0; base < n; base += 32) {
-        const int k = base + lane;
-        int child = -1;
-        bool act = false;
-        if (k < n) {
-            child = joint_meta.data[4 * (js + k)];
-            act = body_seen.data[child] != 0;
-        }
-        const unsigned m = __ballot_sync(FULL, act);
-        if (act) {
-            const int i = count + __popc(m & ((1u << lane) - 1u));
-            active_pos.data[js + i] = k;
-            active_body.data[js + i] = child;
-        }
-        count += __popc(m);
-    }
-    if (lane == 0) n_active.data[art] = count;
-    __syncwarp(FULL);
-    const float* BR = propagation_tree_CR.data;
-    auto matmul_b = [&](float* M, int k) {
-        const float* br = BR + (js + k) * 148;
-        float nm[36];
-        #pragma unroll
-        for (int r = 0; r < 6; ++r)
-            #pragma unroll
-            for (int c = 0; c < 6; ++c) {
-                float v = 0.0f;
-                #pragma unroll
-                for (int t = 0; t < 6; ++t) v += M[r * 6 + t] * br[t * 6 + c];
-                nm[r * 6 + c] = v;
-            }
-        #pragma unroll
-        for (int e = 0; e < 36; ++e) M[e] = nm[e];
-    };
-    // Long spans: the whole warp composes each, lane chunks first, then an ordered tree reduction.
-    for (int i = 0; i + 1 < count; ++i) {
-        const int p = active_pos.data[js + i];
-        const int q = active_pos.data[js + i + 1];
-        if (q - p <= LONG_SPAN) continue;
-        const int m = q - p;
-        const int per = (m + 31) / 32;
-        float M[36];
-        #pragma unroll
-        for (int e = 0; e < 36; ++e) M[e] = (e % 7 == 0) ? 1.0f : 0.0f;
-        for (int k = p + 1 + lane * per; k <= q && k < p + 1 + (lane + 1) * per; ++k) matmul_b(M, k);
-        #pragma unroll
-        for (int d = 1; d < 32; d <<= 1) {
-            float Ms[36], nm[36];
-            #pragma unroll
-            for (int e = 0; e < 36; ++e) Ms[e] = __shfl_down_sync(FULL, M[e], d);
-            if ((lane & (2 * d - 1)) == 0) {
-                #pragma unroll
-                for (int r = 0; r < 6; ++r)
-                    #pragma unroll
-                    for (int c = 0; c < 6; ++c) {
-                        float v = 0.0f;
-                        #pragma unroll
-                        for (int t = 0; t < 6; ++t) v += M[r * 6 + t] * Ms[t * 6 + c];
-                        nm[r * 6 + c] = v;
-                    }
-                #pragma unroll
-                for (int e = 0; e < 36; ++e) M[e] = nm[e];
-            }
-        }
-        if (lane == 0) {
-            float4* out = reinterpret_cast<float4*>(active_P.data + (js + i) * 36);
-            #pragma unroll
-            for (int q4 = 0; q4 < 9; ++q4) out[q4] = make_float4(M[4 * q4], M[4 * q4 + 1], M[4 * q4 + 2], M[4 * q4 + 3]);
-        }
-    }
-    // Short spans: one lane each.
-    for (int i = lane; i + 1 < count; i += 32) {
-        const int p = active_pos.data[js + i];
-        const int q = active_pos.data[js + i + 1];
-        if (q - p > LONG_SPAN) continue;
-        float M[36];
-        #pragma unroll
-        for (int e = 0; e < 36; ++e) M[e] = (e % 7 == 0) ? 1.0f : 0.0f;
-        for (int k = p + 1; k <= q; ++k) {
-            const float* br = BR + (js + k) * 148;
-            float nm[36];
-            #pragma unroll
-            for (int r = 0; r < 6; ++r)
-                #pragma unroll
-                for (int c = 0; c < 6; ++c) {
-                    float v = 0.0f;
-                    #pragma unroll
-                    for (int t = 0; t < 6; ++t) v += M[r * 6 + t] * br[t * 6 + c];
-                    nm[r * 6 + c] = v;
-                }
-            #pragma unroll
-            for (int e = 0; e < 36; ++e) M[e] = nm[e];
-        }
-        float4* out = reinterpret_cast<float4*>(active_P.data + (js + i) * 36);
-        #pragma unroll
-        for (int q4 = 0; q4 < 9; ++q4) out[q4] = make_float4(M[4 * q4], M[4 * q4 + 1], M[4 * q4 + 2], M[4 * q4 + 3]);
-    }
-#endif
-"""
-
-_CONTRACT_UPDATE = (
-    "\n    #define KMAX "
-    + str(CONTRACT_MAX)
-    + r"""
-#if defined(__CUDA_ARCH__)
-    // One warp per chain with 1..KMAX active links (chains with more keep the full propagation every iteration).
-    // snapshot != 0 keeps the active twists before the first sweep; otherwise the active twists become the
-    // snapshot plus the exact response to the impulses summed so far, on lane 0 over values staged in shared memory.
-    const int lane = threadIdx.x & 31;
-    const int tree = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    if (tree >= ntrees) return;
-    const int art = group_to_art.data[tree];
-    if (chain_flag.data[art] == 0) return;
-    if (articulation_active.data && articulation_active.data[art] == 0) return;
-    const int K = n_active.data[art];
-    const int js = articulation_joint_range.data[2 * art];
-    const int nlinks = articulation_joint_range.data[2 * art + 1] - js;
-    if (K <= 0 || K > KMAX || 4 * K > nlinks) return;
-    const unsigned FULL = 0xffffffffu;
-    float* QD = propagation_body_qd.data;
-    if (snapshot) {
-        for (int e = lane; e < K * 6; e += 32) {
-            const int b = active_body.data[js + e / 6];
-            active_qd0.data[js * 6 + e] = QD[b * 6 + e % 6];
-        }
-        return;
-    }
-    __shared__ __align__(16) float s_P[KMAX * 36];
-    __shared__ __align__(16) float s_R[KMAX * 36];
-    __shared__ float s_f[KMAX * 6];
-    __shared__ float s_a[KMAX * 6];
-    __shared__ float s_d[KMAX * 6];
-    __shared__ int s_b[KMAX];
-    for (int i = lane; i < K; i += 32) s_b[i] = active_body.data[js + i];
-    __syncwarp(FULL);
-    for (int e = lane; e < K * 36; e += 32) {
-        s_P[e] = active_P.data[js * 36 + e];
-        s_R[e] = propagation_body_response.data[s_b[e / 36] * 36 + e % 36];
-    }
-    for (int e = lane; e < K * 6; e += 32) s_f[e] = propagation_body_impulses.data[s_b[e / 6] * 6 + e % 6];
-    __syncwarp(FULL);
-    if (lane == 0) {
-        // a_i = f_i + P_i a_{i+1}, from the tip.
-        float a[6];
-        #pragma unroll
-        for (int r = 0; r < 6; ++r) { a[r] = s_f[(K - 1) * 6 + r]; s_a[(K - 1) * 6 + r] = a[r]; }
-        for (int i = K - 2; i >= 0; --i) {
-            const float* P = s_P + i * 36;
-            float na[6];
-            #pragma unroll
-            for (int r = 0; r < 6; ++r) {
-                float v = s_f[i * 6 + r];
-                #pragma unroll
-                for (int c = 0; c < 6; ++c) v += P[r * 6 + c] * a[c];
-                na[r] = v;
-            }
-            #pragma unroll
-            for (int r = 0; r < 6; ++r) { a[r] = na[r]; s_a[i * 6 + r] = na[r]; }
-        }
-        // Twist changes: R_i a_i + b_i with b_{i+1} = P_i^T (b_i + R_i f_i), from the root.
-        float bv[6] = {0, 0, 0, 0, 0, 0};
-        for (int i = 0; i < K; ++i) {
-            const float* R = s_R + i * 36;
-            float t[6];
-            #pragma unroll
-            for (int r = 0; r < 6; ++r) {
-                float d = bv[r], rf = bv[r];
-                #pragma unroll
-                for (int c = 0; c < 6; ++c) { d += R[r * 6 + c] * s_a[i * 6 + c]; rf += R[r * 6 + c] * s_f[i * 6 + c]; }
-                s_d[i * 6 + r] = d;
-                t[r] = rf;
-            }
-            if (i + 1 < K) {
-                const float* P = s_P + i * 36;
-                #pragma unroll
-                for (int r = 0; r < 6; ++r) {
-                    float v = 0.0f;
-                    #pragma unroll
-                    for (int c = 0; c < 6; ++c) v += P[c * 6 + r] * t[c];
-                    bv[r] = v;
-                }
-            }
-        }
-    }
-    __syncwarp(FULL);
-    for (int e = lane; e < K * 6; e += 32) QD[s_b[e / 6] * 6 + e % 6] = active_qd0.data[js * 6 + e] + s_d[e];
-#endif
-"""
-)
-
-
-@functools.cache
-def contract_prep_kernel():
-    """Kernel listing each chain's active links and composing the maps between them (see ``_CONTRACT_PREP``)."""
-
-    @wp.func_native(_CONTRACT_PREP)
-    def rod_contract_prep_native(
-        ntrees: int,
-        joint_meta: wp.array[int],
-        group_to_art: wp.array[int],
-        chain_flag: wp.array[int],
-        articulation_active: wp.array[int],
-        articulation_joint_range: wp.array[int],
-        body_seen: wp.array[int],
-        propagation_tree_BR: wp.array2d[float],
-        propagation_tree_CR: wp.array[float],
-        n_active: wp.array[int],
-        active_pos: wp.array[int],
-        active_body: wp.array[int],
-        active_P: wp.array[float],
-    ): ...
-
-    def rod_contract_prep(  # pragma: no cover - compiled by wp.kernel
-        ntrees: int,
-        joint_meta: wp.array[int],
-        group_to_art: wp.array[int],
-        chain_flag: wp.array[int],
-        articulation_active: wp.array[int],
-        articulation_joint_range: wp.array[int],
-        body_seen: wp.array[int],
-        propagation_tree_BR: wp.array2d[float],
-        propagation_tree_CR: wp.array[float],
-        n_active: wp.array[int],
-        active_pos: wp.array[int],
-        active_body: wp.array[int],
-        active_P: wp.array[float],
-    ):
-        _tid = wp.tid()
-        rod_contract_prep_native(
-            ntrees,
-            joint_meta,
-            group_to_art,
-            chain_flag,
-            articulation_active,
-            articulation_joint_range,
-            body_seen,
-            propagation_tree_BR,
-            propagation_tree_CR,
-            n_active,
-            active_pos,
-            active_body,
-            active_P,
-        )
-
-    return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(rod_contract_prep)
-
-
-@functools.cache
-def contract_update_kernel():
-    """Kernel applying each chain's contracted response to its active links (see ``_CONTRACT_UPDATE``)."""
-
-    @wp.func_native(_CONTRACT_UPDATE)
-    def rod_contract_update_native(
-        ntrees: int,
-        group_to_art: wp.array[int],
-        chain_flag: wp.array[int],
-        articulation_active: wp.array[int],
-        articulation_joint_range: wp.array[int],
-        n_active: wp.array[int],
-        active_body: wp.array[int],
-        active_P: wp.array[float],
-        propagation_body_response: wp.array3d[float],
-        propagation_body_impulses: wp.array2d[float],
-        snapshot: int,
-        active_qd0: wp.array[float],
-        active_a: wp.array[float],
-        propagation_body_qd: wp.array2d[float],
-    ): ...
-
-    def rod_contract_update(  # pragma: no cover - compiled by wp.kernel
-        ntrees: int,
-        group_to_art: wp.array[int],
-        chain_flag: wp.array[int],
-        articulation_active: wp.array[int],
-        articulation_joint_range: wp.array[int],
-        n_active: wp.array[int],
-        active_body: wp.array[int],
-        active_P: wp.array[float],
-        propagation_body_response: wp.array3d[float],
-        propagation_body_impulses: wp.array2d[float],
-        snapshot: int,
-        active_qd0: wp.array[float],
-        active_a: wp.array[float],
-        propagation_body_qd: wp.array2d[float],
-    ):
-        _tid = wp.tid()
-        rod_contract_update_native(
-            ntrees,
-            group_to_art,
-            chain_flag,
-            articulation_active,
-            articulation_joint_range,
-            n_active,
-            active_body,
-            active_P,
-            propagation_body_response,
-            propagation_body_impulses,
-            snapshot,
-            active_qd0,
-            active_a,
-            propagation_body_qd,
-        )
-
-    return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(rod_contract_update)
 
 
 # Factor epilogue: the propagation records (BR, FR, CR) of every rod joint, six lanes per joint, from the U and D^-1

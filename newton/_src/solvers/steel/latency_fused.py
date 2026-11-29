@@ -314,11 +314,6 @@ class ExtraArgs:
     body_d: wp.array2d[float]
     body_o: wp.array2d[float]
     u: wp.array[float]
-    n_active: wp.array[int]
-    active_body: wp.array[int]
-    active_P: wp.array[float]
-    response: wp.array3d[float]
-    active_qd0: wp.array[float]
     momentum_start: wp.array2d[float]
     momentum_prev: wp.array2d[float]
     momentum_t: wp.array[float]
@@ -862,8 +857,7 @@ def get_fused_iteration_kernel(
                             articulation_active, tree[0].art_to_world, extra[0].cache_world_flag,
                             tree[0].articulation_joint_range, extra[0].BR, extra[0].FR, extra[0].CR, extra[0].chain_off,
                             extra[0].chain_start, extra[0].body_extra, extra[0].body_d, extra[0].body_o, extra[0].u,
-                            extra[0].n_active, 0, extra[0].active_body, extra[0].active_P, extra[0].response,
-                            extra[0].active_qd0, body_impulses, body_qd, v_out,
+                            body_impulses, body_qd, v_out,
                         )  # fmt: skip
             if warp_id == wp.static(free_warp):
                 _free_flush(world, lane, extra[0], body_qd, body_impulses, v_out)

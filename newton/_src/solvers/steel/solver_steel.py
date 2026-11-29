@@ -3476,7 +3476,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._tree_dynamics_sizes: set[int] = set()
         # Rod-tree groups whose factorization runs the six-lane walk.
         self._rod_tree_sizes: set[int] = set()
-        self._rod_contracted = False
         self._rod_scan_any = False
         self._rod_scan_only_sizes: set[int] = set()
         self._rod_tree_kernels = {
@@ -3761,30 +3760,11 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._rod_chain_flag = wp.array(chain, dtype=wp.int32, device=model.device)
             self._rod_chain_flag_np = chain.copy()
             self._rod_chain_any = bool(chain.any()) and bool(self._kernel_overrides.get("rod_chain_scan", True))
-            # Contracted iterations replace the propagation only without momentum (_launch_propagation_solve): they
-            # defer installing the chains' pending impulses, where the momentum's moves on rod rows arrive.
-            self._rod_contracted = (
-                self._rod_chain_any
-                and self._rod_tree_kernels["response"]
-                and bool(self._kernel_overrides.get("rod_chain_contracted", True))
-                and not self._propagation_momentum
-                and not (self._nesterov_momentum and self._articulated_contact_response == "propagation")
-            )
             if not self._rod_chain_any:
                 self._rod_chain_flag.zero_()
                 self._rod_chain_flag_np[:] = 0
                 chain_pos[:] = -1
             self._rod_body_chain_pos = wp.array(chain_pos, dtype=wp.int32, device=model.device)
-            # Contracted chains (rod_tree._CONTRACT_PREP): each chain's active links, the maps between them and the
-            # snapshot twists, so iterations update only the active links.
-            jc = max(model.joint_count, 1) if self._rod_contracted else 1
-            self._rod_ctr_count = wp.zeros(max(model.articulation_count, 1), dtype=wp.int32, device=model.device)
-            self._rod_ctr_pos = wp.zeros(jc, dtype=wp.int32, device=model.device)
-            self._rod_ctr_body = wp.zeros(jc, dtype=wp.int32, device=model.device)
-            self._rod_ctr_P = wp.zeros(jc * 36, dtype=wp.float32, device=model.device)
-            # Passed through by the contract kernels and never read or written.
-            self._rod_ctr_a = wp.zeros(6, dtype=wp.float32, device=model.device)
-            self._rod_ctr_qd0 = wp.zeros(jc * 6, dtype=wp.float32, device=model.device)
             # Every rod tree is taken by the chain propagation pass as its chains (rod_tree._CHAIN_PROPAGATE): the walk
             # positions where a chain starts (a joint not hanging off the previous one), per articulation, and the
             # body accumulators that carry a chain's top wrench, twist change and twist to its children.
@@ -14564,25 +14544,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                         block_dim=_rod_tree.BLOCK_DIM,
                         device=model.device,
                     )
-                if self._rod_chain_any and self._rod_contracted:
-                    wp.launch(
-                        _rod_tree.contract_prep_kernel(),
-                        dim=_rod_tree.chain_launch_dim(n_arts),
-                        inputs=[
-                            n_arts,
-                            self._rod_tree_meta,
-                            arts,
-                            self._rod_chain_flag,
-                            self._propagation_tree_activity,
-                            self._propagation_joint_range,
-                            self._propagation_body_seen,
-                            self._propagation_tree_BR,
-                            self._propagation_tree_CR,
-                        ],
-                        outputs=[self._rod_ctr_count, self._rod_ctr_pos, self._rod_ctr_body, self._rod_ctr_P],
-                        block_dim=_rod_tree.BLOCK_DIM,
-                        device=model.device,
-                    )
                 if size not in self._rod_scan_only_sizes:
                     wp.launch(
                         _rod_tree.response_kernel(),
@@ -14989,43 +14950,13 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=model.device,
             )
 
-    def _propagation_contract_update(self, snapshot: bool) -> None:
-        """Contracted chains: snapshot the active links' twists, or set them from the impulses summed so far."""
-        model = self.model
-        for size in self._propagation_tree_sizes:
-            if size not in self._rod_tree_sizes or not self._rod_tree_kernels["propagate"]:
-                continue
-            n_arts = self._propagation_tree_art_count[size]
-            wp.launch(
-                _rod_tree.contract_update_kernel(),
-                dim=n_arts * 32,
-                inputs=[
-                    n_arts,
-                    self._propagation_tree_arts[size],
-                    self._rod_chain_flag,
-                    self._propagation_tree_activity,
-                    self._propagation_joint_range,
-                    self._rod_ctr_count,
-                    self._rod_ctr_body,
-                    self._rod_ctr_P,
-                    self._propagation_body_response,
-                    self._propagation_body_impulses,
-                    int(snapshot),
-                ],
-                outputs=[self._rod_ctr_qd0, self._rod_ctr_a, self._propagation_body_qd],
-                block_dim=32,
-                device=model.device,
-            )
-
-    def _propagation_propagate_impulses(self, contracted: bool = False, rods: bool = True) -> None:
+    def _propagation_propagate_impulses(self, rods: bool = True) -> None:
         """Apply the impulses accumulated in a propagation sweep to the joint velocities.
 
         Without ``rods`` the rod trees keep their impulses for a later pass (``propagation_interval``) and only the
         other articulations, the cached worlds and the free bodies propagate.
 
-        Worlds on the cached path apply the cached responses; the tree walk skips them. With ``contracted`` the
-        chains keep their impulses and only update their active links' twists (see rod_tree._CONTRACT_PREP);
-        the propagation after the iterations applies the sums.
+        Worlds on the cached path apply the cached responses; the tree walk skips them.
         """
         model = self.model
         if self._propagation_cached_gemv_kernel is not None:
@@ -15093,12 +15024,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                             self._rod_tree_body_d,
                             self._rod_tree_body_o,
                             self._propagation_tree_u,
-                            self._rod_ctr_count if self._rod_contracted else self._rod_chain_flag,
-                            _rod_tree.CONTRACT_MAX if contracted else 0,
-                            self._rod_ctr_body,
-                            self._rod_ctr_P,
-                            self._propagation_body_response,
-                            self._rod_ctr_qd0,
                         ],
                         outputs=[self._propagation_body_impulses, self._propagation_body_qd, self._v_out],
                         block_dim=_rod_tree.CHAIN_BLOCK_DIM,
@@ -15417,7 +15342,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         block = self._propagation_block
         if block is not None:
             # Pinch blocks: find this solve's candidates and blocks, branching on the device: with no block in any world
-            # the solve takes exactly the path it takes without blocks (contracted chains, the fused latency loop).
+            # the solve takes exactly the path it takes without blocks (the fused latency loop).
             self._propagation_rhs_for_block = propagation_rhs
             # Host-side preparation runs once, before the branches: both are captured, only one runs.
             self._propagation_branch_colored_rows = (
@@ -15516,9 +15441,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             friction_start_iteration=friction_start_iteration,
         )
         wpb = _PROPAGATION_WORLDS_PER_BLOCK
-        # Contracted chains keep v_out until the iterations end, so nothing else may read it in between.
         momentum = self._propagation_momentum
-        contracted = self._rod_contracted and not refresh_forced and not momentum and pblock is None
         if momentum:
             self._momentum_t.fill_(1.0)
             wp.copy(self._momentum_prev, self._propagation_impulses)
@@ -15528,8 +15451,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 phase(3, iteration_offset=iteration)
             phase(4, iteration_offset=iteration)
             self._propagation_refresh_twists(force=refresh_forced, first=iteration == iteration_offset)
-            if contracted and iteration == iteration_offset:
-                self._propagation_contract_update(snapshot=True)
             self._snapshot_propagation_cache_twists()
             every = self._propagation_interval
             if momentum and (every == 1 or (iteration - iteration_offset) % every == 0):
@@ -15656,7 +15577,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 # The momentum's move joins the sweep's pending impulses, so one propagation installs both.
                 self._apply_propagation_momentum()
             if propagates:
-                self._propagation_propagate_impulses(contracted=contracted)
+                self._propagation_propagate_impulses()
                 if pblock is not None:
                     # Each grasp's exact block against the exact twists, then a pass that carries it along both trees.
                     self._snapshot_propagation_cache_twists()
@@ -15670,9 +15591,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._propagation_propagate_impulses(rods=False)
             if has_velocity_limits and not contact_then_internal:
                 phase(5, iteration_offset=iteration)
-        if contracted:
-            # The chains' summed impulses reach v_out and every link's twist.
-            self._propagation_propagate_impulses()
         if contact_then_internal and (has_internal_rows or has_velocity_limits):
             phase(2, iterations, iteration_offset=iteration_offset)
 
@@ -15988,11 +15906,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             extra.body_d = self._rod_tree_body_d
             extra.body_o = self._rod_tree_body_o
             extra.u = self._propagation_tree_u
-            extra.n_active = self._rod_ctr_count if self._rod_contracted else self._rod_chain_flag
-            extra.active_body = self._rod_ctr_body
-            extra.active_P = self._rod_ctr_P
-            extra.response = self._propagation_body_response
-            extra.active_qd0 = self._rod_ctr_qd0
         if self._propagation_momentum:
             extra.momentum_start = self._momentum_start
             extra.momentum_prev = self._momentum_prev

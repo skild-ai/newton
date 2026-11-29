@@ -32,7 +32,7 @@ Which contacts form a block (``pblock_mark`` .. ``pblock_group``), always under 
   SolverSteel.check_constraint_capacity).
 
 A solve with no candidate in any world runs one marking kernel and otherwise the exact path it takes without blocks
-(contracted chains, the fused latency loop): the solver branches on the device (wp.capture_if). A unit-wrench probe
+(the fused latency loop): the solver branches on the device (wp.capture_if). A unit-wrench probe
 of the tree pass, exact for any tree, is the test reference for T (newton/tests/steel/_pinch_probe.py).
 """
 
