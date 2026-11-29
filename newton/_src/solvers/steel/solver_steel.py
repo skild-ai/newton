@@ -3241,10 +3241,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 )
         self._articulated_contact_response = articulated_contact_response
         if nesterov_momentum is None:
-            # Rod models default to propagation_momentum alone. Under the immediate response their dense rows
-            # converge without Nesterov and their contact-unit sweep has no momentum path; under propagation,
-            # Nesterov on the generalized rows beside the rod trees lowered no preset (1,024 jittered worlds of each
-            # arm task), cost 1-2.5%, and let the cross-slide table's cable bounce out of its height bounds.
+            # Rod models default to propagation_momentum alone. Under the immediate response the pinch blocks solve
+            # a grasp's stiff contacts exactly, and Nesterov (in the contact-unit sweep, 0-4% per iteration) lowered
+            # no task's passing budget over 256 jittered worlds (twist 2x4 / 3x2 / 4x1, wrap 4x2, pick-and-place
+            # 2x2 and the knot 3x2 either way); under propagation, Nesterov on the generalized rows beside the rod
+            # trees lowered no preset (1,024 jittered worlds of each arm task), cost 1-2.5%, and let the
+            # cross-slide table's cable bounce out of its height bounds.
             nesterov_momentum = model.device.is_cuda and not getattr(model, "_has_rod_joints", False)
         self._nesterov_momentum = bool(nesterov_momentum)
         for name, value in (("friction_combine", friction_combine), ("restitution_combine", restitution_combine)):
