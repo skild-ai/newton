@@ -327,6 +327,10 @@ class Example:
         self.knot_dahl = bool(getattr(args, "knot_dahl", False))
         self.clamps = cable_solver.CableClamps(args)
         self.native = getattr(args, "solver", "coupled") == "steel"
+        if self.task == "knot" and not self.native:
+            # The coupled setups (MuJoCo or Steel arms with a VBD cable) hit an illegal memory access in the proxy
+            # contact-force harvest during the tie.
+            raise ValueError("The knot task runs only with --solver steel.")
         # Levenberg-Marquardt iterations per frame, warm-started from the previous frame's solution.
         self.ik_iterations = max(1, int(args.ik_iterations))
         self.rigid_solver = args.rigid_solver

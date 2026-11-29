@@ -520,6 +520,16 @@ def pblock_fast_T(
             for k2 in range(6):
                 T[world, j * 6 + c, jb, k2] = out[k2]
         return
+    # No closed form for this pair. Its component keeps the plain sweep (pblock_group), but the pinch test still needs
+    # defined couplings: a body's own exact response to itself, and none between the two.
+    for c in range(6):
+        e = wp.spatial_vector()
+        e[c] = 1.0
+        out = wp.spatial_vector()
+        if src == dst:
+            out = _response_apply(body_response, src, e)
+        for k2 in range(6):
+            T[world, j * 6 + c, jb, k2] = out[k2]
     no_form[world, j] = 1
     no_form[world, jb] = 1
 
