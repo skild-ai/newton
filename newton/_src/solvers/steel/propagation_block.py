@@ -33,7 +33,7 @@ Which contacts form a block (``pblock_mark`` .. ``pblock_group``), always under 
 
 A solve with no candidate in any world runs one marking kernel and otherwise the exact path it takes without blocks
 (contracted chains, the fused latency loop): the solver branches on the device (wp.capture_if). A unit-wrench probe
-of the tree pass, exact for any tree, stays as the test reference for T (g_source "probe" or "check").
+of the tree pass, exact for any tree, is the test reference for T (newton/tests/steel/_pinch_probe.py).
 """
 
 from __future__ import annotations
@@ -265,7 +265,6 @@ def pblock_group(
     opposed: wp.array3d[int],
     coupling: float,
     pinch: float,
-    hist: int,
     uf: wp.array2d[int],
     body_a: wp.array2d[int],
     body_b: wp.array2d[int],
@@ -274,7 +273,6 @@ def pblock_group(
     no_form: wp.array2d[int],
     # outputs
     any_block: wp.array[int],
-    stats: wp.array[float],
     blk_row: wp.array2d[int],
     blk_n: wp.array[int],
     blk_gs: wp.array2d[int],
@@ -294,29 +292,6 @@ def pblock_group(
     for p in range(k):
         for q in range(p + 1, k):
             d = wp.sqrt(wp.max(gnn[world, p, p] * gnn[world, q, q], 0.0))
-            if hist != 0 and d > 0.0:
-                # Coupling histograms (check mode): bins at 1e-4, 1e-3, 1e-2, 0.03, 0.1, 0.3, 0.6; pairs sharing a body
-                # in stats[8:16], pairs coupled only through an articulation in stats[16:24].
-                c = wp.abs(gnn[world, p, q]) / d
-                b = int(0)
-                if c >= 1.0e-4:
-                    b = 1
-                if c >= 1.0e-3:
-                    b = 2
-                if c >= 1.0e-2:
-                    b = 3
-                if c >= 0.03:
-                    b = 4
-                if c >= 0.1:
-                    b = 5
-                if c >= 0.3:
-                    b = 6
-                if c >= 0.6:
-                    b = 7
-                off = 16
-                if (opposed[world, p, q] & 2) != 0:
-                    off = 8
-                wp.atomic_add(stats, off + b, 1.0)
             if d > 0.0 and wp.abs(gnn[world, p, q]) >= coupling * d:
                 rp = _find(uf, world, p)
                 rq = _find(uf, world, q)
@@ -369,39 +344,6 @@ def pblock_group(
     blk_n[world] = n_out
     blk_ng[world] = g
     status[world] = flags
-
-
-@wp.kernel(enable_backward=False)
-def pblock_probe_set(
-    blk_body: wp.array2d[int],
-    blk_nb: wp.array[int],
-    j: int,
-    c: int,
-    body_impulses: wp.array2d[float],
-):
-    world = wp.tid()
-    if j < blk_nb[world]:
-        body_impulses[blk_body[world, j], c] = 1.0
-
-
-@wp.kernel(enable_backward=False)
-def pblock_probe_read(
-    blk_body: wp.array2d[int],
-    blk_nb: wp.array[int],
-    j: int,
-    c: int,
-    body_qd: wp.array2d[float],
-    body_qd0: wp.array2d[float],
-    T: wp.array(dtype=float, ndim=4),
-):
-    # T[world, (j * 6 + c), jb, k]: twist component k at block body jb from a unit wrench component c at block body j
-    world, jb = wp.tid()
-    nb = blk_nb[world]
-    if j >= nb or jb >= nb:
-        return
-    b = blk_body[world, jb]
-    for k in range(6):
-        T[world, j * 6 + c, jb, k] = body_qd[b, k] - body_qd0[b, k]
 
 
 @wp.func
@@ -483,51 +425,6 @@ def pblock_build(
         if a == b:
             value += cfm
         G_out[world, off + a * n + b] = value
-
-
-@wp.kernel(enable_backward=False)
-def pblock_check(
-    blk_row: wp.array2d[int],
-    blk_gs: wp.array2d[int],
-    blk_goff: wp.array2d[int],
-    blk_ng: wp.array[int],
-    blk_n: wp.array[int],
-    status: wp.array[int],
-    G_in: wp.array2d[float],
-    body_a: wp.array2d[int],
-    body_b: wp.array2d[int],
-    J_a: wp.array3d[float],
-    J_b: wp.array3d[float],
-    row_contact: wp.array2d[int],
-    cu: wp.array[float],
-    body_response: wp.array3d[float],
-    cfm: float,
-    stats: wp.array[float],
-):
-    # stats: [0] max relative diag error vs the exact per-body response, [1] max relative asymmetry,
-    # [2] solves with an overflowing world, [3] block contacts seen
-    world = wp.tid()
-    for g in range(blk_ng[world]):
-        c0 = blk_gs[world, g]
-        n = 3 * (blk_gs[world, g + 1] - c0)
-        off = blk_goff[world, g]
-        for a in range(n):
-            ra = blk_row[world, c0 + a // 3] + a % 3
-            Ja = _row_side(J_a, J_b, row_contact, cu, world, ra, 0)
-            Jb = _row_side(J_a, J_b, row_contact, cu, world, ra, 1)
-            ra_b = _response_apply(body_response, body_a[world, ra], Ja)
-            rb_b = _response_apply(body_response, body_b[world, ra], Jb)
-            d = float(0.0)
-            for k in range(6):
-                d += Ja[k] * ra_b[k] + Jb[k] * rb_b[k]
-            gii = G_in[world, off + a * n + a] - cfm
-            if d > 0.0:
-                wp.atomic_max(stats, 0, wp.abs(gii - d) / d)
-            for b in range(a + 1, n):
-                x = G_in[world, off + a * n + b]
-                y = G_in[world, off + b * n + a]
-                scale = wp.sqrt(wp.abs(G_in[world, off + a * n + a] * G_in[world, off + b * n + b])) + 1.0e-12
-                wp.atomic_max(stats, 1, wp.abs(x - y) / scale)
 
 
 @wp.func
@@ -625,31 +522,6 @@ def pblock_fast_T(
         return
     no_form[world, j] = 1
     no_form[world, jb] = 1
-
-
-@wp.kernel(enable_backward=False)
-def pblock_compare_T(
-    blk_nb: wp.array[int],
-    blk_body: wp.array2d[int],
-    body_to_art: wp.array[int],
-    is_free: wp.array[int],
-    T_a: wp.array(dtype=float, ndim=4),
-    T_b: wp.array(dtype=float, ndim=4),
-    stats: wp.array[float],
-):
-    world, row = wp.tid()
-    nb = blk_nb[world]
-    if row >= nb * 6:
-        return
-    # A free body never enters the tree pass, so the probe cannot measure it; its closed form is its own response.
-    art = body_to_art[blk_body[world, row // 6]]
-    if is_free.shape[0] > 1 and is_free[art] != 0:
-        return
-    for jb in range(nb):
-        for k in range(6):
-            x = T_a[world, row, jb, k]
-            y = T_b[world, row, jb, k]
-            wp.atomic_max(stats, 5, wp.abs(x - y) / wp.max(wp.abs(T_b[world, row, row // 6, row % 6]), 1.0e-12))
 
 
 ROWW = 16  # per block row: J_a (6), J_b (6), rhs, creg, mu, unused
@@ -1048,11 +920,10 @@ def pblock_activity(
 
 
 class PropagationBlock:
-    """Collect, probe, build and solve the pinch blocks of a propagation solve."""
+    """Collect, build and solve the pinch blocks of a propagation solve."""
 
-    def __init__(self, solver, inner_max: int = 32, tol: float = 1.0e-7, probe_bodies: int = NBODY):
+    def __init__(self, solver, inner_max: int = 32, tol: float = 1.0e-7):
         self.solver = solver
-        self.probe_bodies = min(int(probe_bodies), NBODY)
         self.inner_max = inner_max
         self.tol = tol
         w = solver._world_count
@@ -1082,18 +953,12 @@ class PropagationBlock:
         self._ones = wp.zeros((1,), dtype=wp.int32, device=dev)
         self.T = wp.zeros((w, NBODY * 6, NBODY, 6), dtype=wp.float32, device=dev)
         self.G = wp.zeros((w, GCAP), dtype=wp.float32, device=dev)
-        self.stats = wp.zeros((24,), dtype=wp.float32, device=dev)
-        self.g_source = "fast"
-        self.check = False
+        self.stats = wp.zeros((8,), dtype=wp.float32, device=dev)
         self.rowf = wp.zeros((w, 3 * KMAX, ROWW), dtype=wp.float32, device=dev)
         self.rowi = wp.zeros((w, 3 * KMAX, 6), dtype=wp.int32, device=dev)
-        self.T_probe = None
-        self._qd0 = None
-        self._v0 = None
-        self._p0 = None
-        self._extra = None
         self._warned = (0, 0)
-        self.nb_max = 0
+        # Graph capture forbids host reads: a fixed count of body slots (worlds skip the slots they lack).
+        self.nb_max = NBODY
 
     def sleep_active(self) -> wp.array:
         act = self.solver._propagation_tree_activity
@@ -1159,25 +1024,7 @@ class PropagationBlock:
         self.no_form.zero_()
         self.any_block.zero_()
         self.art_active.zero_()
-        # Graph capture forbids host reads: fixed count of body slots (worlds skip the slots they lack).
-        self.nb_max = self.probe_bodies
-        if self.g_source in ("probe", "check"):
-            self._probe(self.T)
-        if self.g_source in ("fast", "check"):
-            target = self.T
-            if self.g_source == "check":
-                if self.T_probe is None:
-                    self.T_probe = wp.zeros_like(self.T)
-                wp.copy(self.T_probe, self.T)
-            self._fast_T(target)
-            if self.g_source == "check":
-                wp.launch(
-                    pblock_compare_T,
-                    dim=(s._world_count, NBODY * 6),
-                    inputs=[self.blk_nb, self.blk_body, s._body_to_articulation, self.is_free, self.T, self.T_probe],
-                    outputs=[self.stats],
-                    device=dev,
-                )
+        self._fast_T(self.T)
         wp.launch(
             pblock_couple,
             dim=(w, KMAX, KMAX),
@@ -1207,7 +1054,6 @@ class PropagationBlock:
                 self.opposed,
                 float(self.coupling),
                 float(self.pinch),
-                int(self.check),
                 self.uf,
                 s._propagation_body_a,
                 s._propagation_body_b,
@@ -1217,7 +1063,6 @@ class PropagationBlock:
             ],
             outputs=[
                 self.any_block,
-                self.stats,
                 self.blk_row,
                 self.blk_n,
                 self.blk_gs,
@@ -1278,79 +1123,7 @@ class PropagationBlock:
             device=dev,
         )
         wp.launch(pblock_count, dim=s._world_count, inputs=[self.status, self.blk_n], outputs=[self.stats], device=dev)
-        if not self.check:
-            return True
-        wp.launch(
-            pblock_check,
-            dim=s._world_count,
-            inputs=[
-                self.blk_row,
-                self.blk_gs,
-                self.blk_goff,
-                self.blk_ng,
-                self.blk_n,
-                self.status,
-                self.G,
-                s._propagation_body_a,
-                s._propagation_body_b,
-                s._propagation_J_a,
-                s._propagation_J_b,
-                s._propagation_row_contact,
-                s._contact_units,
-                s._propagation_body_response,
-                float(s._cfm),
-            ],
-            outputs=[self.stats],
-            device=dev,
-        )
         return True
-
-    def _probe(self, T) -> None:
-        s = self.solver
-        dev = s.model.device
-        qd = s._propagation_body_qd
-        if self._qd0 is None:
-            self._qd0 = wp.empty_like(qd)
-            self._v0 = wp.empty_like(s._v_out)
-            self._p0 = wp.empty_like(s._propagation_body_impulses)
-        # A tree pass also leaves per-body state the next pass reads (body deltas, the walk's u): keep it too.
-        if self._extra is None:
-            self._extra = [
-                (a, wp.empty_like(a))
-                for a in (getattr(s, "_propagation_tree_body_delta", None), getattr(s, "_propagation_tree_u", None))
-                if isinstance(a, wp.array) and a.size > 1
-            ]
-        wp.copy(self._qd0, qd)
-        wp.copy(self._v0, s._v_out)
-        wp.copy(self._p0, s._propagation_body_impulses)
-        for a, b in self._extra:
-            wp.copy(b, a)
-        T.zero_()
-        for j in range(self.nb_max):
-            for c in range(6):
-                s._propagation_body_impulses.zero_()
-                # Cached arm worlds write snapshot + B p: the snapshot must be the twists the probe starts from.
-                s._snapshot_propagation_cache_twists()
-                wp.launch(
-                    pblock_probe_set,
-                    dim=s._world_count,
-                    inputs=[self.blk_body, self.blk_nb, j, c],
-                    outputs=[s._propagation_body_impulses],
-                    device=dev,
-                )
-                s._propagation_propagate_impulses()
-                wp.launch(
-                    pblock_probe_read,
-                    dim=(s._world_count, self.nb_max),
-                    inputs=[self.blk_body, self.blk_nb, j, c, qd, self._qd0],
-                    outputs=[T],
-                    device=dev,
-                )
-                wp.copy(qd, self._qd0)
-                wp.copy(s._v_out, self._v0)
-        wp.copy(s._propagation_body_impulses, self._p0)
-        for a, b in self._extra:
-            wp.copy(a, b)
 
     def _fast_T(self, T) -> None:
         s = self.solver

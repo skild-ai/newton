@@ -1987,7 +1987,6 @@ class SolverSteel(SolverBase, CouplingInterface):
     propagation_same_articulation_contact_max = _ConstructionOption()
     warn_constraint_overflow = _StepOption(lambda name, value: bool(value))
     row_watermark = _ConstructionOption()
-    coupled_contact_passes = _ConstructionOption()
     drive_mode = _ConstructionOption()
     fuse_joint_velocity_limits = _ConstructionOption()
     enable_bilateral_preelimination = _ConstructionOption()
@@ -2026,8 +2025,6 @@ class SolverSteel(SolverBase, CouplingInterface):
     propagation_cached_response_body_max = _ConstructionOption()
     propagation_color_order = _ConstructionOption()
     propagation_interval = _ConstructionOption()
-    propagation_momentum = _ConstructionOption()
-    propagation_weighted_split = _ConstructionOption()
     friction_combine = _ConstructionOption()
     restitution_combine = _ConstructionOption()
     free_rigid_torsional_friction = _ConstructionOption()
@@ -2304,7 +2301,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         propagation_same_articulation_contact_max: int | None = None,
         warn_constraint_overflow: bool = True,
         row_watermark: bool = False,
-        coupled_contact_passes: int = 0,
         drive_mode: Literal["augmented", "rows"] = "augmented",
         fuse_joint_velocity_limits: bool = True,
         enable_bilateral_preelimination: bool = False,
@@ -2338,13 +2334,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         sleep_quiet_time: float = 0.5,
         sleep_skip_constraints: bool = True,
         articulated_contact_response: Literal["immediate", "propagation"] = "immediate",
-        propagation_same_articulation_rows: bool = False,
+        propagation_same_articulation_rows: bool | None = None,
         propagation_cached_response: bool = True,
         propagation_cached_response_body_max: int = 8,
         propagation_color_order: Literal["contact", "longest_first", "rotating"] = "contact",
         propagation_interval: int = 1,
-        propagation_momentum: bool | None = None,
-        propagation_weighted_split: bool | None = None,
         friction_combine: Literal["average", "min", "multiply", "max"] = "average",
         restitution_combine: Literal["average", "min", "multiply", "max"] = "average",
         free_rigid_torsional_friction: float | None = None,
@@ -2517,15 +2511,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             row_watermark: Accumulate the high-water marks of the per-world row counts of
                 every row family and of the contact count on the device in every step,
                 including captured ones; read them with :meth:`constraint_row_watermarks`.
-            coupled_contact_passes: Extra passes in every Gauss-Seidel iteration over the contacts
-                between two responding articulations, such as a gripper jaw on a rod. A light body
-                squeezed between heavy ones converges slowly under uniform sweeps. That sweep solves
-                these contacts exactly, grouped by grasp (each gripper's contacts on what it holds), as
-                pinch blocks on their Delassus matrix at every sweep boundary; extra passes add revisits on
-                top. Up to 64 coupled contacts per world fit the blocks; more are a capacity loss of the
-                world (:meth:`check_constraint_capacity`). Applies to the fused rod contact sweep of the
-                immediate response (rod worlds use it in either ``solve_mode``); ignored otherwise. Must be
-                non-negative.
             drive_mode: Joint drive formulation. ``"augmented"`` integrates drives
                 implicitly in the mass matrix. ``"rows"`` adds one dense PGS row per driven DOF (positive ``joint_target_ke`` or
                 ``joint_target_kd``) whose impulse
@@ -2893,13 +2878,21 @@ class SolverSteel(SolverBase, CouplingInterface):
                 tree factorization is rebuilt every step, independently of
                 ``update_mass_matrix_interval``.
 
+                Both responses solve a grasp (a gripper's contacts on what it holds, such as jaws on a
+                rod) as a pinch block on its exact Delassus matrix inside every sweep, so a light body squeezed between heavy ones
+                does not converge at their mass ratio. Up to 64 such contacts per world fit the
+                blocks; more fall back to the sweep (:meth:`check_constraint_capacity`).
+
                 .. deprecated:: 1.8
                     ``"propagation_colored"`` maps to ``solve_mode="colored"`` with
                     ``"propagation"`` and emits a :class:`~newton.NewtonDeprecationWarning`.
             propagation_same_articulation_rows: Solve contacts between two links of the same
                 articulation as propagation rows, with the exact cross response of the two
                 links, instead of dense rows. Requires
-                ``articulated_contact_response="propagation"`` (either ``solve_mode``).
+                ``articulated_contact_response="propagation"`` (either ``solve_mode``). ``None``
+                (default) enables it for models with rod joints under that response, whose links
+                touch each other along the rod, and leaves it off otherwise; rod models reject
+                ``False`` there (their dense same-articulation rows are not supported).
             propagation_cached_response: With ``articulated_contact_response="propagation"``
                 (either ``solve_mode``), replace the per-iteration tree walk by cached
                 responses: the setup extracts, for each contact-active body, its joint-space
@@ -2923,26 +2916,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 in the articulation. Keep 1 for inextensible rods (3-DoF rod joints): their links are rigidly
                 coupled, and the split estimates between passes diverge on a tied knot. 1 (default) propagates every
                 iteration. At least 1.
-            propagation_momentum: With ``articulated_contact_response="propagation"``, accelerate the sweeps
-                with Nesterov momentum: at each tree propagation but the last, the row impulses move on by a
-                growing share of their change since the previous one, and that propagation installs the velocity
-                of the move with the sweeps'. The momentum restarts whenever the sweeps move the impulses against
-                it or reverse its last step. A sweep moves only the bodies its rows touch, so the rows of one
-                articulation share each joint's mobility (mass splitting), which keeps every sweep stable but slows
-                long trees that carry rows on most links (a cable lying on a surface, pushed or held); momentum
-                recovers much of that convergence without loosening the split. It keeps rod chains off their
-                contracted iterations.
-                ``None`` (default) turns it on when the model has rod material. With ``nesterov_momentum`` as well,
-                the two take disjoint rows: this one the propagation rows, Nesterov the generalized and free-body
-                rows. Nesterov alone on a rod tree's propagation rows carries the move through the tree's pending
-                impulses instead, but does not hold a tied cable's grips as this one does.
-            propagation_weighted_split: With ``articulated_contact_response="propagation"``, share each joint's
-                mobility among the row-bearing bodies below it in proportion to the normal impulse their rows carry
-                at the start of the step (with contact warm starting, the last step's), instead of evenly; every
-                row-bearing body keeps a share and the shares still sum to one. A cable lying on a surface carries
-                rows on every link, so an even share leaves a grasped link a small fraction of its mobility and the
-                grasp converges slowly; the links carrying the load take most of it. Without warm-started impulses
-                every share is even. ``None`` (default) turns it on when the model has rod material.
             propagation_color_order: Order in which ``solve_mode="colored"`` colors a world's
                 contacts and runs those left without a batch: ``"contact"`` (default) by contact
                 index, or ``"longest_first"`` by row count, longest first, then contact index. A batch takes as long as its longest
@@ -3006,9 +2979,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 Can converge in fewer iterations on stacks, mass ratios and long chains; gains appear above a
                 few iterations. The position and velocity passes each start fresh history. On CUDA this
                 preserves the selected mass factorization, row ownership, scheduling and propagation fusion.
-                Defaults to enabled on CUDA, except for models with rod joints, which default to
-                ``propagation_momentum`` alone. Enabled with ``propagation_momentum``, it keeps to the generalized
-                and free-body rows and that step takes the propagation rows (see there). CPU uses plain sweeps, so at a fixed iteration count the
+                Under ``articulated_contact_response="propagation"`` on rod models the propagation rows take
+                their own momentum step at each tree propagation instead, which holds a tied cable's grips;
+                the generalized and free-body rows keep this one. ``None`` (default) enables it on CUDA, and on
+                rod models only that propagation-row step (Nesterov on their generalized rows lowered no arm
+                task's budget). ``True`` enables both on rod models, ``False`` neither. CPU uses plain sweeps, so at a fixed iteration count the
                 device defaults can produce different trajectories. Pass ``False`` for plain Gauss-Seidel
                 sweeps on CUDA. Construction-only.
 
@@ -3133,9 +3108,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise ValueError(f"free_body_constraint_max must be at most {max_free_parent + 1} on CUDA")
         self.warn_constraint_overflow = warn_constraint_overflow
         self._row_watermark = bool(row_watermark)
-        if int(coupled_contact_passes) < 0:
-            raise ValueError(f"coupled_contact_passes must be non-negative, got {coupled_contact_passes}")
-        self._coupled_contact_passes = int(coupled_contact_passes)
         self._row_watermarks = (
             wp.zeros(ROW_WATERMARK_CONTACT_SLOT + 1, dtype=wp.int32, device=model.device)
             if self._row_watermark
@@ -3242,14 +3214,17 @@ class SolverSteel(SolverBase, CouplingInterface):
                 )
         self._articulated_contact_response = articulated_contact_response
         if nesterov_momentum is None:
-            # Rod models default to propagation_momentum alone. Under the immediate response the pinch blocks solve
+            # Rod models default to the propagation-row momentum alone. Under the immediate response the pinch blocks solve
             # a grasp's stiff contacts exactly, and Nesterov (in the contact-unit sweep, 0-4% per iteration) lowered
             # no task's passing budget over 256 jittered worlds (twist 2x4 / 3x2 / 4x1, wrap 4x2, pick-and-place
             # 2x2 and the knot 3x2 either way); under propagation, Nesterov on the generalized rows beside the rod
             # trees lowered no preset (1,024 jittered worlds of each arm task), cost 1-2.5%, and let the
             # cross-slide table's cable bounce out of its height bounds.
-            nesterov_momentum = model.device.is_cuda and not getattr(model, "_has_rod_joints", False)
-        self._nesterov_momentum = bool(nesterov_momentum)
+            self._nesterov_momentum = model.device.is_cuda and not getattr(model, "_has_rod_joints", False)
+        else:
+            self._nesterov_momentum = bool(nesterov_momentum)
+        # The propagation rows of rod models take their own momentum step unless momentum is off (_setup_propagation).
+        self._propagation_momentum_option = nesterov_momentum
         for name, value in (("friction_combine", friction_combine), ("restitution_combine", restitution_combine)):
             if value not in _MATERIAL_COMBINE_MODES:
                 raise ValueError(f"{name} must be one of {tuple(_MATERIAL_COMBINE_MODES)}, got {value!r}")
@@ -3289,7 +3264,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise ValueError("SolverSteel supports deterministic=RUN_TO_RUN or NOT_GUARANTEED, not GPU_TO_GPU")
         self._deterministic = deterministic
         self._ordered_rows = deterministic == wp.DeterministicMode.RUN_TO_RUN
-        self._propagation_same_articulation_rows = bool(propagation_same_articulation_rows)
         self._propagation_cached_response = bool(propagation_cached_response)
         self._propagation_cached_response_body_max = int(propagation_cached_response_body_max)
         self._propagation_interval = int(propagation_interval)
@@ -3300,8 +3274,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._propagation_partial_pass = False
         if self._propagation_interval < 1:
             raise ValueError("propagation_interval must be at least 1")
-        self._propagation_momentum_option = propagation_momentum
-        self._propagation_weighted_split_option = propagation_weighted_split
         self._propagation_weighted_split = False
         if self._propagation_cached_response_body_max < 1:
             raise ValueError("propagation_cached_response_body_max must be at least 1")
@@ -3311,6 +3283,15 @@ class SolverSteel(SolverBase, CouplingInterface):
                 f"got {propagation_color_order!r}"
             )
         self._propagation_color_order = propagation_color_order
+        rod_propagation = articulated_contact_response == "propagation" and getattr(model, "_has_rod_joints", False)
+        if propagation_same_articulation_rows is None:
+            propagation_same_articulation_rows = rod_propagation
+        elif not propagation_same_articulation_rows and rod_propagation:
+            raise ValueError(
+                "rod models under articulated_contact_response='propagation' require "
+                "propagation_same_articulation_rows (None or True): their dense same-articulation rows are not supported"
+            )
+        self._propagation_same_articulation_rows = bool(propagation_same_articulation_rows)
         if self._propagation_same_articulation_rows and articulated_contact_response != "propagation":
             raise ValueError(
                 "propagation_same_articulation_rows requires articulated_contact_response='propagation', "
@@ -7833,14 +7814,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Pinch blocks of the propagation response (see propagation_block): built wherever a world can hold a contact
         # between two articulations, at least one of them not a free body; allocated here, outside any graph capture.
         if self._propagation_active and model.device.is_cuda and self._worlds_can_pinch(model):
-            ko = self._kernel_overrides  # test hooks only (_testing.kernel_overrides)
-            if ko.get("propagation_block", True):
-                block = PropagationBlock(self)
-                block.g_source = str(ko.get("propagation_block_g", "fast"))
-                block.check = bool(ko.get("propagation_block_check", False))
-                block.coupling = float(ko.get("propagation_block_coupling", block.coupling))
-                block.pinch = float(ko.get("propagation_block_pinch", block.pinch))
-                self._propagation_block = block
+            if self._kernel_overrides.get("propagation_block", True):  # test hook (_testing.kernel_overrides)
+                self._propagation_block = PropagationBlock(self)
 
     def _propagation_branch(self, condition: wp.array, on_true, on_false) -> None:
         """Branch the propagation solve on a device flag: a conditional graph node under Warp's capture, a host read
@@ -7905,7 +7880,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             return
         self._contact_unit_sweep = ContactUnitSweep(
             self,
-            coupled_passes=self._coupled_contact_passes,
             block=bool(self._kernel_overrides.get("coupled_block", True)),
         )
 
@@ -9895,9 +9869,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             _contact_compliance.prepare_rows(self, contacts, dt)
         if self._immediate_colors is not None:
             self._immediate_colors.prepare(self, contacts)
-        if self._contact_unit_sweep is not None and (
-            self._contact_unit_sweep.coupled_passes or self._contact_unit_sweep.block
-        ):
+        if self._contact_unit_sweep is not None and self._contact_unit_sweep.block:
             self._contact_unit_sweep.flag_coupled(self, contacts)
         self._pack_mf_meta(self._mf_rhs)
         friction_start = self._friction_start_iteration(self._iterations)
@@ -13341,10 +13313,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._propagation_joint_split = wp.zeros((joints,), dtype=wp.int32, device=device)
         self._propagation_split_max_depth = max(int(np.diff(model.articulation_start.numpy()).max(initial=1)), 1)
         # Weighted split: each row-bearing body's share of its joints follows the impulse its rows carry.
-        weighted = self._propagation_weighted_split_option
-        if weighted is None:
-            weighted = self._rod_material is not None
-        self._propagation_weighted_split = bool(weighted)
+        weighted = self._kernel_overrides.get("propagation_weighted_split")
+        self._propagation_weighted_split = self._rod_material is not None if weighted is None else bool(weighted)
         self._propagation_body_split_weight = wp.ones((bodies,), dtype=wp.int32, device=device)
         if self._propagation_weighted_split:
             arts = max(model.articulation_count, 1)
@@ -13360,9 +13330,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._split_weighted_articulation = wp.array(rod_art, dtype=wp.int32, device=device)
         # Momentum of the sweeps: the previous sweep's impulses, a sweep's starting impulses, the move to install,
         # and each world's Nesterov sequence.
-        momentum = self._propagation_momentum_option
+        momentum = self._kernel_overrides.get("propagation_momentum")
         if momentum is None:
-            momentum = self._rod_material is not None
+            momentum = self._propagation_momentum_option is not False and self._rod_material is not None
         self._propagation_momentum = bool(momentum)
         momentum_shape = (worlds, rows) if self._propagation_momentum else (1, 1)
         self._momentum_prev = wp.zeros(momentum_shape, dtype=wp.float32, device=device)

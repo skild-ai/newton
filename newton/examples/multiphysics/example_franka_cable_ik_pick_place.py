@@ -357,7 +357,6 @@ class Example:
                 # Budget rows per world for the cable, two jaw patches, and arm limits.
                 contact_rows=24 * self.payload_segments + 64,
                 enable_joint_limits=True,
-                coupled_contact_passes=int(args.coupled_contact_passes),
                 deterministic=True,
             )
             return
@@ -673,13 +672,6 @@ class Example:
             type=int,
             default=None,
             help="Steel PGS iterations (native: 4; 12 coupled).",
-        )
-        parser.add_argument(
-            "--coupled-contact-passes",
-            type=int,
-            default=0,
-            help="Native Steel: extra passes per iteration over the jaw-on-cable contacts (the immediate response's "
-            "pinch block solves them exactly).",
         )
         parser.add_argument(
             "--no-graph-capture",

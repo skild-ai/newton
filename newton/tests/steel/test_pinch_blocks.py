@@ -201,10 +201,7 @@ def _settle(model, steps, iterations, block=True, check=False):
     from newton._src.solvers.steel._testing import kernel_overrides  # noqa: PLC0415
 
     pipeline = newton.CollisionPipeline(model)
-    overrides = {"propagation_block": block}
-    if check:
-        overrides.update(propagation_block_g="check", propagation_block_check=True)
-    with kernel_overrides(overrides):
+    with kernel_overrides({"propagation_block": block}):
         solver = newton.solvers.SolverSteel(
             model,
             iterations=iterations,
@@ -215,6 +212,10 @@ def _settle(model, steps, iterations, block=True, check=False):
             articulation_constraint_max=256,
             propagation_constraint_max=1024,
         )
+    if check and solver._propagation_block is not None:
+        from newton.tests.steel._pinch_probe import attach  # noqa: PLC0415
+
+        attach(solver._propagation_block)
     a, b, control, contacts = model.state(), model.state(), model.control(), pipeline.contacts()
     control.joint_target_q.assign(model.joint_target_q)
     for _ in range(steps):
@@ -257,7 +258,7 @@ def _check_scene(test, device, scene):
     test.assertEqual(stats[2], 0.0, scene)  # no capacity fallback
     test.assertEqual(stats[4], 0.0, scene)  # every pair has a closed form
     if expected:
-        test.assertLess(stats[5], 1.0e-3, scene)  # closed-form responses against the probe
+        test.assertLess(float(pb.probe_error.numpy()[0]), 1.0e-3, scene)  # closed forms against the probe
     _, ref = _settle(model, 30, 2000, block=False)
     np.testing.assert_allclose(q, ref.body_q.numpy()[:, :3], atol=5.0e-4, err_msg=scene)
 

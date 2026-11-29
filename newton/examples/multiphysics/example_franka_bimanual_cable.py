@@ -1268,7 +1268,6 @@ class Example:
                 args.steel_iterations,
                 contact_rows=int(args.contact_rows) if args.contact_rows else 24 * self.cable_bodies_per_world + 128,
                 enable_joint_limits=True,
-                coupled_contact_passes=int(args.coupled_contact_passes),
                 # The knot's inextensible chain is rigidly coupled: every sweep's impulses must reach the whole tree.
                 propagation_interval=1 if self.task == "knot" else 3,
             )
@@ -1478,12 +1477,6 @@ class Example:
         parser.add_argument("--vbd-iterations", type=int, default=20, help="VBD iterations per coupled substep.")
         parser.add_argument("--mujoco-iterations", type=int, default=100, help="MuJoCo solver iterations.")
         parser.add_argument("--mujoco-ls-iterations", type=int, default=20, help="MuJoCo line-search iterations.")
-        parser.add_argument(
-            "--coupled-contact-passes",
-            type=int,
-            default=0,
-            help="Native Steel: extra jaw-contact passes (the immediate response's pinch blocks solve them exactly).",
-        )
         parser.add_argument(
             "--no-graph-capture",
             action="store_false",

@@ -374,6 +374,27 @@ def _bridged_rods(device):
     return builder.finalize(device=device)
 
 
+def test_rod_propagation_requires_same_articulation_rows(test, device):
+    """Rod models under the propagation response default to propagation rows between their own links and reject
+    dense ones."""
+    model = _crossing_rods(device)
+    solver = newton.solvers.SolverSteel(model, articulated_contact_response="propagation")
+    test.assertTrue(solver.propagation_same_articulation_rows)
+    test.assertFalse(newton.solvers.SolverSteel(model).propagation_same_articulation_rows)
+    with test.assertRaisesRegex(ValueError, "require propagation_same_articulation_rows"):
+        newton.solvers.SolverSteel(
+            model, articulated_contact_response="propagation", propagation_same_articulation_rows=False
+        )
+
+
+add_function_test(
+    TestSteelRod,
+    "test_rod_propagation_requires_same_articulation_rows",
+    test_rod_propagation_requires_same_articulation_rows,
+    devices=get_cuda_test_devices(),
+)
+
+
 def test_rod_contacts_form_no_pinch_block(test, device):
     """Rods of equal weight resting on each other form no pinch block under the propagation response.
 
@@ -402,25 +423,6 @@ add_function_test(
     "test_rod_contacts_form_no_pinch_block",
     test_rod_contacts_form_no_pinch_block,
     devices=get_cuda_test_devices(),
-)
-
-
-def test_coupled_contact_passes(test, device):
-    """Revisiting rod-on-rod contacts changes the sweep order, not the converged contact solution."""
-    model = _crossing_rods(device)
-    with test.assertRaises(ValueError):
-        newton.solvers.SolverSteel(model, coupled_contact_passes=-1)
-    positions = {}
-    for passes in (0, 4):
-        solver, state, _ = _settle(model, 20, iterations=200, coupled_contact_passes=passes)
-        test.assertEqual(solver._contact_unit_sweep.coupled_passes, passes)
-        positions[passes] = state.body_q.numpy()[:, :3]
-        test.assertTrue(np.all(np.isfinite(positions[passes])))
-    np.testing.assert_allclose(positions[4], positions[0], atol=2.0e-4)
-
-
-add_function_test(
-    TestSteelRod, "test_coupled_contact_passes", test_coupled_contact_passes, devices=get_cuda_test_devices()
 )
 
 
@@ -663,8 +665,8 @@ def test_propagation_matches_immediate(test, device):
         qd = {}
         variants = (
             ("immediate", {}),
-            ("split", {**_PROPAGATION, "propagation_momentum": False}),
-            ("momentum", {**_PROPAGATION, "propagation_momentum": True}),
+            ("split", {**_PROPAGATION, "nesterov_momentum": False}),
+            ("momentum", _PROPAGATION),
         )
         for name, options in variants:
             solver = newton.solvers.SolverSteel(
@@ -771,8 +773,7 @@ def test_propagation_contracted_chain(test, device):
                     iterations=16,
                     articulation_constraint_max=64,
                     solve_mode=mode,
-                    propagation_momentum=False,
-                    # Nesterov's moves on rod rows arrive through the chains' pending impulses (no contraction).
+                    # Momentum's moves on rod rows arrive through the chains' pending impulses (no contraction).
                     nesterov_momentum=False,
                     **_PROPAGATION,
                 )
@@ -841,7 +842,7 @@ def _pushed_cable_penetration(device, momentum, iterations=8, steps=60, dt=1.0 /
         iterations=iterations,
         articulation_constraint_max=64,
         propagation_constraint_max=512,
-        propagation_momentum=momentum,
+        nesterov_momentum=None if momentum else False,
         **_PROPAGATION,
     )
     a, b, control = model.state(), model.state(), model.control()
@@ -875,10 +876,10 @@ def test_propagation_momentum(test, device):
     sideways push converges slowly; momentum recovers that convergence at the same iterations.
     """
     plain, finite, solver = _pushed_cable_penetration(device, False)
-    test.assertFalse(solver.propagation_momentum)
+    test.assertFalse(solver._propagation_momentum)
     test.assertTrue(finite)
     accelerated, finite, solver = _pushed_cable_penetration(device, True)
-    test.assertTrue(solver.propagation_momentum)
+    test.assertTrue(solver._propagation_momentum)
     test.assertTrue(finite)
     test.assertGreater(plain, 6.0e-3)
     test.assertLess(accelerated, 0.6 * plain)
@@ -1204,10 +1205,8 @@ def test_inextensible_tree_dynamics(test, device):
                 articulation_constraint_max=256,
                 iterations=16,
                 deterministic=wp.DeterministicMode.RUN_TO_RUN,
-                # The dense path's generalized rows would take Nesterov and the tree's rows propagation_momentum;
-                # the two dynamics paths are compared without either.
+                # The two dynamics paths are compared without momentum.
                 nesterov_momentum=False,
-                propagation_momentum=False,
             )
         test.assertEqual(bool(solver._tree_dynamics_sizes), tree)
         a, b, control, contacts = model.state(), model.state(), model.control(), pipeline.contacts()
@@ -1245,7 +1244,7 @@ def test_inextensible_fused_loop(test, device):
                 articulation_constraint_max=256,
                 iterations=16,
                 propagation_interval=1,
-                propagation_momentum=momentum,
+                nesterov_momentum=None if momentum else False,
                 deterministic=None if momentum else wp.DeterministicMode.RUN_TO_RUN,
             )
         test.assertEqual(solver._latency_fused, fused)

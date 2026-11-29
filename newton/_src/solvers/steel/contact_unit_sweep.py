@@ -523,7 +523,7 @@ def _sweep_snippet(M: int, D: int, depth: int, momentum: bool = False, block: in
     __shared__ float s_lam[{M}];
     __shared__ unsigned char s_type[{M}];
     __shared__ short s_parent[{M}];
-    __shared__ int s_unit[{2 * M}];
+    __shared__ int s_unit[{M}];
     __shared__ int s_units;
 
     for (int i = lane; i < m; i += 32) {{
@@ -554,17 +554,6 @@ def _sweep_snippet(M: int, D: int, depth: int, momentum: bool = False, block: in
             }}
             s_unit[u++] = i;
         }}
-        // Contacts between two responding articulations (a jaw on a rod) are revisited after each pass.
-        // A light segment squeezed between heavy bodies converges slowly under uniform sweeps.
-        const int pass = u;
-        for (int r = 0; r < coupled_passes; ++r)
-            for (int v = 0; v < pass && u < {2 * M}; ++v) {{
-                const int code = s_unit[v];
-                const int row = code & 0xFFFFF;
-                if ((code >> 20) != {_PAIR} && s_type[row] == {PGS_CONSTRAINT_TYPE_CONTACT}
-                    && op.data[(size_t)(off + row) * {OP_WIDTH} + 7] != 0.0f)
-                    s_unit[u++] = code;
-            }}
         s_units = u;
     }}
     __syncwarp();
@@ -620,7 +609,6 @@ def get_sweep_kernel(
         regularize: int,
         friction_start_iteration: int,
         iteration_offset: int,
-        coupled_passes: int,
         momentum: wp.array2d[float],
         block_scratch: wp.array2d[float],
         row_dropped_dense: wp.array[wp.int32],
@@ -645,7 +633,6 @@ def get_sweep_kernel(
         regularize: int,
         friction_start_iteration: int,
         iteration_offset: int,
-        coupled_passes: int,
         momentum: wp.array2d[float],
         block_scratch: wp.array2d[float],
         row_dropped_dense: wp.array[wp.int32],
@@ -671,7 +658,6 @@ def get_sweep_kernel(
             regularize,
             friction_start_iteration,
             iteration_offset,
-            coupled_passes,
             momentum,
             block_scratch,
             row_dropped_dense,
@@ -746,7 +732,7 @@ class ContactUnitSweep:
     # Rows of one pinch group (32 contacts); a world keeps up to 64 coupled contacts' group matrices in its scratch.
     BLOCK_ROWS = 96
 
-    def __init__(self, solver, depth: int = 1, coupled_passes: int = 0, block: bool = False):
+    def __init__(self, solver, depth: int = 1, block: bool = False):
         self.rows = int(solver._articulation_constraint_max)
         self.dofs = int(solver._max_world_dofs)
         self.device = solver.model.device
@@ -762,7 +748,6 @@ class ContactUnitSweep:
         self.block_scratch = wp.zeros(
             (solver._world_count, group_capacity) if self.block else (1, 1), dtype=float, device=self.device
         )
-        self.coupled_passes = int(coupled_passes)
         # Nesterov's impulse history: the previous iterate and the last extrapolation of every row.
         self.momentum_scratch = wp.zeros(
             (solver._world_count, 2 * self.rows) if self.momentum else (1, 1), dtype=float, device=self.device
@@ -830,7 +815,6 @@ class ContactUnitSweep:
                 int(regularize),
                 int(friction_start_iteration),
                 int(iteration_offset),
-                self.coupled_passes,
                 self.momentum_scratch,
                 self.block_scratch,
                 solver._row_dropped_dense,
