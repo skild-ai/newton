@@ -1138,9 +1138,9 @@ def _pipeline(model, warmstart=False):
     return newton.CollisionPipeline(model, deterministic=True, contact_matching="latest" if warmstart else "disabled")
 
 
-def _settled_state(model, steps):
+def _settled_state(model, steps, **kwargs):
     """Return a mid-trajectory state of the immediate response (boxes landing on the chain)."""
-    solver = _combination_solver(model, iterations=32)
+    solver = _combination_solver(model, iterations=32, **kwargs)
     pipeline = _pipeline(model)
     contacts = pipeline.contacts()
     state_0, state_1 = model.state(), model.state()
@@ -1178,16 +1178,23 @@ CASES = {
 
 
 def test_options_match_the_immediate_response_at_convergence(test, device):
-    """Converge each option to the immediate response's step from the same state, in both responses."""
+    """Converge each option to the immediate response's step from the same state, in both responses.
+
+    Run to run deterministic: with three boxes on the chain the converged step is not unique, and the order atomics
+    leave would otherwise pick among valid answers from run to run.
+    """
+    ordered = {"deterministic": wp.DeterministicMode.RUN_TO_RUN}
     for name, options in CASES.items():
         model = _combination_scene(device)
         if "velocity_limit_activation_fraction" in options:
             model.joint_velocity_limit.fill_(0.5)
-        state = _settled_state(model, 40)
-        _, _, reference = _one_step(model, state, iterations=300, **options)
+        state = _settled_state(model, 40, **ordered)
+        _, _, reference = _one_step(model, state, iterations=300, **ordered, **options)
         for response in RESPONSES:
             with test.subTest(option=name, response=response):
-                solver, contacts, body_qd = _one_step(model, state, iterations=300, **_response(response), **options)
+                solver, contacts, body_qd = _one_step(
+                    model, state, iterations=300, **_response(response), **ordered, **options
+                )
                 count = int(contacts.rigid_contact_count.numpy()[0])
                 test.assertTrue((solver._contact_path.numpy()[:count] == PROPAGATION_PATH).any())
                 np.testing.assert_allclose(body_qd, reference, rtol=0.0, atol=2.0e-3)

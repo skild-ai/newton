@@ -2498,8 +2498,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 reported like a row overflow (:meth:`check_constraint_capacity`). At least 1; only with
                 ``articulated_contact_response="propagation"``.
             propagation_same_articulation_contact_max: Contacts between two links of one articulation one world
-                holds with contact units (the colored propagation sweep's per-contact records, used from 256
-                worlds): such a contact stores its rows' exact responses, while a contact between two
+                holds with contact units (the colored propagation sweep's per-contact records): such a contact stores its rows' exact responses, while a contact between two
                 articulations rebuilds them from its bodies' responses. ``None`` (default) reserves storage for
                 every contact. A step with more is reported like a row overflow
                 (:meth:`check_constraint_capacity`) and solves the excess with their bodies' responses. At least 1.
@@ -13198,12 +13197,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._propagation_slot_counter = wp.zeros((worlds,), dtype=wp.int32, device=device)
         self._propagation_first_rejected_slot = wp.full((worlds,), _ROW_SLOT_UNBOUNDED, dtype=wp.int32, device=device)
         rows = self._propagation_max_constraints if self._propagation_active else 1
-        # Contact units by default from 256 worlds when every row would be a contact unit's (no closures, every contact
-        # with its friction pair): the sweep then reads a third of the bytes and the row Jacobians are placeholders.
-        # Fewer worlds are latency-bound, where they tie with the rows; closures would keep full-size row arrays.
+        # Contact units at every world count when every row would be a contact unit's (no closures, every contact with
+        # its friction pair): the sweep then reads a third of the bytes and the row Jacobians are placeholders. From 256
+        # worlds that is 9 to 19% faster on the cable scenes; at one world it ties with the rows (within 3%), so one
+        # world runs the same sweep as many. Closures would keep full-size row arrays.
         request = self._contact_units_request
         if request is None:
-            request = self._world_count >= 256 and not self._connect_count and self._contact_friction_gap_max is None
+            request = not self._connect_count and self._contact_friction_gap_max is None
         self._contact_units_on = bool(request) and self._propagation_colored and self._contact_units_supported(model)
         self._propagation_impulses = wp.zeros((worlds, rows), dtype=wp.float32, device=device)
         # Row families without contact units (the warm-start gather reads these for every family).
