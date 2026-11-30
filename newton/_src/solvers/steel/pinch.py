@@ -646,7 +646,7 @@ class PinchSearch:
         self.status.zero_()
         self.any_candidate.zero_()
         self.row_flag.zero_()
-        wp.launch(box_reset, dim=self.box.shape[0], outputs=[self.box], device=self.device)
+        wp.launch(box_reset, dim=self.box.shape[0], inputs=[], outputs=[self.box], device=self.device)
 
     def select(self, count_in, body_a, body_b, body_art) -> None:
         """After marking: the candidate list (contacts on bodies that may be pinched first) and the pinched bodies."""
