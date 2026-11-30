@@ -425,9 +425,7 @@ def _sweep_snippet(M: int, D: int, depth: int, momentum: bool = False) -> str:
 
 
 @functools.cache
-def get_sweep_kernel(
-    max_rows: int, dofs: int, depth: int = 1, fast_math: bool = False, momentum: bool = False
-):
+def get_sweep_kernel(max_rows: int, dofs: int, depth: int = 1, fast_math: bool = False, momentum: bool = False):
     """Return the contact-unit sweep for ``max_rows`` dense rows over ``dofs`` world DOFs.
 
     ``momentum`` builds the Nesterov variant, which keeps its impulse history in the ``momentum`` scratch.
@@ -504,11 +502,7 @@ def get_sweep_kernel(
             v_out,
         )
 
-    name = (
-        f"contact_unit_sweep_{M}_{D}_d{int(depth)}"
-        + ("_fm" if fast_math else "")
-        + ("_mom" if momentum else "")
-    )
+    name = f"contact_unit_sweep_{M}_{D}_d{int(depth)}" + ("_fm" if fast_math else "") + ("_mom" if momentum else "")
     sweep.__name__ = sweep.__qualname__ = name
     options = dict(WARP_DETERMINISM_OFF)
     if fast_math:

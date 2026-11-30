@@ -726,9 +726,9 @@ def block_loop_snippet(body: str, setup: str = "") -> str:
 def block_solve_snippet(inner_max: int, residual: str, apply: str, setup: str = "") -> str:
     """CUDA: every block of a world solved against the current velocities. ``residual`` sets ``u``, row ``ra``'s velocity
     error (block row ``a``); ``apply`` moves the velocities by the impulse change ``s_x - s_l0`` of the block's rows
-    ``rowid[base + a]``. Besides ``block_loop_snippet``'s parameters the kernel takes ``blk_L`` and ``friction``."""
+    ``rowid[base + a]``. Besides ``block_loop_snippet``'s parameters the kernel takes ``blk_L`` and ``friction``.
+    A block's G that fits stays in shared memory: every iteration reads all of it."""
     body = f"""
-        // A block that fits keeps G in shared memory: every iteration reads all of it.
         if (n * n <= {SHG}) {{
             float* sg = s_G_all + wid * {SHG};
             for (int e = lane; e < n * n; e += 32) sg[e] = Gg[e];

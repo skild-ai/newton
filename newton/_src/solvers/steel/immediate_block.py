@@ -195,8 +195,10 @@ def _build(
     ra = blk_row[world, c0 + a // 3] + a % 3
     for b in range(n):
         rb = blk_row[world, c0 + b // 3] + b % 3
-        value = diag[world, ra]
-        if a != b:
+        value = float(0.0)
+        if a == b:
+            value = diag[world, ra]
+        else:
             value = _entry(J, Y, world, ra, rb)
         G[world, off + a * n + b] = value
     creg = float(0.0)
@@ -387,7 +389,9 @@ class ImmediateBlock:
             device=self.device,
         )  # fmt: skip
         sr.step_sizes(solver._row_parent, solver._impulses)
-        wp.launch(_owners, dim=self.worlds, inputs=[solver._local_solve_owner, sr.blk_ng],
+        if solver._immediate_colors is None and solver._contact_unit_sweep is None:
+            # Only the general sweep reads the owner masks (SolverSteel._launch_pgs_solve).
+            wp.launch(_owners, dim=self.worlds, inputs=[solver._local_solve_owner, sr.blk_ng],
                   outputs=[self.plain_owner, self.block_owner], device=self.device)  # fmt: skip
 
     def solve(self, solver, rhs, *, friction: bool) -> None:
