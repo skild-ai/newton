@@ -125,6 +125,16 @@ def _claim(cand_n: wp.array[int], cand_core: wp.array2d[int], owner: wp.array[in
             owner[world] = PGS_LOCAL_SOLVE_OWNER_GENERAL
 
 
+@wp.kernel(enable_backward=False)
+def _owners(owner: wp.array[int], blk_ng: wp.array[int], plain_owner: wp.array[int], block_owner: wp.array[int]):
+    """The two sweeps of a step with blocks: the plain sweep takes the general worlds without a block, the other the
+    worlds with one (a nonzero owner skips the world)."""
+    world = wp.tid()
+    blocked = blk_ng[world] > 0
+    plain_owner[world] = wp.where(owner[world] == PGS_LOCAL_SOLVE_OWNER_GENERAL and not blocked, 0, 1)
+    block_owner[world] = wp.where(blocked, 0, 1)
+
+
 @wp.func
 def _entry(J: wp.array3d[float], Y: wp.array3d[float], world: int, ra: int, rb: int):
     """G_ab = J_a Y_b over the world's DOFs."""
@@ -313,6 +323,8 @@ class ImmediateBlock:
         self.dof_art = wp.array(dof_art, dtype=wp.int32, device=self.device)
         self.body_art = wp.array(body_art, dtype=wp.int32, device=self.device)
         self.any_block = sr.any_block
+        self.plain_owner = wp.zeros(max(self.worlds, 1), dtype=wp.int32, device=self.device)
+        self.block_owner = wp.zeros(max(self.worlds, 1), dtype=wp.int32, device=self.device)
 
     def _search(self, solver, contacts, geometric: int) -> None:
         sr = self.search
@@ -375,6 +387,8 @@ class ImmediateBlock:
             device=self.device,
         )  # fmt: skip
         sr.step_sizes(solver._row_parent, solver._impulses)
+        wp.launch(_owners, dim=self.worlds, inputs=[solver._local_solve_owner, sr.blk_ng],
+                  outputs=[self.plain_owner, self.block_owner], device=self.device)  # fmt: skip
 
     def solve(self, solver, rhs, *, friction: bool) -> None:
         """Solve every block against the current world velocity and move it by the impulse change."""

@@ -3269,6 +3269,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._propagation_interval = int(propagation_interval)
         self._propagation_block = None
         self._immediate_block = None
+        self._mf_gs_world_mask = False
+        self._mf_gs_owner = None
         self._propagation_block_branch = None
         self._propagation_branch_colored_rows = None
         # Set once the rod trees are known: a pass over everything but them between the interval's full passes.
@@ -7708,6 +7710,14 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
             self._mfgs_shared_metadata = shared_metadata
             row_phases = self._color_immediate or self._propagation_active or self._row_schedule != "interleaved"
+            # The sweep skips the worlds its owner array hands elsewhere: to an articulation-local solve, or while pinch
+            # blocks are solved, to the other of a step's two sweeps (``_launch_pgs_solve``).
+            self._mf_gs_world_mask = self._local_internal_fast_path or (
+                self._articulated_contact_response == "immediate"
+                and model.device.is_cuda
+                and self._worlds_can_pinch(model)
+                and bool(self._kernel_overrides.get("coupled_block", True))
+            )
             mfgs_metadata = {
                 "shared_metadata": shared_metadata,
                 "stream_mf_lambda": self._mfgs_stream_mf_lambda,
@@ -7744,7 +7754,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 row_phases=row_phases,
                 friction_mode=self._friction_mode,
                 factor_coordinates=self._paired_factor_coordinates,
-                skip_local_internal_worlds=self._local_internal_fast_path,
+                skip_local_internal_worlds=self._mf_gs_world_mask,
                 joint_friction=bool(self._joint_friction_warp_kernels),
                 contact_compliance=self._contact_compliance,
                 pair_cache=self._mfgs_pair_cache,
@@ -8124,14 +8134,21 @@ class SolverSteel(SolverBase, CouplingInterface):
             return
 
         def with_blocks():
+            # Worlds without a block take the plain sweep whole (and articulation-local solves theirs); worlds with one
+            # alternate one sweep with their blocks. Each world's result is the one it has without the others.
             if self._local_internal_fast_path:
-                # Worlds an articulation-local solve kept have no block: their solves run whole, as without blocks.
                 self._launch_local_solves(rhs, iterations, regularize=regularize,
                                           friction_start_iteration=friction_start_iteration,
                                           iteration_offset=iteration_offset)  # fmt: skip
+            if self._immediate_colors is None and self._contact_unit_sweep is None:
+                # Only the general sweep kernel reads the owner mask; the colored and unit sweeps split every world.
+                self._mf_gs_owner = block.plain_owner
+                sweep(iterations, iteration_offset=iteration_offset, local=False)
+                self._mf_gs_owner = block.block_owner
             for it in range(iteration_offset, iteration_offset + iterations):
                 sweep(1, iteration_offset=it, local=False)
                 block.solve(self, rhs, friction=it >= friction_start_iteration)
+            self._mf_gs_owner = None
 
         self._propagation_branch(
             block.any_block, with_blocks, lambda: sweep(iterations, iteration_offset=iteration_offset)
@@ -15209,9 +15226,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
             return
         owner = []
-        if self._local_internal_fast_path:
-            # One warp per world beside the local owners; the kernel returns at once for a world a local solve owns.
-            owner = [self._local_solve_owner]
+        if self._mf_gs_world_mask:
+            # One warp per world; the kernel returns at once for a world its owner array hands elsewhere.
+            owner = [self._local_solve_owner if self._mf_gs_owner is None else self._mf_gs_owner]
         if 0 in self._pgs_solve_mf_gs_kernels:
             # Without row phases the kernel ignores the phase argument.
             kernel = self._pgs_solve_mf_gs_kernels[0]
