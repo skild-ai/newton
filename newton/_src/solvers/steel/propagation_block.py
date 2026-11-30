@@ -38,17 +38,17 @@ from .kernels import (
     propagation_row_unit,
 )
 from .pinch import (
-    GCAP,
     INNER_PROPAGATION,
     KMAX,
-    NB,
     NBODY,
+    WARP_WORLDS,
     PinchSearch,
-    lipschitz_snippet,
+    block_slot,
+    block_solve_snippet,
     local_body,
     mark_row,
     moving,
-    solve_snippet,
+    write_block_row,
 )
 
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
@@ -155,6 +155,48 @@ def pblock_mark(
     mark_row(world, i, ba, bb, ga, gb, na, nb, tau, row_flag, side_n, box)
 
 
+@wp.func
+def _entry(
+    blk_body: wp.array2d[int],
+    nb: int,
+    body_a: wp.array2d[int],
+    body_b: wp.array2d[int],
+    J_a: wp.array3d[float],
+    J_b: wp.array3d[float],
+    row_contact: wp.array2d[int],
+    cu: wp.array[float],
+    T: wp.array(dtype=float, ndim=4),
+    world: int,
+    ra: int,
+    rb: int,
+):
+    """G_ab = sum over the rows' moving sides x, y of J_a,x T_xy J_b,y^T. Only moving bodies respond, so two rows never
+    couple through a static one."""
+    value = float(0.0)
+    for x in range(2):
+        bx = body_a[world, ra]
+        if x == 1:
+            bx = body_b[world, ra]
+        jx = local_body(blk_body, nb, world, bx)
+        if jx < 0:
+            continue
+        Jr = _row_side(J_a, J_b, row_contact, cu, world, ra, x)
+        for y in range(2):
+            by = body_a[world, rb]
+            if y == 1:
+                by = body_b[world, rb]
+            jy = local_body(blk_body, nb, world, by)
+            if jy < 0:
+                continue
+            Js = _row_side(J_a, J_b, row_contact, cu, world, rb, y)
+            for c in range(6):
+                acc = float(0.0)
+                for k in range(6):
+                    acc += Jr[k] * T[world, jy * 6 + c, jx, k]
+                value += acc * Js[c]
+    return value
+
+
 @wp.kernel(enable_backward=False)
 def pblock_couple(
     cand_row: wp.array2d[int],
@@ -171,36 +213,18 @@ def pblock_couple(
     # outputs
     gnn: wp.array3d[float],
 ):
-    """For two candidate contacts p and q: their normal rows' entry of G. Only moving bodies respond, so two contacts
-    never couple through a static one."""
+    """The candidates' normal rows' entries of G."""
     world, p, q = wp.tid()
     k = cand_n[world]
     if p >= k or q >= k or q < p:
         return
-    nb = blk_nb[world]
-    rp = cand_row[world, p]
-    rq = cand_row[world, q]
-    value = float(0.0)
-    for x in range(2):
-        bx = body_a[world, rp]
-        if x == 1:
-            bx = body_b[world, rp]
-        jx = local_body(blk_body, nb, world, bx)
-        Jr = _row_side(J_a, J_b, row_contact, cu, world, rp, x)
-        for y in range(2):
-            by = body_a[world, rq]
-            if y == 1:
-                by = body_b[world, rq]
-            jy = local_body(blk_body, nb, world, by)
-            Js = _row_side(J_a, J_b, row_contact, cu, world, rq, y)
-            if jx >= 0 and jy >= 0:
-                for c in range(6):
-                    acc = float(0.0)
-                    for kk in range(6):
-                        acc += Jr[kk] * T[world, jy * 6 + c, jx, kk]
-                    value += acc * Js[c]
+    value = _entry(blk_body, blk_nb[world], body_a, body_b, J_a, J_b, row_contact, cu, T, world, cand_row[world, p],
+                   cand_row[world, q])  # fmt: skip
     gnn[world, p, q] = value
     gnn[world, q, p] = value
+
+
+ROWW = 13  # per block row: J_a (6), J_b (6), rhs
 
 
 @wp.kernel(enable_backward=False)
@@ -219,54 +243,61 @@ def pblock_build(
     cu: wp.array[float],
     T: wp.array(dtype=float, ndim=4),
     cfm: float,
-    G_out: wp.array2d[float],
+    row_mu: wp.array2d[float],
+    row_w: wp.array2d[float],
+    eff_mass_inv: wp.array2d[float],
+    rhs: wp.array2d[float],
+    regularize: int,
+    row_parent: wp.array2d[int],
+    # outputs
+    G: wp.array2d[float],
+    blk_rowid: wp.array2d[int],
+    blk_next: wp.array2d[int],
+    blk_creg: wp.array2d[float],
+    blk_mu: wp.array2d[float],
+    rowf: wp.array3d[float],
+    rowi: wp.array3d[int],
 ):
-    world, slot = wp.tid()  # slot: one block row a of some group
-    ng = blk_ng[world]
-    nb = blk_nb[world]
-    # find the group and local row of this slot
-    g = int(-1)
-    a = int(0)
-    base = int(0)
-    for q in range(ng):
-        n = 3 * (blk_gs[world, q + 1] - blk_gs[world, q])
-        if g < 0 and slot < base + n:
-            g = q
-            a = slot - base
-        base += n
+    """One thread per block row: its row of the block's G, its entry of the row table and its Jacobians, right-hand
+    side and bodies (rowi: global body a, b; local body a, b)."""
+    world, slot = wp.tid()
+    g, a = block_slot(blk_gs, blk_ng, world, slot)
     if g < 0:
         return
+    nb = blk_nb[world]
     c0 = blk_gs[world, g]
     n = 3 * (blk_gs[world, g + 1] - c0)
     off = blk_goff[world, g]
     ra = blk_row[world, c0 + a // 3] + a % 3
     for b in range(n):
         rb = blk_row[world, c0 + b // 3] + b % 3
-        value = float(0.0)
-        for x in range(2):
-            bx = body_a[world, ra]
-            if x == 1:
-                bx = body_b[world, ra]
-            jx = local_body(blk_body, nb, world, bx)
-            if jx < 0:
-                continue
-            Jr = _row_side(J_a, J_b, row_contact, cu, world, ra, x)
-            for y in range(2):
-                by = body_a[world, rb]
-                if y == 1:
-                    by = body_b[world, rb]
-                jy = local_body(blk_body, nb, world, by)
-                if jy < 0:
-                    continue
-                Js = _row_side(J_a, J_b, row_contact, cu, world, rb, y)
-                for c in range(6):
-                    s = float(0.0)
-                    for k in range(6):
-                        s += Jr[k] * T[world, jy * 6 + c, jx, k]
-                    value += s * Js[c]
+        value = _entry(blk_body, nb, body_a, body_b, J_a, J_b, row_contact, cu, T, world, ra, rb)
         if a == b:
             value += cfm
-        G_out[world, off + a * n + b] = value
+        G[world, off + a * n + b] = value
+    creg = float(0.0)
+    mu = float(0.0)
+    if a % 3 == 0:
+        mu = propagation_row_mu_of(row_mu, row_contact, cu, world, ra + 1)
+        if regularize != 0 and row_w.shape[1] > 1:
+            w = row_w[world, ra]
+            e = eff_mass_inv[world, ra]
+            if w > 0.0 and w < 1.0 and e > 0.0:
+                creg = (1.0 - w) / (w * e)
+    write_block_row(world, slot, ra, creg, mu, blk_row, blk_gs, blk_ng, row_parent, blk_rowid, blk_next, blk_creg,
+                    blk_mu)  # fmt: skip
+    Ja = _row_side(J_a, J_b, row_contact, cu, world, ra, 0)
+    Jb = _row_side(J_a, J_b, row_contact, cu, world, ra, 1)
+    for k in range(6):
+        rowf[world, slot, k] = Ja[k]
+        rowf[world, slot, 6 + k] = Jb[k]
+    rowf[world, slot, 12] = rhs[world, ra]
+    ba = body_a[world, ra]
+    bb = body_b[world, ra]
+    rowi[world, slot, 0] = ba
+    rowi[world, slot, 1] = bb
+    rowi[world, slot, 2] = local_body(blk_body, nb, world, ba)
+    rowi[world, slot, 3] = local_body(blk_body, nb, world, bb)
 
 
 @wp.func
@@ -376,276 +407,116 @@ def pblock_fast_T(
     no_form[world, jb] = 1
 
 
-ROWW = 16  # per block row: J_a (6), J_b (6), rhs, creg, mu, unused
-WARP_WORLDS = 4
-
-
-@wp.kernel(enable_backward=False)
-def pblock_rows(
-    blk_row: wp.array2d[int],
-    blk_gs: wp.array2d[int],
-    blk_ng: wp.array[int],
-    blk_body: wp.array2d[int],
-    blk_nb: wp.array[int],
-    body_a: wp.array2d[int],
-    body_b: wp.array2d[int],
-    J_a: wp.array3d[float],
-    J_b: wp.array3d[float],
-    row_contact: wp.array2d[int],
-    cu: wp.array[float],
-    row_mu: wp.array2d[float],
-    row_w: wp.array2d[float],
-    eff_mass_inv: wp.array2d[float],
-    rhs: wp.array2d[float],
-    regularize: int,
-    row_parent: wp.array2d[int],
-    # outputs
-    rowf: wp.array3d[float],
-    rowi: wp.array3d[int],
-):
-    """Each block row's Jacobians, right-hand side, regularization and friction coefficient, once per solve.
-
-    rowi: [row index, global body a, global body b, local body a, local body b]; slots follow the groups' order.
-    """
-    world, slot = wp.tid()
-    ng = blk_ng[world]
-    if ng == 0:
-        return
-    total = 3 * (blk_gs[world, ng] - blk_gs[world, 0])
-    if slot >= total:
-        return
-    nb = blk_nb[world]
-    ra = blk_row[world, slot // 3] + slot % 3
-    Ja = _row_side(J_a, J_b, row_contact, cu, world, ra, 0)
-    Jb = _row_side(J_a, J_b, row_contact, cu, world, ra, 1)
-    for k in range(6):
-        rowf[world, slot, k] = Ja[k]
-        rowf[world, slot, 6 + k] = Jb[k]
-    rowf[world, slot, 12] = rhs[world, ra]
-    creg = float(0.0)
-    if slot % 3 == 0 and regularize != 0 and row_w.shape[1] > 1:
-        w = row_w[world, ra]
-        e = eff_mass_inv[world, ra]
-        if w > 0.0 and w < 1.0 and e > 0.0:
-            creg = (1.0 - w) / (w * e)
-    rowf[world, slot, 13] = creg
-    mu = float(0.0)
-    if slot % 3 == 0:
-        mu = propagation_row_mu_of(row_mu, row_contact, cu, world, ra + 1)
-    rowf[world, slot, 14] = mu
-    ba = body_a[world, ra]
-    bb = body_b[world, ra]
-    rowi[world, slot, 0] = ra
-    rowi[world, slot, 1] = ba
-    rowi[world, slot, 2] = bb
-    rowi[world, slot, 3] = local_body(blk_body, nb, world, ba)
-    rowi[world, slot, 4] = local_body(blk_body, nb, world, bb)
-    # A normal row's next patch partner: its block slot, or -2 - row for a partner outside the block (-1: none).
-    nxt = int(-1)
-    if slot % 3 == 0 and row_parent.shape[1] > 1:
-        p = row_parent[world, ra]
-        if p >= 0 and p != ra:
-            nxt = -2 - p
-            for t in range(0, total, 3):
-                if blk_row[world, t // 3] == p:
-                    nxt = t
-    rowi[world, slot, 5] = nxt
-
-
-@cache
-def pblock_warp_solve_kernel():
-    """One warp per world: each block's accelerated projected gradient on G, then the impulse change to the bodies."""
-    SHG = 44 * 44
-    snippet = f"""
-#if defined(__CUDA_ARCH__)
-    const int lane = threadIdx.x & 31;
-    const int wid = threadIdx.x >> 5;
-    const int world = tile * {WARP_WORLDS} + wid;
-    if (world >= world_count) return;
-    const int ng = blk_ng.data[world];
-    if (ng == 0) return;
-    __shared__ float s_u_all[{WARP_WORLDS} * {NB}];
-    __shared__ float s_l0_all[{WARP_WORLDS} * {NB}];
-    __shared__ float s_lam_all[{WARP_WORLDS} * {NB}];
-    __shared__ float s_G_all[{WARP_WORLDS} * {SHG}];
-    __shared__ float s_y_all[{WARP_WORLDS} * {NB}];
-    __shared__ float s_g_all[{WARP_WORLDS} * {NB}];
-    float* s_u = s_u_all + wid * {NB};
-    float* s_l0 = s_l0_all + wid * {NB};
-    float* s_lam = s_lam_all + wid * {NB};
-    __shared__ float s_dp_all[{WARP_WORLDS} * {NBODY} * 6];
-    float* s_dp = s_dp_all + wid * {NBODY} * 6;
-    const float* Gw = G.data + (size_t)world * {GCAP};
-    const float* RF = rowf.data + (size_t)world * {3 * KMAX} * {ROWW};
-    const int* RI = rowi.data + (size_t)world * {3 * KMAX} * 6;
-    float* lam = impulses.data + (size_t)world * max_rows;
-    const int* parent = row_parent.data + (size_t)world * parent_stride;
-    const int s0 = blk_gs.data[world * {KMAX + 1}];
-    for (int g = 0; g < ng; ++g) {{
-        const int c0 = blk_gs.data[world * {KMAX + 1} + g];
-        const int bk = blk_gs.data[world * {KMAX + 1} + g + 1] - c0;
-        const int n = 3 * bk;
-        const float* Gglob = Gw + blk_goff.data[world * {KMAX + 1} + g];
-        const int base = 3 * (c0 - s0);
-        // A block that fits keeps G in shared memory: every iteration reads all of it.
-        const float* Gg = Gglob;
-        if (n * n <= {SHG}) {{
-            float* sg = s_G_all + wid * {SHG};
-            for (int e = lane; e < n * n; e += 32) sg[e] = Gglob[e];
-            Gg = sg;
-        }}
-        __syncwarp();
-        for (int a = lane; a < n; a += 32) {{
-            const float* f = RF + (size_t)(base + a) * {ROWW};
-            const int* q = RI + (base + a) * 6;
-            float u = f[12];
-            // A static side (body -1) does not move.
-            if (q[1] >= 0) for (int k = 0; k < 6; ++k) u += f[k] * body_qd.data[(size_t)q[1] * 6 + k];
-            if (q[2] >= 0) for (int k = 0; k < 6; ++k) u += f[6 + k] * body_qd.data[(size_t)q[2] * 6 + k];
-            s_u[a] = u;
-            s_l0[a] = lam[q[0]];
-            s_lam[a] = s_l0[a];
-        }}
-        __syncwarp();
-        {{
-            // The block solve shared with the immediate response (pinch); the propagation rows' own parts:
-            float* s_x = s_lam;
-            float* s_y = s_y_all + wid * {NB};
-            float* s_g = s_g_all + wid * {NB};
-            auto creg_of = [&](int a) -> float {{ return a % 3 == 0 ? RF[(size_t)(base + a) * {ROWW} + 13] : 0.0f; }};
-            auto mu_of = [&](int a) -> float {{ return RF[(size_t)(base + a) * {ROWW} + 14]; }};
-            // The patch's other normal loads: partners in this block from the iterate x, the others from their stored
-            // impulses. Partners are world block slots, or -2 - row outside the block.
-            auto patch_load = [&](int a, const float* x) -> float {{
-                float ld = 0.0f;
-                const int self_row = RI[(base + a) * 6];
-                int nx = RI[(base + a) * 6 + 5];
-                for (int guard = 0; nx != -1 && guard < 64; ++guard) {{
-                    int row;
-                    if (nx >= 0) {{
-                        row = RI[nx * 6];
-                        if (row == self_row) break;
-                        const int local = nx - base;
-                        ld += (local >= 0 && local < n) ? x[local] : lam[row];
-                        nx = RI[nx * 6 + 5];
-                    }} else {{
-                        row = -2 - nx;
-                        if (row == self_row) break;
-                        ld += lam[row];
-                        const int p2 = parent[row];
-                        nx = (p2 >= 0 && p2 != row) ? -2 - p2 : -1;
-                    }}
-                }}
-                return ld;
-            }};
-            // G is fixed for the solve: its step size once, on the first solve after the blocks were built.
-            float pinch_L = 0.0f;
-            float* Ls = blk_L.data + (size_t)world * {KMAX} + g;
-            if (compute_L) {{
-{lipschitz_snippet()}
-                if (lane == 0) *Ls = pinch_L;
-            }} else {{
-                pinch_L = *Ls;
-            }}
-{solve_snippet(INNER_PROPAGATION)}
-        }}
-        __syncwarp();
-        for (int a = lane; a < n; a += 32) lam[RI[(base + a) * 6]] = s_lam[a];
-        // The change reaches each body as one sum in row order, written by one lane: deterministic run to run.
+# The residual of block row a at the bodies' twists after the tree pass (a static side, body -1, does not move), and
+# the impulse change: to each body as one sum in row order, written by one lane (deterministic run to run). A free
+# body never enters the tree pass (its pending impulses are flushed, the sweep moves it directly), so the block moves
+# it here by its own response, T of the body on itself.
+_RESIDUAL = """
+            const float* f = RF + (size_t)(base + a) * ROWW;
+            const int* q = RI + (base + a) * 4;
+            u = f[12];
+            if (q[0] >= 0) for (int k = 0; k < 6; ++k) u += f[k] * body_qd.data[(size_t)q[0] * 6 + k];
+            if (q[1] >= 0) for (int k = 0; k < 6; ++k) u += f[6 + k] * body_qd.data[(size_t)q[1] * 6 + k];
+"""
+_APPLY = f"""
         const int nb = blk_nb.data[world];
         for (int e = lane; e < nb * 6; e += 32) {{
             const int jb = e / 6, k = e - jb * 6;
             float acc = 0.0f;
             for (int a = 0; a < n; ++a) {{
-                const float da = s_lam[a] - s_l0[a];
+                const float da = s_x[a] - s_l0[a];
                 if (da == 0.0f) continue;
-                const float* f = RF + (size_t)(base + a) * {ROWW};
-                const int* q = RI + (base + a) * 6;
-                if (q[3] == jb) acc += f[k] * da;
-                if (q[4] == jb) acc += f[6 + k] * da;
+                const float* f = RF + (size_t)(base + a) * ROWW;
+                const int* q = RI + (base + a) * 4;
+                if (q[2] == jb) acc += f[k] * da;
+                if (q[3] == jb) acc += f[6 + k] * da;
             }}
             s_dp[e] = acc;
             if (acc != 0.0f) body_impulses.data[(size_t)blk_body.data[world * {NBODY} + jb] * 6 + k] += acc;
         }}
         __syncwarp();
-        // A free body never enters the tree pass (its pending impulses are flushed, the sweep moves it directly), so
-        // the block moves it here by its own response: T of the body on itself.
         const float* Tw = T.data + (size_t)world * {NBODY * 6 * NBODY * 6};
         for (int e = lane; e < nb * 6; e += 32) {{
             const int jb = e / 6, k = e - jb * 6;
             const int body = blk_body.data[world * {NBODY} + jb];
             const int art = body_to_art.data[body];
-            if (free_stride <= 1 || is_free.data[art] == 0) continue;
+            if (is_free.shape[0] <= 1 || is_free.data[art] == 0) continue;
             float dv = 0.0f;
             for (int c = 0; c < 6; ++c) dv += Tw[((jb * 6 + c) * {NBODY} + jb) * 6 + k] * s_dp[jb * 6 + c];
             body_qd.data[(size_t)body * 6 + k] += dv;
         }}
-        __syncwarp();
-    }}
-#endif
+"""
+_SETUP = f"""
+    const int ROWW = {ROWW};
+    __shared__ float s_dp_all[{WARP_WORLDS} * {NBODY} * 6];
+    float* s_dp = s_dp_all + wid * {NBODY} * 6;
+    const float* RF = rowf.data + (size_t)world * {3 * KMAX} * ROWW;
+    const int* RI = rowi.data + (size_t)world * {3 * KMAX} * 4;
 """
 
-    @wp.func_native(snippet)
+
+@cache
+def pblock_warp_solve_kernel():
+    """One warp per world: each block's solve (``pinch.block_solve_snippet``), then the impulse change to the bodies."""
+
+    @wp.func_native(block_solve_snippet(INNER_PROPAGATION, _RESIDUAL, _APPLY, _SETUP))
     def pblock_warp_native(
         tile: int,
         world_count: int,
         blk_gs: wp.array2d[int],
         blk_goff: wp.array2d[int],
         blk_ng: wp.array[int],
+        G: wp.array2d[float],
+        blk_rowid: wp.array2d[int],
+        blk_next: wp.array2d[int],
+        blk_creg: wp.array2d[float],
+        blk_mu: wp.array2d[float],
+        blk_L: wp.array2d[float],
+        row_parent: wp.array2d[int],
         blk_body: wp.array2d[int],
         blk_nb: wp.array[int],
-        G: wp.array2d[float],
         rowf: wp.array3d[float],
         rowi: wp.array3d[int],
         T: wp.array(dtype=float, ndim=4),
         body_to_art: wp.array[int],
         is_free: wp.array[int],
-        free_stride: int,
-        row_parent: wp.array2d[int],
-        parent_stride: int,
-        max_rows: int,
         friction: int,
-        compute_L: int,
-        blk_L: wp.array2d[float],
         body_qd: wp.array2d[float],
         impulses: wp.array2d[float],
         body_impulses: wp.array2d[float],
     ): ...
 
-    def pblock_warp_template(
+    def pblock_warp_solve(
         world_count: int,
         blk_gs: wp.array2d[int],
         blk_goff: wp.array2d[int],
         blk_ng: wp.array[int],
+        G: wp.array2d[float],
+        blk_rowid: wp.array2d[int],
+        blk_next: wp.array2d[int],
+        blk_creg: wp.array2d[float],
+        blk_mu: wp.array2d[float],
+        blk_L: wp.array2d[float],
+        row_parent: wp.array2d[int],
         blk_body: wp.array2d[int],
         blk_nb: wp.array[int],
-        G: wp.array2d[float],
         rowf: wp.array3d[float],
         rowi: wp.array3d[int],
         T: wp.array(dtype=float, ndim=4),
         body_to_art: wp.array[int],
         is_free: wp.array[int],
-        free_stride: int,
-        row_parent: wp.array2d[int],
-        parent_stride: int,
-        max_rows: int,
         friction: int,
-        compute_L: int,
-        blk_L: wp.array2d[float],
         body_qd: wp.array2d[float],
         impulses: wp.array2d[float],
         body_impulses: wp.array2d[float],
     ):
         tile, _t = wp.tid()
         pblock_warp_native(
-            tile, world_count, blk_gs, blk_goff, blk_ng, blk_body, blk_nb, G, rowf, rowi, T, body_to_art, is_free, free_stride, row_parent,
-            parent_stride, max_rows, friction, compute_L, blk_L, body_qd, impulses, body_impulses,
+            tile, world_count, blk_gs, blk_goff, blk_ng, G, blk_rowid, blk_next, blk_creg, blk_mu, blk_L, row_parent,
+            blk_body, blk_nb, rowf, rowi, T, body_to_art, is_free, friction, body_qd, impulses, body_impulses,
         )  # fmt: skip
 
-    name = "pblock_warp_solve"
-    pblock_warp_template.__name__ = name
-    pblock_warp_template.__qualname__ = name
-    return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(pblock_warp_template)
+    return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(pblock_warp_solve)
 
 
 @wp.kernel(enable_backward=False)
@@ -699,13 +570,11 @@ class PropagationBlock:
         self.is_free = free if free is not None else wp.zeros((1,), dtype=wp.int32, device=dev)
         self._ones = wp.zeros((1,), dtype=wp.int32, device=dev)
         self.T = wp.zeros((w, NBODY * 6, NBODY, 6), dtype=wp.float32, device=dev)
-        self.G = wp.zeros((w, GCAP), dtype=wp.float32, device=dev)
-        self.blk_L = wp.zeros((w, KMAX), dtype=wp.float32, device=dev)
+        self.G = sr.G
         self.rowf = wp.zeros((w, 3 * KMAX, ROWW), dtype=wp.float32, device=dev)
-        self.rowi = wp.zeros((w, 3 * KMAX, 6), dtype=wp.int32, device=dev)
+        self.rowi = wp.zeros((w, 3 * KMAX, 4), dtype=wp.int32, device=dev)
         # Graph capture forbids host reads: a fixed count of body slots (worlds skip the slots they lack).
         self.nb_max = NBODY
-        self._fresh = False
 
     @property
     def tau(self) -> float:
@@ -785,6 +654,7 @@ class PropagationBlock:
         wp.launch(pblock_activity, dim=w, inputs=[self.blk_row, self.blk_n, s._propagation_body_a,
                   s._propagation_body_b, s._body_to_articulation, self.sleep_active()], outputs=[self.art_active],
                   device=dev)  # fmt: skip
+        sr = self.search
         wp.launch(
             pblock_build,
             dim=(w, 3 * KMAX),
@@ -803,25 +673,6 @@ class PropagationBlock:
                 s._contact_units,
                 self.T,
                 float(s._cfm),
-            ],
-            outputs=[self.G],
-            device=dev,
-        )
-        wp.launch(
-            pblock_rows,
-            dim=(w, 3 * KMAX),
-            inputs=[
-                self.blk_row,
-                self.blk_gs,
-                self.blk_ng,
-                self.blk_body,
-                self.blk_nb,
-                s._propagation_body_a,
-                s._propagation_body_b,
-                s._propagation_J_a,
-                s._propagation_J_b,
-                s._propagation_row_contact,
-                s._contact_units,
                 s._propagation_row_mu,
                 s._propagation_row_w,
                 s._propagation_eff_mass_inv,
@@ -829,10 +680,10 @@ class PropagationBlock:
                 int(regularize),
                 s._propagation_row_parent,
             ],
-            outputs=[self.rowf, self.rowi],
+            outputs=[sr.G, sr.blk_rowid, sr.blk_next, sr.blk_creg, sr.blk_mu, self.rowf, self.rowi],
             device=dev,
         )
-        self._fresh = True
+        sr.step_sizes(s._propagation_row_parent, s._propagation_impulses)
         return True
 
     def _fast_T(self, T) -> None:
@@ -865,34 +716,13 @@ class PropagationBlock:
     def solve(self, *, friction: bool) -> None:
         """Solve every block against the twists of the tree pass just run; the next tree pass installs the change."""
         s = self.solver
-        parent = s._propagation_row_parent
-        compute_L = int(self._fresh)
-        self._fresh = False
+        sr = self.search
         wp.launch_tiled(
             pblock_warp_solve_kernel(),
             dim=[(s._world_count + WARP_WORLDS - 1) // WARP_WORLDS],
-            inputs=[
-                s._world_count,
-                self.blk_gs,
-                self.blk_goff,
-                self.blk_ng,
-                self.blk_body,
-                self.blk_nb,
-                self.G,
-                self.rowf,
-                self.rowi,
-                self.T,
-                s._body_to_articulation,
-                self.is_free,
-                int(self.is_free.shape[0]),
-                parent,
-                int(parent.shape[1]),
-                int(s._propagation_impulses.shape[1]),
-                int(friction),
-                compute_L,
-                self.blk_L,
-            ],
+            inputs=[s._world_count, *sr.table(), sr.blk_L, s._propagation_row_parent, self.blk_body, self.blk_nb,
+                    self.rowf, self.rowi, self.T, s._body_to_articulation, self.is_free, int(friction)],
             outputs=[s._propagation_body_qd, s._propagation_impulses, s._propagation_body_impulses],
             block_dim=32 * WARP_WORLDS,
             device=s.model.device,
-        )
+        )  # fmt: skip

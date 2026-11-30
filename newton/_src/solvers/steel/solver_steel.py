@@ -7811,7 +7811,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             and self._sparse_mass_matrix_size is None
             and not self._sparse_diagonal_contact_solve
             and self._paired_factor_solve_kernel is None
-            and not self._local_internal_fast_path
             and self._friction_mode == "fixed_normal"
             and not self._contact_compliance
             and not self._adhesion_enabled
@@ -8125,11 +8124,18 @@ class SolverSteel(SolverBase, CouplingInterface):
             return
 
         def with_blocks():
+            if self._local_internal_fast_path:
+                # Worlds an articulation-local solve kept have no block: their solves run whole, as without blocks.
+                self._launch_local_solves(rhs, iterations, regularize=regularize,
+                                          friction_start_iteration=friction_start_iteration,
+                                          iteration_offset=iteration_offset)  # fmt: skip
             for it in range(iteration_offset, iteration_offset + iterations):
-                sweep(1, iteration_offset=it)
+                sweep(1, iteration_offset=it, local=False)
                 block.solve(self, rhs, friction=it >= friction_start_iteration)
 
-        self._propagation_branch(block.any_block, with_blocks, lambda: sweep(iterations, iteration_offset=iteration_offset))
+        self._propagation_branch(
+            block.any_block, with_blocks, lambda: sweep(iterations, iteration_offset=iteration_offset)
+        )
 
     def _launch_pgs_sweep(
         self,
@@ -8140,6 +8146,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         freeze_drive_rows: bool = False,
         friction_start_iteration: int = 0,
         iteration_offset: int = 0,
+        local: bool = True,
     ) -> None:
         """Run the fused matrix-free Gauss-Seidel sweep over the dense and free-body rows.
 
@@ -8151,6 +8158,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             freeze_drive_rows: Skip PGS joint-drive rows (velocity-only iterations).
             friction_start_iteration: First iteration that solves friction rows.
             iteration_offset: Iteration index of the first sweep.
+            local: Also run the articulation-local solves (the general sweep alone otherwise).
         """
         if self._immediate_colors is not None:
             internal, limits = self._internal_row_phases()
@@ -8210,8 +8218,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 friction_start_iteration=friction_start_iteration,
                 iteration_offset=iteration_offset,
             )
-        elif self._local_internal_fast_path:
+        elif self._local_internal_fast_path and local:
             self._launch_local_and_general_solve(rhs, iterations, regularize=regularize, **gate)
+        elif self._local_internal_fast_path:
+            launch(0, iterations, iteration_offset=iteration_offset)
         elif self._row_schedule == "contact_then_internal":
             launch(1, iterations, iteration_offset=iteration_offset)
             launch(2, iterations, iteration_offset=iteration_offset)
@@ -12483,7 +12493,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=model.device,
             )
         if self._local_internal_fast_path:
-            self._classify_local_solve_worlds()
+            self._classify_local_solve_worlds(contacts)
         wp.launch(
             _finalize_constraint_status,
             dim=self._world_count + 1,
@@ -12527,8 +12537,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=model.device,
             )
 
-    def _classify_local_solve_worlds(self) -> None:
-        """Assign this step's world owners and compact the paired local queues."""
+    def _classify_local_solve_worlds(self, contacts) -> None:
+        """Assign this step's world owners (a world a pinch block may need takes the general sweep) and compact the
+        paired local queues."""
         model = self.model
         wp.launch(
             classify_local_solve_worlds,
@@ -12552,6 +12563,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             outputs=[self._local_solve_owner],
             device=model.device,
         )
+        if self._immediate_block is not None:
+            self._immediate_block.claim(self, contacts)
         pair_tiers = (
             (
                 PGS_LOCAL_SOLVE_OWNER_PAIR,

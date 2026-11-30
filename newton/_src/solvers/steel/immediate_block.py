@@ -9,7 +9,7 @@ between two free bodies are matrix-free rows and stay with the sweep). This modu
 
 - each candidate's diagonal parts and normals (``_mark``): ``Y`` lives on the touched articulations only, so the part
   of ``J Y`` over one articulation's DOFs is that side's share of the diagonal;
-- the couplings and block matrices, ``G = J Y`` (``_couple``, ``_build``), and each block's step size (``_lipschitz``);
+- the couplings and block matrices, ``G = J Y`` (``_couple``, ``_build``), and each block's row of the shared row table (``_build``);
 - the block solve (``_solve``) against the world velocity, whose impulse change moves it by ``Y dlambda``.
 
 The search runs once per step (the rows are fixed for the step); every sweep of the step then solves the blocks at its
@@ -24,12 +24,19 @@ import numpy as np
 import warp as wp
 
 from .friction_patches import WARP_DETERMINISM_OFF
-from .kernels import PGS_CONSTRAINT_TYPE_CONTACT, PGS_CONSTRAINT_TYPE_FRICTION
-from .pinch import GCAP, INNER_IMMEDIATE, KMAX, NB, PinchSearch, lipschitz_snippet, mark_row, solve_snippet
+from .kernels import PGS_CONSTRAINT_TYPE_CONTACT, PGS_CONSTRAINT_TYPE_FRICTION, PGS_LOCAL_SOLVE_OWNER_GENERAL
+from .pinch import (
+    INNER_IMMEDIATE,
+    KMAX,
+    WARP_WORLDS,
+    PinchSearch,
+    block_slot,
+    block_solve_snippet,
+    mark_row,
+    write_block_row,
+)
 
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
-
-WARP_WORLDS = 4
 
 
 @wp.kernel(enable_backward=False)
@@ -50,6 +57,8 @@ def _mark(
     J: wp.array3d[float],
     Y: wp.array3d[float],
     tau: float,
+    owner: wp.array[int],
+    geometric: int,
     # outputs
     body_a: wp.array2d[int],
     body_b: wp.array2d[int],
@@ -58,11 +67,15 @@ def _mark(
     box: wp.array2d[float],
 ):
     """One thread per dense contact with its sliding pair: its normal row's diagonal parts g = J Y over each side's
-    articulation DOFs, and the direction it pushes each side, for ``pinch.mark_row``."""
+    articulation DOFs, and the direction it pushes each side, for ``pinch.mark_row``. A world an articulation-local
+    solve owns has no J Y; ``geometric`` (before J Y exists) marks every such contact on both sides, so the search
+    finds the worlds with an opposed grasp at all (``ImmediateBlock.claim``)."""
     c = wp.tid()
     if c >= contact_count[0] or path[c] != 0 or slot[c] < 0:
         return
     world = contact_world[c]
+    if geometric == 0 and owner[world] != PGS_LOCAL_SOLVE_OWNER_GENERAL:
+        return
     r = slot[c]
     m = wp.min(row_count[world], row_type.shape[1])
     if r + 2 >= m or row_type[world, r] != PGS_CONSTRAINT_TYPE_CONTACT:
@@ -85,18 +98,40 @@ def _mark(
         return
     ga = float(0.0)
     gb = float(0.0)
-    for d in range(J.shape[2]):
-        art = dof_art[world, d]
-        if art >= 0:
-            jy = J[world, r, d] * Y[world, r, d]
-            if art == aa:
-                ga += jy
-            elif art == ab:
-                gb += jy
+    if geometric != 0:
+        ga = 1.0
+        gb = 1.0
+    else:
+        for d in range(J.shape[2]):
+            art = dof_art[world, d]
+            if art >= 0:
+                jy = J[world, r, d] * Y[world, r, d]
+                if art == aa:
+                    ga += jy
+                elif art == ab:
+                    gb += jy
     body_a[world, r] = ba
     body_b[world, r] = bb
     n = normal[c]
     mark_row(world, r, ba, bb, ga, gb, -n, n, tau, row_flag, side_n, box)
+
+
+@wp.kernel(enable_backward=False)
+def _claim(cand_n: wp.array[int], cand_core: wp.array2d[int], owner: wp.array[int]):
+    """A world with a contact pressing an opposed body leaves its articulation-local solve for the general sweep."""
+    world = wp.tid()
+    for p in range(cand_n[world]):
+        if cand_core[world, p] != 0:
+            owner[world] = PGS_LOCAL_SOLVE_OWNER_GENERAL
+
+
+@wp.func
+def _entry(J: wp.array3d[float], Y: wp.array3d[float], world: int, ra: int, rb: int):
+    """G_ab = J_a Y_b over the world's DOFs."""
+    value = float(0.0)
+    for d in range(J.shape[2]):
+        value += J[world, ra, d] * Y[world, rb, d]
+    return value
 
 
 @wp.kernel(enable_backward=False)
@@ -108,16 +143,12 @@ def _couple(
     # outputs
     gnn: wp.array3d[float],
 ):
-    """The candidates' normal rows' entries of G = J Y."""
+    """The candidates' normal rows' entries of G."""
     world, p, q = wp.tid()
     k = cand_n[world]
     if p >= k or q >= k or q < p:
         return
-    rp = cand_row[world, p]
-    rq = cand_row[world, q]
-    value = float(0.0)
-    for d in range(J.shape[2]):
-        value += J[world, rp, d] * Y[world, rq, d]
+    value = _entry(J, Y, world, cand_row[world, p], cand_row[world, q])
     gnn[world, p, q] = value
     gnn[world, q, p] = value
 
@@ -131,21 +162,21 @@ def _build(
     J: wp.array3d[float],
     Y: wp.array3d[float],
     diag: wp.array2d[float],
+    row_w: wp.array2d[float],
+    row_mu: wp.array2d[float],
+    row_parent: wp.array2d[int],
+    regularize: int,
     # outputs
     G: wp.array2d[float],
+    blk_rowid: wp.array2d[int],
+    blk_next: wp.array2d[int],
+    blk_creg: wp.array2d[float],
+    blk_mu: wp.array2d[float],
 ):
-    """Each block's G = J Y, one thread per block row (its diagonal is the row's own, cfm included)."""
+    """One thread per block row: its row of the block's G (the diagonal is the row's own, cfm included) and its entry
+    of the row table."""
     world, slot = wp.tid()
-    ng = blk_ng[world]
-    g = int(-1)
-    a = int(0)
-    base = int(0)
-    for q in range(ng):
-        n = 3 * (blk_gs[world, q + 1] - blk_gs[world, q])
-        if g < 0 and slot < base + n:
-            g = q
-            a = slot - base
-        base += n
+    g, a = block_slot(blk_gs, blk_ng, world, slot)
     if g < 0:
         return
     c0 = blk_gs[world, g]
@@ -154,222 +185,103 @@ def _build(
     ra = blk_row[world, c0 + a // 3] + a % 3
     for b in range(n):
         rb = blk_row[world, c0 + b // 3] + b % 3
-        value = float(0.0)
-        if a == b:
-            value = diag[world, ra]
-        else:
-            for d in range(J.shape[2]):
-                value += J[world, ra, d] * Y[world, rb, d]
+        value = diag[world, ra]
+        if a != b:
+            value = _entry(J, Y, world, ra, rb)
         G[world, off + a * n + b] = value
+    creg = float(0.0)
+    mu = float(0.0)
+    if a % 3 == 0:
+        mu = row_mu[world, ra + 1]
+        if regularize != 0 and row_w.shape[1] > 1:
+            w = row_w[world, ra]
+            if w > 0.0 and w < 1.0:
+                creg = (1.0 - w) / w * diag[world, ra]
+    write_block_row(world, slot, ra, creg, mu, blk_row, blk_gs, blk_ng, row_parent, blk_rowid, blk_next, blk_creg,
+                    blk_mu)  # fmt: skip
 
 
-_ROW_ACCESS = """
-    const int lane = threadIdx.x & 31;
-    const int wid = threadIdx.x >> 5;
-    const int world = tile * {WW} + wid;
-    if (world >= world_count) return;
-    const int ng = blk_ng.data[world];
-    if (ng == 0) return;
-    const int M = impulses.shape[1];
-    const int off = world * M;
-    const int* rows = blk_row.data + world * {KMAX};
-    const int* gs = blk_gs.data + world * ({KMAX} + 1);
-    const int* goff = blk_goff.data + world * ({KMAX} + 1);
-    const bool weighted = regularize != 0 && row_w.shape[1] > 1;
-    int pb_c0 = 0, pb_n = 0;
-    const float* pb_G = G.data;
-    auto creg_of = [&](int a) -> float {{
-        if (a % 3 != 0 || !weighted) return 0.0f;
-        const float w = row_w.data[off + rows[pb_c0 + a / 3]];
-        return (w > 0.0f && w < 1.0f) ? (1.0f - w) / w * pb_G[a * pb_n + a] : 0.0f;
-    }};
+# The residual of block row a at the world velocity, and the velocity change Y dlambda, each DOF one lane's sum in row
+# order (deterministic run to run).
+_RESIDUAL = """
+            const float* Ja = J.data + jy + (size_t)ra * D;
+            u = rhs.data[(size_t)world * rhs.shape[1] + ra];
+            for (int d = 0; d < D; ++d) {
+                const int gd = dofs[d];
+                if (gd >= 0) u += Ja[d] * v_out.data[gd];
+            }
 """
-
-
-@cache
-def _lipschitz_kernel():
-    snippet = (
-        "\n#if defined(__CUDA_ARCH__)\n"
-        + _ROW_ACCESS.format(WW=WARP_WORLDS, KMAX=KMAX)
-        + f"""
-    __shared__ float s_y_all[{WARP_WORLDS} * {NB}];
-    __shared__ float s_g_all[{WARP_WORLDS} * {NB}];
-    float* s_y = s_y_all + wid * {NB};
-    float* s_g = s_g_all + wid * {NB};
-    for (int g = 0; g < ng; ++g) {{
-        pb_c0 = gs[g];
-        pb_n = 3 * (gs[g + 1] - pb_c0);
-        pb_G = G.data + (size_t)world * {GCAP} + goff[g];
-        const int n = pb_n;
-        const float* Gg = pb_G;
-        float pinch_L = 0.0f;
-{lipschitz_snippet()}
-        if (lane == 0) blk_L.data[world * {KMAX} + g] = pinch_L;
-        __syncwarp();
-    }}
-#endif
+_APPLY = """
+        for (int d = lane; d < D; d += 32) {
+            const int gd = dofs[d];
+            if (gd < 0) continue;
+            float dv = 0.0f;
+            for (int a = 0; a < n; ++a) {
+                const float da = s_x[a] - s_l0[a];
+                if (da != 0.0f) dv += Y.data[jy + (size_t)rowid[base + a] * D + d] * da;
+            }
+            v_out.data[gd] += dv;
+        }
 """
-    )
-
-    @wp.func_native(snippet)
-    def lipschitz_native(
-        tile: int,
-        world_count: int,
-        blk_row: wp.array2d[int],
-        blk_gs: wp.array2d[int],
-        blk_goff: wp.array2d[int],
-        blk_ng: wp.array[int],
-        G: wp.array2d[float],
-        impulses: wp.array2d[float],
-        row_w: wp.array2d[float],
-        regularize: int,
-        blk_L: wp.array2d[float],
-    ): ...
-
-    def lipschitz(
-        world_count: int,
-        blk_row: wp.array2d[int],
-        blk_gs: wp.array2d[int],
-        blk_goff: wp.array2d[int],
-        blk_ng: wp.array[int],
-        G: wp.array2d[float],
-        impulses: wp.array2d[float],
-        row_w: wp.array2d[float],
-        regularize: int,
-        blk_L: wp.array2d[float],
-    ):
-        tile, _t = wp.tid()
-        lipschitz_native(tile, world_count, blk_row, blk_gs, blk_goff, blk_ng, G, impulses, row_w, regularize, blk_L)
-
-    lipschitz.__name__ = lipschitz.__qualname__ = "immediate_block_lipschitz"
-    return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(lipschitz)
+_SETUP = """
+    const int D = J.shape[2];
+    const size_t jy = (size_t)world * J.shape[1] * D;
+    const int* dofs = world_dof_indices.data + (size_t)world * world_dof_indices.shape[1];
+"""
 
 
 @cache
 def _solve_kernel():
-    snippet = (
-        "\n#if defined(__CUDA_ARCH__)\n"
-        + _ROW_ACCESS.format(WW=WARP_WORLDS, KMAX=KMAX)
-        + f"""
-    __shared__ float s_u_all[{WARP_WORLDS} * {NB}];
-    __shared__ float s_l0_all[{WARP_WORLDS} * {NB}];
-    __shared__ float s_x_all[{WARP_WORLDS} * {NB}];
-    __shared__ float s_y_all[{WARP_WORLDS} * {NB}];
-    __shared__ float s_g_all[{WARP_WORLDS} * {NB}];
-    float* s_u = s_u_all + wid * {NB};
-    float* s_l0 = s_l0_all + wid * {NB};
-    float* s_x = s_x_all + wid * {NB};
-    float* s_y = s_y_all + wid * {NB};
-    float* s_g = s_g_all + wid * {NB};
-    const int D = J.shape[2];
-    const size_t jy = (size_t)world * M * D;
-    const int* dofs = world_dof_indices.data + (size_t)world * world_dof_indices.shape[1];
-    float* lam = impulses.data + off;
-    auto mu_of = [&](int a) -> float {{ return row_mu.data[off + rows[pb_c0 + a / 3] + 1]; }};
-    // The patch's other normal loads: partners in this block from the iterate x, the others from their impulses.
-    auto patch_load = [&](int a, const float* x) -> float {{
-        const int rn = rows[pb_c0 + a / 3];
-        float ld = 0.0f;
-        int p = row_parent.data[off + rn];
-        for (int guard = 0; p >= 0 && p != rn && guard < 64; ++guard) {{
-            float v = lam[p];
-            for (int c = 0; 3 * c < pb_n; ++c)
-                if (rows[pb_c0 + c] == p) v = x[3 * c];
-            ld += v;
-            p = row_parent.data[off + p];
-        }}
-        return ld;
-    }};
-    for (int g = 0; g < ng; ++g) {{
-        pb_c0 = gs[g];
-        pb_n = 3 * (gs[g + 1] - pb_c0);
-        pb_G = G.data + (size_t)world * {GCAP} + goff[g];
-        const int n = pb_n;
-        const float* Gg = pb_G;
-        for (int a = lane; a < n; a += 32) {{
-            const int ra = rows[pb_c0 + a / 3] + a % 3;
-            const float* Ja = J.data + jy + (size_t)ra * D;
-            float u = rhs.data[off + ra];
-            for (int d = 0; d < D; ++d) {{
-                const int gd = dofs[d];
-                if (gd >= 0) u += Ja[d] * v_out.data[gd];
-            }}
-            s_u[a] = u;
-            s_l0[a] = lam[ra];
-            s_x[a] = s_l0[a];
-        }}
-        __syncwarp();
-        const float pinch_L = blk_L.data[world * {KMAX} + g];
-{solve_snippet(INNER_IMMEDIATE)}
-        for (int a = lane; a < n; a += 32) lam[rows[pb_c0 + a / 3] + a % 3] = s_x[a];
-        // The world velocity moves by Y dlambda; each DOF is one lane's sum in row order (deterministic run to run).
-        for (int d = lane; d < D; d += 32) {{
-            const int gd = dofs[d];
-            if (gd < 0) continue;
-            float dv = 0.0f;
-            for (int a = 0; a < n; ++a) {{
-                const float da = s_x[a] - s_l0[a];
-                if (da != 0.0f) dv += Y.data[jy + (size_t)(rows[pb_c0 + a / 3] + a % 3) * D + d] * da;
-            }}
-            v_out.data[gd] += dv;
-        }}
-        __syncwarp();
-    }}
-#endif
-"""
-    )
-
-    @wp.func_native(snippet)
+    @wp.func_native(block_solve_snippet(INNER_IMMEDIATE, _RESIDUAL, _APPLY, _SETUP))
     def solve_native(
         tile: int,
         world_count: int,
-        blk_row: wp.array2d[int],
         blk_gs: wp.array2d[int],
         blk_goff: wp.array2d[int],
         blk_ng: wp.array[int],
         G: wp.array2d[float],
+        blk_rowid: wp.array2d[int],
+        blk_next: wp.array2d[int],
+        blk_creg: wp.array2d[float],
+        blk_mu: wp.array2d[float],
         blk_L: wp.array2d[float],
+        row_parent: wp.array2d[int],
         J: wp.array3d[float],
         Y: wp.array3d[float],
         rhs: wp.array2d[float],
-        row_w: wp.array2d[float],
-        row_mu: wp.array2d[float],
-        row_parent: wp.array2d[int],
         world_dof_indices: wp.array2d[int],
-        regularize: int,
         friction: int,
         impulses: wp.array2d[float],
         v_out: wp.array[float],
     ): ...
 
-    def solve(
+    def immediate_block_solve(
         world_count: int,
-        blk_row: wp.array2d[int],
         blk_gs: wp.array2d[int],
         blk_goff: wp.array2d[int],
         blk_ng: wp.array[int],
         G: wp.array2d[float],
+        blk_rowid: wp.array2d[int],
+        blk_next: wp.array2d[int],
+        blk_creg: wp.array2d[float],
+        blk_mu: wp.array2d[float],
         blk_L: wp.array2d[float],
+        row_parent: wp.array2d[int],
         J: wp.array3d[float],
         Y: wp.array3d[float],
         rhs: wp.array2d[float],
-        row_w: wp.array2d[float],
-        row_mu: wp.array2d[float],
-        row_parent: wp.array2d[int],
         world_dof_indices: wp.array2d[int],
-        regularize: int,
         friction: int,
         impulses: wp.array2d[float],
         v_out: wp.array[float],
     ):
         tile, _t = wp.tid()
         solve_native(
-            tile, world_count, blk_row, blk_gs, blk_goff, blk_ng, G, blk_L, J, Y, rhs, row_w, row_mu, row_parent,
-            world_dof_indices, regularize, friction, impulses, v_out,
+            tile, world_count, blk_gs, blk_goff, blk_ng, G, blk_rowid, blk_next, blk_creg, blk_mu, blk_L, row_parent,
+            J, Y, rhs, world_dof_indices, friction, impulses, v_out,
         )  # fmt: skip
 
-    solve.__name__ = solve.__qualname__ = "immediate_block_solve"
-    return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(solve)
+    return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(immediate_block_solve)
 
 
 class ImmediateBlock:
@@ -381,8 +293,6 @@ class ImmediateBlock:
         self.worlds = solver._world_count
         self.rows = int(solver._articulation_constraint_max)
         self.search = sr = PinchSearch(self.worlds, self.rows, model.body_count, self.device)
-        self.G = wp.zeros((self.worlds, GCAP), dtype=float, device=self.device)
-        self.blk_L = wp.zeros((self.worlds, KMAX), dtype=float, device=self.device)
         self.body_a = wp.full((self.worlds, self.rows), -1, dtype=wp.int32, device=self.device)
         self.body_b = wp.full((self.worlds, self.rows), -1, dtype=wp.int32, device=self.device)
         # Each world DOF's articulation and each body's (-1 for one the solve does not move).
@@ -403,10 +313,8 @@ class ImmediateBlock:
         self.dof_art = wp.array(dof_art, dtype=wp.int32, device=self.device)
         self.body_art = wp.array(body_art, dtype=wp.int32, device=self.device)
         self.any_block = sr.any_block
-        self._regularize = 0
 
-    def prepare(self, solver, contacts, regularize: bool) -> None:
-        """This step's blocks, their matrices and step sizes: the rows are fixed for the step."""
+    def _search(self, solver, contacts, geometric: int) -> None:
         sr = self.search
         sr.begin()
         sr.any_block.zero_()
@@ -430,12 +338,26 @@ class ImmediateBlock:
                     self.dof_art,
                     solver._J_world,
                     solver._Y_world,
-                    float(sr.tau),
+                    0.0 if geometric else float(sr.tau),
+                    solver._local_solve_owner,
+                    geometric,
                 ],
                 outputs=[self.body_a, self.body_b, sr.row_flag, sr.side_n, sr.box],
                 device=self.device,
             )
         sr.select(solver._constraint_count, self.body_a, self.body_b, self.body_art)
+
+    def claim(self, solver, contacts) -> None:
+        """Right after the worlds' owners are chosen, before J Y: worlds with an opposed grasp take the general sweep,
+        whose rows the blocks are built from (an articulation-local solve keeps its world's rows to itself)."""
+        self._search(solver, contacts, 1)
+        wp.launch(_claim, dim=self.worlds, inputs=[self.search.cand_n, self.search.cand_core],
+                  outputs=[solver._local_solve_owner], device=self.device)  # fmt: skip
+
+    def prepare(self, solver, contacts, regularize: bool) -> None:
+        """This step's blocks, their matrices and step sizes: the rows are fixed for the step."""
+        sr = self.search
+        self._search(solver, contacts, 0)
         wp.launch(
             _couple,
             dim=(self.worlds, KMAX, KMAX),
@@ -447,30 +369,12 @@ class ImmediateBlock:
         wp.launch(
             _build,
             dim=(self.worlds, 3 * KMAX),
-            inputs=[sr.blk_row, sr.blk_gs, sr.blk_goff, sr.blk_ng, solver._J_world, solver._Y_world, solver._diag],
-            outputs=[self.G],
+            inputs=[sr.blk_row, sr.blk_gs, sr.blk_goff, sr.blk_ng, solver._J_world, solver._Y_world, solver._diag,
+                    solver._row_w, solver._row_mu, solver._row_parent, int(regularize)],
+            outputs=[sr.G, sr.blk_rowid, sr.blk_next, sr.blk_creg, sr.blk_mu],
             device=self.device,
-        )
-        self._regularize = int(regularize)
-        # The step size bounds G plus the regularization of either pass (it only adds to the diagonal).
-        wp.launch_tiled(
-            _lipschitz_kernel(),
-            dim=[(self.worlds + WARP_WORLDS - 1) // WARP_WORLDS],
-            inputs=[
-                self.worlds,
-                sr.blk_row,
-                sr.blk_gs,
-                sr.blk_goff,
-                sr.blk_ng,
-                self.G,
-                solver._impulses,
-                solver._row_w,
-                1,
-            ],
-            outputs=[self.blk_L],
-            block_dim=32 * WARP_WORLDS,
-            device=self.device,
-        )
+        )  # fmt: skip
+        sr.step_sizes(solver._row_parent, solver._impulses)
 
     def solve(self, solver, rhs, *, friction: bool) -> None:
         """Solve every block against the current world velocity and move it by the impulse change."""
@@ -478,25 +382,9 @@ class ImmediateBlock:
         wp.launch_tiled(
             _solve_kernel(),
             dim=[(self.worlds + WARP_WORLDS - 1) // WARP_WORLDS],
-            inputs=[
-                self.worlds,
-                sr.blk_row,
-                sr.blk_gs,
-                sr.blk_goff,
-                sr.blk_ng,
-                self.G,
-                self.blk_L,
-                solver._J_world,
-                solver._Y_world,
-                rhs,
-                solver._row_w,
-                solver._row_mu,
-                solver._row_parent,
-                solver._world_dof_indices,
-                self._regularize,
-                int(friction),
-            ],
+            inputs=[self.worlds, *sr.table(), sr.blk_L, solver._row_parent, solver._J_world, solver._Y_world, rhs,
+                    solver._world_dof_indices, int(friction)],
             outputs=[solver._impulses, solver._v_out],
             block_dim=32 * WARP_WORLDS,
             device=self.device,
-        )
+        )  # fmt: skip

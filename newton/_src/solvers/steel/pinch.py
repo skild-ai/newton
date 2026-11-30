@@ -46,6 +46,8 @@ block's impulse change reaches the velocities (``propagation_block``, ``contact_
 
 from __future__ import annotations
 
+from functools import cache
+
 import warp as wp
 
 from .friction_patches import WARP_DETERMINISM_OFF
@@ -71,6 +73,8 @@ FW_STEPS = 8
 INNER_PROPAGATION = 32
 INNER_IMMEDIATE = 128
 TOL = 1.0e-7  # a block solve stops when no row moves its own velocity by more than this [m/s]
+WARP_WORLDS = 4  # worlds per block of the warp-per-world kernels
+SHG = 44 * 44  # floats of a block's G kept in shared memory per warp
 
 
 @wp.func
@@ -606,6 +610,206 @@ def solve_snippet(inner_max: int) -> str:
 """
 
 
+@wp.func
+def block_slot(blk_gs: wp.array2d[int], blk_ng: wp.array[int], world: int, slot: int):
+    """A world's block row ``slot`` (three per contact, the blocks in order): its block and row in it; -1 past them."""
+    c = slot // 3
+    for g in range(blk_ng[world]):
+        if c < blk_gs[world, g + 1]:
+            return g, slot - 3 * blk_gs[world, g]
+    return -1, 0
+
+
+@wp.func
+def write_block_row(
+    world: int,
+    slot: int,
+    row: int,
+    creg: float,
+    mu: float,
+    blk_row: wp.array2d[int],
+    blk_gs: wp.array2d[int],
+    blk_ng: wp.array[int],
+    row_parent: wp.array2d[int],
+    # outputs
+    blk_rowid: wp.array2d[int],
+    blk_next: wp.array2d[int],
+    blk_creg: wp.array2d[float],
+    blk_mu: wp.array2d[float],
+):
+    """The row table the block solve reads (``block_solve_snippet``), one entry per block row: the row, its
+    regularization and friction coefficient (normal rows; 0 on tangents) and, for a normal row, its next patch partner
+    (a block slot, or -2 - row outside the blocks; -1 for none)."""
+    blk_rowid[world, slot] = row
+    nxt = int(-1)
+    if slot % 3 == 0:
+        blk_creg[world, slot] = creg
+        blk_mu[world, slot] = mu
+        if row_parent.shape[1] > 1:
+            p = row_parent[world, row]
+            if p >= 0 and p != row:
+                nxt = -2 - p
+                for c in range(blk_gs[world, blk_ng[world]]):
+                    if blk_row[world, c] == p:
+                        nxt = 3 * c
+    else:
+        blk_creg[world, slot] = 0.0
+        blk_mu[world, slot] = 0.0
+    blk_next[world, slot] = nxt
+
+
+# CUDA, one warp per world: the block loop of both kernels below; ``body`` runs per block with ``base`` (its first
+# slot), ``n`` (its rows), ``Gg`` and the row table's ``creg_of``, ``mu_of`` and ``patch_load``.
+_BLOCK_LOOP = """
+#if defined(__CUDA_ARCH__)
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    const int world = tile * {WW} + wid;
+    if (world >= world_count) return;
+    const int ng = blk_ng.data[world];
+    if (ng == 0) return;
+    __shared__ float s_y_all[{WW} * {NB}];
+    __shared__ float s_g_all[{WW} * {NB}];
+    float* s_y = s_y_all + wid * {NB};
+    float* s_g = s_g_all + wid * {NB};
+    const int* gs = blk_gs.data + world * ({KMAX} + 1);
+    const int* rowid = blk_rowid.data + world * {SLOTS};
+    const int* next = blk_next.data + world * {SLOTS};
+    const float* creg = blk_creg.data + world * {SLOTS};
+    const float* mus = blk_mu.data + world * {SLOTS};
+    float* lam = impulses.data + (size_t)world * impulses.shape[1];
+    const int* parent = row_parent.data + (size_t)world * row_parent.shape[1];
+{setup}
+    for (int g = 0; g < ng; ++g) {{
+        const int base = 3 * gs[g];
+        const int n = 3 * (gs[g + 1] - gs[g]);
+        const float* Gg = G.data + (size_t)world * {GCAP} + blk_goff.data[world * ({KMAX} + 1) + g];
+        auto creg_of = [&](int a) -> float {{ return creg[base + a]; }};
+        auto mu_of = [&](int a) -> float {{ return mus[base + a]; }};
+        // The patch's other normal loads: partners in this block from the iterate x, the others from their impulses.
+        auto patch_load = [&](int a, const float* x) -> float {{
+            float ld = 0.0f;
+            const int self_row = rowid[base + a];
+            int nx = next[base + a];
+            for (int guard = 0; nx != -1 && guard < 64; ++guard) {{
+                int row;
+                if (nx >= 0) {{
+                    row = rowid[nx];
+                    if (row == self_row) break;
+                    const int local = nx - base;
+                    ld += (local >= 0 && local < n) ? x[local] : lam[row];
+                    nx = next[nx];
+                }} else {{
+                    row = -2 - nx;
+                    if (row == self_row) break;
+                    ld += lam[row];
+                    const int p2 = parent[row];
+                    nx = (p2 >= 0 && p2 != row) ? -2 - p2 : -1;
+                }}
+            }}
+            return ld;
+        }};
+{body}
+        __syncwarp();
+    }}
+#endif
+"""
+
+
+def block_loop_snippet(body: str, setup: str = "") -> str:
+    """The warp-per-world loop over a world's blocks around ``body`` (CUDA). The kernel's parameters include
+    ``tile``, ``world_count``, ``blk_gs``, ``blk_goff``, ``blk_ng``, ``G``, the row table (``blk_rowid``, ``blk_next``,
+    ``blk_creg``, ``blk_mu``), ``row_parent`` and ``impulses``."""
+    return _BLOCK_LOOP.format(WW=WARP_WORLDS, NB=NB, KMAX=KMAX, SLOTS=3 * KMAX, GCAP=GCAP, setup=setup, body=body)
+
+
+def block_solve_snippet(inner_max: int, residual: str, apply: str, setup: str = "") -> str:
+    """CUDA: every block of a world solved against the current velocities. ``residual`` sets ``u``, row ``ra``'s velocity
+    error (block row ``a``); ``apply`` moves the velocities by the impulse change ``s_x - s_l0`` of the block's rows
+    ``rowid[base + a]``. Besides ``block_loop_snippet``'s parameters the kernel takes ``blk_L`` and ``friction``."""
+    body = f"""
+        // A block that fits keeps G in shared memory: every iteration reads all of it.
+        if (n * n <= {SHG}) {{
+            float* sg = s_G_all + wid * {SHG};
+            for (int e = lane; e < n * n; e += 32) sg[e] = Gg[e];
+            Gg = sg;
+        }}
+        for (int a = lane; a < n; a += 32) {{
+            const int ra = rowid[base + a];
+            float u = 0.0f;
+{residual}
+            s_u[a] = u;
+            s_l0[a] = lam[ra];
+            s_x[a] = s_l0[a];
+        }}
+        __syncwarp();
+        const float pinch_L = blk_L.data[world * {KMAX} + g];
+{solve_snippet(inner_max)}
+        for (int a = lane; a < n; a += 32) lam[rowid[base + a]] = s_x[a];
+        __syncwarp();
+{apply}
+"""
+    decl = f"""
+    __shared__ float s_u_all[{WARP_WORLDS} * {NB}];
+    __shared__ float s_l0_all[{WARP_WORLDS} * {NB}];
+    __shared__ float s_x_all[{WARP_WORLDS} * {NB}];
+    __shared__ float s_G_all[{WARP_WORLDS} * {SHG}];
+    float* s_u = s_u_all + wid * {NB};
+    float* s_l0 = s_l0_all + wid * {NB};
+    float* s_x = s_x_all + wid * {NB};
+{setup}"""
+    return block_loop_snippet(body, decl)
+
+
+@cache
+def lipschitz_kernel():
+    """One warp per world: each block's step size (``lipschitz_snippet``) into ``blk_L``, once per build."""
+    body = f"""
+        float pinch_L = 0.0f;
+{lipschitz_snippet()}
+        if (lane == 0) blk_L.data[world * {KMAX} + g] = pinch_L;
+"""
+
+    @wp.func_native(block_loop_snippet(body))
+    def lipschitz_native(
+        tile: int,
+        world_count: int,
+        blk_gs: wp.array2d[int],
+        blk_goff: wp.array2d[int],
+        blk_ng: wp.array[int],
+        G: wp.array2d[float],
+        blk_rowid: wp.array2d[int],
+        blk_next: wp.array2d[int],
+        blk_creg: wp.array2d[float],
+        blk_mu: wp.array2d[float],
+        row_parent: wp.array2d[int],
+        impulses: wp.array2d[float],
+        blk_L: wp.array2d[float],
+    ): ...
+
+    def pinch_lipschitz(
+        world_count: int,
+        blk_gs: wp.array2d[int],
+        blk_goff: wp.array2d[int],
+        blk_ng: wp.array[int],
+        G: wp.array2d[float],
+        blk_rowid: wp.array2d[int],
+        blk_next: wp.array2d[int],
+        blk_creg: wp.array2d[float],
+        blk_mu: wp.array2d[float],
+        row_parent: wp.array2d[int],
+        impulses: wp.array2d[float],
+        blk_L: wp.array2d[float],
+    ):
+        tile, _t = wp.tid()
+        lipschitz_native(
+            tile, world_count, blk_gs, blk_goff, blk_ng, G, blk_rowid, blk_next, blk_creg, blk_mu, row_parent,
+            impulses, blk_L,
+        )  # fmt: skip
+
+    return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(pinch_lipschitz)
+
+
 class PinchSearch:
     """A response's per-world candidate and block buffers, and the shared stages of the search over them."""
 
@@ -630,6 +834,13 @@ class PinchSearch:
         self.blk_ng = wp.zeros((w,), dtype=wp.int32, device=dev)
         self.blk_body = wp.zeros((w, NBODY), dtype=wp.int32, device=dev)
         self.blk_nb = wp.zeros((w,), dtype=wp.int32, device=dev)
+        # The blocks' matrices, step sizes and row table (filled by the response's build, ``write_block_row``).
+        self.G = wp.zeros((w, GCAP), dtype=wp.float32, device=dev)
+        self.blk_L = wp.zeros((w, KMAX), dtype=wp.float32, device=dev)
+        self.blk_rowid = wp.zeros((w, 3 * KMAX), dtype=wp.int32, device=dev)
+        self.blk_next = wp.zeros((w, 3 * KMAX), dtype=wp.int32, device=dev)
+        self.blk_creg = wp.zeros((w, 3 * KMAX), dtype=wp.float32, device=dev)
+        self.blk_mu = wp.zeros((w, 3 * KMAX), dtype=wp.float32, device=dev)
         self.any_candidate = wp.zeros((1,), dtype=wp.int32, device=dev)
         self.any_block = wp.zeros((1,), dtype=wp.int32, device=dev)
         self.stats = wp.zeros((8,), dtype=wp.float32, device=dev)
@@ -707,6 +918,22 @@ class PinchSearch:
         )
         wp.launch(
             count, dim=self.world_count, inputs=[self.status, self.blk_n], outputs=[self.stats], device=self.device
+        )
+
+    def table(self) -> list:
+        """The blocks and their row table, in the order the build and solve kernels take them."""
+        return [self.blk_gs, self.blk_goff, self.blk_ng, self.G, self.blk_rowid, self.blk_next, self.blk_creg,
+                self.blk_mu]  # fmt: skip
+
+    def step_sizes(self, row_parent, impulses) -> None:
+        """After the response's build: each block's step size, fixed while its G is."""
+        wp.launch_tiled(
+            lipschitz_kernel(),
+            dim=[(self.world_count + WARP_WORLDS - 1) // WARP_WORLDS],
+            inputs=[self.world_count, *self.table(), row_parent, impulses],
+            outputs=[self.blk_L],
+            block_dim=32 * WARP_WORLDS,
+            device=self.device,
         )
 
     def warn_fallbacks(self) -> None:
