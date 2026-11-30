@@ -19,7 +19,6 @@ wrapping across sweeps because a launch's rows do not change.
 
 import functools
 
-import numpy as np
 import warp as wp
 
 from .friction import FRICTION_PAIR_CUDA
@@ -32,7 +31,6 @@ from .kernels import (
     SweepField,
     warp_momentum,
 )
-from .pinch import GCAP, INNER_IMMEDIATE, KMAX, NB, PinchSearch, lipschitz_snippet, mark_row, solve_snippet
 
 wp.set_module_options(WARP_DETERMINISM_OFF)
 
@@ -115,7 +113,7 @@ def get_prepare_kernel(max_rows: int, dofs: int):
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(prepare)
 
 
-def _sweep_snippet(M: int, D: int, depth: int, momentum: bool = False, block: int = 0) -> str:
+def _sweep_snippet(M: int, D: int, depth: int, momentum: bool = False) -> str:
     E = (D + 31) // 32
     sets = depth + 1
 
@@ -319,127 +317,6 @@ def _sweep_snippet(M: int, D: int, depth: int, momentum: bool = False, block: in
                         {momentum_update}
                     }}"""
 
-    # Pinch blocks (``pinch``, found before the launch): each block's G = J Y is built once per launch, with its
-    # gradient step's Lipschitz constant, and at every sweep boundary each block's contact problem is solved by the
-    # shared block solve against the world velocity, which then moves by the block's impulse change Y dlambda.
-    block_build = block_step = ""
-    if block:
-        block_build = f"""
-    __shared__ int s_bn[{KMAX}];
-    __shared__ int s_gs[{KMAX + 1}];
-    __shared__ int s_goff[{KMAX + 1}];
-    __shared__ float s_L[{KMAX}];
-    __shared__ float s_bu[{NB}];
-    __shared__ float s_bl0[{NB}];
-    __shared__ float s_bx[{NB}];
-    __shared__ float s_by[{NB}];
-    __shared__ float s_bg[{NB}];
-    float* bG = block_scratch.data + (size_t)world * {GCAP};
-    const int ngroups = blk_ng.data[world];
-    for (int g = lane; g <= ngroups; g += 32) {{
-        s_gs[g] = blk_gs.data[world * {KMAX + 1} + g];
-        s_goff[g] = blk_goff.data[world * {KMAX + 1} + g];
-    }}
-    __syncwarp();
-    for (int p = lane; p < (ngroups > 0 ? s_gs[ngroups] : 0); p += 32) s_bn[p] = blk_row.data[world * {KMAX} + p];
-    __syncwarp();
-    // The immediate rows' parts of the shared block solve; pb_c0, pb_n and pb_G name the group being solved.
-    int pb_c0 = 0, pb_n = 0;
-    const float* pb_G = bG;
-    auto creg_of = [&](int a) -> float {{
-        if (a % 3 != 0 || regularize == 0) return 0.0f;
-        const float w = world_row_w.data[off + s_bn[pb_c0 + a / 3]];
-        return (w > 0.0f && w < 1.0f) ? (1.0f - w) / w * pb_G[a * pb_n + a] : 0.0f;
-    }};
-    auto mu_of = [&](int a) -> float {{ return world_row_mu.data[off + s_bn[pb_c0 + a / 3] + 1]; }};
-    // The patch's other normal loads: partners in this block from the iterate x, the others from their impulses.
-    auto patch_load = [&](int a, const float* x) -> float {{
-        const int rn = s_bn[pb_c0 + a / 3];
-        float ld = 0.0f;
-        int p = s_parent[rn];
-        for (int guard = 0; p >= 0 && p != rn && guard < 64; ++guard) {{
-            float v = s_lam[p];
-            for (int c = 0; 3 * c < pb_n; ++c)
-                if (s_bn[pb_c0 + c] == p) v = x[3 * c];
-            ld += v;
-            p = s_parent[p];
-        }}
-        return ld;
-    }};
-    for (int g = 0; g < ngroups; ++g) {{
-        const int c0 = s_gs[g];
-        const int n = 3 * (s_gs[g + 1] - c0);
-        float* G = bG + s_goff[g];
-        // G = J M^-1 J^T is symmetric: build its upper triangle and mirror it.
-        for (int e = lane; e < n * (n + 1) / 2; e += 32) {{
-            int a = 0, rem = e;
-            while (rem >= n - a) {{ rem -= n - a; ++a; }}
-            const int b = a + rem;
-            const int ra = s_bn[c0 + a / 3] + a % 3, rb = s_bn[c0 + b / 3] + b % 3;
-            float value = 0.0f;
-            if (a == b) {{
-                value = world_diag.data[off + ra];
-            }} else {{
-                const float* Ja = J_world.data + jy + (size_t)ra * {D};
-                const float* Yb = Y_world.data + jy + (size_t)rb * {D};
-                for (int d = 0; d < {D}; ++d) value += Ja[d] * Yb[d];
-            }}
-            G[a * n + b] = value;
-            G[b * n + a] = value;
-        }}
-        __syncwarp();
-        pb_c0 = c0;
-        pb_n = n;
-        pb_G = G;
-        const float* Gg = G;
-        float* s_y = s_by;
-        float* s_g = s_bg;
-        float pinch_L = 0.0f;
-{lipschitz_snippet()}
-        if (lane == 0) s_L[g] = pinch_L;
-        __syncwarp();
-    }}"""
-        block_step = f"""
-                    for (int g = 0; g < ngroups; ++g) {{
-                        const int c0 = s_gs[g];
-                        const int n = 3 * (s_gs[g + 1] - c0);
-                        const float* Gg = bG + s_goff[g];
-                        pb_c0 = c0;
-                        pb_n = n;
-                        pb_G = Gg;
-                        const bool friction = iteration_offset + iter - 1 >= friction_start_iteration;
-                        for (int a = lane; a < n; a += 32) {{
-                            const int ra = s_bn[c0 + a / 3] + a % 3;
-                            const float* Ja = J_world.data + jy + (size_t)ra * {D};
-                            float u = rhs_bias.data[off + ra];
-                            for (int d = 0; d < {D}; ++d) u += Ja[d] * s_v[d];
-                            s_bu[a] = u;
-                            s_bl0[a] = s_lam[ra];
-                            s_bx[a] = s_bl0[a];
-                        }}
-                        __syncwarp();
-                        {{
-                            float* s_u = s_bu;
-                            float* s_l0 = s_bl0;
-                            float* s_x = s_bx;
-                            float* s_y = s_by;
-                            float* s_g = s_bg;
-                            const float pinch_L = s_L[g];
-{solve_snippet(INNER_IMMEDIATE)}
-                        }}
-                        for (int a = lane; a < n; a += 32) s_lam[s_bn[c0 + a / 3] + a % 3] = s_bx[a];
-                        __syncwarp();
-                        for (int d = lane; d < {D}; d += 32) {{
-                            float v = s_v[d];
-                            for (int a = 0; a < n; ++a) {{
-                                const float da = s_bx[a] - s_bl0[a];
-                                if (da != 0.0f) v += Y_world.data[jy + (size_t)(s_bn[c0 + a / 3] + a % 3) * {D} + d] * da;
-                            }}
-                            s_v[d] = v;
-                        }}
-                        __syncwarp();
-                    }}"""
-
     decls = "".join(decl(s) for s in range(sets))
     prologue = "".join(load(s, f"{s} % units") for s in range(sets))
     steps = []
@@ -460,7 +337,7 @@ def _sweep_snippet(M: int, D: int, depth: int, momentum: bool = False, block: in
                     }}
                     changed = 0;
                     unit = 0;
-                    ++iter;{block_step}{momentum_step}
+                    ++iter;{momentum_step}
                 }}
             }}
 """)
@@ -526,7 +403,7 @@ def _sweep_snippet(M: int, D: int, depth: int, momentum: bool = False, block: in
         s_units = u;
     }}
     __syncwarp();
-    const int units = s_units;{block_build}
+    const int units = s_units;
     if (units > 0 && iterations > 0) {{
 {decls}
 {momentum_decl}
@@ -549,14 +426,14 @@ def _sweep_snippet(M: int, D: int, depth: int, momentum: bool = False, block: in
 
 @functools.cache
 def get_sweep_kernel(
-    max_rows: int, dofs: int, depth: int = 1, fast_math: bool = False, momentum: bool = False, block: int = 0
+    max_rows: int, dofs: int, depth: int = 1, fast_math: bool = False, momentum: bool = False
 ):
     """Return the contact-unit sweep for ``max_rows`` dense rows over ``dofs`` world DOFs.
 
     ``momentum`` builds the Nesterov variant, which keeps its impulse history in the ``momentum`` scratch.
     """
     M, D = int(max_rows), int(dofs)
-    snippet = _sweep_snippet(M, D, int(depth), bool(momentum), int(block))
+    snippet = _sweep_snippet(M, D, int(depth), bool(momentum))
 
     @wp.func_native(snippet)
     def sweep_native(
@@ -579,11 +456,6 @@ def get_sweep_kernel(
         friction_start_iteration: int,
         iteration_offset: int,
         momentum: wp.array2d[float],
-        block_scratch: wp.array2d[float],
-        blk_row: wp.array2d[int],
-        blk_gs: wp.array2d[int],
-        blk_goff: wp.array2d[int],
-        blk_ng: wp.array[int],
         v_out: wp.array[float],
     ): ...
 
@@ -606,11 +478,6 @@ def get_sweep_kernel(
         friction_start_iteration: int,
         iteration_offset: int,
         momentum: wp.array2d[float],
-        block_scratch: wp.array2d[float],
-        blk_row: wp.array2d[int],
-        blk_gs: wp.array2d[int],
-        blk_goff: wp.array2d[int],
-        blk_ng: wp.array[int],
         v_out: wp.array[float],
     ):
         world, _lane = wp.tid()
@@ -634,11 +501,6 @@ def get_sweep_kernel(
             friction_start_iteration,
             iteration_offset,
             momentum,
-            block_scratch,
-            blk_row,
-            blk_gs,
-            blk_goff,
-            blk_ng,
             v_out,
         )
 
@@ -646,104 +508,12 @@ def get_sweep_kernel(
         f"contact_unit_sweep_{M}_{D}_d{int(depth)}"
         + ("_fm" if fast_math else "")
         + ("_mom" if momentum else "")
-        + (f"_blk{int(block)}" if block else "")
     )
     sweep.__name__ = sweep.__qualname__ = name
     options = dict(WARP_DETERMINISM_OFF)
     if fast_math:
         options["fast_math"] = True
     return wp.kernel(enable_backward=False, module="unique", module_options=options)(sweep)
-
-
-@wp.kernel(enable_backward=False)
-def _pinch_mark(
-    contact_count: wp.array[int],
-    path: wp.array[int],
-    contact_world: wp.array[int],
-    slot: wp.array[int],
-    shape0: wp.array[int],
-    shape1: wp.array[int],
-    shape_body: wp.array[int],
-    normal: wp.array[wp.vec3],
-    row_count: wp.array[int],
-    row_type: wp.array2d[int],
-    row_parent: wp.array2d[int],
-    body_art: wp.array[int],
-    dof_art: wp.array2d[int],
-    J: wp.array3d[float],
-    Y: wp.array3d[float],
-    tau: float,
-    # outputs
-    body_a: wp.array2d[int],
-    body_b: wp.array2d[int],
-    row_flag: wp.array2d[int],
-    side_n: wp.array2d[wp.vec3],
-    box: wp.array2d[float],
-):
-    """One thread per dense contact with its sliding pair: its normal row's diagonal parts g = J Y over each moving
-    side's articulation DOFs (Y = H^-1 J^T lives on the touched articulations only), and the direction it pushes each
-    side, for ``pinch.mark_row``."""
-    c = wp.tid()
-    if c >= contact_count[0] or path[c] != 0 or slot[c] < 0:
-        return
-    world = contact_world[c]
-    r = slot[c]
-    m = wp.min(row_count[world], row_type.shape[1])
-    if r + 2 >= m or row_type[world, r] != PGS_CONSTRAINT_TYPE_CONTACT:
-        return
-    if row_type[world, r + 1] != PGS_CONSTRAINT_TYPE_FRICTION or row_parent[world, r + 1] != r:
-        return
-    ba = int(-1)
-    bb = int(-1)
-    if shape0[c] >= 0:
-        ba = shape_body[shape0[c]]
-    if shape1[c] >= 0:
-        bb = shape_body[shape1[c]]
-    aa = int(-1)
-    ab = int(-1)
-    if ba >= 0:
-        aa = body_art[ba]
-    if bb >= 0:
-        ab = body_art[bb]
-    if aa < 0 or ab < 0 or aa == ab:
-        return
-    ga = float(0.0)
-    gb = float(0.0)
-    for d in range(J.shape[2]):
-        art = dof_art[world, d]
-        if art >= 0:
-            jy = J[world, r, d] * Y[world, r, d]
-            if art == aa:
-                ga += jy
-            elif art == ab:
-                gb += jy
-    body_a[world, r] = ba
-    body_b[world, r] = bb
-    n = normal[c]
-    mark_row(world, r, ba, bb, ga, gb, -n, n, tau, row_flag, side_n, box)
-
-
-@wp.kernel(enable_backward=False)
-def _pinch_couple(
-    cand_row: wp.array2d[int],
-    cand_n: wp.array[int],
-    J: wp.array3d[float],
-    Y: wp.array3d[float],
-    # outputs
-    gnn: wp.array3d[float],
-):
-    """The candidates' normal rows' entries of G = J Y."""
-    world, p, q = wp.tid()
-    k = cand_n[world]
-    if p >= k or q >= k or q < p:
-        return
-    rp = cand_row[world, p]
-    rq = cand_row[world, q]
-    value = float(0.0)
-    for d in range(J.shape[2]):
-        value += J[world, rp, d] * Y[world, rq, d]
-    gnn[world, p, q] = value
-    gnn[world, q, p] = value
 
 
 class ContactUnitSweep:
@@ -755,12 +525,11 @@ class ContactUnitSweep:
     @staticmethod
     def fits(rows: int, dofs: int) -> bool:
         """Whether a world's rows and DOFs fit the sweep's registers and static shared memory."""
-        # s_v, s_lam, s_type, s_parent and the unit list, plus the pinch blocks' rows, offsets and step sizes and the
-        # block solve's five row vectors (the matrices live in global scratch), inside 48 KiB.
-        shared = 4 * dofs + rows * (4 + 1 + 2 + 4) + 16 + 4 * (4 * KMAX + 2) + 4 * 5 * NB
+        # s_v, s_lam, s_type, s_parent and the unit list inside 48 KiB.
+        shared = 4 * dofs + rows * (4 + 1 + 2 + 4) + 16
         return 0 < dofs <= ContactUnitSweep.MAX_DOFS and 0 < rows and shared <= 48 * 1024
 
-    def __init__(self, solver, depth: int = 1, block: bool = False):
+    def __init__(self, solver, depth: int = 1):
         self.rows = int(solver._articulation_constraint_max)
         self.dofs = int(solver._max_world_dofs)
         self.device = solver.model.device
@@ -768,88 +537,11 @@ class ContactUnitSweep:
         self.prepare_kernel = get_prepare_kernel(self.rows, self.dofs)
         # Approximate division and square root change the sweep by about 1e-6 relative.
         self.momentum = bool(solver._nesterov_momentum)
-        self.block = bool(block)
-        self.sweep_kernel = get_sweep_kernel(
-            self.rows, self.dofs, depth, fast_math=True, momentum=self.momentum, block=NB if block else 0
-        )
-        worlds = solver._world_count
-        self.block_scratch = wp.zeros((worlds, GCAP) if self.block else (1, 1), dtype=float, device=self.device)
-        self.search = None
-        if self.block:
-            self._setup_pinch(solver)
-        else:
-            none = wp.zeros((1, 1), dtype=wp.int32, device=self.device)
-            self._no_blocks = (none, none, none, wp.zeros(1, dtype=wp.int32, device=self.device))
+        self.sweep_kernel = get_sweep_kernel(self.rows, self.dofs, depth, fast_math=True, momentum=self.momentum)
         # Nesterov's impulse history: the previous iterate and the last extrapolation of every row.
         self.momentum_scratch = wp.zeros(
             (solver._world_count, 2 * self.rows) if self.momentum else (1, 1), dtype=float, device=self.device
         )
-
-    def _setup_pinch(self, solver) -> None:
-        """The pinch search's buffers and the maps its marking reads: each world DOF's articulation and each body's
-        (-1 for a body the solve does not move)."""
-        model = solver.model
-        worlds = solver._world_count
-        self.search = PinchSearch(worlds, self.rows, model.body_count, self.device)
-        responding = solver._articulation_response_dof_count.numpy()
-        joint_art = model.joint_articulation.numpy()
-        qd_start = model.joint_qd_start.numpy()
-        dof_art_global = np.full(max(int(qd_start[-1]), 1), -1, dtype=np.int32)
-        for j in range(model.joint_count):
-            art = int(joint_art[j])
-            if art >= 0 and responding[art] > 0:
-                dof_art_global[qd_start[j] : qd_start[j + 1]] = art
-        indices = solver._world_dof_indices.numpy().reshape(worlds, -1)
-        dof_art = np.where(indices >= 0, dof_art_global[np.maximum(indices, 0)], -1).astype(np.int32)
-        self.dof_art = wp.array(dof_art, dtype=wp.int32, device=self.device)
-        body_art = np.full(max(model.body_count, 1), -1, dtype=np.int32)
-        child = model.joint_child.numpy()
-        for j in range(model.joint_count):
-            art = int(joint_art[j])
-            if child[j] >= 0 and art >= 0 and responding[art] > 0:
-                body_art[child[j]] = art
-        self.body_art = wp.array(body_art, dtype=wp.int32, device=self.device)
-        self.body_a = wp.full((worlds, self.rows), -1, dtype=wp.int32, device=self.device)
-        self.body_b = wp.full((worlds, self.rows), -1, dtype=wp.int32, device=self.device)
-
-    def find_blocks(self, solver, contacts) -> None:
-        """This step's pinch blocks (``pinch``), from its contacts and dense rows; every launch of the step solves them."""
-        sr = self.search
-        sr.begin()
-        if contacts is not None and contacts.rigid_contact_max:
-            wp.launch(
-                _pinch_mark,
-                dim=contacts.rigid_contact_max,
-                inputs=[
-                    contacts.rigid_contact_count,
-                    solver._contact_path,
-                    solver._contact_world,
-                    solver._contact_slot,
-                    contacts.rigid_contact_shape0,
-                    contacts.rigid_contact_shape1,
-                    solver.model.shape_body,
-                    contacts.rigid_contact_normal,
-                    solver._constraint_count,
-                    solver._row_type,
-                    solver._row_parent,
-                    self.body_art,
-                    self.dof_art,
-                    solver._J_world,
-                    solver._Y_world,
-                    float(sr.tau),
-                ],
-                outputs=[self.body_a, self.body_b, sr.row_flag, sr.side_n, sr.box],
-                device=self.device,
-            )
-        sr.select(solver._constraint_count, self.body_a, self.body_b, self.body_art)
-        wp.launch(
-            _pinch_couple,
-            dim=(solver._world_count, KMAX, KMAX),
-            inputs=[sr.cand_row, sr.cand_n, solver._J_world, solver._Y_world],
-            outputs=[sr.gnn],
-            device=self.device,
-        )
-        sr.form_blocks(self.body_a, self.body_b)
 
     def solve(self, solver, rhs, iterations, *, regularize, friction_start_iteration, iteration_offset):
         worlds = solver._world_count
@@ -890,16 +582,8 @@ class ContactUnitSweep:
                 int(friction_start_iteration),
                 int(iteration_offset),
                 self.momentum_scratch,
-                self.block_scratch,
-                *self._block_inputs(),
             ],
             outputs=[solver._v_out],
             block_dim=32,
             device=self.device,
         )
-
-    def _block_inputs(self):
-        if self.search is None:
-            return self._no_blocks
-        sr = self.search
-        return sr.blk_row, sr.blk_gs, sr.blk_goff, sr.blk_ng

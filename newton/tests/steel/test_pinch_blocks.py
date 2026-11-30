@@ -1,13 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pinch blocks of SolverSteel's propagation response: which contacts form a block, and what the blocks converge to.
+"""Pinch blocks of SolverSteel, under both contact responses and both sweeps: which contacts form a block, and what the
+blocks converge to.
 
 A contact between two moving bodies is a candidate on the one that holds most of its normal row's diagonal
 (alpha > TAU: the body is light against what presses it), a body whose candidates push it from
 opposite sides is pinched, and the contacts on pinched bodies join into blocks by their coupling (see
-``propagation_block``). Each scene below states the blocks it must form by their moving bodies, and checks that with
-blocks the solve settles where the plain sweep does at 2,000 iterations.
+``pinch``). Each scene below states the blocks it must form by their moving bodies, and checks that with blocks the
+solve settles where the plain sweep does at 2,000 iterations: under propagation (colored), and under immediate
+(serial and colored).
 """
 
 import unittest
@@ -223,8 +225,8 @@ def scene_no_closed_form(b):
     j1 = b.add_joint_ball(root, tip, parent_xform=wp.transform(wp.vec3(0.0, 0.0, -0.012), wp.quat_identity()),
                           child_xform=wp.transform(wp.vec3(0.0, 0.0, 0.016), wp.quat_identity()))  # fmt: skip
     b.add_articulation([j0, j1])
-    del f
-    return "no_closed_form"
+    # Under the immediate response every joint's response is exact (J Y): the grasp is a block there.
+    return ("no_closed_form", [{f[0], f[1], root}])
 
 
 def scene_resting(b):
@@ -268,22 +270,18 @@ def _build(device, scene):
     return b.finalize(device=device), expected
 
 
-# The immediate response solves pinch blocks in its contact-unit sweep, which runs rod worlds without free bodies:
-# the scenes with a cable. The others (a free or hinged object between the fingers, a tripod) run under propagation.
-IMMEDIATE_SCENES = ("single", "multi_link", "handover", "two_grasps", "press_on_table", "resting", "table")
-
-
-def _settle(model, steps, iterations, response="propagation", block=True, check=False):
+def _settle(model, steps, iterations, response="propagation", block=True, check=False, mode="colored"):
     from newton._src.solvers.steel._testing import kernel_overrides  # noqa: PLC0415
 
     pipeline = newton.CollisionPipeline(model)
     options = {
         "articulated_contact_response": response,
+        "solve_mode": mode,
         "enable_joint_limits": True,
         "articulation_constraint_max": 256,
     }
     if response == "propagation":
-        options.update(solve_mode="colored", propagation_same_articulation_rows=True, propagation_constraint_max=1024)
+        options.update(propagation_same_articulation_rows=True, propagation_constraint_max=1024)
     with kernel_overrides({"propagation_block": block, "coupled_block": block}):
         solver = newton.solvers.SolverSteel(model, iterations=iterations, **options)
     if check and solver._propagation_block is not None:
@@ -304,8 +302,8 @@ def _search(solver, response):
     if response == "propagation":
         pb = solver._propagation_block
         return (pb, solver._propagation_body_a, solver._propagation_body_b) if pb is not None else (None, None, None)
-    sweep = solver._contact_unit_sweep
-    return sweep.search, sweep.body_a, sweep.body_b
+    block = solver._immediate_block
+    return (block.search, block.body_a, block.body_b) if block is not None else (None, None, None)
 
 
 def _blocks(solver, response):
@@ -319,17 +317,19 @@ def _blocks(solver, response):
     return [{int(x) for p in range(gs[g], gs[g + 1]) for x in (ba[rows[p]], bb[rows[p]]) if x >= 0} for g in range(ng)]
 
 
-def _check_scene(test, device, scene, response="propagation"):
+def _check_scene(test, device, scene, response="propagation", mode="colored"):
     model, expected = _build(device, scene)
-    solver, state = _settle(model, 30, 200, response, check=True)
+    solver, state = _settle(model, 30, 200, response, check=True, mode=mode)
     q = state.body_q.numpy()[:, :3]
     test.assertTrue(np.all(np.isfinite(q)), scene)
     pb, _, _ = _search(solver, response)
     test.assertIsNotNone(pb, scene)
+    if isinstance(expected, tuple):
+        expected = expected[0] if response == "propagation" else expected[1]
     if expected == "no_closed_form":
         test.assertEqual(_blocks(solver, response), [], scene)
         test.assertGreater(pb.stats.numpy()[4], 0.0, scene)  # reported, not silent
-        _, ref = _settle(model, 30, 2000, response, block=False)
+        _, ref = _settle(model, 30, 2000, response, block=False, mode=mode)
         np.testing.assert_allclose(q, ref.body_q.numpy()[:, :3], atol=5.0e-4, err_msg=scene)
         return
     got = _blocks(solver, response)
@@ -342,7 +342,7 @@ def _check_scene(test, device, scene, response="propagation"):
     if not expected:
         # Resting contact never becomes a candidate, so it never wakes the block branch.
         test.assertEqual(int(pb.any_candidate.numpy()[0]), 0, scene)
-    _, ref = _settle(model, 30, 2000, response, block=False)
+    _, ref = _settle(model, 30, 2000, response, block=False, mode=mode)
     np.testing.assert_allclose(q, ref.body_q.numpy()[:, :3], atol=5.0e-4, err_msg=scene)
 
 
@@ -357,14 +357,13 @@ for _name in SCENES:
         lambda test, device, scene=_name: _check_scene(test, device, scene),
         devices=get_cuda_test_devices(),
     )
-for _name in IMMEDIATE_SCENES:
-    add_function_test(
-        TestSteelPinchBlocks,
-        f"test_{_name}_immediate",
-        lambda test, device, scene=_name: _check_scene(test, device, scene, "immediate"),
-        devices=get_cuda_test_devices(),
-    )
-
+    for _mode in ("serial", "colored"):
+        add_function_test(
+            TestSteelPinchBlocks,
+            f"test_{_name}_immediate_{_mode}",
+            lambda test, device, scene=_name, mode=_mode: _check_scene(test, device, scene, "immediate", mode),
+            devices=get_cuda_test_devices(),
+        )
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

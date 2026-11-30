@@ -330,7 +330,7 @@ def test_pinch_block_converges_the_coupled_contacts(test, device):
     for block in (False, True):
         with kernel_overrides({"coupled_block": block}):
             solver, state, _ = _settle(model, 20, iterations=200)
-        test.assertEqual(solver._contact_unit_sweep.block, block)
+        test.assertEqual(solver._immediate_block is not None, block)
         positions[block] = state.body_q.numpy()[:, :3]
         test.assertTrue(np.all(np.isfinite(positions[block])))
     np.testing.assert_allclose(positions[True], positions[False], atol=2.0e-4)

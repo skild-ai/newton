@@ -64,6 +64,7 @@ from .contact_unit_sweep import ContactUnitSweep
 from .cpu_fallback import pgs_solve_mf_gs_cpu, pgs_solve_propagation_contact_cpu, reject_cpu_unsupported_features
 from .friction import FRICTION_PAIR_CUDA, coupled_contact_cuda
 from .friction_patches import _FrictionPatchState, finish_patch_impulses, link_patch_rows, seed_patch_impulses
+from .immediate_block import ImmediateBlock
 from .immediate_coloring import ImmediateColoring, packed_responses, packed_restitution
 from .kernels import (
     CONNECT_MAX_ROWS,
@@ -3267,6 +3268,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._propagation_cached_response_body_max = int(propagation_cached_response_body_max)
         self._propagation_interval = int(propagation_interval)
         self._propagation_block = None
+        self._immediate_block = None
         self._propagation_block_branch = None
         self._propagation_branch_colored_rows = None
         # Set once the rod trees are known: a pass over everything but them between the interval's full passes.
@@ -7797,6 +7799,27 @@ class SolverSteel(SolverBase, CouplingInterface):
             if ko.get("propagation_block", True):
                 self._propagation_block = PropagationBlock(self)
                 self._propagation_block.tau = float(ko.get("propagation_block_tau", self._propagation_block.tau))
+        # Pinch blocks of the immediate response (see immediate_block), on its dense rows, wherever those rows are the
+        # sweep's J and Y and their contacts are three-row fixed-normal contacts the block's contact model covers.
+        if (
+            self._articulated_contact_response == "immediate"
+            and model.device.is_cuda
+            and self._worlds_can_pinch(model)
+            and self._max_world_dofs > 0
+            and self._pgs_solve_mf_gs_kernel is not None
+            and self._packed_rod_size is None
+            and self._sparse_mass_matrix_size is None
+            and not self._sparse_diagonal_contact_solve
+            and self._paired_factor_solve_kernel is None
+            and not self._local_internal_fast_path
+            and self._friction_mode == "fixed_normal"
+            and not self._contact_compliance
+            and not self._adhesion_enabled
+            and not self._contact_torsion_enabled
+            and not self._articulated_rolling
+            and bool(self._kernel_overrides.get("coupled_block", True))  # test hook (_testing.kernel_overrides)
+        ):
+            self._immediate_block = ImmediateBlock(self)
 
     def _propagation_branch(self, condition: wp.array, on_true, on_false) -> None:
         """Branch the propagation solve on a device flag: a conditional graph node under Warp's capture, a host read
@@ -7859,10 +7882,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             and self._row_schedule == "interleaved"
         ):
             return
-        self._contact_unit_sweep = ContactUnitSweep(
-            self,
-            block=bool(self._kernel_overrides.get("coupled_block", True)),
-        )
+        self._contact_unit_sweep = ContactUnitSweep(self)
 
     def _allocate_mf_gs_momentum_scratch(self) -> None:
         mf_rows = self._mf_meta_packed.shape[1] // 4
@@ -8080,6 +8100,38 @@ class SolverSteel(SolverBase, CouplingInterface):
         ]
 
     def _launch_pgs_solve(
+        self,
+        rhs: wp.array,
+        iterations: int,
+        *,
+        regularize: bool,
+        freeze_drive_rows: bool = False,
+        friction_start_iteration: int = 0,
+        iteration_offset: int = 0,
+    ) -> None:
+        """Run the immediate response's sweep (:meth:`_launch_pgs_sweep`); with pinch blocks in a world, one sweep at a
+        time with the blocks solved after each, branching on the device so a step without a block keeps the fused
+        sweep."""
+        sweep = functools.partial(
+            self._launch_pgs_sweep,
+            rhs,
+            regularize=regularize,
+            freeze_drive_rows=freeze_drive_rows,
+            friction_start_iteration=friction_start_iteration,
+        )
+        block = self._immediate_block
+        if block is None or iterations <= 0:
+            sweep(iterations, iteration_offset=iteration_offset)
+            return
+
+        def with_blocks():
+            for it in range(iteration_offset, iteration_offset + iterations):
+                sweep(1, iteration_offset=it)
+                block.solve(self, rhs, friction=it >= friction_start_iteration)
+
+        self._propagation_branch(block.any_block, with_blocks, lambda: sweep(iterations, iteration_offset=iteration_offset))
+
+    def _launch_pgs_sweep(
         self,
         rhs: wp.array,
         iterations: int,
@@ -9850,8 +9902,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             _contact_compliance.prepare_rows(self, contacts, dt)
         if self._immediate_colors is not None:
             self._immediate_colors.prepare(self, contacts)
-        if self._contact_unit_sweep is not None and self._contact_unit_sweep.block:
-            self._contact_unit_sweep.find_blocks(self, contacts)
+        if self._immediate_block is not None:
+            self._immediate_block.prepare(self, contacts, regularize=True)
         self._pack_mf_meta(self._mf_rhs)
         friction_start = self._friction_start_iteration(self._iterations)
         if self._propagation_active:
@@ -10061,8 +10113,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise RuntimeError(f"Steel: {names} was invalid at a step in worlds {worlds[:16].tolist()}.")
         if self._propagation_block is not None:
             self._propagation_block.warn_fallbacks()
-        if self._contact_unit_sweep is not None and self._contact_unit_sweep.search is not None:
-            self._contact_unit_sweep.search.warn_fallbacks()
+        if self._immediate_block is not None:
+            self._immediate_block.search.warn_fallbacks()
         flags = arrays["constraint_overflow"].numpy()
         worlds = np.flatnonzero(flags[:-1])
         global_flagged = bool(flags[-1])
