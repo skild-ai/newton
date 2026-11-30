@@ -7813,13 +7813,16 @@ class SolverSteel(SolverBase, CouplingInterface):
         wp.capture_if(condition, on_true=on_true, on_false=on_false)
 
     def _worlds_can_pinch(self, model) -> bool:
-        """Whether some world holds an articulation that is not a free body: a body of one can be pinched, against
-        another articulation or against static geometry. Scenes of free bodies alone keep the plain sweep."""
+        """Whether some world holds two articulations, at least one of them not a free body: a pinch is between moving
+        bodies of different articulations. Scenes of one cable per world never build the search."""
         count = int(model.articulation_count)
-        if count < 1 or self._art_to_world is None:
+        if count < 2 or self._art_to_world is None:
             return False
+        world = self._art_to_world.numpy()[:count]
         free = self._is_free_rigid.numpy()[:count] if self._is_free_rigid is not None else np.zeros(count, np.int32)
-        return bool(np.any(free == 0))
+        articulated = np.bincount(world[(free == 0) & (world >= 0)], minlength=1)
+        total = np.bincount(world[world >= 0], minlength=1)
+        return bool(np.any((articulated >= 1) & (total >= 2)))
 
     def _setup_contact_unit_sweep(self, model) -> None:
         """Visit each rod contact as one update when the dense rows are all the fused sweep would see.
@@ -9848,7 +9851,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._immediate_colors is not None:
             self._immediate_colors.prepare(self, contacts)
         if self._contact_unit_sweep is not None and self._contact_unit_sweep.block:
-            self._contact_unit_sweep.flag_coupled(self, contacts)
+            self._contact_unit_sweep.find_blocks(self, contacts)
         self._pack_mf_meta(self._mf_rhs)
         friction_start = self._friction_start_iteration(self._iterations)
         if self._propagation_active:
@@ -10058,6 +10061,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise RuntimeError(f"Steel: {names} was invalid at a step in worlds {worlds[:16].tolist()}.")
         if self._propagation_block is not None:
             self._propagation_block.warn_fallbacks()
+        if self._contact_unit_sweep is not None and self._contact_unit_sweep.search is not None:
+            self._contact_unit_sweep.search.warn_fallbacks()
         flags = arrays["constraint_overflow"].numpy()
         worlds = np.flatnonzero(flags[:-1])
         global_flagged = bool(flags[-1])

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import warp as wp
 
-from newton._src.solvers.steel.propagation_block import NBODY
+from newton._src.solvers.steel.pinch import NBODY
 
 
 @wp.kernel(enable_backward=False)

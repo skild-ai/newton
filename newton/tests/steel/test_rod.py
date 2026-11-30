@@ -321,7 +321,8 @@ add_function_test(TestSteelRod, "test_contact_unit_sweep", test_contact_unit_swe
 
 
 def test_pinch_block_converges_the_coupled_contacts(test, device):
-    """Solving rod-on-rod contacts as exact pinch blocks changes the convergence, not the converged contact solution."""
+    """The immediate sweep with its pinch search settles crossing rods where the sweep without it does (equal rods pinch
+    nothing, so the search finds no block and only its cost is in the step)."""
     from newton._src.solvers.steel._testing import kernel_overrides  # noqa: PLC0415
 
     model = _crossing_rods(device)
