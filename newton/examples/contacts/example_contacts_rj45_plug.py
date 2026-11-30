@@ -606,7 +606,7 @@ class Example:
 
     @staticmethod
     def create_parser():
-        parser = cable_solver.create_parser()
+        parser = cable_solver.create_parser(solve_mode="colored")
         newton.examples.add_world_count_arg(parser)
         parser.add_argument(
             "--insert",

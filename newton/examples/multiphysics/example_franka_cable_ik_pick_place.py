@@ -141,10 +141,7 @@ class Example:
         self.rigid_solver = args.rigid_solver
         # A high midpoint lift folds both free ends below the grasp on descent.
         # A low carry leaves the ends supported and avoids loading a bent span into the jaws.
-        default_height = 8.0 * self.payload_radius if self.native_cable else 0.20
-        self.carry_height = default_height if args.carry_height is None else args.carry_height
-        if not np.isfinite(self.carry_height) or self.carry_height <= 0.0:
-            raise ValueError("carry height must be finite and positive")
+        self.carry_height = 8.0 * self.payload_radius if self.native_cable else 0.20
         # Working-surface height: the cable rests on it and the arm is mounted on it.
         self.surface_z = float(CABLE_CENTER[2]) - self.payload_radius
 
@@ -625,7 +622,7 @@ class Example:
 
     @staticmethod
     def create_parser():
-        parser = cable_solver.create_parser(baseline="coupled")
+        parser = cable_solver.create_parser(baseline="coupled", solve_mode="colored")
         # None resolves to the propagation response with pinch blocks (cable_solver.arm_contact_response).
         parser.set_defaults(contact_response=None)
         newton.examples.add_coupled_view_args(parser)
@@ -641,12 +638,7 @@ class Example:
             "--substeps",
             type=int,
             default=None,
-            help="Substeps per frame (native Steel: 6; coupled: 4 with a Steel arm, 10 with MuJoCo).",
-        )
-        parser.add_argument(
-            "--carry-height",
-            type=float,
-            help="Midpoint lift above the table-resting pose in meters (native Steel defaults to eight cable radii, coupled to 0.20 m).",
+            help="Substeps per frame (native Steel: 2; coupled: 4 with a Steel arm, 10 with MuJoCo).",
         )
         parser.add_argument("--proxy-iterations", type=int, default=1, help="Proxy relaxation passes per substep.")
         parser.add_argument(
@@ -671,7 +663,7 @@ class Example:
             "--steel-iterations",
             type=int,
             default=None,
-            help="Steel PGS iterations (native: 4; 12 coupled).",
+            help="Steel PGS iterations (native: 10; 12 coupled).",
         )
         parser.add_argument(
             "--no-graph-capture",

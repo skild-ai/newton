@@ -255,7 +255,7 @@ class Example:
 
 
 if __name__ == "__main__":
-    parser = cable_solver.create_parser(extra_solvers=("kamino",))
+    parser = cable_solver.create_parser(extra_solvers=("kamino",), solve_mode="colored")
     parser.add_argument(
         "--kamino-backend", choices=["lox", "scc", "padmm"], default="lox", help="Kamino dynamics solver backend."
     )

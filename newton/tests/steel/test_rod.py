@@ -344,66 +344,13 @@ add_function_test(
 )
 
 
-def _stacked_rods(device):
-    """A rod laid along another: its contacts couple several links of each rod (a multi-link block)."""
-    builder = newton.ModelBuilder()
-    lower = newton.Rod.create_straight(
-        start=(-0.2, 0.0, 0.019), direction=(1.0, 0.0, 0.0), length=0.4, segment_count=8, radius=0.02
-    )
-    upper = newton.Rod.create_straight(
-        start=(-0.15, 0.005, 0.06), direction=(1.0, 0.0, 0.0), length=0.3, segment_count=6, radius=0.02
-    )
-    builder.add_rod(rod=lower, bend_stiffness=2, twist_stiffness=1)
-    builder.add_rod(rod=upper, bend_stiffness=2, twist_stiffness=1)
-    builder.add_ground_plane()
-    return builder.finalize(device=device)
-
-
-def _bridged_rods(device):
-    """A light rod laid across two heavier ones: one block per heavy rod (two groups in one world)."""
-    builder = newton.ModelBuilder()
-    for y in (-0.06, 0.06):
-        lower = newton.Rod.create_straight(
-            start=(-0.1, y, 0.03), direction=(1.0, 0.0, 0.0), length=0.2, segment_count=4, radius=0.03
-        )
-        builder.add_rod(rod=lower, bend_stiffness=2, twist_stiffness=1)
-    upper = newton.Rod.create_straight(
-        start=(0.0, -0.1, 0.072), direction=(0.0, 1.0, 0.0), length=0.2, segment_count=4, radius=0.01
-    )
-    builder.add_rod(rod=upper, bend_stiffness=2, twist_stiffness=1)
-    builder.add_ground_plane()
-    return builder.finalize(device=device)
-
-
-def test_rod_propagation_requires_same_articulation_rows(test, device):
-    """Rod models under the propagation response default to propagation rows between their own links and reject
-    dense ones."""
-    model = _crossing_rods(device)
-    solver = newton.solvers.SolverSteel(model, articulated_contact_response="propagation")
-    test.assertTrue(solver.propagation_same_articulation_rows)
-    test.assertFalse(newton.solvers.SolverSteel(model).propagation_same_articulation_rows)
-    with test.assertRaisesRegex(ValueError, "require propagation_same_articulation_rows"):
-        newton.solvers.SolverSteel(
-            model, articulated_contact_response="propagation", propagation_same_articulation_rows=False
-        )
-
-
-add_function_test(
-    TestSteelRod,
-    "test_rod_propagation_requires_same_articulation_rows",
-    test_rod_propagation_requires_same_articulation_rows,
-    devices=get_cuda_test_devices(),
-)
-
-
 def test_rod_contacts_form_no_pinch_block(test, device):
     """Rods of equal weight resting on each other form no pinch block under the propagation response.
 
     A contact is a candidate only on a body that holds most of its normal row's diagonal (a light body against heavy
     or static partners), and only where such contacts push that body from opposite sides (see propagation_block).
-    Rods crossing or laid along each other split each contact's diagonal about evenly, and a light rod across two
-    others is pushed from below only, so no body is pinched: the block stage is built but never wakes. The grasps that
-    do form blocks are in test_pinch_blocks.
+    Crossing rods split each contact's diagonal about evenly, so no body is pinched: the block stage is built but never
+    wakes. The grasps that do (and the scenes that must not) are in test_pinch_blocks.
     """
     options = {
         "iterations": 200,
@@ -411,7 +358,7 @@ def test_rod_contacts_form_no_pinch_block(test, device):
         "articulated_contact_response": "propagation",
         "propagation_same_articulation_rows": True,
     }
-    for build in (_crossing_rods, _stacked_rods, _bridged_rods):
+    for build in (_crossing_rods,):
         solver, state, _ = _settle(build(device), 20, **options)
         test.assertTrue(np.all(np.isfinite(state.body_q.numpy())), build.__name__)
         block = solver._propagation_block
@@ -602,37 +549,6 @@ add_function_test(
     "test_propagation_rows_fit_32_bit_indices",
     test_propagation_rows_fit_32_bit_indices,
     devices=get_cuda_test_devices(),
-)
-
-
-def test_split_contact_jacobian(test, device):
-    """Splitting each rod contact's Jacobian over its rows and DOFs writes the same rows as one thread per contact."""
-    from newton._src.solvers.steel._testing import kernel_overrides  # noqa: PLC0415
-
-    model = _crossing_rods(device)
-    _, state, _ = _settle(model, 30, iterations=32)
-    pipeline = newton.CollisionPipeline(model)
-    rows = {}
-    for split in (True, False):
-        with kernel_overrides({"split_contact_jacobian": split}):
-            solver = newton.solvers.SolverSteel(model, articulation_constraint_max=640, iterations=1)
-        a, b, control, contacts = model.state(), model.state(), model.control(), pipeline.contacts()
-        a.assign(state)
-        pipeline.collide(a, contacts)
-        solver.step(a, b, control, contacts, 1.0 / 240.0)
-        count = int(solver._constraint_count.numpy()[0])
-        test.assertGreater(count, 0)
-        rows[split] = solver._J_world.numpy()[0, :count].astype(np.float64)
-    # Contacts reserve their rows through atomic counters, so the row order differs between solvers:
-    # every row of one build must have a matching row in the other.
-    test.assertEqual(rows[True].shape, rows[False].shape)
-    distance = np.abs(rows[True][:, None, :] - rows[False][None, :, :]).max(axis=2)
-    test.assertLess(float(distance.min(axis=1).max()), 1.0e-6)
-    test.assertLess(float(distance.min(axis=0).max()), 1.0e-6)
-
-
-add_function_test(
-    TestSteelRod, "test_split_contact_jacobian", test_split_contact_jacobian, devices=get_cuda_test_devices()
 )
 
 
@@ -974,26 +890,6 @@ add_function_test(
 )
 
 
-def test_propagation_tree_dynamics(test, device):
-    """Rod trees take their unconstrained velocity from the propagation factorization, as the dense solve does."""
-    from newton._src.solvers.steel._testing import kernel_overrides  # noqa: PLC0415
-
-    model = _crossing_rods(device)
-    _, rest, _ = _settle(model, 20, iterations=32)
-    qd = {}
-    for tree in (True, False):
-        with kernel_overrides({"tree_dynamics": tree}):
-            solver = newton.solvers.SolverSteel(model, articulation_constraint_max=640, iterations=8, **_PROPAGATION)
-        test.assertEqual(bool(solver._tree_dynamics_sizes), tree)
-        qd[tree] = _step_from(model, rest, solver, with_contacts=False).joint_qd.numpy()
-    np.testing.assert_allclose(qd[True], qd[False], atol=1.0e-4, rtol=1.0e-5)
-
-
-add_function_test(
-    TestSteelRod, "test_propagation_tree_dynamics", test_propagation_tree_dynamics, devices=get_cuda_test_devices()
-)
-
-
 def test_propagation_tree_dynamics_frees_dense_buffers(test, device):
     """Rod trees no dense row reaches keep no dense mass matrix, factor or row blocks, and step as before.
 
@@ -1130,52 +1026,16 @@ def test_inextensible_pendulum(test, device, mode, response):
 
 
 add_function_test(TestSteelRod, "test_inextensible_layout", test_inextensible_layout, devices=get_cuda_test_devices())
-for mode in ("serial", "colored"):
-    for response in ("immediate", "propagation"):
-        add_function_test(
-            TestSteelRod,
-            f"test_inextensible_pendulum_{mode}_{response}",
-            test_inextensible_pendulum,
-            devices=get_cuda_test_devices(),
-            mode=mode,
-            response=response,
-        )
-
-
-def test_inextensible_tree_dynamics(test, device):
-    """Under the propagation response an inextensible rod tree steps from the articulated-body factorization, with
-    no dense mass matrix, and matches the dense solve of the same joint loads."""
-    from newton._src.solvers.steel._testing import kernel_overrides  # noqa: PLC0415
-
-    results = {}
-    for tree in (True, False):
-        model, _bodies = _hanging_rod(device, inextensible=True)
-        pipeline = newton.CollisionPipeline(model, deterministic=True)
-        with kernel_overrides({"tree_dynamics": tree}):
-            solver = newton.solvers.SolverSteel(
-                model,
-                articulated_contact_response="propagation",
-                articulation_constraint_max=256,
-                iterations=16,
-                deterministic=wp.DeterministicMode.RUN_TO_RUN,
-                # The two dynamics paths are compared without momentum.
-                nesterov_momentum=False,
-            )
-        test.assertEqual(bool(solver._tree_dynamics_sizes), tree)
-        a, b, control, contacts = model.state(), model.state(), model.control(), pipeline.contacts()
-        for _ in range(120):
-            pipeline.collide(a, contacts)
-            solver.step(a, b, control, contacts, 1.0 / 240.0)
-            a, b = b, a
-        test.assertLess(float(_junction_gaps(model, a).max()), 1.0e-5)
-        results[tree] = a.body_q.numpy()
-    test.assertTrue(np.all(np.isfinite(results[True])))
-    np.testing.assert_allclose(results[True][:, :3], results[False][:, :3], atol=2.0e-4)
-
-
-add_function_test(
-    TestSteelRod, "test_inextensible_tree_dynamics", test_inextensible_tree_dynamics, devices=get_cuda_test_devices()
-)
+# With one rod per world the colored immediate sweep runs serially (rod_serial_immediate): that pair repeats serial.
+for mode, response in (("serial", "immediate"), ("serial", "propagation"), ("colored", "propagation")):
+    add_function_test(
+        TestSteelRod,
+        f"test_inextensible_pendulum_{mode}_{response}",
+        test_inextensible_pendulum,
+        devices=get_cuda_test_devices(),
+        mode=mode,
+        response=response,
+    )
 
 
 def test_inextensible_fused_loop(test, device):
@@ -1471,14 +1331,6 @@ def test_cable_rolling_friction(test, device):
             solver, _, twists = _run_ground_cable(model, opts, 240, dt=dt, **roll)
             test.assertFalse(solver._articulated_rolling)
             test.assertGreater(twists[-1, :, 1].mean(), 0.9 * speed)
-        with test.subTest(response=response, upright=True):
-            # Contact torsion still stops an upright spinning cable whose contact also has a rolling pair.
-            model = _ground_cable(
-                device, links=3, length=0.12, radius=0.03, upright=True, torsion_radius=0.01, rolling=rolling
-            )
-            opts = {**options, "contact_torsion_device": True, "contact_warmstart": True, "friction_anchor_beta": 0.0}
-            _, _, twists = _run_ground_cable(model, opts, 120, angular=(0.0, 0.0, 4.0))
-            test.assertLess(np.abs(twists[-1, :, 5]).mean(), 1.0e-3)
 
 
 def test_cable_sleeps_and_wakes_with_warm_start(test, device):

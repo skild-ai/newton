@@ -2446,10 +2446,6 @@ add_function_test(
 )
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 def test_block_trisolve_matches_loop(test, device):
     """The block-parallel solve of L L^T qdd = tau agrees with the per-articulation loop for large articulations."""
     from newton._src.solvers.steel import dense_trisolve  # noqa: PLC0415
@@ -2551,3 +2547,7 @@ add_function_test(
     test_block_hinv_jt_matches_par_row,
     devices=get_cuda_test_devices(),
 )
+
+
+if __name__ == "__main__":
+    unittest.main()

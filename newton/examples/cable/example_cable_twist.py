@@ -373,7 +373,9 @@ class Example:
 
 if __name__ == "__main__":
     # Parse arguments and initialize viewer
-    parser = cable_solver.add_world_count_arg(cable_solver.create_parser(extra_solvers=("kamino",)))
+    parser = newton.examples.add_world_count_arg(
+        cable_solver.create_parser(extra_solvers=("kamino",), solve_mode="colored")
+    )
     viewer, args = newton.examples.init(parser)
 
     # Create example and run

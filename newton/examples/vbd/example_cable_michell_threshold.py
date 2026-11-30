@@ -434,7 +434,7 @@ class Example:
 
 if __name__ == "__main__":
     parser = cable_solver.create_parser()
-    cable_solver.add_world_count_arg(parser)
+    newton.examples.add_world_count_arg(parser)
     parser.set_defaults(num_frames=int(Example.FPS * Example.RUN_TIME))
     viewer, args = newton.examples.init(parser)
     newton.examples.run(Example(viewer, args), args)

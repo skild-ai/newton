@@ -88,9 +88,8 @@ _KNOT_TENT = 0.14  # [m] the tie lifts the left leg this high for the end to pas
 _KNOT_FILTER_SPAN = 2  # cable links this far apart or closer never collide under the propagation response
 _KNOT_FINGER_MU = 1.7
 
-# Knot cable: Dahl bending friction (saturated plastic curvature [rad], memory length [rad]).
-DAHL_EPS_MAX = 2.0
-DAHL_TAU = 0.1
+# Twist: each wrist's roll about the cable [rad].
+TWIST_ROLL = -3.0
 
 POLE_X = 0.45
 POLE_Z = SURFACE_Z + 0.42
@@ -322,10 +321,6 @@ class Example:
     def __init__(self, viewer, args):
         self.viewer = viewer
         self.task = args.task
-        self.twist_roll = float(args.twist_roll)
-        self.knot_handoff = not args.knot_control
-        self.knot_dahl = bool(getattr(args, "knot_dahl", False))
-        self.clamps = cable_solver.CableClamps(args)
         self.native = getattr(args, "solver", "coupled") == "steel"
         if self.task == "knot" and not self.native:
             # The coupled setups (MuJoCo or Steel arms with a VBD cable) hit an illegal memory access in the proxy
@@ -362,9 +357,8 @@ class Example:
         self.sim_dt = self.frame_dt / self.sim_substeps
         # The knot's tie holds the cable with the virtual grippers' closures, which need fewer substeps than the
         # jaws' friction grasp of the pull: six tie the knot in every run (five miss about one in ten).
-        tie_substeps = getattr(args, "tie_substeps", None)
         knot_tie = 6 if self.native and self.task == "knot" and args.contact_response == "propagation" else None
-        self.tie_substeps = int(tie_substeps or knot_tie or self.sim_substeps)
+        self.tie_substeps = int(knot_tie or self.sim_substeps)
         self.tie_dt = self.frame_dt / self.tie_substeps
         # Under the propagation response the knot's cable ignores contact between links two apart: on the bent
         # cable they touch at the bend, where the rod joints already keep them apart, and the contact's exact
@@ -422,7 +416,6 @@ class Example:
         self.track_a, self.track_b = Track(), Track()
         self.bases = KNOT_BASES if self.task == "knot" else BASES
         self.pole = False
-        self.anchor = False
         self.held = (0, -1)  # cable bodies the arms hold at the end of the task (None: free)
         self.ik_seeds = [list(FRANKA_Q), list(FRANKA_Q)]
         if self.task == "twist":
@@ -439,7 +432,7 @@ class Example:
             # twist the cable in opposite senses at its ends. Joint 7 follows the roll one to one, so each roll
             # starts where it leaves both wrists inside joint 7's range for the whole stroke.
             start_roll = (1.0, 2.4)
-            roll_total = self.twist_roll
+            roll_total = TWIST_ROLL
             rest = (ALONG_MINUS_Y, ALONG_PLUS_Y)
 
             def hand(arm, a):
@@ -676,88 +669,21 @@ class Example:
 
     def _step_tie(self):
         """One frame of the tie: the hands' targets as usual, the virtual grippers applied before every substep."""
-        if self.grip_joints and self.native:
-            # The closures are re-anchored by a kernel, so the whole frame replays as one graph.
-            self.update_ik_targets()
-            self._grip_frame()
-            if self.use_graph:
-                if getattr(self, "_tie_graph", None) is None:
-                    with wp.ScopedDevice(self.device), wp.ScopedCapture() as capture:
-                        self._simulate_tie()
-                    self._tie_graph = capture.graph
-                with wp.ScopedDevice(self.device):
-                    wp.capture_launch(self._tie_graph)
-            else:
-                self._simulate_tie()
-            self._grips_engaged = True
-            self.sim_time += self.frame_dt
-            return
+        # The knot runs only natively, where the closures are re-anchored by a kernel: the whole frame replays as one
+        # graph.
         self.update_ik_targets()
-        self.ik_solver.step(self.ik_q, self.ik_q, iterations=self.ik_iters)
-        wp.launch(
-            _scatter_targets,
-            dim=2 * self.world_count,
-            inputs=[self.ik_q, self.ik_fingers, FRANKA_COORDS, 1.0 / self.frame_dt, self.ik_previous_q],
-            outputs=[self.control_joint_target_q, self.control_joint_target_qd],
-            device=self.device,
-        )
-        for substep in range(self.sim_substeps):
-            self.state_0.clear_forces()
-            self._apply_drives(self.sim_time + substep * self.sim_dt, self.sim_dt)
-            self.collision_pipeline.collide(self.state_0, self.contacts)
-            self.solver.step(self.state_0, self.state_1, self.control, self.contacts, self.sim_dt)
-            if not self.native:
-                newton.eval_ik(self.model, self.state_1, self.state_1.joint_q, self.state_1.joint_qd)
-            if self.use_graph and self.sim_substeps % 2 == 1 and substep == self.sim_substeps - 1:
-                self.state_0.assign(self.state_1)
-            else:
-                self.state_0, self.state_1 = self.state_1, self.state_0
+        self._grip_frame()
+        if self.use_graph:
+            if getattr(self, "_tie_graph", None) is None:
+                with wp.ScopedDevice(self.device), wp.ScopedCapture() as capture:
+                    self._simulate_tie()
+                self._tie_graph = capture.graph
+            with wp.ScopedDevice(self.device):
+                wp.capture_launch(self._tie_graph)
+        else:
+            self._simulate_tie()
+        self._grips_engaged = True
         self.sim_time += self.frame_dt
-
-    def _apply_drives(self, time, dt):
-        """Move each driven link to its virtual gripper's position, with the gripper's velocity.
-
-        On a stretchable cable the link is placed outright. On an inextensible one no link can be: its joints
-        have no coordinates to take up the offset. Its gripper's ball closure is engaged at the gripper instead,
-        and the solver brings the link there with the rest of the cable.
-        """
-        active = [(k, tr) for k, tr in self.drives if tr.times[0] <= time <= tr.times[-1]]
-        n = self.cable_bodies_per_world
-        if not active:
-            if self.grip_joints and getattr(self, "_grips_engaged", False):
-                self._engage_grips(np.zeros(len(self.grip_joints), dtype=bool), None)
-            return
-        if not hasattr(self, "_cable_arts"):
-            arts = np.unique(self.model.joint_articulation.numpy()[self.cable_joints])
-            self._cable_arts = wp.array(arts[arts >= 0], dtype=wp.int32, device=self.device)
-        body_q = self.state_0.body_q.numpy()
-        body_qd = self.state_0.body_qd.numpy()
-        if self.grip_joints:
-            targets = self._reachable({k: np.asarray(tr.sample(time)[0], dtype=np.float64) for k, tr in active})
-            enabled = np.zeros(len(self.grip_joints), dtype=bool)
-            frames = self.model.joint_X_p.numpy()
-            for k, p0 in targets.items():
-                for w in range(self.world_count):
-                    enabled[w * n + k] = True
-                    frames[self.grip_joints[w * n + k], :3] = p0
-            self._engage_grips(enabled, frames)
-        placed = [] if self.grip_joints else active
-        if not placed:
-            return
-        for k, tr in placed:
-            p0 = tr.sample(time)[0]
-            p1 = tr.sample(min(time + dt, tr.times[-1]))[0]
-            for w in range(self.world_count):
-                b = self.cable_bodies[w * n + k]
-                body_q[b, :3] = p0
-                body_qd[b, :3] = (p1 - p0) / dt
-                body_qd[b, 3:6] = 0.0
-        self.state_0.body_q.assign(body_q)
-        self.state_0.body_qd.assign(body_qd)
-        if self.native and self._cable_arts.shape[0] > 0:
-            newton.eval_ik(
-                self.model, self.state_0, self.state_0.joint_q, self.state_0.joint_qd, indices=self._cable_arts
-            )
 
     def _reachable(self, targets, time=None):
         """Pull the grippers' targets [m] together until each pair lies within the cable between their links.
@@ -825,8 +751,6 @@ class Example:
 
     def _slip_knot(self):
         """The knot's cable slides on itself from the grasp on; the fingers hold it as before (see _KNOT_CABLE_MU)."""
-        if not self.inextensible:
-            return
         body = self.model.shape_body.numpy()
         mu = self.model.shape_material_mu.numpy()
         mu[np.isin(body, self.cable_bodies)] = _KNOT_CABLE_MU
@@ -840,8 +764,6 @@ class Example:
         (a stretchable one loses them in its implicit stretch spring); they shake it beyond the looser grip. The
         light damping of the tie is kept until then: damped this heavily, the cable does not form the knot.
         """
-        if not self.inextensible:
-            return
         qd_start = self.model.joint_qd_start.numpy()
         rods = [j for j in self.cable_joints if self.model.joint_type.numpy()[j] == int(newton.JointType.ROD)]
         dofs = np.concatenate([np.arange(qd_start[j], qd_start[j + 1]) for j in rods])
@@ -993,15 +915,7 @@ class Example:
     def _build_ik_model(self):
         # One Franka at the origin solves every arm's problem: targets are shifted into each arm's base frame.
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
-        builder.add_urdf(
-            newton.utils.download_asset("franka_emika_panda") / "urdf/fr3_franka_hand.urdf",
-            xform=wp.transform(wp.vec3(0.0, 0.0, SURFACE_Z), wp.quat_identity()),
-            floating=False,
-            enable_self_collisions=False,
-            parse_visuals_as_colliders=False,
-            force_show_colliders=False,
-            joint_damping_mode="passive",
-        )
+        self._add_franka(builder, (0.0, 0.0))
         builder.joint_q[:FRANKA_COORDS] = FRANKA_Q
         self.ik_model = builder.finalize()
         self.hand_body = _find_label_index(self.ik_model.body_label, "fr3_hand")
@@ -1146,13 +1060,6 @@ class Example:
             builder.color()
         self.model = builder.finalize()
         self.device = self.model.device
-        if self.task == "knot" and self.knot_dahl:
-            # A plastic cable: Dahl friction in its bending keeps the shape it is bent into.
-            material = self.model.steel if self.native else self.model.vbd
-            for name, value in (("dahl_eps_max", DAHL_EPS_MAX), ("dahl_tau", DAHL_TAU)):
-                values = getattr(material, name).numpy()
-                values[self.cable_joints] = value
-                getattr(material, name).assign(values)
 
     def _static_shape_pairs(self) -> wp.array:
         static = set(self.static_shapes)
@@ -1255,11 +1162,6 @@ class Example:
                             -1, body, parent_xform=wp.transform(position, wp.quat_identity()), enabled=False
                         )
                     )
-        if self.anchor:
-            # The cable's start is fixed to the table.
-            self.clamps.pin(builder, cable_body_start)
-            if self.clamps.bodies:
-                raise RuntimeError("the cable's anchor must be its rod root")
 
     # ------------------------------------------------------------------
     # Solvers
@@ -1270,7 +1172,7 @@ class Example:
                 self.model,
                 args,
                 args.steel_iterations,
-                contact_rows=int(args.contact_rows) if args.contact_rows else 24 * self.cable_bodies_per_world + 128,
+                contact_rows=24 * self.cable_bodies_per_world + 128,
                 enable_joint_limits=True,
                 # The knot's inextensible chain is rigidly coupled: every sweep's impulses must reach the whole tree.
                 propagation_interval=1 if self.task == "knot" else 3,
@@ -1420,8 +1322,7 @@ class Example:
             if self.task == "knot":
                 dets = [_knot_determinant(pts, seed) for seed in range(3)]
                 det = max(set(dets), key=dets.count)
-                want = 1 if not self.knot_handoff else 3
-                assert det == want, f"World {world}: knot determinant {det} (expected {want}: an overhand knot is 3)"
+                assert det == 3, f"World {world}: knot determinant {det} (expected 3: an overhand knot)"
             elif self.task == "twist":
                 a, b = tcp[world, 0], tcp[world, 1]
                 axis = (b - a) / max(np.linalg.norm(b - a), 1e-9)
@@ -1447,36 +1348,21 @@ class Example:
     def task_frames(args) -> int:
         """Frames that run the selected task through its last keyframe."""
         plan = Example.__new__(Example)
-        plan.task, plan.twist_roll, plan.knot_handoff = args.task, float(args.twist_roll), not args.knot_control
+        plan.task = args.task
         plan._plan_task()
         return math.ceil(plan.duration * 60) + 1
 
     @staticmethod
     def create_parser():
-        parser = cable_solver.create_parser(baseline="coupled")
+        parser = cable_solver.create_parser(baseline="coupled", solve_mode="colored")
         parser.set_defaults(contact_response=None)
         newton.examples.add_coupled_view_args(parser)
         newton.examples.add_world_count_arg(parser)
         parser.add_argument("--task", choices=("twist", "wrap", "knot"), default="twist", help="Bimanual task.")
         parser.add_argument(
-            "--knot-control", action="store_true", help="Knot: skip the handoff (a negative control; no knot forms)."
-        )
-        parser.add_argument(
-            "--knot-dahl",
-            action="store_true",
-            help="Knot: Dahl friction in the cable's bending, so it keeps the shape it is bent into (a plastic cable).",
-        )
-        parser.add_argument(
             "--rigid-solver", choices=("mujoco", "steel"), default="mujoco", help="Solver that owns the arms."
         )
-        parser.add_argument(
-            "--twist-roll", type=float, default=-3.0, help="Twist: each wrist's roll about the cable [rad]."
-        )
         parser.add_argument("--substeps", type=int, default=None, help="Substeps per frame.")
-        parser.add_argument(
-            "--tie-substeps", type=int, default=None, help="Knot: substeps per frame while the virtual grippers tie it."
-        )
-        parser.add_argument("--contact-rows", type=int, default=None, help="Native Steel: per-world contact rows.")
         parser.add_argument("--steel-iterations", type=int, default=None, help="Steel PGS iterations.")
         parser.add_argument("--vbd-iterations", type=int, default=20, help="VBD iterations per coupled substep.")
         parser.add_argument("--mujoco-iterations", type=int, default=100, help="MuJoCo solver iterations.")

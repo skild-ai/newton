@@ -398,8 +398,8 @@ class Example:
 
 
 if __name__ == "__main__":
-    parser = cable_solver.create_parser(extra_solvers=("kamino",))
-    cable_solver.add_world_count_arg(parser)
+    parser = cable_solver.create_parser(extra_solvers=("kamino",), solve_mode="colored")
+    newton.examples.add_world_count_arg(parser)
     parser.add_argument("--iterations", dest="iterations", type=int, default=None)
     parser.add_argument("--substeps", dest="substeps", type=int, default=None)
     parser.set_defaults(num_frames=int(Example.FPS * Example.TOTAL_TIME))

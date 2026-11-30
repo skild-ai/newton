@@ -954,7 +954,7 @@ class Example:
 
     @staticmethod
     def create_parser():
-        parser = cable_solver.create_parser()
+        parser = cable_solver.create_parser(solve_mode="colored")
         # The table moves only through cable tension wrapped around the pulleys. The propagation response tracks
         # the commanded path at 10 substeps of 64 iterations, propagating after every iteration, about five times
         # faster than the immediate response's exact sweep (10 substeps of 192 iterations).

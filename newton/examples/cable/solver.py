@@ -12,7 +12,7 @@ import newton
 import newton.examples
 
 
-def create_parser(baseline="vbd", extra_solvers=()):
+def create_parser(baseline="vbd", extra_solvers=(), solve_mode="serial"):
     parser = newton.examples.create_parser()
     parser.add_argument(
         "--solver",
@@ -23,8 +23,8 @@ def create_parser(baseline="vbd", extra_solvers=()):
     parser.add_argument(
         "--solve-mode",
         choices=("serial", "colored"),
-        default="serial",
-        help="Contact sweep order for Steel's immediate articulation response.",
+        default=solve_mode,
+        help="Steel: sweep the contacts in order (serial) or in batches of contacts that share no body (colored).",
     )
     parser.add_argument(
         "--rod-substeps",
@@ -84,11 +84,6 @@ def arm_contact_response(args, default="propagation"):
     if getattr(args, "contact_response", None) is None:
         args.contact_response = default
     return args.contact_response
-
-
-def add_world_count_arg(parser):
-    """Add ``--world-count``: the cable examples replicate their scene into that many independent worlds."""
-    return newton.examples.add_world_count_arg(parser)
 
 
 def replicate_worlds(template, args, clamps, *, ground=True, ground_cfg=None):

@@ -473,8 +473,8 @@ class Example:
 
     @staticmethod
     def create_parser():
-        parser = cable_solver.create_parser()
-        cable_solver.add_world_count_arg(parser)
+        parser = cable_solver.create_parser(solve_mode="colored")
+        newton.examples.add_world_count_arg(parser)
         parser.add_argument("--segments", type=int, default=40, help="Number of cable segments")
         parser.add_argument("--no-dahl", action="store_true", help="Disable Dahl friction (purely elastic)")
         parser.add_argument("--eps-max", type=float, default=2.0, help="Maximum plastic strain [rad]")

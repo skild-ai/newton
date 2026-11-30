@@ -288,5 +288,5 @@ class Example:
 
 
 if __name__ == "__main__":
-    viewer, args = newton.examples.init(cable_solver.create_parser(extra_solvers=("kamino",)))
+    viewer, args = newton.examples.init(cable_solver.create_parser(extra_solvers=("kamino",), solve_mode="colored"))
     newton.examples.run(Example(viewer, args), args)
