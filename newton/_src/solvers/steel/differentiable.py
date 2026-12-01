@@ -259,6 +259,9 @@ class DifferentiableOptions:
     barrier_damped_residual: float = 1.0e-4
     """Scaled residual above which a world's barrier derivative is row-damped and flagged
     :attr:`DifferentiableDiagnostics.BARRIER_DAMPED`."""
+    barrier_max_rows: int = 80
+    """Largest barrier system (contact rows plus active limit rows) per world; larger worlds take the implicit
+    adjoint and are flagged :attr:`DifferentiableDiagnostics.BARRIER_HARD_ROWS`."""
     barrier_smooth_gap: bool = True
     """Replace the contact gap bias of ``pgs_adjoint="barrier"`` by a softplus of width ``dt sqrt(C_ii e)`` with a
     sigmoid-blended Baumgarte slope, in the backward only."""
@@ -430,6 +433,7 @@ class DifferentiableStep:
         self.barrier_damped_residual = options.barrier_damped_residual
         self.barrier_smooth_gap = options.barrier_smooth_gap
         self.barrier_tolerance = 1.0e-8
+        self.barrier_max_slots = min(options.barrier_max_rows, solver._articulation_constraint_max)
         # Cumulative [barrier worlds, damped worlds, hard-row fallback worlds] seen by the barrier adjoint.
         self.barrier_status = wp.zeros(3, dtype=wp.int32, device=device)
         # Test switches: the serial factorization adjoint, and serial untaped sweeps on CUDA.
@@ -1627,40 +1631,47 @@ class DifferentiableStep:
                 outputs=[pair_a, pair_b],
                 device=device,
             )
-            wp.launch(
-                pgs_barrier_adjoint,
-                dim=worlds,
-                inputs=[
-                    c.row_count,
-                    c.row_type,
-                    c.row_parent,
-                    c.row_mu,
-                    c.C,
-                    rhs,
-                    c.rhs,
-                    c.phi,
-                    lam,
-                    lam.grad,
-                    pair_a,
-                    pair_b,
-                    self.barrier_energy,
-                    solver._baumgarte,
-                    solver._contact_speculative_scale,
-                    dt,
-                    int(self.barrier_smooth_gap),
-                    self.barrier_iterations,
-                    self.barrier_tolerance,
-                    self.barrier_damped_residual,
-                    Wm,
-                    Am,
-                    vec,
-                    slot_row,
-                    kinds,
-                    perm,
-                ],
-                outputs=[c.C.grad, rhs.grad, c.phi.grad, impulse, handled, residual, flags, self.barrier_status],
-                device=device,
-            )
+            handled.zero_()
+            for lanes, min_slots, max_slots in self._barrier_bands(device):
+                wp.launch(
+                    pgs_barrier_adjoint,
+                    dim=(worlds, lanes),
+                    block_dim=lanes,
+                    inputs=[
+                        c.row_count,
+                        c.row_type,
+                        c.row_parent,
+                        c.row_mu,
+                        c.C,
+                        rhs,
+                        c.rhs,
+                        c.phi,
+                        lam,
+                        lam.grad,
+                        pair_a,
+                        pair_b,
+                        self.barrier_energy,
+                        solver._baumgarte,
+                        solver._contact_speculative_scale,
+                        dt,
+                        int(self.barrier_smooth_gap),
+                        self.barrier_iterations,
+                        self.barrier_tolerance,
+                        self.barrier_damped_residual,
+                        lanes,
+                        min_slots,
+                        max_slots,
+                        int(max_slots == self.barrier_max_slots),
+                        Wm,
+                        Am,
+                        vec,
+                        slot_row,
+                        kinds,
+                        perm,
+                    ],
+                    outputs=[c.C.grad, rhs.grad, c.phi.grad, impulse, handled, residual, flags, self.barrier_status],
+                    device=device,
+                )
             wp.launch(
                 pgs_implicit_adjoint,
                 dim=worlds,
@@ -1687,6 +1698,16 @@ class DifferentiableStep:
             )
 
         tape.record_func(backward, [c.C, rhs, c.phi, lam])
+
+    def _barrier_bands(self, device) -> list[tuple[int, int, int]]:
+        """(lanes, min_slots, max_slots) per barrier launch: one warp per small world, four per large one."""
+        if not wp.get_device(device).is_cuda:
+            return [(1, -1, self.barrier_max_slots)]
+        split = min(48, self.barrier_max_slots)
+        bands = [(TILE_LANES, -1, split)]
+        if self.barrier_max_slots > split:
+            bands.append((4 * TILE_LANES, split, self.barrier_max_slots))
+        return bands
 
     def _reserve_rows(self, launch, slot_counter: wp.array, world_index=None) -> None:
         """Reserve one row family like the default's _reserve_rows: per world in articulation order if ordered."""

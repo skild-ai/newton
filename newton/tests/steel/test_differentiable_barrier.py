@@ -48,7 +48,7 @@ class _Problem:
             self.lam[i, :m] = w["lam"]
             self.pair[i, :m] = w["pair"]
 
-    def solve(self, rhs, C, phi, lam_bar, *, energy, smooth_gap=1, dt=0.01, iterations=40):
+    def solve(self, rhs, C, phi, lam_bar, *, energy, smooth_gap=1, dt=0.01, iterations=40, lanes=32):
         """Barrier impulses and the VJP (rhs_bar, C_bar, phi_bar) for cotangent ``lam_bar``."""
         device = self.device
         n = len(self.worlds)
@@ -66,9 +66,11 @@ class _Problem:
             "flags": wp.zeros(n, dtype=wp.int32, device=device),
             "status": wp.zeros(3, dtype=wp.int32, device=device),
         }
+        lanes = lanes if wp.get_device(device).is_cuda else 1
         wp.launch(
             pgs_barrier_adjoint,
-            dim=n,
+            dim=(n, lanes),
+            block_dim=lanes,
             inputs=[
                 array(self.count, wp.int32),
                 array(self.type, wp.int32),
@@ -90,6 +92,10 @@ class _Problem:
                 iterations,
                 1.0e-12,
                 1.0e-4,
+                lanes,
+                -1,
+                _ROWS,
+                1,
                 wp.zeros((n, _ROWS, _ROWS), dtype=wp.float64, device=device),
                 wp.zeros((n, _ROWS, _ROWS), dtype=wp.float64, device=device),
                 wp.zeros((n, VECTOR_ROWS, _ROWS), dtype=wp.float64, device=device),
@@ -156,6 +162,10 @@ def test_barrier_vjp_matches_finite_differences(test, device):
     np.testing.assert_array_equal(base["handled"], 1)
     test.assertTrue(np.all(base["residual"] < 1.0e-6), base["residual"])
     test.assertEqual(int(base["status"][1]), 0)
+    # Four warps per world solve the same system.
+    wide = problem.solve(problem.rhs, problem.C, problem.phi, lam_bar, energy=energy, lanes=128)
+    for key in ("impulse", "rhs_bar", "C_bar", "phi_bar"):
+        np.testing.assert_allclose(wide[key], base[key], rtol=1.0e-5, atol=1.0e-7)
     # The limit row is held at zero velocity: its barrier impulse solves the equality, the contacts stay interior.
     for world in range(len(problem.worlds)):
         for a in (0, 3):

@@ -106,21 +106,64 @@ def _mobile(Wm: wp.array3d[wp.float64], world: int, a: int) -> bool:
 
 
 @wp.func
+def _sync():
+    """Block-wide barrier: a reduction orders earlier global writes before later reads."""
+    return wp.tile_extract(wp.tile_sum(wp.tile(0.0)), 0)
+
+
+@wp.func
+def _sum(x: wp.float64) -> wp.float64:
+    return wp.tile_extract(wp.tile_sum(wp.tile(x)), 0)
+
+
+@wp.func
+def _max(x: wp.float64) -> wp.float64:
+    return wp.tile_extract(wp.tile_max(wp.tile(x)), 0)
+
+
+@wp.func
+def _min(x: wp.float64) -> wp.float64:
+    return wp.tile_extract(wp.tile_min(wp.tile(x)), 0)
+
+
+@wp.func
+def _row_dot(
+    M: wp.array3d[wp.float64],
+    vec: wp.array3d[wp.float64],
+    world: int,
+    i: int,
+    row: int,
+    start: int,
+    end: int,
+    lane: int,
+    lanes: int,
+) -> wp.float64:
+    """sum_j M[i, j] vec[row, j] over [start, end); lanes split the columns, so reads are coalesced."""
+    part = wp.float64(0.0)
+    for j in range(start + lane, end, lanes):
+        part += M[world, i, j] * vec[world, row, j]
+    return _sum(part)
+
+
+@wp.func
 def _error(
     world: int,
     k: int,
+    lane: int,
+    lanes: int,
     kinds: wp.array2d[int],
     Wm: wp.array3d[wp.float64],
     vec: wp.array3d[wp.float64],
 ) -> wp.float64:
     """Largest scaled residual in velocity units; also stores the mismatch ``v - b - W p``."""
-    for i in range(k):
+    for i in range(lane, k, lanes):
         value = vec[world, V_V, i] - vec[world, V_B, i]
         for j in range(k):
             value -= Wm[world, i, j] * vec[world, V_P, j]
         vec[world, V_MISMATCH, i] = value
+    _sync()
     worst = wp.float64(0.0)
-    for a in range(k):
+    for a in range(lane, k, lanes):
         kind = kinds[world, a]
         if kind == SLOT_TANGENT:
             continue
@@ -157,15 +200,17 @@ def _error(
                 z = wp.max(z, wp.max(wp.abs(vec[world, V_MISMATCH, a + 1]), wp.abs(vec[world, V_MISMATCH, a + 2])))
         z = z / scale_b
         if not wp.isfinite(z):
-            return wp.float64(wp.inf)
+            z = wp.float64(1.0e300)
         worst = wp.max(worst, z)
-    return worst
+    return _max(worst)
 
 
 @wp.func
 def _factor(
     world: int,
     k: int,
+    lane: int,
+    lanes: int,
     kinds: wp.array2d[int],
     Wm: wp.array3d[wp.float64],
     vec: wp.array3d[wp.float64],
@@ -178,16 +223,18 @@ def _factor(
     for a in range(k):
         kind = kinds[world, a]
         if kind == SLOT_LIMIT:
-            for j in range(k):
+            for j in range(lane, k, lanes):
                 Am[world, a, j] = Wm[world, a, j]
         elif kind == SLOT_NORMAL:
             pn = vec[world, V_P, a]
-            for j in range(k):
-                Am[world, a, j] = pn * Wm[world, a, j]
-            Am[world, a, a] = Am[world, a, a] + vec[world, V_V, a]
-            if not _mobile(Wm, world, a):
-                for j in range(k):
-                    Am[world, a, j] = wp.where(j == a, wp.float64(1.0), zero)
+            mobile = _mobile(Wm, world, a)
+            for j in range(lane, k, lanes):
+                value = pn * Wm[world, a, j]
+                if j == a:
+                    value += vec[world, V_V, a]
+                if not mobile:
+                    value = wp.where(j == a, wp.float64(1.0), zero)
+                Am[world, a, j] = value
         elif kind == SLOT_CONE:
             mu = vec[world, V_MU, a]
             pn = vec[world, V_P, a]
@@ -201,7 +248,8 @@ def _factor(
             if r > zero:
                 h1 = vec[world, V_P, a + 1] / r
                 h2 = vec[world, V_P, a + 2] / r
-            for j in range(k):
+            mobile = _mobile(Wm, world, a)
+            for j in range(lane, k, lanes):
                 zn = Wm[world, a, j]
                 z1 = Wm[world, a + 1, j]
                 z2 = Wm[world, a + 2, j]
@@ -219,75 +267,104 @@ def _factor(
                 elif j == a + 2:
                     c2 += eta - h2 * v2
                     c1 -= h1 * v2
+                if not mobile:
+                    cn = wp.where(j == a, wp.float64(1.0), zero)
+                if not mobile or mu == zero:
+                    c1 = wp.where(j == a + 1, wp.float64(1.0), zero)
+                    c2 = wp.where(j == a + 2, wp.float64(1.0), zero)
                 Am[world, a, j] = cn
                 Am[world, a + 1, j] = c1
                 Am[world, a + 2, j] = c2
-            if not _mobile(Wm, world, a) or mu == zero:
-                start = a + 1
-                if not _mobile(Wm, world, a):
-                    start = a
-                for i in range(start, a + 3):
-                    for j in range(k):
-                        Am[world, i, j] = wp.where(i == j, wp.float64(1.0), zero)
+    _sync()
     if damping > zero:
         # Row-relative damping keeps each equation's units and scale.
         for i in range(k):
-            total = zero
-            for j in range(k):
-                total += wp.abs(Am[world, i, j])
-            Am[world, i, i] = Am[world, i, i] + damping * wp.max(total, wp.float64(1.0e-12))
-    for i in range(k):
+            part = wp.float64(0.0)
+            for j in range(lane, k, lanes):
+                part += wp.abs(Am[world, i, j])
+            total = _sum(part)
+            if lane == 0:
+                Am[world, i, i] = Am[world, i, i] + damping * wp.max(total, wp.float64(1.0e-12))
+    for i in range(lane, k, lanes):
         perm[world, i] = i
+    _sync()
+    ok = int(1)
     for c in range(k):
-        pivot = c
-        best = wp.abs(Am[world, c, c])
-        for i in range(c + 1, k):
+        best = wp.float64(-1.0)
+        best_row = c
+        for i in range(c + (lane - c % lanes + lanes) % lanes, k, lanes):
             value = wp.abs(Am[world, i, c])
+            if not wp.isfinite(value):
+                value = wp.float64(1.0e300)
             if value > best:
                 best = value
-                pivot = i
-        if not wp.isfinite(best) or not (best > wp.float64(1.0e-30)):
-            return False
+                best_row = i
+        winner = wp.tile_extract(wp.tile_argmax(wp.tile(best)), 0)
+        pivot = wp.tile_extract(wp.tile(best_row), winner)
+        magnitude = _max(best)
+        if not (magnitude > wp.float64(1.0e-30)) or not (magnitude < wp.float64(1.0e300)):
+            ok = 0
+            break
         if pivot != c:
-            for j in range(k):
+            for j in range(lane, k, lanes):
                 tmp = Am[world, c, j]
                 Am[world, c, j] = Am[world, pivot, j]
                 Am[world, pivot, j] = tmp
-            tmp_p = perm[world, c]
-            perm[world, c] = perm[world, pivot]
-            perm[world, pivot] = tmp_p
+            if lane == 0:
+                tmp_p = perm[world, c]
+                perm[world, c] = perm[world, pivot]
+                perm[world, pivot] = tmp_p
+        _sync()
         inv = wp.float64(1.0) / Am[world, c, c]
-        for i in range(c + 1, k):
-            factor = Am[world, i, c] * inv
-            Am[world, i, c] = factor
-            if factor != zero:
-                for j in range(c + 1, k):
-                    Am[world, i, j] = Am[world, i, j] - factor * Am[world, c, j]
-    return True
+        n = k - c - 1
+        # Lanes split the trailing block element-wise, consecutive lanes on consecutive columns.
+        for e in range(lane, n * n, lanes):
+            i = c + 1 + e // n
+            j = c + 1 + e % n
+            Am[world, i, j] = Am[world, i, j] - Am[world, i, c] * inv * Am[world, c, j]
+        _sync()
+        for i in range(c + 1 + lane, k, lanes):
+            Am[world, i, c] = Am[world, i, c] * inv
+        _sync()
+    return ok != 0
 
 
 @wp.func
-def _solve(world: int, k: int, Am: wp.array3d[wp.float64], perm: wp.array2d[int], vec: wp.array3d[wp.float64]):
+def _solve(
+    world: int,
+    k: int,
+    lane: int,
+    lanes: int,
+    Am: wp.array3d[wp.float64],
+    perm: wp.array2d[int],
+    vec: wp.array3d[wp.float64],
+):
     """V_DP = A^-1 V_RHS with P A = L U."""
-    for i in range(k):
+    for i in range(lane, k, lanes):
         vec[world, V_DP, i] = vec[world, V_RHS, perm[world, i]]
-    for i in range(k):
-        value = vec[world, V_DP, i]
-        for j in range(i):
-            value -= Am[world, i, j] * vec[world, V_DP, j]
-        vec[world, V_DP, i] = value
-    for ii in range(k):
-        i = k - 1 - ii
-        value = vec[world, V_DP, i]
-        for j in range(i + 1, k):
-            value -= Am[world, i, j] * vec[world, V_DP, j]
-        vec[world, V_DP, i] = value / Am[world, i, i]
+    _sync()
+    for j in range(k):
+        x = vec[world, V_DP, j]
+        for i in range(j + 1 + lane, k, lanes):
+            vec[world, V_DP, i] = vec[world, V_DP, i] - Am[world, i, j] * x
+        _sync()
+    for jj in range(k):
+        j = k - 1 - jj
+        x = vec[world, V_DP, j] / Am[world, j, j]
+        _sync()
+        if lane == 0:
+            vec[world, V_DP, j] = x
+        for i in range(lane, j, lanes):
+            vec[world, V_DP, i] = vec[world, V_DP, i] - Am[world, i, j] * x
+        _sync()
 
 
 @wp.func
 def _direction(
     world: int,
     k: int,
+    lane: int,
+    lanes: int,
     kinds: wp.array2d[int],
     Wm: wp.array3d[wp.float64],
     Am: wp.array3d[wp.float64],
@@ -298,7 +375,7 @@ def _direction(
 ):
     """Newton direction towards ``p_n v_n = scale e``; ``correct`` adds the affine step's second-order terms."""
     zero = wp.float64(0.0)
-    for a in range(k):
+    for a in range(lane, k, lanes):
         kind = kinds[world, a]
         if kind == SLOT_LIMIT:
             vec[world, V_RHS, a] = vec[world, V_MISMATCH, a] - vec[world, V_V, a]
@@ -344,13 +421,15 @@ def _direction(
             if not _mobile(Wm, world, a):
                 for i in range(a, a + _block(kind)):
                     vec[world, V_RHS, i] = zero
-    _solve(world, k, Am, perm, vec)
-    for i in range(k):
+    _sync()
+    _solve(world, k, lane, lanes, Am, perm, vec)
+    for i in range(lane, k, lanes):
         value = -vec[world, V_MISMATCH, i]
         for j in range(k):
             value += Wm[world, i, j] * vec[world, V_DP, j]
         vec[world, V_DV, i] = value
-    for a in range(k):
+    _sync()
+    for a in range(lane, k, lanes):
         value = zero
         if kinds[world, a] == SLOT_CONE:
             r = vec[world, V_MU, a] * vec[world, V_P, a]
@@ -364,11 +443,18 @@ def _direction(
                     - vec[world, V_P, a + 2] * (vec[world, V_DV, a + 2] + vec[world, V_MISMATCH, a + 2])
                 ) / r
         vec[world, V_DETA, a] = value
+    _sync()
 
 
 @wp.func
 def _cone_step(
-    x: wp.float64, y1: wp.float64, y2: wp.float64, dx: wp.float64, dy1: wp.float64, dy2: wp.float64, cap: wp.float64
+    x: wp.float64,
+    y1: wp.float64,
+    y2: wp.float64,
+    dx: wp.float64,
+    dy1: wp.float64,
+    dy2: wp.float64,
+    cap: wp.float64,
 ) -> wp.float64:
     """Largest step in [0, cap] keeping (x, y) inside the Lorentz cone; the test is monotone along the segment."""
     ex = x + cap * dx
@@ -392,11 +478,17 @@ def _cone_step(
 
 @wp.func
 def _step(
-    world: int, k: int, kinds: wp.array2d[int], Wm: wp.array3d[wp.float64], vec: wp.array3d[wp.float64]
+    world: int,
+    k: int,
+    lane: int,
+    lanes: int,
+    kinds: wp.array2d[int],
+    Wm: wp.array3d[wp.float64],
+    vec: wp.array3d[wp.float64],
 ) -> wp.float64:
     cap = wp.float64(1.0)
     zero = wp.float64(0.0)
-    for a in range(k):
+    for a in range(lane, k, lanes):
         kind = kinds[world, a]
         if (kind != SLOT_NORMAL and kind != SLOT_CONE) or not _mobile(Wm, world, a):
             continue
@@ -428,20 +520,22 @@ def _step(
                 vec[world, V_DV, a + 2],
                 cap,
             )
-    return cap
+    return _min(cap)
 
 
 @wp.func
 def _gap(
     world: int,
     k: int,
+    lane: int,
+    lanes: int,
     kinds: wp.array2d[int],
     Wm: wp.array3d[wp.float64],
     vec: wp.array3d[wp.float64],
     step: wp.float64,
 ) -> wp.float64:
     total = wp.float64(0.0)
-    for a in range(k):
+    for a in range(lane, k, lanes):
         kind = kinds[world, a]
         if (kind != SLOT_NORMAL and kind != SLOT_CONE) or not _mobile(Wm, world, a):
             continue
@@ -457,13 +551,14 @@ def _gap(
             v2 = vec[world, V_V, a + 2] + step * vec[world, V_DV, a + 2]
             g = (g + mu * pn * eta + t1 * v1 + t2 * v2) / wp.float64(3.0)
         total += g
-    return total
+    return _sum(total)
 
 
 @wp.func
-def _copy_row(world: int, k: int, vec: wp.array3d[wp.float64], src: int, dst: int):
-    for i in range(k):
+def _copy_row(world: int, k: int, lane: int, lanes: int, vec: wp.array3d[wp.float64], src: int, dst: int):
+    for i in range(lane, k, lanes):
         vec[world, dst, i] = vec[world, src, i]
+    _sync()
 
 
 @wp.kernel
@@ -488,6 +583,10 @@ def pgs_barrier_adjoint(
     max_iterations: int,
     tolerance: float,
     damped_residual: float,
+    lanes: int,
+    min_slots: int,
+    max_slots: int,
+    last_band: int,
     Wm: wp.array3d[wp.float64],
     Am: wp.array3d[wp.float64],
     vec: wp.array3d[wp.float64],
@@ -504,18 +603,19 @@ def pgs_barrier_adjoint(
     flags: wp.array[int],
     status: wp.array[int],
 ):
-    """One world: barrier solve over its contact and active limit rows, then the VJP into C, rhs and the gap.
+    """One block of ``lanes`` threads per world: barrier solve over its contact and active limit rows, then the VJP
+    into C, rhs and the gap.
 
-    A world with other row kinds is left unhandled (``handled = 0``) for the hard implicit adjoint.
+    A launch handles the worlds with ``min_slots < slots <= max_slots``; the band with ``min_slots < 0`` also handles
+    empty and unsupported worlds. Worlds with other row kinds, or above ``max_slots`` in the ``last_band``, are left
+    unhandled (``handled = 0``) for the implicit adjoint.
     """
-    world = wp.tid()
+    world, lane = wp.tid()
     m = row_count[world]
-    handled[world] = 0
-    residual[world] = 0.0
     zero = wp.float64(0.0)
-    for i in range(m):
-        barrier_impulse[world, i] = 0.0
+    first_band = min_slots < 0
     # Compact the rows into slots: a cone block (normal + both friction rows), a lone normal, or an active limit.
+    # Every lane walks the rows; lane 0 writes.
     k = int(0)
     friction_rows = int(0)
     paired_rows = int(0)
@@ -533,49 +633,69 @@ def pgs_barrier_adjoint(
                 ):
                     paired = 1
             if paired != 0:
-                slot_row[world, k] = i
-                kinds[world, k] = SLOT_CONE
-                slot_row[world, k + 1] = i + 1
-                kinds[world, k + 1] = SLOT_TANGENT
-                slot_row[world, k + 2] = i + 2
-                kinds[world, k + 2] = SLOT_TANGENT
-                vec[world, V_MU, k] = wp.float64(wp.max(row_mu[world, i + 1], 0.0))
+                if lane == 0:
+                    slot_row[world, k] = i
+                    kinds[world, k] = SLOT_CONE
+                    slot_row[world, k + 1] = i + 1
+                    kinds[world, k + 1] = SLOT_TANGENT
+                    slot_row[world, k + 2] = i + 2
+                    kinds[world, k + 2] = SLOT_TANGENT
+                    vec[world, V_MU, k] = wp.float64(wp.max(row_mu[world, i + 1], 0.0))
                 k += 3
                 paired_rows += 2
             else:
-                slot_row[world, k] = i
-                kinds[world, k] = SLOT_NORMAL
-                vec[world, V_MU, k] = zero
+                if lane == 0:
+                    slot_row[world, k] = i
+                    kinds[world, k] = SLOT_NORMAL
+                    vec[world, V_MU, k] = zero
                 k += 1
         elif kind == PGS_CONSTRAINT_TYPE_FRICTION:
             friction_rows += 1
         elif kind == PGS_CONSTRAINT_TYPE_JOINT_LIMIT:
             if lam[world, i] > 0.0:
-                slot_row[world, k] = i
-                kinds[world, k] = SLOT_LIMIT
+                if lane == 0:
+                    slot_row[world, k] = i
+                    kinds[world, k] = SLOT_LIMIT
                 k += 1
         else:
             unsupported += 1
-    if unsupported > 0 or friction_rows != paired_rows:
-        flags[world] = flags[world] | BARRIER_HARD_ROWS
-        wp.atomic_add(status, 2, 1)
+    if first_band:
+        for i in range(lane, m, lanes):
+            barrier_impulse[world, i] = 0.0
+    oversized = k > max_slots and last_band != 0
+    if (unsupported > 0 or friction_rows != paired_rows) and not first_band:
+        return
+    if unsupported > 0 or friction_rows != paired_rows or oversized:
+        if lane == 0:
+            handled[world] = 0
+            residual[world] = 0.0
+            flags[world] = flags[world] | BARRIER_HARD_ROWS
+            wp.atomic_add(status, 2, 1)
+        return
+    if k <= min_slots or k > max_slots:
         return
     if k == 0:
-        handled[world] = 1
-        wp.atomic_add(status, 0, 1)
+        if lane == 0:
+            handled[world] = 1
+            residual[world] = 0.0
+            wp.atomic_add(status, 0, 1)
         return
+    _sync()
 
     for i in range(k):
-        for j in range(k):
-            Wm[world, i, j] = wp.float64(C[world, slot_row[world, i], slot_row[world, j]])
+        ri = slot_row[world, i]
+        for j in range(lane, k, lanes):
+            Wm[world, i, j] = wp.float64(C[world, ri, slot_row[world, j]])
+    for i in range(lane, k, lanes):
         vec[world, V_B, i] = wp.float64(rhs[world, slot_row[world, i]])
         vec[world, V_SLOPE, i] = zero
         vec[world, V_ENERGY, i] = zero
         vec[world, V_ETA, i] = zero
+    _sync()
 
     # Energy per witness: the pair's energy split across its witnesses in this world.
-    total_energy = wp.float64(0.0)
-    for a in range(k):
+    local_energy = wp.float64(0.0)
+    for a in range(lane, k, lanes):
         kind = kinds[world, a]
         if kind != SLOT_NORMAL and kind != SLOT_CONE:
             continue
@@ -591,7 +711,7 @@ def pgs_barrier_adjoint(
         vec[world, V_ENERGY, a] = e
         w = wp.max(Wm[world, a, a], wp.float64(1.0e-9))
         if _mobile(Wm, world, a):
-            total_energy += e
+            local_energy += e
         if smooth_gap != 0 and rhs[world, ia] == rhs_unclamped[world, ia]:
             # Softplus gap of width dt sqrt(mobility e) with a sigmoid-blended Baumgarte slope.
             gap = wp.float64(phi[world, ia])
@@ -609,9 +729,10 @@ def pgs_barrier_adjoint(
                 hard_slope = beta / h
             vec[world, V_B, a] = vec[world, V_B, a] - hard_bias + (beta * gap + (spec - beta) * soft) / h
             vec[world, V_SLOPE, a] = (beta + (spec - beta) * sigma) / h - hard_slope
+    total_energy = _sum(local_energy)
 
     # Warm start: hard impulses lifted into the cone interior; zero-load witnesses start at the scalar root.
-    for a in range(k):
+    for a in range(lane, k, lanes):
         kind = kinds[world, a]
         ia = slot_row[world, a]
         if kind == SLOT_LIMIT:
@@ -646,94 +767,109 @@ def pgs_barrier_adjoint(
                     scale = zero
                 vec[world, V_P, a + 1] = t1 * scale
                 vec[world, V_P, a + 2] = t2 * scale
+    _sync()
     for i in range(k):
-        value = vec[world, V_B, i]
-        for j in range(k):
-            value += Wm[world, i, j] * vec[world, V_P, j]
+        value = vec[world, V_B, i] + _row_dot(Wm, vec, world, i, V_P, 0, k, lane, lanes)
         kind = kinds[world, i]
         if (kind == SLOT_NORMAL or kind == SLOT_CONE) and vec[world, V_P, i] > zero:
             e = vec[world, V_ENERGY, i]
             value = wp.max(wp.abs(value), wp.max(e / vec[world, V_P, i], wp.sqrt(Wm[world, i, i] * e)))
-        vec[world, V_V, i] = value
-    for a in range(k):
+        if lane == 0:
+            vec[world, V_V, i] = value
+    _sync()
+    for a in range(lane, k, lanes):
         if kinds[world, a] == SLOT_CONE:
             v1 = vec[world, V_V, a + 1]
             v2 = vec[world, V_V, a + 2]
             floor = wp.sqrt(wp.max(Wm[world, a, a], wp.float64(1.0e-9)) * vec[world, V_ENERGY, a])
             vec[world, V_ETA, a] = wp.sqrt(v1 * v1 + v2 * v2) + wp.max(vec[world, V_V, a], floor)
+    _sync()
 
-    best = wp.float64(wp.inf)
+    best = wp.float64(1.0e300)
     for it in range(max_iterations + 1):
-        norm = _error(world, k, kinds, Wm, vec)
+        norm = _error(world, k, lane, lanes, kinds, Wm, vec)
         if norm < best or it == 0:
             best = norm
-            _copy_row(world, k, vec, V_P, V_BEST_P)
-            _copy_row(world, k, vec, V_V, V_BEST_V)
-            _copy_row(world, k, vec, V_ETA, V_BEST_ETA)
+            _copy_row(world, k, lane, lanes, vec, V_P, V_BEST_P)
+            _copy_row(world, k, lane, lanes, vec, V_V, V_BEST_V)
+            _copy_row(world, k, lane, lanes, vec, V_ETA, V_BEST_ETA)
         if norm < wp.float64(tolerance) or it == max_iterations:
             break
-        if not _factor(world, k, kinds, Wm, vec, zero, Am, perm):
+        if not _factor(world, k, lane, lanes, kinds, Wm, vec, zero, Am, perm):
             break
         # Predict the attainable complementarity, then reuse the factors for the centred direction.
-        gap = _gap(world, k, kinds, Wm, vec, zero)
-        _direction(world, k, kinds, Wm, Am, perm, vec, zero, 0)
-        _copy_row(world, k, vec, V_DP, V_AFFINE_DP)
-        _copy_row(world, k, vec, V_DV, V_AFFINE_DV)
-        _copy_row(world, k, vec, V_DETA, V_AFFINE_DETA)
-        affine = _step(world, k, kinds, Wm, vec)
+        gap = _gap(world, k, lane, lanes, kinds, Wm, vec, zero)
+        _direction(world, k, lane, lanes, kinds, Wm, Am, perm, vec, zero, 0)
+        _copy_row(world, k, lane, lanes, vec, V_DP, V_AFFINE_DP)
+        _copy_row(world, k, lane, lanes, vec, V_DV, V_AFFINE_DV)
+        _copy_row(world, k, lane, lanes, vec, V_DETA, V_AFFINE_DETA)
+        affine = _step(world, k, lane, lanes, kinds, Wm, vec)
         ratio = wp.clamp(
-            _gap(world, k, kinds, Wm, vec, affine) / wp.max(gap, wp.float64(1.0e-300)), zero, wp.float64(1.0)
+            _gap(world, k, lane, lanes, kinds, Wm, vec, affine) / wp.max(gap, wp.float64(1.0e-300)),
+            zero,
+            wp.float64(1.0),
         )
         scale = wp.max(wp.float64(1.0), ratio * ratio * ratio * gap / wp.max(total_energy, wp.float64(1.0e-300)))
         correct = int(0)
         if scale > wp.float64(1.0):
             correct = 1
-        _direction(world, k, kinds, Wm, Am, perm, vec, scale, correct)
-        alpha = _step(world, k, kinds, Wm, vec)
+        _direction(world, k, lane, lanes, kinds, Wm, Am, perm, vec, scale, correct)
+        alpha = _step(world, k, lane, lanes, kinds, Wm, vec)
         if alpha < wp.float64(1.0):
             alpha *= wp.float64(0.98)
         if not (alpha > wp.float64(1.0e-10)):
             break
-        for i in range(k):
+        for i in range(lane, k, lanes):
             vec[world, V_P, i] = vec[world, V_P, i] + alpha * vec[world, V_DP, i]
             vec[world, V_V, i] = vec[world, V_V, i] + alpha * vec[world, V_DV, i]
             vec[world, V_ETA, i] = vec[world, V_ETA, i] + alpha * vec[world, V_DETA, i]
-    _copy_row(world, k, vec, V_BEST_P, V_P)
-    _copy_row(world, k, vec, V_BEST_V, V_V)
-    _copy_row(world, k, vec, V_BEST_ETA, V_ETA)
+        _sync()
+    _copy_row(world, k, lane, lanes, vec, V_BEST_P, V_P)
+    _copy_row(world, k, lane, lanes, vec, V_BEST_V, V_V)
+    _copy_row(world, k, lane, lanes, vec, V_BEST_ETA, V_ETA)
 
     # A finite unconverged iterate still gives a bounded, world-local damped derivative.
     damped = not (best <= wp.float64(damped_residual))
     ready = False
     if not damped:
-        ready = _factor(world, k, kinds, Wm, vec, zero, Am, perm)
+        ready = _factor(world, k, lane, lanes, kinds, Wm, vec, zero, Am, perm)
     if not ready:
         damped = True
-        ready = _factor(world, k, kinds, Wm, vec, wp.float64(1.0e-4), Am, perm)
+        ready = _factor(world, k, lane, lanes, kinds, Wm, vec, wp.float64(1.0e-4), Am, perm)
         if not ready:
-            ready = _factor(world, k, kinds, Wm, vec, wp.float64(2.0), Am, perm)
+            ready = _factor(world, k, lane, lanes, kinds, Wm, vec, wp.float64(2.0), Am, perm)
     if not ready:
-        flags[world] = flags[world] | BARRIER_HARD_ROWS
-        wp.atomic_add(status, 2, 1)
+        if lane == 0:
+            handled[world] = 0
+            residual[world] = 0.0
+            flags[world] = flags[world] | BARRIER_HARD_ROWS
+            wp.atomic_add(status, 2, 1)
         return
 
     # A^T u = p_bar with P A = L U: U^T y = p_bar, L^T z = y, u[perm[i]] = z[i].
+    for i in range(lane, k, lanes):
+        vec[world, V_RHS, i] = wp.float64(lam_bar[world, slot_row[world, i]])
+    _sync()
     for i in range(k):
-        value = wp.float64(lam_bar[world, slot_row[world, i]])
-        for j in range(i):
-            value -= Am[world, j, i] * vec[world, V_RHS, j]
-        vec[world, V_RHS, i] = value / Am[world, i, i]
+        y = vec[world, V_RHS, i] / Am[world, i, i]
+        _sync()
+        if lane == 0:
+            vec[world, V_RHS, i] = y
+        for j in range(i + 1 + (lane - (i + 1) % lanes + lanes) % lanes, k, lanes):
+            vec[world, V_RHS, j] = vec[world, V_RHS, j] - Am[world, i, j] * y
+        _sync()
     for ii in range(k):
         i = k - 1 - ii
-        value = vec[world, V_RHS, i]
-        for j in range(i + 1, k):
-            value -= Am[world, j, i] * vec[world, V_RHS, j]
-        vec[world, V_RHS, i] = value
-    for i in range(k):
+        z = vec[world, V_RHS, i]
+        for j in range(lane, i, lanes):
+            vec[world, V_RHS, j] = vec[world, V_RHS, j] - Am[world, i, j] * z
+        _sync()
+    for i in range(lane, k, lanes):
         vec[world, V_DP, perm[world, i]] = vec[world, V_RHS, i]
+    _sync()
     # b_bar = -Q^T u: Q is the derivative of the reduced equations in the row velocities.
-    valid = int(1)
-    for a in range(k):
+    bad = wp.float64(0.0)
+    for a in range(lane, k, lanes):
         kind = kinds[world, a]
         if kind == SLOT_LIMIT:
             vec[world, V_DV, a] = -vec[world, V_DP, a]
@@ -757,27 +893,34 @@ def pgs_barrier_adjoint(
             if not _mobile(Wm, world, a):
                 for i in range(a, a + _block(kind)):
                     vec[world, V_DV, i] = zero
-    for i in range(k):
+    _sync()
+    for i in range(lane, k, lanes):
         if not wp.isfinite(vec[world, V_DV, i]):
-            valid = 0
-    if valid == 0:
-        flags[world] = flags[world] | BARRIER_HARD_ROWS
-        wp.atomic_add(status, 2, 1)
+            bad = wp.float64(1.0)
+    if _max(bad) > zero:
+        if lane == 0:
+            handled[world] = 0
+            residual[world] = 0.0
+            flags[world] = flags[world] | BARRIER_HARD_ROWS
+            wp.atomic_add(status, 2, 1)
         return
     for i in range(k):
         ri = slot_row[world, i]
         b = vec[world, V_DV, i]
-        barrier_impulse[world, ri] = float(vec[world, V_P, i])
+        if lane == 0:
+            barrier_impulse[world, ri] = float(vec[world, V_P, i])
+            if b != zero:
+                rhs_bar[world, ri] = rhs_bar[world, ri] + float(b)
+                phi_bar[world, ri] = phi_bar[world, ri] + float(b * vec[world, V_SLOPE, i])
         if b != zero:
-            rhs_bar[world, ri] = rhs_bar[world, ri] + float(b)
-            phi_bar[world, ri] = phi_bar[world, ri] + float(b * vec[world, V_SLOPE, i])
-            for j in range(k):
+            for j in range(lane, k, lanes):
                 C_bar[world, ri, slot_row[world, j]] = C_bar[world, ri, slot_row[world, j]] + float(
                     b * vec[world, V_P, j]
                 )
-    handled[world] = 1
-    residual[world] = float(best)
-    wp.atomic_add(status, 0, 1)
-    if damped:
-        flags[world] = flags[world] | BARRIER_DAMPED
-        wp.atomic_add(status, 1, 1)
+    if lane == 0:
+        handled[world] = 1
+        residual[world] = float(best)
+        wp.atomic_add(status, 0, 1)
+        if damped:
+            flags[world] = flags[world] | BARRIER_DAMPED
+            wp.atomic_add(status, 1, 1)
