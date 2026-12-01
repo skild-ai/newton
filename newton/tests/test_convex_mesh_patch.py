@@ -644,7 +644,7 @@ def _puck_motion(device, convex_mesh_patch, yaw, steps=4800):
     contacts = pipeline.contacts()
     with warnings.catch_warnings():
         # Shared anchors apply to the normal rows; patch friction keeps its own anchors.
-        warnings.filterwarnings("ignore", "Patch friction selects", newton.exceptions.NewtonWarning)
+        warnings.filterwarnings("ignore", "Patch friction selects", newton.NewtonWarning)
         solver = newton.solvers.SolverSteel(
             model,
             iterations=32,
