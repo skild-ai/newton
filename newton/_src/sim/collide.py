@@ -168,6 +168,16 @@ def _shape_may_be_mesh(
     return variant_options.may_be(shape_types, mesh_types, colliding_only)
 
 
+def _shape_may_be_convex_mesh(
+    shape_types: np.ndarray, variant_options: _VariantOptions | None, colliding_only: bool = True
+) -> np.ndarray:
+    """Shapes that are, or as variant rows can become, convex meshes."""
+    convex_mesh_types = (int(GeoType.CONVEX_MESH),)
+    if variant_options is None:
+        return np.isin(shape_types, convex_mesh_types)
+    return variant_options.may_be(shape_types, convex_mesh_types, colliding_only)
+
+
 def _shape_may_have_sdf_edges(
     model: Model, shape_count: int, variant_options: _VariantOptions | None, colliding_only: bool = True
 ) -> np.ndarray:
@@ -843,15 +853,9 @@ def _estimate_rigid_contact_details(model: Model, convex_mesh_patch: bool = Fals
     # Slot rows count as meshes if they can hold one.
     variant_options = _variant_options(model)
     colliding_mask = _shape_collide_mask(model, len(shape_types))
-    convex_mesh_types = (int(GeoType.CONVEX_MESH),)
-    convex_mesh_mask = (
-        np.isin(shape_types, convex_mesh_types)
-        if variant_options is None
-        else variant_options.may_be(shape_types, convex_mesh_types)
-    )
     if pair_count > 0:
         return _estimate_rigid_contact_from_pair_caps(
-            model, shape_types, variant_options, colliding_mask, convex_mesh_mask if convex_mesh_patch else None
+            model, shape_types, variant_options, colliding_mask, convex_mesh_patch
         )
 
     mesh_mask = colliding_mask & _shape_may_be_mesh(model, shape_types, variant_options)
@@ -864,6 +868,7 @@ def _estimate_rigid_contact_details(model: Model, convex_mesh_patch: bool = Fals
     # Extra per-pair contacts the convex-mesh patch can add, counted once per convex mesh.
     patch_extra = 0
     if convex_mesh_patch:
+        convex_mesh_mask = _shape_may_be_convex_mesh(shape_types, variant_options)
         num_convex_meshes = int(np.count_nonzero(colliding_mask & convex_mesh_mask))
         patch_extra = num_convex_meshes * (_CONVEX_MESH_PATCH_PAIR_MAX_CONTACTS - _RIGID_CONTACTS_PER_PRIMITIVE_PAIR)
 
@@ -950,11 +955,11 @@ def _estimate_rigid_contact_from_pair_caps(
     shape_types: np.ndarray,
     variant_options: _VariantOptions | None,
     colliding_mask: np.ndarray,
-    patch_mask: np.ndarray | None = None,
+    convex_mesh_patch: bool = False,
 ) -> _RigidContactCountEstimate:
     """Sum the per-pair contact caps over the model's contact pairs, capped by a spatial-locality budget.
 
-    Convex pairs of two shapes in ``patch_mask`` get the convex-mesh patch's cap.
+    With ``convex_mesh_patch``, convex pairs of two shapes that are or can become convex meshes get the patch's cap.
     """
     shape_count = len(shape_types)
     _, supplied_pairs = _shape_contact_pair_override(model)
@@ -973,6 +978,9 @@ def _estimate_rigid_contact_from_pair_caps(
     fixed_box_mask = shape_types == int(GeoType.BOX)
     if variant_options is not None:
         fixed_box_mask &= ~variant_options.row_mask
+    patch_mask = None
+    if convex_mesh_patch:
+        patch_mask = routed_mask & _shape_may_be_convex_mesh(shape_types, variant_options, colliding_only=not supplied)
     shape_flags = getattr(model, "shape_flags", None)
     hydro_mask = (
         (shape_flags.numpy() & int(ShapeFlags.HYDROELASTIC)) != 0

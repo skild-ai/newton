@@ -363,6 +363,58 @@ def test_patch_contact_capacity(test, device):
     test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 250 * 8)
 
 
+def test_patch_capacity_convex_variants(test, device):
+    """Budget supplied pairs at the patch cap when their rows can later hold a convex-mesh variant.
+
+    Non-colliding variants count as well, as supplied pairs route them; colliding variants then write all 8 contacts.
+    """
+    lower_vertices, lower_indices = _disc(radius=0.03, jitter=3.0e-5, seed=4)
+    upper_vertices, upper_indices = _disc(jitter=3.0e-5, seed=3)
+    rotation = _quat_from_euler_deg(0.0, 0.0, 11.0)
+    lowest = float(_rotate(rotation, upper_vertices)[:, 2].min())
+    cfg = newton.ModelBuilder.ShapeConfig(margin=0.0, gap=SHAPE_GAP)
+    for collides in (False, True):
+        variants = []
+        for use_hull in (False, True):
+            variant = newton.ModelBuilder()
+            body = variant.add_body(mass=1.0, inertia=wp.diag(wp.vec3(1.0)))
+            variant_cfg = newton.ModelBuilder.ShapeConfig(
+                margin=0.0, gap=SHAPE_GAP, has_shape_collision=collides, density=0.0
+            )
+            if use_hull:
+                mesh = newton.Mesh(upper_vertices, upper_indices, compute_inertia=False)
+                variant.add_shape_convex_hull(body, mesh=mesh, cfg=variant_cfg)
+            else:
+                variant.add_shape_box(body, hx=0.03, hy=0.03, hz=0.001, cfg=variant_cfg)
+            variants.append(variant)
+        builder = newton.ModelBuilder()
+        pairs, bodies = [], []
+        for _ in range(250):
+            builder.begin_world()
+            support_xform = wp.transform((0.0, 0.0, -float(lower_vertices[:, 2].max())), wp.quat_identity())
+            support_mesh = newton.Mesh(lower_vertices, lower_indices, compute_inertia=False)
+            support = builder.add_shape_convex_hull(-1, xform=support_xform, mesh=support_mesh, cfg=cfg)
+            body = builder.add_body(xform=wp.transform((0.002, -0.001, -lowest - 1.0e-4), rotation))
+            builder.add_body_variants(body, variants, initial=0)
+            bodies.append(body)
+            pairs.append((builder.body_shapes[body][0], support))
+            builder.end_world()
+        model = builder.finalize(device=device)
+        model.shape_contact_pairs = wp.array(pairs, dtype=wp.vec2i, device=device)
+        pipeline = newton.CollisionPipeline(model, broad_phase="explicit", convex_mesh_patch=True)
+        test.assertEqual(pipeline.rigid_contact_max, 250 * 8, f"collides={collides}")
+        contacts = pipeline.contacts()
+        model.select_body_variants(
+            wp.array(np.ones(len(bodies)), dtype=wp.int32, device=device),
+            bodies=wp.array(bodies, dtype=wp.int32, device=device),
+        )
+        pipeline.collide(model.state(), contacts)
+        count = int(contacts.rigid_contact_count.numpy()[0])
+        test.assertLessEqual(count, pipeline.rigid_contact_max, f"collides={collides}")
+        if collides:
+            test.assertEqual(count, 250 * 8)
+
+
 def test_patch_spans_disc_on_disc(test, device):
     """Check that two rough discs, neither with a flat face, get a spanning patch instead of one contact."""
     lower = _disc(radius=0.03, jitter=3.0e-5, seed=4)
@@ -706,6 +758,7 @@ for _function in (
     test_witnesses_on_hull_surfaces,
     test_witnesses_on_hull_surfaces_split,
     test_patch_contact_capacity,
+    test_patch_capacity_convex_variants,
     test_witnesses_on_hull_surfaces_swapped_scaled,
     test_patch_spans_disc_on_disc,
     test_unverified_hull_keeps_vertex_face_contacts,
