@@ -52,7 +52,7 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     mass solve dominates the step (the Hoberman flower at resolution 2, one world: 199 ms per frame against
     2.37 ms with ``mass_solve="articulated_body"``), so pair it with the articulated-body solve there. Past the
     device's shared memory for its tiled triangular solve (157 DOFs at 99 KiB per block), the Cholesky
-    mass solve raises :class:`ValueError` at construction and suggests the articulated-body solve.
+    mass solve takes one thread block per articulation instead.
     """
     token = _KERNEL_OVERRIDES.set(dict(overrides))
     try:

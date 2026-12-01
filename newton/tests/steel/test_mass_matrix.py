@@ -1759,17 +1759,23 @@ def test_articulated_body_solve_rejects_joints_before_their_parent(test, device)
             SolverSteel(model)
 
 
-def test_cholesky_mass_solve_rejects_a_trisolve_past_shared_memory(test, device):
-    """A chain whose tiled triangular solve exceeds shared memory raises at construction and suggests the AB solve.
+def test_cholesky_mass_solve_falls_back_past_shared_memory(test, device):
+    """A chain whose tiled triangular solve exceeds shared memory steps on one thread block per articulation.
 
-    The tiled solve keeps the whole ``n x n`` float32 factor in shared memory and has no fallback kernel, so
-    without the check the first step fails to launch. The chain is the smallest whose factor alone exceeds the
-    device's per-block limit.
+    The tiled solve keeps the whole ``n x n`` float32 factor in shared memory; the chain is the smallest whose factor
+    alone exceeds the device's per-block limit, so the solver builds no tiled solve for it and the first step must not
+    try to launch one.
     """
     dofs = math.isqrt(int(device.max_shared_memory_per_block) // 4) + 1
     model = _build_chain_model(device, num_links=dofs, num_worlds=1)
-    with test.assertRaisesRegex(ValueError, rf"{dofs}-DOF articulation .* mass_solve='articulated_body'"):
-        SolverSteel(model)
+    solver = SolverSteel(model)
+    test.assertIn(dofs, solver._size_groups)
+    test.assertIsNone(solver._triangular_solve_kernels_by_size[dofs])
+    state_0, state_1, control = model.state(), model.state(), model.control()
+    for _ in range(4):
+        solver.step(state_0, state_1, control, None, 1.0 / 240.0)
+        state_0, state_1 = state_1, state_0
+    test.assertTrue(np.all(np.isfinite(state_0.joint_qd.numpy())))
     with kernel_overrides({"mass_solve": "articulated_body"}):
         solver = SolverSteel(model)
     test.assertIn(dofs, solver._articulated_body_sizes)
@@ -1792,7 +1798,7 @@ for _func in (
 # The local and paired solves and the tiled triangular solve run on CUDA only.
 for _func in (
     test_articulated_body_solve_keeps_local_and_paired_groups_on_cholesky,
-    test_cholesky_mass_solve_rejects_a_trisolve_past_shared_memory,
+    test_cholesky_mass_solve_falls_back_past_shared_memory,
 ):
     add_function_test(TestSteelArticulatedBodySolve, _func.__name__, _func, devices=get_cuda_test_devices())
 
