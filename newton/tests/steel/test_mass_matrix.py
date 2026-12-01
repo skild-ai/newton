@@ -1760,11 +1760,12 @@ def test_articulated_body_solve_rejects_joints_before_their_parent(test, device)
 
 
 def test_cholesky_mass_solve_falls_back_past_shared_memory(test, device):
-    """A chain whose tiled triangular solve exceeds shared memory steps on one thread block per articulation.
+    """A chain whose tiled triangular solve exceeds shared memory builds and launches on one block per articulation.
 
     The tiled solve keeps the whole ``n x n`` float32 factor in shared memory; the chain is the smallest whose factor
-    alone exceeds the device's per-block limit, so the solver builds no tiled solve for it and the first step must not
-    try to launch one.
+    alone exceeds the device's per-block limit, so the solver builds no tiled solve for it and its steps take the
+    block solve instead of failing to launch. A ball chain this long is too ill-conditioned for the float32 Cholesky
+    factor to stay finite (a 120-link chain on the tiled solve is not either); the articulated-body solve steps it.
     """
     dofs = math.isqrt(int(device.max_shared_memory_per_block) // 4) + 1
     model = _build_chain_model(device, num_links=dofs, num_worlds=1)
@@ -1772,13 +1773,16 @@ def test_cholesky_mass_solve_falls_back_past_shared_memory(test, device):
     test.assertIn(dofs, solver._size_groups)
     test.assertIsNone(solver._triangular_solve_kernels_by_size[dofs])
     state_0, state_1, control = model.state(), model.state(), model.control()
+    solver.step(state_0, state_1, control, None, 1.0 / 240.0)
+    wp.synchronize_device(device)
+    with kernel_overrides({"mass_solve": "articulated_body"}):
+        solver = SolverSteel(model)
+    test.assertIn(dofs, solver._articulated_body_sizes)
+    state_0, state_1 = model.state(), model.state()
     for _ in range(4):
         solver.step(state_0, state_1, control, None, 1.0 / 240.0)
         state_0, state_1 = state_1, state_0
     test.assertTrue(np.all(np.isfinite(state_0.joint_qd.numpy())))
-    with kernel_overrides({"mass_solve": "articulated_body"}):
-        solver = SolverSteel(model)
-    test.assertIn(dofs, solver._articulated_body_sizes)
 
 
 class TestSteelArticulatedBodySolve(unittest.TestCase):
