@@ -7713,7 +7713,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             # The sweep skips the worlds its owner array hands elsewhere: to an articulation-local solve, or while pinch
             # blocks are solved, to the other of a step's two sweeps (``_launch_pgs_solve``).
             self._mf_gs_world_mask = self._local_internal_fast_path or (
-                self._articulated_contact_response == "immediate"
+                not self._paired_factor_coordinates
+                and self._articulated_contact_response == "immediate"
                 and model.device.is_cuda
                 and self._worlds_can_pinch(model)
                 and bool(self._kernel_overrides.get("coupled_block", True))
