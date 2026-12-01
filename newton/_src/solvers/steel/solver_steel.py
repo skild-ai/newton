@@ -6245,7 +6245,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         response group has one size and one joint topology, the factor of that topology has
         fewer nonzeros than a dense lower triangle (the tree branches), the articulation has at
         most 64 DOFs, joint velocity-limit and joint friction rows are disabled and the contact options are ones
-        the sparse kernels implement (:meth:`_sparse_supports_contact_options`). Free bodies keep
+        the sparse kernels implement (:meth:`_sparse_supports_contact_options`), and the sparse contact
+        rows of all worlds (worlds x rows x row support) fit their 32-bit indices. Free bodies keep
         their dense 6 x 6 factors. Otherwise the dense factors are kept.
 
         Models with mimic relationships or loop-closing joints, including disabled ones that
@@ -6335,6 +6336,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         # No row has more distinct coordinates than the largest world's response vector.
         max_support = min(max_support, self._max_world_dofs)
         if not max_support:
+            return
+        if self._world_count * self._articulation_constraint_max * max_support > _INT32_INDEX_MAX:
             return
         # The kernels use static shared memory.
         shared_limit = min(48 * 1024, int(getattr(model.device, "max_shared_memory_per_block", 0)))
