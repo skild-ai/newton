@@ -11,7 +11,9 @@ import unittest
 import numpy as np
 import warp as wp
 
+import newton
 from newton import Axis, JointTargetMode, ModelBuilder
+from newton._src.solvers.kamino._src.core.joints import JOINT_TAUMAX
 from newton._src.solvers.kamino._src.core.model import ModelKamino
 from newton._src.solvers.kamino._src.geometry.contacts import ContactsKamino
 from newton._src.solvers.kamino._src.kinematics.constraints import make_unilateral_constraints_info
@@ -21,11 +23,16 @@ from newton._src.solvers.kamino._src.kinematics.jacobians import (
     SparseSystemJacobians,
 )
 from newton._src.solvers.kamino._src.kinematics.limits import LimitsKamino
-from newton._src.solvers.kamino._src.utils.logger import reset_log_level, set_log_level
+from newton._src.solvers.kamino._src.linalg.core import dense_matrix_layout
 from newton._src.solvers.kamino.solver_kamino import SolverKamino
-from newton.tests.kamino import setup_tests, test_context
+from newton.tests.kamino import setup_test_output, setup_tests, test_context
 from newton.tests.kamino.utils.extract import extract_cts_jacobians, extract_dofs_jacobians
-from newton.tests.kamino.utils.make import make_test_problem_fourbar, make_test_problem_heterogeneous
+from newton.tests.kamino.utils.make import (
+    make_test_problem,
+    make_test_problem_fourbar,
+    make_test_problem_heterogeneous,
+)
+from newton.tests.unittest_utils import NewtonTestCase
 from newton.tests.utils.basics import build_boxes_fourbar, make_basics_heterogeneous_builder
 
 logger = logging.getLogger(__name__)
@@ -42,7 +49,7 @@ wp.set_module_options({"enable_backward": False})
 ###
 
 
-class TestKinematicsDenseSystemJacobians(unittest.TestCase):
+class TestKinematicsDenseSystemJacobians(NewtonTestCase):
     def setUp(self):
         # Configs
         if not test_context.setup_done:
@@ -50,17 +57,7 @@ class TestKinematicsDenseSystemJacobians(unittest.TestCase):
         self.default_device = wp.get_device(test_context.device)
         self.verbose = test_context.verbose  # Set to True for verbose output
 
-        # Set debug-level logging to print verbose test output to console
-        if self.verbose:
-            set_log_level(logging.DEBUG)
-            logger.debug("\n")  # Add newline before test output for better readability
-        else:
-            reset_log_level()
-
-    def tearDown(self):
-        self.default_device = None
-        if self.verbose:
-            reset_log_level()
+        setup_test_output(self, verbose=self.verbose)
 
     def test_01_allocate_single_dense_system_jacobians_only_joints(self):
         # Construct the model description
@@ -76,23 +73,18 @@ class TestKinematicsDenseSystemJacobians(unittest.TestCase):
 
         # Create the Jacobians container
         jacobians = DenseSystemJacobians(model=model)
-        logger.debug("J_cts_offsets (shape=%s): %s", jacobians.data.J_cts_offsets.shape, jacobians.data.J_cts_offsets)
-        logger.debug(
-            "J_dofs_offsets (shape=%s): %s", jacobians.data.J_dofs_offsets.shape, jacobians.data.J_dofs_offsets
-        )
         logger.debug("J_cts_data: shape=%s", jacobians.data.J_cts_data.shape)
         logger.debug("J_dofs_data: shape=%s", jacobians.data.J_dofs_data.shape)
 
         # Check the allocations of Jacobians
         model_num_cts = model.size.sum_of_num_bilateral_joint_cts + model.size.sum_of_num_bounded_joint_cts
-        self.assertEqual(jacobians.data.J_dofs_offsets.size, 1)
-        self.assertEqual(jacobians.data.J_cts_offsets.size, 1)
-        self.assertEqual(jacobians.data.J_dofs_offsets.numpy()[0], 0)
-        self.assertEqual(jacobians.data.J_cts_offsets.numpy()[0], 0)
         self.assertEqual(
-            jacobians.data.J_dofs_data.shape, (model.size.sum_of_num_joint_dofs * model.size.sum_of_num_body_dofs,)
+            jacobians.data.J_dofs_data.shape,
+            dense_matrix_layout([model.size.sum_of_num_joint_dofs * model.size.sum_of_num_body_dofs]),
         )
-        self.assertEqual(jacobians.data.J_cts_data.shape, (model_num_cts * model.size.sum_of_num_body_dofs,))
+        self.assertEqual(
+            jacobians.data.J_cts_data.shape, dense_matrix_layout([model_num_cts * model.size.sum_of_num_body_dofs])
+        )
 
     def test_02_allocate_single_dense_system_jacobians_with_limits(self):
         # Construct the model description
@@ -113,10 +105,6 @@ class TestKinematicsDenseSystemJacobians(unittest.TestCase):
 
         # Create the Jacobians container
         jacobians = DenseSystemJacobians(model=model, limits=limits)
-        logger.debug(
-            "J_dofs_offsets (shape=%s): %s", jacobians.data.J_dofs_offsets.shape, jacobians.data.J_dofs_offsets
-        )
-        logger.debug("J_cts_offsets (shape=%s): %s", jacobians.data.J_cts_offsets.shape, jacobians.data.J_cts_offsets)
         logger.debug("J_dofs_data: shape=%s", jacobians.data.J_dofs_data.shape)
         logger.debug("J_cts_data: shape=%s", jacobians.data.J_cts_data.shape)
 
@@ -126,14 +114,13 @@ class TestKinematicsDenseSystemJacobians(unittest.TestCase):
             + model.size.sum_of_num_bounded_joint_cts
             + limits.model_max_limits_host
         )
-        self.assertEqual(jacobians.data.J_dofs_offsets.size, 1)
-        self.assertEqual(jacobians.data.J_cts_offsets.size, 1)
-        self.assertEqual(jacobians.data.J_dofs_offsets.numpy()[0], 0)
-        self.assertEqual(jacobians.data.J_cts_offsets.numpy()[0], 0)
         self.assertEqual(
-            jacobians.data.J_dofs_data.shape, (model.size.sum_of_num_joint_dofs * model.size.sum_of_num_body_dofs,)
+            jacobians.data.J_dofs_data.shape,
+            dense_matrix_layout([model.size.sum_of_num_joint_dofs * model.size.sum_of_num_body_dofs]),
         )
-        self.assertEqual(jacobians.data.J_cts_data.shape, (model_num_cts * model.size.sum_of_num_body_dofs,))
+        self.assertEqual(
+            jacobians.data.J_cts_data.shape, dense_matrix_layout([model_num_cts * model.size.sum_of_num_body_dofs])
+        )
 
     def test_03_allocate_single_dense_system_jacobians_with_contacts(self):
         # Problem constants
@@ -162,10 +149,6 @@ class TestKinematicsDenseSystemJacobians(unittest.TestCase):
 
         # Create the Jacobians container
         jacobians = DenseSystemJacobians(model=model, contacts=contacts)
-        logger.debug(
-            "J_dofs_offsets (shape=%s): %s", jacobians.data.J_dofs_offsets.shape, jacobians.data.J_dofs_offsets
-        )
-        logger.debug("J_cts_offsets (shape=%s): %s", jacobians.data.J_cts_offsets.shape, jacobians.data.J_cts_offsets)
         logger.debug("J_dofs_data: shape=%s", jacobians.data.J_dofs_data.shape)
         logger.debug("J_cts_data: shape=%s", jacobians.data.J_cts_data.shape)
 
@@ -175,14 +158,13 @@ class TestKinematicsDenseSystemJacobians(unittest.TestCase):
             + model.size.sum_of_num_bounded_joint_cts
             + 3 * contacts.model_max_contacts_host
         )
-        self.assertEqual(jacobians.data.J_dofs_offsets.size, 1)
-        self.assertEqual(jacobians.data.J_cts_offsets.size, 1)
-        self.assertEqual(jacobians.data.J_dofs_offsets.numpy()[0], 0)
-        self.assertEqual(jacobians.data.J_cts_offsets.numpy()[0], 0)
         self.assertEqual(
-            jacobians.data.J_dofs_data.shape, (model.size.sum_of_num_joint_dofs * model.size.sum_of_num_body_dofs,)
+            jacobians.data.J_dofs_data.shape,
+            dense_matrix_layout([model.size.sum_of_num_joint_dofs * model.size.sum_of_num_body_dofs]),
         )
-        self.assertEqual(jacobians.data.J_cts_data.shape, (model_num_cts * model.size.sum_of_num_body_dofs,))
+        self.assertEqual(
+            jacobians.data.J_cts_data.shape, dense_matrix_layout([model_num_cts * model.size.sum_of_num_body_dofs])
+        )
 
     def test_04_allocate_single_dense_system_jacobians_with_limits_and_contacts(self):
         # Problem constants
@@ -216,10 +198,6 @@ class TestKinematicsDenseSystemJacobians(unittest.TestCase):
 
         # Create the Jacobians container
         jacobians = DenseSystemJacobians(model=model, limits=limits, contacts=contacts)
-        logger.debug(
-            "J_dofs_offsets (shape=%s): %s", jacobians.data.J_dofs_offsets.shape, jacobians.data.J_dofs_offsets
-        )
-        logger.debug("J_cts_offsets (shape=%s): %s", jacobians.data.J_cts_offsets.shape, jacobians.data.J_cts_offsets)
         logger.debug("J_dofs_data: shape=%s", jacobians.data.J_dofs_data.shape)
         logger.debug("J_cts_data: shape=%s", jacobians.data.J_cts_data.shape)
 
@@ -230,14 +208,13 @@ class TestKinematicsDenseSystemJacobians(unittest.TestCase):
             + limits.model_max_limits_host
             + 3 * contacts.model_max_contacts_host
         )
-        self.assertEqual(jacobians.data.J_dofs_offsets.size, 1)
-        self.assertEqual(jacobians.data.J_cts_offsets.size, 1)
-        self.assertEqual(jacobians.data.J_dofs_offsets.numpy()[0], 0)
-        self.assertEqual(jacobians.data.J_cts_offsets.numpy()[0], 0)
         self.assertEqual(
-            jacobians.data.J_dofs_data.shape, (model.size.sum_of_num_joint_dofs * model.size.sum_of_num_body_dofs,)
+            jacobians.data.J_dofs_data.shape,
+            dense_matrix_layout([model.size.sum_of_num_joint_dofs * model.size.sum_of_num_body_dofs]),
         )
-        self.assertEqual(jacobians.data.J_cts_data.shape, (model_num_cts * model.size.sum_of_num_body_dofs,))
+        self.assertEqual(
+            jacobians.data.J_cts_data.shape, dense_matrix_layout([model_num_cts * model.size.sum_of_num_body_dofs])
+        )
 
     def test_05_allocate_homogeneous_dense_system_jacobians(self):
         # Problem constants
@@ -277,10 +254,6 @@ class TestKinematicsDenseSystemJacobians(unittest.TestCase):
 
         # Create the Jacobians container
         jacobians = DenseSystemJacobians(model=model, limits=limits, contacts=contacts)
-        logger.debug(
-            "J_dofs_offsets (shape=%s): %s", jacobians.data.J_dofs_offsets.shape, jacobians.data.J_dofs_offsets
-        )
-        logger.debug("J_cts_offsets (shape=%s): %s", jacobians.data.J_cts_offsets.shape, jacobians.data.J_cts_offsets)
         logger.debug("J_dofs_data: shape=%s", jacobians.data.J_dofs_data.shape)
         logger.debug("J_cts_data: shape=%s", jacobians.data.J_cts_data.shape)
 
@@ -299,20 +272,12 @@ class TestKinematicsDenseSystemJacobians(unittest.TestCase):
             J_dofs_size[w] = num_joint_dofs[w] * num_body_dofs[w]
             J_cts_size[w] = max_total_cts[w] * num_body_dofs[w]
 
-        # Compute Jacobian offsets
-        J_dofs_offsets: list[int] = [0] + [sum(J_dofs_size[:w]) for w in range(1, num_worlds)]
-        J_cts_offsets: list[int] = [0] + [sum(J_cts_size[:w]) for w in range(1, num_worlds)]
+        J_dofs_shape = dense_matrix_layout(J_dofs_size)
+        J_cts_shape = dense_matrix_layout(J_cts_size)
 
         # Check the allocations of Jacobians
-        self.assertEqual(jacobians.data.J_dofs_offsets.size, num_worlds)
-        self.assertEqual(jacobians.data.J_cts_offsets.size, num_worlds)
-        J_dofs_mio_np = jacobians.data.J_dofs_offsets.numpy()
-        J_cts_mio_np = jacobians.data.J_cts_offsets.numpy()
-        for w in range(num_worlds):
-            self.assertEqual(J_dofs_mio_np[w], J_dofs_offsets[w])
-            self.assertEqual(J_cts_mio_np[w], J_cts_offsets[w])
-        self.assertEqual(jacobians.data.J_dofs_data.size, sum(J_dofs_size))
-        self.assertEqual(jacobians.data.J_cts_data.size, sum(J_cts_size))
+        self.assertEqual(jacobians.data.J_dofs_data.shape, J_dofs_shape)
+        self.assertEqual(jacobians.data.J_cts_data.shape, J_cts_shape)
 
     def test_06_allocate_heterogeneous_dense_system_jacobians(self):
         # Problem constants
@@ -350,10 +315,6 @@ class TestKinematicsDenseSystemJacobians(unittest.TestCase):
 
         # Create the Jacobians container
         jacobians = DenseSystemJacobians(model=model, limits=limits, contacts=contacts)
-        logger.debug(
-            "J_dofs_offsets (shape=%s): %s", jacobians.data.J_dofs_offsets.shape, jacobians.data.J_dofs_offsets
-        )
-        logger.debug("J_cts_offsets (shape=%s): %s", jacobians.data.J_cts_offsets.shape, jacobians.data.J_cts_offsets)
         logger.debug("J_dofs_data: shape=%s", jacobians.data.J_dofs_data.shape)
         logger.debug("J_cts_data: shape=%s", jacobians.data.J_cts_data.shape)
 
@@ -372,20 +333,12 @@ class TestKinematicsDenseSystemJacobians(unittest.TestCase):
             J_dofs_size[w] = num_joint_dofs[w] * num_body_dofs[w]
             J_cts_size[w] = max_total_cts[w] * num_body_dofs[w]
 
-        # Compute Jacobian offsets
-        J_dofs_offsets: list[int] = [0] + [sum(J_dofs_size[:w]) for w in range(1, num_worlds)]
-        J_cts_offsets: list[int] = [0] + [sum(J_cts_size[:w]) for w in range(1, num_worlds)]
+        J_dofs_shape = dense_matrix_layout(J_dofs_size)
+        J_cts_shape = dense_matrix_layout(J_cts_size)
 
         # Check the allocations of Jacobians
-        self.assertEqual(jacobians.data.J_dofs_offsets.size, num_worlds)
-        self.assertEqual(jacobians.data.J_cts_offsets.size, num_worlds)
-        J_dofs_mio_np = jacobians.data.J_dofs_offsets.numpy()
-        J_cts_mio_np = jacobians.data.J_cts_offsets.numpy()
-        for w in range(num_worlds):
-            self.assertEqual(J_dofs_mio_np[w], J_dofs_offsets[w])
-            self.assertEqual(J_cts_mio_np[w], J_cts_offsets[w])
-        self.assertEqual(jacobians.data.J_dofs_data.size, sum(J_dofs_size))
-        self.assertEqual(jacobians.data.J_cts_data.size, sum(J_cts_size))
+        self.assertEqual(jacobians.data.J_dofs_data.shape, J_dofs_shape)
+        self.assertEqual(jacobians.data.J_cts_data.shape, J_cts_shape)
 
     def test_07_build_single_dense_system_jacobians(self):
         # Construct the test problem
@@ -405,35 +358,26 @@ class TestKinematicsDenseSystemJacobians(unittest.TestCase):
         jacobians.build(model=model, data=data, limits=limits.data, contacts=contacts.data)
         wp.synchronize()
 
-        # Reshape the flat actuation Jacobian as a matrix
-        J_dofs_offsets = jacobians.data.J_dofs_offsets.numpy()
         J_dofs_flat = jacobians.data.J_dofs_data.numpy()
-        njd = J_dofs_flat.size // model.size.sum_of_num_body_dofs
-        J_dofs_mat = J_dofs_flat.reshape((njd, model.size.sum_of_num_body_dofs))
-
-        # Reshape the flat constraintJacobian as a matrix
-        J_cts_offsets = jacobians.data.J_cts_offsets.numpy()
+        J_dofs_mat = extract_dofs_jacobians(model, jacobians)[0]
         J_cts_flat = jacobians.data.J_cts_data.numpy()
-        maxncts = J_cts_flat.size // model.size.sum_of_num_body_dofs
-        J_cts_mat = J_cts_flat.reshape((maxncts, model.size.sum_of_num_body_dofs))
+        J_cts_mat = extract_cts_jacobians(model, limits, contacts, jacobians)[0]
 
         # Check the shapes of the Jacobians
-        self.assertEqual(J_dofs_offsets.size, 1)
-        self.assertEqual(J_cts_offsets.size, 1)
-        self.assertEqual(
-            maxncts,
+        nbd = model.size.sum_of_num_body_dofs
+        njd = model.size.sum_of_num_joint_dofs
+        maxncts = (
             model.size.sum_of_num_bilateral_joint_cts
             + model.size.sum_of_num_bounded_joint_cts
             + limits.model_max_limits_host
-            + 3 * contacts.model_max_contacts_host,
+            + 3 * contacts.model_max_contacts_host
         )
-        self.assertEqual(njd, model.size.sum_of_num_joint_dofs)
-        logger.debug("J_cts_offsets (shape=%s): %s", jacobians.data.J_cts_offsets.shape, jacobians.data.J_cts_offsets)
+        self.assertEqual(J_dofs_flat.shape, dense_matrix_layout([njd * nbd]))
+        self.assertEqual(J_cts_flat.shape, dense_matrix_layout([maxncts * nbd]))
+        self.assertEqual(J_dofs_mat.shape, (njd, nbd))
+        self.assertEqual(J_cts_mat.shape, (maxncts, nbd))
         logger.debug("J_cts_flat (shape=%s):\n%s", J_cts_flat.shape, J_cts_flat)
         logger.debug("J_cts_mat (shape=%s):\n%s", J_cts_mat.shape, J_cts_mat)
-        logger.debug(
-            "J_dofs_offsets (shape=%s): %s", jacobians.data.J_dofs_offsets.shape, jacobians.data.J_dofs_offsets
-        )
         logger.debug("J_dofs_flat (shape=%s):\n%s", J_dofs_flat.shape, J_dofs_flat)
         logger.debug("J_dofs_mat (shape=%s):\n%s", J_dofs_mat.shape, J_dofs_mat)
 
@@ -488,7 +432,10 @@ class TestKinematicsDenseSystemJacobians(unittest.TestCase):
             logger.debug("[world='%d']: J_dofs:\n%s", w, J_dofs[w])
 
 
-class TestSparseBoundedRowTopology(unittest.TestCase):
+class TestSparseBoundedRowTopology(NewtonTestCase):
+    def setUp(self):
+        setup_test_output(self)
+
     def test_mixed_friction_effort_row_offsets(self):
         """Map mixed bounded rows to the correct sparse blocks across worlds."""
         builder = ModelBuilder()
@@ -555,26 +502,17 @@ class TestSparseBoundedRowTopology(unittest.TestCase):
         self.assertEqual(checked, set(range(model.size.sum_of_num_bounded_joint_cts)))
 
 
-class TestKinematicsSparseSystemJacobians(unittest.TestCase):
+class TestKinematicsSparseSystemJacobians(NewtonTestCase):
     def setUp(self):
         # Configs
         if not test_context.setup_done:
             setup_tests(clear_cache=False)
         self.default_device = wp.get_device(test_context.device)
         self.verbose = test_context.verbose  # Set to True for verbose output
+
+        setup_test_output(self, verbose=self.verbose)
+
         self.epsilon = 1e-6  # Threshold for sparse-dense comparison test
-
-        # Set debug-level logging to print verbose test output to console
-        if self.verbose:
-            set_log_level(logging.DEBUG)
-            logger.debug("\n")  # Add newline before test output for better readability
-        else:
-            reset_log_level()
-
-    def tearDown(self):
-        self.default_device = None
-        if self.verbose:
-            reset_log_level()
 
     ###
     # Helpers
@@ -838,6 +776,7 @@ class TestKinematicsSparseSystemJacobians(unittest.TestCase):
         )
 
     def test_06_allocate_heterogeneous_sparse_system_jacobians(self):
+        """Verify sparse Jacobian allocation sizes and offsets for heterogeneous worlds."""
         # Construct the test problem
         model, _data, _state, limits, contacts = make_test_problem_heterogeneous(
             device=self.default_device,
@@ -880,6 +819,10 @@ class TestKinematicsSparseSystemJacobians(unittest.TestCase):
                 == [[num_joint_dofs[w], num_body_dofs[w]] for w in range(model.size.num_worlds)]
             ).all()
         )
+
+        # Capacities add 72 contact blocks per world, plus 8 limit blocks in world 0 and 3 in world 5.
+        np.testing.assert_array_equal(jacobians.joint_constraint_nzb_count.numpy(), [44, 12, 14, 7, 0, 15])
+        np.testing.assert_array_equal(jacobians._J_cts.bsm.max_nzb.numpy(), [124, 84, 86, 79, 72, 90])
 
     def test_07_build_compare_single_system_jacobians(self):
         # Construct the test problem
@@ -1174,6 +1117,88 @@ class TestKinematicsSparseSystemJacobians(unittest.TestCase):
         # Check that Jacobians match
         self._compare_row_col_major_jacobians(jacobians, jacobian_col_maj)
 
+    def test_19_build_heterogeneous_bounded_constraint_nzb_offsets(self):
+        """Check sparse block indices for friction and effort rows on unary and binary joints."""
+        builder = make_basics_heterogeneous_builder(dynamic_joints=True, implicit_pd=True)
+        builder.joint_friction = [0.1] * builder.joint_dof_count
+        builder.joint_effort_limit = [2.0] * builder.joint_dof_count
+        for j, joint_type in enumerate(builder.joint_type):
+            if joint_type == newton.JointType.FREE:
+                for dof in range(builder.joint_qd_start[j], builder.joint_qd_start[j] + 6):
+                    builder.joint_friction[dof] = 0.0
+                    builder.joint_effort_limit[dof] = JOINT_TAUMAX
+        model, data, _state, limits, contacts = make_test_problem(
+            model=ModelKamino.from_newton(builder.finalize(device=self.default_device)),
+            max_world_contacts=12,
+            with_limits=True,
+            with_contacts=True,
+        )
+
+        jacobians_sparse = SparseSystemJacobians(model=model, limits=limits, contacts=contacts)
+        jacobians_dense = DenseSystemJacobians(model=model, limits=limits, contacts=contacts)
+        jacobians_sparse.build(model=model, data=data, limits=limits.data, contacts=contacts.data)
+        jacobians_dense.build(model=model, data=data, limits=limits.data, contacts=contacts.data)
+        self._compare_dense_sparse_jacobians(model, limits, contacts, jacobians_dense, jacobians_sparse)
+
+        joint_wid = model.joints.wid.numpy()
+        joint_bid_F = model.joints.bid_F.numpy()
+        joint_bid_B = model.joints.bid_B.numpy()
+        joint_num_friction_cts = model.joints.num_friction_cts.numpy()
+        joint_num_effort_cts = model.joints.num_effort_cts.numpy()
+        joint_friction_cts_offset = model.joints.friction_cts_offset_total_cts.numpy()
+        joint_effort_cts_offset = model.joints.effort_cts_offset_total_cts.numpy()
+        world_cts_offset = model.info.total_cts_offset.numpy()
+        world_bounded_cts_offset = model.info.joint_bounded_cts_offset.numpy()
+        world_num_bilateral_cts = model.info.num_joint_bilateral_cts.numpy()
+        bodies_offset = model.info.bodies_offset.numpy()
+        bounded_nzb_offsets = jacobians_sparse.bounded_constraint_nzb_offsets.numpy()
+        nzb_coords = jacobians_sparse._J_cts.bsm.nzb_coords.numpy()
+        self.assertTrue(np.any((joint_num_effort_cts > 0) & (joint_bid_B > -1)))
+        self.assertTrue(np.any((joint_num_effort_cts > 0) & (joint_bid_B == -1)))
+
+        # Check per-joint block order even when friction and effort have identical Jacobian rows.
+        num_checked_rows = 0
+        for j, w in enumerate(joint_wid):
+            previous_F_offset = -1
+            categories = (
+                (joint_num_friction_cts[j], joint_friction_cts_offset[j]),
+                (joint_num_effort_cts[j], joint_effort_cts_offset[j]),
+            )
+            for num_rows, row_offset in categories:
+                for r in range(num_rows):
+                    row = row_offset + r - world_cts_offset[w]
+                    bounded_row = world_bounded_cts_offset[w] + row - world_num_bilateral_cts[w]
+                    offset_F, offset_B = bounded_nzb_offsets[bounded_row]
+                    self.assertGreater(offset_F, previous_F_offset)
+                    previous_F_offset = offset_F
+                    np.testing.assert_array_equal(nzb_coords[offset_F], [row, 6 * (joint_bid_F[j] - bodies_offset[w])])
+                    if joint_bid_B[j] > -1:
+                        np.testing.assert_array_equal(
+                            nzb_coords[offset_B], [row, 6 * (joint_bid_B[j] - bodies_offset[w])]
+                        )
+                    else:
+                        self.assertEqual(offset_B, -1)
+                    num_checked_rows += 1
+        self.assertEqual(num_checked_rows, model.size.sum_of_num_bounded_joint_cts)
+
+    def test_20_allocate_sparse_system_jacobians_with_mismatched_capacities(self):
+        """Reject limit and contact containers that do not hold one capacity per world."""
+        model, _data, _state, limits, contacts = make_test_problem_heterogeneous(
+            device=self.default_device,
+            with_limits=True,
+            with_contacts=True,
+        )
+        _, _, _, single_world_limits, _ = make_test_problem_fourbar(
+            device=self.default_device,
+            with_limits=True,
+        )
+        single_world_contacts = ContactsKamino(capacity=12, device=self.default_device)
+
+        with self.assertRaisesRegex(ValueError, r"`contacts`.*capacities"):
+            SparseSystemJacobians(model=model, limits=limits, contacts=single_world_contacts)
+        with self.assertRaisesRegex(ValueError, r"`limits`.*capacities"):
+            SparseSystemJacobians(model=model, limits=single_world_limits, contacts=contacts)
+
 
 ###
 # Test execution
@@ -1181,6 +1206,7 @@ class TestKinematicsSparseSystemJacobians(unittest.TestCase):
 
 if __name__ == "__main__":
     # Test setup
+    newton.utils.setup_console_logging()
     setup_tests()
 
     # Run all tests

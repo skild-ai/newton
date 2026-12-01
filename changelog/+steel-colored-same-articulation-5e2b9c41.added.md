@@ -1,1 +1,0 @@
-Accept `propagation_same_articulation_rows=True` with `SolverSteel(solve_mode="colored")`, which solves contacts between two links of one articulation as colored propagation rows with the exact cross response of the two links.

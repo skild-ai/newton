@@ -37,9 +37,15 @@ from newton.tests.steel._fixtures import (
     run_fixture,
     select_colored_variant,
     set_torsion_radius,
-    steel_mode_options,
 )
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
+
+
+def _response(name: str) -> dict:
+    """Return the constructor options of a response label (``"immediate"``, ``"propagation"`` or ``"colored"``)."""
+    if name == "colored":
+        return {"solve_mode": "colored", "articulated_contact_response": "propagation"}
+    return {"articulated_contact_response": name}
 
 
 def run_native_hydro_fixture(*, device, articulated=True, response="immediate"):
@@ -103,7 +109,7 @@ def run_native_hydro_fixture(*, device, articulated=True, response="immediate"):
                 articulation_constraint_max=2048,
                 free_body_constraint_max=32 if articulated else 2048,
                 baumgarte=0.05,
-                **steel_mode_options(response),
+                **_response(response),
             )
             output = model.state()
             step_input = model.state()
@@ -224,7 +230,7 @@ def test_compliance_opt_in_selects_point_friction(test, device):
     for articulated in (False, True):
         with test.subTest(articulated=articulated):
             options = {"articulated": articulated, "enabled": True, "steps": 20, "friction_scale": 0.4}
-            with test.assertWarnsRegex(newton.exceptions.NewtonWarning, "point friction"):
+            with test.assertWarnsRegex(newton.NewtonWarning, "point friction"):
                 actual, paths, solver, _ = run_fixture(
                     device=device, **options, solver_options={"friction_anchor_beta": None}
                 )
@@ -1080,7 +1086,7 @@ def test_colored_rising_kinematic_support_matches_immediate(test, device):
                 setattr(contacts, name, wp.zeros(32, dtype=float))
             solver = SolverSteel(
                 model,
-                **steel_mode_options(response),
+                **_response(response),
                 contact_compliance=True,
                 friction_anchor_beta=0.0,
                 iterations=8,
@@ -1299,7 +1305,7 @@ def test_colored_incompatible_options_rejected(test, device):
 
 
 class TestContactComplianceColored(unittest.TestCase):
-    """Compliant contacts on ``solve_mode="colored", articulated_contact_response="propagation"`` rows."""
+    """Compliant contacts on ``solve_mode="colored"`` rows."""
 
 
 for _fn in (
@@ -1330,7 +1336,7 @@ def _step_compliant(model, response, steps, *, stiffness, damping, **solver_opti
         setattr(contacts, name, wp.zeros(contact_max, dtype=float, device=model.device))
     solver = SolverSteel(
         model,
-        **steel_mode_options(response),
+        **_response(response),
         contact_compliance=True,
         friction_anchor_beta=0.0,
         iterations=8,
@@ -1648,20 +1654,6 @@ def test_exact_surface_contact_is_regularized(test: unittest.TestCase, device):
     test.assertEqual(float(row_w.numpy()[0, 0]), 0.5)
 
 
-def test_compliance_parameters_removed(test: unittest.TestCase, device):
-    """Reject the dense compliance knobs as unknown keyword arguments."""
-    names = tuple(inspect.signature(newton.solvers.SolverSteel).parameters)
-    test.assertNotIn("dense_contact_compliance", names)
-    test.assertNotIn("speculative_dense_contact_compliance", names)
-    builder = newton.ModelBuilder()
-    builder.add_ground_plane()
-    b = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity()))
-    builder.add_shape_box(b, hx=0.05, hy=0.05, hz=0.05)
-    model = builder.finalize(device=device)
-    with test.assertRaises(TypeError):
-        newton.solvers.SolverSteel(model, dense_contact_compliance=1.0e-4)
-
-
 def test_restitution_rows_stay_rigid(test: unittest.TestCase, device):
     """Solve a row whose rebound target fires rigidly, so the rebound is e * v_in for any regularizer.
 
@@ -1725,7 +1717,6 @@ for _fn in (
     test_regularization_validation,
     test_zero_regularization_shares_one_weight_slot,
     test_exact_surface_contact_is_regularized,
-    test_compliance_parameters_removed,
     test_restitution_rows_stay_rigid,
 ):
     add_function_test(TestSteelRegularization, _fn.__name__, _fn, devices=devices)

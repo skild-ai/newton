@@ -19,7 +19,13 @@ from newton.solvers.experimental.coupled import (
     SolverCoupledProxy,
 )
 from newton.tests.steel._fixtures import set_torsion_radius
-from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
+from newton.tests.unittest_utils import (
+    MUJOCO_MODULES,
+    add_function_test,
+    get_cuda_test_devices,
+    get_test_devices,
+    requires,
+)
 
 DT = 1.0 / 480.0
 
@@ -100,7 +106,7 @@ def _coupled(model, boxes, rigid_factory=_steel, *, iterations=1, mode="lagged",
             ),
             SolverCoupledProxy.Entry(
                 name="vbd",
-                solver=lambda v: SolverVBD(model=v, iterations=10, rigid_compliant_alm=True),
+                solver=lambda v: SolverVBD(model=v, iterations=10),
                 particles=list(range(model.particle_count)),
             ),
         ],
@@ -148,6 +154,54 @@ class _Rollout:
             self.step()
             body_q.append(self.state_0.body_q.numpy().copy())
         return np.asarray(body_q)
+
+
+def test_no_contact_matches_standalone(test, device):
+    """Follow standalone Steel exactly for a box far from the cloth: no feedback, no double gravity."""
+    for iterations in (1, 3):
+        model, _ = _build_box_cloth(device, box_z=3.0, ground=True)
+        standalone_model, _ = _build_box_cloth(device, box_z=3.0, ground=True, cloth=False)
+        coupled = _Rollout(model, _coupled(model, None, iterations=iterations))
+        reference = _Rollout(standalone_model, _steel(standalone_model))
+        coupled_q = coupled.run(60)
+        reference_q = reference.run(60)
+        np.testing.assert_allclose(coupled_q, reference_q, atol=1.0e-6, err_msg=f"iterations={iterations}")
+        fall = reference_q[0, 0, 2] - reference_q[-1, 0, 2]
+        expected = 0.5 * 9.81 * ((60 * DT) ** 2 - DT**2)
+        test.assertAlmostEqual(fall, expected, delta=0.02 * expected)
+        feedback = coupled.solver._proxy_mappings[0].coupling_forces.numpy()
+        test.assertEqual(float(np.abs(feedback).max()), 0.0)
+
+
+def test_gravity_acceleration_omits_disabled_bodies(test, device):
+    """Report the gravity acceleration Steel applies to each body."""
+    builder = newton.ModelBuilder()
+    for disable_gravity in (False, True):
+        body = builder.add_body(disable_gravity=disable_gravity)
+        builder.add_shape_sphere(body, radius=0.1)
+    model = builder.finalize(device=device)
+    acceleration = wp.zeros(model.body_count, dtype=wp.vec3, device=device)
+    _steel(model).coupling_eval_gravity_acceleration(acceleration, None)
+    np.testing.assert_allclose(acceleration.numpy(), [[0.0, 0.0, -9.81], [0.0, 0.0, 0.0]], atol=1.0e-6)
+
+
+def test_masked_reset(test, device):
+    """Accept the SolverBase world-mask layout in coupled and standalone resets, and reject other lengths."""
+    model, boxes = _build_box_cloth(device, box_masses=(5.0, 5.0))
+    rollout = _Rollout(model, _coupled(model, boxes))
+    rollout.run(10)
+    mask = wp.array([True, False, False], dtype=wp.bool, device=device)
+    rollout.solver.reset(rollout.state_0, world_mask=mask)
+    rollout.run(10)
+    test.assertTrue(np.all(np.isfinite(rollout.state_0.body_q.numpy())))
+
+    standalone_model, _ = _build_box_cloth(device, box_masses=(5.0, 5.0), cloth=False)
+    solver = _steel(standalone_model)
+    state = standalone_model.state()
+    solver.reset(state, world_mask=mask)
+    for length in (1, 2):
+        with test.assertRaisesRegex(ValueError, r"must equal model\.world_count \+ 1"):
+            solver.reset(state, world_mask=wp.ones(length, dtype=wp.bool, device=device))
 
 
 def test_in_place_restart_refreshes_kinematics(test, device):
@@ -280,6 +334,7 @@ def test_contact_feedback_is_consumed_exactly(test, device):
     test.assertLess(float(rollout.state_0.particle_qd.numpy()[:, 2].mean()), -0.05)
 
 
+@requires(*MUJOCO_MODULES)
 def test_box_lands_on_cloth_like_mujoco(test, device):
     """Land a box on a pinned cloth within 2 mm of the MuJoCo source."""
     final = {}
@@ -439,6 +494,7 @@ def _undamped(solver):
 def test_articulated_graph_capture_matches_eager(test, device):
     """Match eager stepping with graph replay of an articulated source across proxy iterations and friction models."""
     options = {
+        "solve_mode": "serial",
         "articulated_contact_response": "immediate",
         "iterations": 16,
         "articulation_constraint_max": 32,
@@ -557,6 +613,7 @@ def test_articulated_effective_mass(test, device):
     np.testing.assert_allclose(out_inertia.numpy()[0], model.body_inertia.numpy()[link] * scale, rtol=1.0e-4)
 
 
+@requires(*MUJOCO_MODULES)
 def test_effective_mass_offset_com(test, device):
     """Measure endpoints from an offset COM, match MuJoCo at the COM, and treat an immobile point as free."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -790,9 +847,7 @@ def _admm(model, box, rod_bodies, rigid_factory=_steel, *, iterations=3, gamma=0
             SolverCoupled.Entry(name="rigid", solver=rigid_factory, bodies=[box], joints=box_joints),
             SolverCoupled.Entry(
                 name="vbd",
-                solver=lambda v: SolverVBD(
-                    model=v, iterations=8, rigid_compliant_alm=True, rigid_contact_history=False
-                ),
+                solver=lambda v: SolverVBD(model=v, iterations=8, rigid_contact_history=False),
                 bodies=rod_bodies,
                 joints=[j for j in range(model.joint_count) if j not in box_joints],
             ),
@@ -885,7 +940,7 @@ def test_effective_mass_ignores_loop_closures(test, device):
                     bodies.append(body)
                 builder.add_articulation(joints)
                 if closure:
-                    with test.assertWarnsRegex(newton.exceptions.NewtonWarning, "Parallel joints"):
+                    with test.assertWarnsRegex(newton.NewtonWarning, "Parallel joints"):
                         builder.add_joint_ball(-1, bodies[0], enabled=False)
             model = builder.finalize(device=device)
             solver = _steel(model)
@@ -931,7 +986,7 @@ def test_unsupported_roles_raise(test, device):
         entries=[
             SolverCoupledProxy.Entry(
                 name="vbd",
-                solver=lambda v: SolverVBD(model=v, iterations=4, rigid_compliant_alm=True),
+                solver=lambda v: SolverVBD(model=v, iterations=4),
                 bodies=[soft_box],
                 joints=[1],
             ),
@@ -1025,6 +1080,8 @@ class TestCoupledSolverSteel(unittest.TestCase):
 
 
 for _name, _func in (
+    ("test_no_contact_matches_standalone", test_no_contact_matches_standalone),
+    ("test_masked_reset", test_masked_reset),
     ("test_iteration_restart_preserves_patch_history", test_iteration_restart_preserves_patch_history),
     ("test_in_place_restart_refreshes_kinematics", test_in_place_restart_refreshes_kinematics),
     ("test_coupled_mass_matrix_cadence", test_coupled_mass_matrix_cadence),
@@ -1073,6 +1130,12 @@ add_function_test(
     TestCoupledSolverSteel,
     "test_split_articulation_gets_free_root",
     test_split_articulation_gets_free_root,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestCoupledSolverSteel,
+    "test_gravity_acceleration_omits_disabled_bodies",
+    test_gravity_acceleration_omits_disabled_bodies,
     devices=get_test_devices(),
 )
 add_function_test(

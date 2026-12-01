@@ -10,11 +10,12 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton import NewtonWarning
 from newton._src.solvers.steel.kernels import (
+    CONNECT_MAX_ROWS,
     accumulate_connect_wrenches_from_impulses,
     populate_connect_J_for_size,
 )
-from newton.exceptions import NewtonWarning
 from newton.solvers import SolverBase, SolverSteel
 from newton.tests.steel._fixtures import (
     _build_carried_load,
@@ -23,7 +24,13 @@ from newton.tests.steel._fixtures import (
     set_torsion_radius,
 )
 from newton.tests.steel.test_articulation import _build_world_hinged_swing, _prescribe_carrier
-from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
+from newton.tests.unittest_utils import (
+    MUJOCO_MODULES,
+    add_function_test,
+    get_cuda_test_devices,
+    get_test_devices,
+    requires,
+)
 
 FLAGS = {SolverBase.ObservableKind.BODY_PARENT_F}
 DT_parent_wrench = 1.0 / 120.0
@@ -554,11 +561,12 @@ def test_closure_force_uses_the_row_builder_norm(test, device):
             at_midpoint = wp.zeros(1, dtype=wp.int32, device=device)
             wp.launch(
                 populate_connect_J_for_size,
-                dim=1,
+                dim=CONNECT_MAX_ROWS,
                 inputs=[
                     zero,  # articulation_dof_start
                     zero,  # art_to_world
                     zero,  # group_to_art
+                    zero,  # art_group_idx
                     2,
                     zero,  # connect_slot
                     zero,  # connect_art
@@ -578,7 +586,10 @@ def test_closure_force_uses_the_row_builder_norm(test, device):
                     ancestor,
                     qd_start,
                     motion,
-                    origin,
+                    wp.zeros(2, dtype=wp.vec3, device=device),  # body_rel_t: body_q sits at the origin
+                    wp.zeros(1, dtype=wp.vec3, device=device),  # articulation_ref_t
+                    wp.zeros(1, dtype=wp.int32, device=device),  # articulation_start
+                    wp.zeros(1, dtype=wp.int32, device=device),  # joint_child
                 ],
                 outputs=[J, row_type, row_parent, *row_fields, inv_norm, at_midpoint],
                 device=device,
@@ -646,11 +657,12 @@ def test_open_closure_force_acts_where_the_rows_do(test, device):
             at_midpoint = wp.zeros(1, dtype=wp.int32, device=device)
             wp.launch(
                 populate_connect_J_for_size,
-                dim=1,
+                dim=CONNECT_MAX_ROWS,
                 inputs=[
                     zero,  # articulation_dof_start
                     zero,  # art_to_world
                     zero,  # group_to_art
+                    zero,  # art_group_idx
                     n_dofs,
                     zero,  # connect_slot
                     zero,  # connect_art
@@ -670,7 +682,10 @@ def test_open_closure_force_acts_where_the_rows_do(test, device):
                     ints([-1, 0]),  # joint_ancestor
                     ints(qd_start),
                     wp.array([[0.0, 0.0, 0.0, 0.0, 0.0, 1.0]] * n_dofs, dtype=wp.spatial_vector, device=device),
-                    wp.zeros(1, dtype=wp.vec3, device=device),
+                    wp.zeros(2, dtype=wp.vec3, device=device),  # body_rel_t: body_q sits at the origin
+                    wp.zeros(1, dtype=wp.vec3, device=device),  # articulation_ref_t
+                    ints([0]),  # articulation_start
+                    ints([0]),  # joint_child
                 ],
                 outputs=[
                     J,
@@ -883,7 +898,6 @@ def test_parent_wrench_excludes_joint_armature(test, device):
     Projected onto its motion subspace, every wrench is the applied joint force less ``armature * qdd``. The FREE
     body has no ``joint_f``, so it reports ``-armature * qdd``, and the weld reports its child's rigid-body wrench.
     """
-    configurations = [{}]
     for armature in (0.0, 9.0):
         model, state, control = _armature_scene(device, armature)
         joint_f = control.joint_f.numpy()
@@ -891,34 +905,29 @@ def test_parent_wrench_excludes_joint_armature(test, device):
             np.array(wp.transform_point(wp.transform(*X), wp.vec3(*com)))
             for X, com in zip(state.body_q.numpy(), model.body_com.numpy(), strict=True)
         ]
-        for options in configurations:
-            with test.subTest(armature=armature, **options):
-                solver = SolverSteel(model, **options)
-                solver._rigid_body_angular_damping.zero_()
-                wrench, qdd = _step_armature_scene(model, state, control, solver)
-                expected = joint_f - armature * qdd
-                np.testing.assert_allclose(wrench[0], expected[:6], rtol=1.0e-4, atol=1.0e-4)
-                if armature:
-                    test.assertGreater(np.abs(wrench[0]).max(), 1.0)
-                hinge = np.array([1.0, 0.0, 1.0])
-                hinge_torque = wrench[1, 3:] + np.cross(com_world[1] - hinge, wrench[1, :3])
-                test.assertAlmostEqual(
-                    float(hinge_torque[1]), float(expected[6]), delta=1.0e-4 * abs(expected[6]) + 1.0e-4
-                )
-                test.assertAlmostEqual(
-                    float(wrench[3, 2]), float(expected[7]), delta=1.0e-4 * abs(expected[7]) + 1.0e-4
-                )
-                socket = np.array([3.0, 0.0, 1.0])
-                ball_torque = wrench[4, 3:] + np.cross(com_world[4] - socket, wrench[4, :3])
-                np.testing.assert_allclose(ball_torque, expected[8:11], rtol=1.0e-4, atol=1.0e-4)
-                # The weld carries its child's mass times its acceleration from the hinge's start velocity and qdd.
-                omega = np.array([0.0, state.joint_qd.numpy()[6], 0.0])
-                alpha = np.array([0.0, qdd[6], 0.0])
-                lever = com_world[2] - hinge
-                accel = np.cross(alpha, lever) + np.cross(omega, np.cross(omega, lever))
-                weld_force = model.body_mass.numpy()[2] * (accel - np.array([0.0, 0.0, -9.81]))
-                np.testing.assert_allclose(wrench[2, :3], weld_force, rtol=1.0e-4, atol=1.0e-4)
-                np.testing.assert_allclose(wrench[2, 3:], 0.01 * alpha, rtol=1.0e-4, atol=1.0e-4)
+        with test.subTest(armature=armature):
+            solver = SolverSteel(model)
+            solver._rigid_body_angular_damping.zero_()
+            wrench, qdd = _step_armature_scene(model, state, control, solver)
+            expected = joint_f - armature * qdd
+            np.testing.assert_allclose(wrench[0], expected[:6], rtol=1.0e-4, atol=1.0e-4)
+            if armature:
+                test.assertGreater(np.abs(wrench[0]).max(), 1.0)
+            hinge = np.array([1.0, 0.0, 1.0])
+            hinge_torque = wrench[1, 3:] + np.cross(com_world[1] - hinge, wrench[1, :3])
+            test.assertAlmostEqual(float(hinge_torque[1]), float(expected[6]), delta=1.0e-4 * abs(expected[6]) + 1.0e-4)
+            test.assertAlmostEqual(float(wrench[3, 2]), float(expected[7]), delta=1.0e-4 * abs(expected[7]) + 1.0e-4)
+            socket = np.array([3.0, 0.0, 1.0])
+            ball_torque = wrench[4, 3:] + np.cross(com_world[4] - socket, wrench[4, :3])
+            np.testing.assert_allclose(ball_torque, expected[8:11], rtol=1.0e-4, atol=1.0e-4)
+            # The weld carries its child's mass times its acceleration from the hinge's start velocity and qdd.
+            omega = np.array([0.0, state.joint_qd.numpy()[6], 0.0])
+            alpha = np.array([0.0, qdd[6], 0.0])
+            lever = com_world[2] - hinge
+            accel = np.cross(alpha, lever) + np.cross(omega, np.cross(omega, lever))
+            weld_force = model.body_mass.numpy()[2] * (accel - np.array([0.0, 0.0, -9.81]))
+            np.testing.assert_allclose(wrench[2, :3], weld_force, rtol=1.0e-4, atol=1.0e-4)
+            np.testing.assert_allclose(wrench[2, 3:], 0.01 * alpha, rtol=1.0e-4, atol=1.0e-4)
 
 
 def test_parent_wrench_of_a_contact_stop_with_armature(test, device):
@@ -1003,6 +1012,7 @@ def test_parent_wrench_of_a_held_kinematic_joint(test, device):
             np.testing.assert_allclose(wrench[0], [0.0, 0.0, 2.0 * 9.81, 0.0, -9.81, 0.0], rtol=1.0e-5, atol=1.0e-4)
 
 
+@requires(*MUJOCO_MODULES)
 def test_parent_wrench_matches_mujoco_with_armature(test, device):
     """Publish the same joint wrenches as SolverMuJoCo on one step of the armature scene, with and without armature."""
     for armature in (0.0, 9.0):

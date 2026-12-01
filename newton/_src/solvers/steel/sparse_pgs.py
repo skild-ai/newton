@@ -9,11 +9,15 @@ import warp as wp
 
 from .friction import FRICTION_PAIR_CUDA
 from .kernels import (
+    MF_META_ROW_TYPE_BITS,
+    MF_META_ROW_TYPE_MASK,
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_FRICTION,
     PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
     PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT,
     WARP_DETERMINISM_OFF,
+    SweepField,
+    warp_momentum,
 )
 
 wp.set_module_options(WARP_DETERMINISM_OFF)
@@ -27,6 +31,7 @@ def _get_pgs_solve_sparse_kernel(
     *,
     free_body_constraint_max: int = 0,
     free_row_dofs: int = 0,
+    nesterov_momentum: bool = False,
 ) -> wp.Kernel:
     """Build a CUDA sweep over factored articulations and physical free bodies.
 
@@ -36,8 +41,9 @@ def _get_pgs_solve_sparse_kernel(
     once; physical free blocks store J and their response separately. All
     coordinates accumulate deltas from v_hat; only factor blocks need decoding.
 
-    The row order, the coupled Coulomb friction law and the early exit after a
-    stationary sweep are those of the dense matrix-free sweep. Joint velocity-limit
+    The row order, the coupled Coulomb friction law, the pooled patch normal load
+    of linked normal rows and the early exit after a stationary sweep are those of
+    the dense matrix-free sweep. Joint velocity-limit
     rows of articulations are not supported; the caller selects this kernel only
     without them. Free-body rows follow the articulated rows in every sweep with
     their own response, capacity, friction law and impulse buffer.
@@ -56,6 +62,25 @@ def _get_pgs_solve_sparse_kernel(
     limit_type = int(PGS_CONSTRAINT_TYPE_JOINT_LIMIT)
     velocity_limit_type = int(PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT)
     mf_storage = mf_initialize = mf_sweep = mf_writeback = ""
+    before_clamp = after_clamp = ""
+    velocity_history = None
+    if nesterov_momentum and F:
+        # A stateless clamp has no accumulated impulse. Move the snapshot by
+        # its accepted velocity change, leaving other rows free to accelerate.
+        slots = (D + 31) // 32
+        velocity_history = ("previous_delta[j]", "")
+        before_clamp = f"""
+            float before[{slots}];
+            const bool clamping = kind == {velocity_limit_type} && change != 0.0f;
+            if (clamping) {{
+                for (int d = lane; d < {D}; d += 32) before[d / 32] = delta[d];
+                __syncwarp(MASK);
+            }}
+"""
+        after_clamp = f"""
+            if (clamping)
+                for (int d = lane; d < {D}; d += 32) previous_delta[d / 32] += delta[d] - before[d / 32];
+"""
     if F:
         mf_storage = f"""
     __shared__ float mf_impulse_storage[{W * F}];
@@ -88,9 +113,9 @@ def _get_pgs_solve_sparse_kernel(
         for (int row = 0; row < mf_count; ++row) {{
             const int global_row = mf_offset + row;
             const int4 meta = *reinterpret_cast<const int4*>(&mf_meta.data[global_row * 4]);
-            const int kind = meta.w & 0xffff;
+            const int kind = meta.w & {MF_META_ROW_TYPE_MASK};
             const bool friction = kind == {friction_type};
-            const int parent = meta.w >> 16;
+            const int parent = meta.w >> {MF_META_ROW_TYPE_BITS};
             if (friction && row != parent + 1) continue;
             const int sibling = friction ? parent + 2 : -1;
             const float inverse_diagonal = __int_as_float(meta.y);
@@ -145,7 +170,11 @@ def _get_pgs_solve_sparse_kernel(
             float new_impulse = old_impulse;
             float sibling_change = 0.0f;
             if (friction) {{
-                const float normal_load = mf_impulse[parent];
+                // Patch normal rows link the region's next normal (circular list, -1 ends a point contact).
+                float normal_load = mf_impulse[parent];
+                for (int next = mf_meta.data[(mf_offset + parent) * 4 + 3] >> {MF_META_ROW_TYPE_BITS};
+                     next >= 0 && next != parent; next = mf_meta.data[(mf_offset + next) * 4 + 3] >> {MF_META_ROW_TYPE_BITS})
+                    normal_load += mf_impulse[next];
                 const float radius = fmaxf(mf_row_mu.data[global_row] * normal_load, 0.0f);
                 const float old_sibling = mf_impulse[sibling];
                 float2 pair = make_float2(0.0f, 0.0f);
@@ -173,6 +202,7 @@ def _get_pgs_solve_sparse_kernel(
             }}
             const float change = kind == {velocity_limit_type} ? new_impulse : new_impulse - old_impulse;
             if (lane == 0) mf_impulse[row] = new_impulse;
+{before_clamp}
             if (change != 0.0f || sibling_change != 0.0f) {{
                 changed = 1;
                 if (index >= 0) {{
@@ -183,11 +213,19 @@ def _get_pgs_solve_sparse_kernel(
                 }}
             }}
             __syncwarp(MASK);
+{after_clamp}
         }}
 """
         mf_writeback = """
     for (int i = lane; i < mf_count; i += 32) mf_impulses.data[mf_offset + i] = mf_impulse[i];
 """
+    fields = [SweepField("impulse[i]", "count", M, True), SweepField("delta[i]", str(D), D, history=velocity_history)]
+    if F:
+        movable = f"(mf_meta.data[(mf_offset + i) * 4 + 3] & {MF_META_ROW_TYPE_MASK}) != {velocity_limit_type}"
+        fields.append(SweepField("mf_impulse[i]", "mf_count", F, True, movable=movable))
+    mom_history, mom_step = warp_momentum(nesterov_momentum, fields)
+    if velocity_history:
+        mom_history += f"\nfloat previous_delta[{slots}];"
     snippet = (
         "#if defined(__CUDA_ARCH__)\n"
         + FRICTION_PAIR_CUDA
@@ -201,7 +239,7 @@ def _get_pgs_solve_sparse_kernel(
     const int lane = threadIdx.x & 31;
     const int slot = threadIdx.x >> 5;
     const int offset = world * {M};
-    const int row_base = offset * {S};
+    const long long row_base = (long long)offset * {S};
     const int count = min(world_constraint_count.data[world], {M});
     float* delta = delta_storage + slot * {D};
     float* impulse = impulse_storage + slot * {M};
@@ -220,7 +258,9 @@ def _get_pgs_solve_sparse_kernel(
 {mf_initialize}
     __syncwarp(MASK);
 
+{mom_history}
     for (int iteration = 0; iteration < iterations; ++iteration) {{
+{mom_step}
         int changed = 0;
         for (int row = 0; row < count; ++row) {{
             const int row_type = static_cast<int>(type[row]);
@@ -248,9 +288,9 @@ def _get_pgs_solve_sparse_kernel(
                 float sibling_response = sibling_value;
                 if ({str(bool(P)).lower()} && index >= 0 && world_free_dof_mask.data[world * {D} + index] != 0) {{
                     const int width = row_free_response.shape[2];
-                    response = row_free_response.data[(offset + row) * width + entry];
+                    response = row_free_response.data[(long long)(offset + row) * width + entry];
                     if (friction)
-                        sibling_response = row_free_response.data[(offset + sibling) * width + entry];
+                        sibling_response = row_free_response.data[(long long)(offset + sibling) * width + entry];
                 }}
                 indices[q] = index;
                 responses[q] = response;
@@ -272,7 +312,11 @@ def _get_pgs_solve_sparse_kernel(
             float new_impulse = old_impulse;
             float sibling_change = 0.0f;
             if (friction) {{
-                const float normal_load = impulse[parent];
+                // Patch normal rows link the region's next normal (circular list, -1 ends a point contact).
+                float normal_load = impulse[parent];
+                for (int next = world_row_parent.data[offset + parent]; next >= 0 && next != parent;
+                     next = world_row_parent.data[offset + next])
+                    normal_load += impulse[next];
                 const float radius = fmaxf(world_row_mu.data[offset + row] * normal_load, 0.0f);
                 const float old_sibling = impulse[sibling];
                 float2 pair = make_float2(0.0f, 0.0f);

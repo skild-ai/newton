@@ -70,8 +70,8 @@ Contact reduction
    ``CollisionPipeline(reduce_contacts=...)`` controls the mesh/heightfield
    reduction every solver consumes. The opt-in
    ``CollisionPipeline(body_pair_reduction=...)`` reduction changes which contacts
-   the solver sees and is supported by :class:`newton.solvers.SolverSteel`
-   only. Keep it off unless it lowers the
+   the solver sees and applies to built-in solvers consuming Newton contacts,
+   like mesh/SDF reduction. Keep it off unless it lowers the
    measured step time, and check tipping and yaw behavior when it is on.
 
 Contact material
@@ -96,7 +96,20 @@ Effort limits, target rates, armature, and friction
    armature, and friction rather than inferring support from the model arrays.
    Armature adds joint-space inertia and can lower the effective natural
    frequency of a drive, but it changes the physical model and should be
-   justified by actuator or gearbox data when possible.
+   justified by actuator or gearbox data when possible. Solvers that evaluate
+   Coriolis and centrifugal forces explicitly, such as
+   :class:`~newton.solvers.SolverFeatherstone`,
+   :class:`~newton.solvers.SolverSteel` and the ``"euler"`` and
+   ``"implicitfast"`` integrators of :class:`~newton.solvers.SolverMuJoCo`,
+   can gain energy numerically when joint speeds are high relative to ``dt``,
+   such as a freely swinging chain whose tip whips around. Scaling every link's
+   mass by one factor leaves this error unchanged only when joint armature,
+   damping and drive gains scale with it; fixed values change relative to the
+   link inertia and so change the response. A smaller ``dt`` reduces the error.
+   Armature can improve stability when it is large relative to the link
+   inertia, with the caveat above; validate it over the intended trajectory and
+   duration. More solver iterations do not address this unconstrained
+   integration error.
 
 Collision frequency
    When the solver consumes contacts from :class:`~newton.CollisionPipeline`,
@@ -110,6 +123,17 @@ Collision frequency
    behavior. Fast motion and changing contact configurations usually need more
    frequent updates. See :ref:`collision-frequency-in-the-simulation-loop` for
    loop patterns.
+
+   For rigid contacts with fast motion, consider the experimental
+   :class:`CollisionSubstepScheduler` instead of a fixed collision interval.
+   It preserves velocity-guided speculative contacts and refreshes them based on
+   observed shape velocity changes, travel, and the maximum refresh interval.
+   Rotating shapes and observed velocity changes require one-substep prediction
+   horizons; gravity and impacts may require checks every substep. It preserves
+   every solver substep.
+   See :ref:`tuning-adaptive-collision-detection` for
+   configuration, solver requirements, overflow diagnostics, and the limits of
+   this alternative to full continuous collision detection.
 
 Solver-Specific Knobs
 ---------------------
@@ -130,7 +154,8 @@ repository examples spend tuning effort, not a shared solver API.
      - ``iterations``, ``ls_iterations``, ``solver``, ``integrator``, ``cone``,
        ``jacobian``, ``impratio``, ``tolerance``, ``ls_tolerance``,
        ``ccd_iterations``, ``ccd_tolerance``, ``sdf_iterations``,
-       ``sdf_initpoints``, ``nconmax``, ``njmax``, ``use_mujoco_contacts``,
+       ``sdf_initpoints``, ``noslip_iterations``, ``noslip_tolerance``,
+       ``nconmax``, ``njmax``, ``use_mujoco_contacts``,
        ``enable_multiccd``, ``disable_contacts``, ``use_mujoco_cpu``.
      - Uses MuJoCo or MuJoCo Warp semantics. Newton's constructor supports the
        listed options, not every option from external MuJoCo documentation.
@@ -148,18 +173,14 @@ repository examples spend tuning effort, not a shared solver API.
        use armature, joint friction, effort limits, or velocity limits.
        Examples mostly tune ``iterations`` and ``rigid_contact_relaxation``.
    * - :class:`~newton.solvers.SolverVBD`
-     - ``iterations``, ``rigid_compliant_alm``, ``friction_epsilon``,
+     - ``iterations``, ``friction_epsilon``,
        ``dat_conservative_bound_relaxation``,
        ``rigid_avbd_alpha``,
        ``rigid_avbd_joint_alpha``, ``rigid_avbd_contact_alpha``,
-       ``rigid_avbd_beta``, ``rigid_avbd_linear_beta``,
-       ``rigid_avbd_angular_beta``, ``rigid_avbd_gamma``,
-       ``rigid_contact_hard``, ``rigid_contact_history``,
-       ``rigid_contact_k_start``,
+       ``rigid_avbd_gamma``, ``rigid_contact_history``,
        ``rigid_body_contact_buffer_size``,
        ``rigid_body_particle_contact_buffer_size``,
        ``rigid_joint_linear_ke``, ``rigid_joint_angular_ke``,
-       ``rigid_joint_linear_k_start``, ``rigid_joint_angular_k_start``,
        ``rigid_joint_linear_kd``, ``rigid_joint_angular_kd``,
        ``integrate_with_external_rigid_solver``,
        ``particle_enable_self_contact``, ``particle_self_contact_margin``,
@@ -173,17 +194,13 @@ repository examples spend tuning effort, not a shared solver API.
        ``particle_edge_parallel_epsilon``, ``particle_enable_tile_solve``,
        ``particle_topological_contact_filter_threshold``,
        ``particle_rest_shape_contact_exclusion_radius``.
-     - ``rigid_compliant_alm`` (default ``True``) selects the recommended unified
-       finite-material compliant ALM formulation for rigid contacts, structural
-       joints, drives, and limits. Authored stiffness determines physical
-       compliance; :class:`~newton.solvers.SolverVBD` selects the numerical ALM
-       conditioning parameters internally. Pass ``False`` to retain the
-       deprecated legacy AVBD path during its migration window.
-       ``rigid_contact_hard`` selects contact behavior only on that legacy path.
-
-       Deprecated penalty-ramping controls do not affect compliant-ALM rigid constraints.
-       Rigid simulations relying on those controls or on legacy hard constraints may
-       require stiffness retuning when enabling compliant ALM. Alpha remains an
+     - Rigid contacts, structural joints, drives, and limits use the unified
+       finite-material compliant ALM formulation. Authored stiffness determines
+       physical compliance; :class:`~newton.solvers.SolverVBD` selects the
+       numerical ALM conditioning parameters internally. The legacy AVBD path
+       (``rigid_compliant_alm=False``) and its penalty-ramping and hard/soft
+       controls were removed after their 1.6 deprecation; rigid simulations
+       that relied on them may require stiffness retuning. Alpha remains an
        advanced stabilization override.
 
        Optional numeric contact warm-starting with
@@ -205,8 +222,7 @@ repository examples spend tuning effort, not a shared solver API.
        contact buffers and filters, ``collision_frequency`` / ``collision_frequency_type``,
        ``particle_enable_tile_solve``, ``rigid_body_contact_buffer_size``,
        ``rigid_body_particle_contact_buffer_size``, and
-       ``rigid_contact_history``. ``rigid_avbd_contact_alpha`` remains available
-       under compliant ALM as an advanced stabilization override.
+       ``rigid_contact_history``.
 
        ``rigid_soft_enable_dat=True`` requires a solver-owned
        :class:`~newton.CollisionPipeline` with a positive minimum rigid-soft
@@ -234,8 +250,9 @@ repository examples spend tuning effort, not a shared solver API.
        ``enable_joint_velocity_limits``, ``velocity_limit_activation_fraction``,
        ``articulation_constraint_max``, ``free_body_constraint_max``,
        ``propagation_constraint_max``, ``warn_constraint_overflow``, ``drive_mode``,
-       ``fuse_joint_velocity_limits``, ``enable_bilateral_preelimination``,
+       ``drive_stiffness_theta``, ``fuse_joint_velocity_limits``, ``enable_bilateral_preelimination``,
        ``bilateral_preelimination_include_mimics``, ``friction_anchor_beta``,
+       ``reuse_kinematics``,
        ``contact_regularization``, ``velocity_iterations``,
        ``contact_warmstart``, ``restitution_velocity_threshold``,
        ``contact_friction_scale``, ``contact_friction_position_iterations``,
@@ -252,12 +269,17 @@ repository examples spend tuning effort, not a shared solver API.
        ``free_rigid_rolling_friction``,
        ``contact_shared_anchor``, ``contact_friction_shared_anchor``,
        ``row_watermark``, ``row_schedule``, ``use_parallel_streams``,
-       ``double_buffer``, ``friction_mode``.
-     - Experimental; runs on CUDA and, with world-serial kernels, on CPU. Steel never assembles the Delassus matrix: every
-       Gauss-Seidel row recomputes ``J v`` and uses only its diagonal. ``solve_mode``
-       sets the sweep order: ``"serial"`` (default) sweeps each world's rows in order,
-       and ``"colored"`` sweeps the propagation contact rows in parallel colors (it
-       requires ``articulated_contact_response="propagation"``; see below).
+       ``double_buffer``, ``friction_mode``, ``nesterov_momentum``.
+     - Experimental. The solve is matrix-free; ``solve_mode`` selects its
+       Gauss-Seidel sweep order: ``"serial"`` (the default) sweeps each world's rows
+       in order, ``"colored"`` solves the propagation contact rows in parallel
+       batches (see below). On CPU both modes run world-serial portable kernels;
+       contact torsion, contact compliance, joint friction, the non-default
+       ``friction_mode`` values, ``nesterov_momentum`` and sleeping with
+       ``solve_mode="colored"`` require CUDA. The spellings
+       ``solve_mode="matrix_free"`` and ``"split"`` (whose dense
+       Delassus solve was removed) and ``articulated_contact_response="propagation_colored"``
+       are deprecated and map to the new options with a warning.
        Joint limits are enforced only with ``enable_joint_limits=True`` (off by
        default). Joint friction (:attr:`~newton.Model.joint_friction`, for
        example from MJCF ``frictionloss``) is enforced only with
@@ -282,8 +304,21 @@ repository examples spend tuning effort, not a shared solver API.
        ``velocity_iterations`` remove the velocity that position correction
        adds, and ``contact_warmstart`` (with contact matching in the
        :class:`~newton.CollisionPipeline`) reuses the previous step's
-       impulses. ``contact_gap_gate`` and ``contact_speculative_scale`` bound
+       impulses. A grasped object carried farther than the matching threshold per
+       step can lose its contact matches; ``contact_matching_body_frame=True`` on
+       the pipeline also matches contacts in their bodies' frames. ``contact_gap_gate`` and ``contact_speculative_scale`` bound
        the work and the closing allowance of speculative contacts.
+       Steel enables ``nesterov_momentum`` by default on CUDA. CPU uses
+       plain Gauss-Seidel sweeps. At a fixed iteration count the two defaults
+       can produce different trajectories. Set ``nesterov_momentum=False`` on
+       CUDA to compare plain sweeps across devices. The accelerated sweeps use
+       Nesterov momentum and restart, which can reduce the ``iterations``
+       needed on stacks, large mass ratios and long chains. Velocity-limit rows
+       are not extrapolated, so measure convergence on the scene before
+       lowering ``iterations``. Measure step time as well, since the per-sweep
+       cost depends on the scene and can be significant for colored free-body
+       piles. Each CUDA sweep keeps its row order, factorization
+       and specialized solver, including fused colored propagation.
        Experimental contact torsion adds spin friction to the contacts of
        articulated bodies whose shapes carry a positive
        ``steel:min_torsional_patch_radius`` (imported from
@@ -307,7 +342,17 @@ repository examples spend tuning effort, not a shared solver API.
        step can be captured, and ``check_constraint_capacity()`` reports input
        a captured step rejected.
        Joint drives are integrated implicitly by default, which keeps large
-       drive gains stable at ordinary ``dt``; ``drive_mode="rows"`` solves
+       drive gains stable at ordinary ``dt`` but removes a share of the
+       energy a drive stores every step, so a mechanism that flexes on impact
+       and springs back rebounds low at large ``dt``.
+       ``drive_stiffness_theta=0`` integrates the drive stiffness
+       symplectically instead (damping stays implicit), as MuJoCo integrates
+       position actuators; it conserves a modified energy instead of
+       dissipating it, but needs ``w * dt < 2`` with ``w = sqrt(ke / m_eff)``.
+       Intermediate values trade the two: an undamped mode's oscillation
+       envelope decays by ``1 / sqrt(1 + theta * (w * dt)^2)`` per step,
+       values of at least ``0.5`` are unconditionally stable, and values below
+       ``0.5`` need ``w * dt < 2 / sqrt(1 - 2 * theta)``. ``drive_mode="rows"`` solves
        them as PGS rows together with contacts and limits instead, and each
        driven DOF then uses one row of ``articulation_constraint_max``. Rows beyond ``articulation_constraint_max``
        (articulated bodies), ``free_body_constraint_max`` (free bodies) or
@@ -329,29 +374,52 @@ repository examples spend tuning effort, not a shared solver API.
        with another world's bodies cannot be solved and are flagged the same
        way; the constructor warns when a model allows them. Per-body angular
        damping and free-body velocity bounds are model attributes registered by
-       ``register_custom_attributes()``. Passive joint springs are not applied
-       yet; a model with nonzero MuJoCo spring stiffness warns at construction.
+       ``register_custom_attributes()``. Passive joint springs
+       (:ref:`passive-joint-springs`) act explicitly on REVOLUTE, PRISMATIC and
+       D6 DOFs, so a stiff spring needs roughly
+       ``dt * sqrt(stiffness / m_eff) < 2``, unlike the implicit drives.
        Mimic joints and loop-closing BALL, REVOLUTE, and FIXED
        joints are bilateral rows that converge with ``iterations`` like the
        other rows; ``enable_bilateral_preelimination`` eliminates them
        before the sweep with a regularized Schur complement, which keeps closed chains
        nearly closed at low iteration counts. The regularization leaves a small
        residual (it is not exact elimination), and an unsupported articulation
-       disables elimination for the whole solver with a warning. With the
-       immediate response, branched articulations of one shared
+       disables elimination for the whole solver with a warning. On CUDA,
+       branched articulations of one shared
        topology select sparse mass factors automatically from the model's
-       structure when contacts use hard point friction
-       (``friction_anchor_beta=0``), not from a performance estimate
-       (depending on the topology and the world count they can be faster or
-       markedly slower);
+       structure when contacts use hard point friction or persistent friction
+       patches and the configuration meets the conditions in the
+       :class:`~newton.solvers.SolverSteel` docstring, not from a performance
+       estimate (depending on the topology and the world count they can be
+       faster or markedly slower); warm-started contacts
+       (``contact_warmstart=True``), a finite ``contact_friction_gap_max``,
+       and shapes with a positive restitution coefficient
+       keep the dense factors;
        ``parallel_tree`` traverses independent tree branches in parallel and is
-       worth measuring on broad trees such as hands. The
+       worth measuring on broad trees such as hands. The opt-in
+       ``reuse_kinematics`` (off by default) carries the kinematics a step
+       publishes into the next step on CUDA when none of the restrictions in
+       the option's docstring apply (gradients, joint velocity limits, sleeping,
+       the parallel tree, a FREE or DISTANCE joint that is not its
+       articulation's first joint); the attribute reports whether it runs, and a
+       caller that writes joint or body state in place between steps then calls
+       ``notify_state_changed`` or ``reset`` with a world mask. The
        experimental ``enable_sleeping`` freezes settled, supported islands of
        articulations and skips their rows and dynamics until a force, state
        change, contact with a moving body or a tangentially moving mesh
        surface, reset or model notification wakes them; it saves work on
        scenes where many objects rest, and costs a few extra launches per
-       step when nothing sleeps. ``articulated_contact_response``
+       step when nothing sleeps. An island sleeps once its bodies' speeds, checked
+       at the end of each step, stay within both thresholds for
+       ``sleep_quiet_time``. With the default contact order the residual motion
+       of a resting stack can keep it awake; a deterministic contact order
+       (``CollisionPipeline(deterministic=True)``) may reduce that motion, and
+       when angular motion is the limiting condition a larger
+       ``sleep_angular_threshold``, such as 0.3 rad/s, lets islands sleep with
+       more residual motion. It also puts to sleep bodies that genuinely turn
+       slower than the threshold, such as a slowly spinning ball or a box
+       turning on a slippery floor, so raise it only where such motion does not
+       matter. ``articulated_contact_response``
        selects how contacts of articulated bodies are solved: ``"immediate"`` rows of
        the generalized coordinates, or the ``"propagation"`` response,
        which solves them as body-space rows and propagates their impulses through each
@@ -363,27 +431,38 @@ repository examples spend tuning effort, not a shared solver API.
        Setting ``propagation_constraint_max`` lets ``free_body_constraint_max`` shrink to the
        free-body velocity-limit rows, the only free-body rows this response keeps.
        ``solve_mode="colored"`` sweeps the propagation rows in parallel batches of contacts
-       that share no responding body, which pays off on scenes with many contacts per world.
+       that share no responding body, which pays off on scenes with many contacts per world;
+       it requires ``articulated_contact_response="propagation"``.
        ``propagation_cached_response`` replaces the per-iteration tree walk with cached
        per-body responses (on by default); which is faster depends on the model.
        ``propagation_color_order="longest_first"`` colors contacts with more rows first, which
        shortens the colored sweep when one body carries contacts with
        different row counts. The saving shrinks as the world count grows, and the changed
        order can converge more slowly on stacks at a fixed iteration count, so measure the
-       full step at the target world count before switching. Both solve modes solve contact torsion with ``contact_torsion_device=True`` and
-       ``velocity_iterations=0``. ``solve_mode="serial"`` rejects contact compliance with ``"propagation"`` and
-       ``solve_mode="colored"`` accepts it without contact torsion, which rejects the
-       hydroelastic contacts that compliance needs. The propagation response rejects
+       full step at the target world count before switching.
+       ``propagation_color_order="rotating"`` walks the contact order in a different
+       permutation every step. Use it with a sorted contact stream (contact matching or a
+       deterministic pipeline), where the fixed order favours the same contacts in every
+       sweep and can twist a symmetric grasp. Both solve modes of
+       ``"propagation"`` solve contact torsion with ``contact_torsion_device=True`` and
+       ``velocity_iterations=0``. ``solve_mode="serial"`` rejects contact compliance with
+       ``"propagation"``, and ``solve_mode="colored"`` accepts it without contact torsion, which
+       rejects the hydroelastic contacts that compliance needs. The propagation response rejects
        loop-closing joints, and falls back from bilateral pre-elimination to iterative mimic rows
        with a warning.
        ``solve_mode="colored"`` supports sleeping, with or without contact compliance, leaving
-       sleeping articulations out of its trees, and the
-       ``friction_mode`` values other than ``"fixed_normal"``, which it applies to the articulated
-       contacts on its propagation rows as well. The serial ``"propagation"`` sweep rejects sleeping and requires
+       sleeping articulations out of its trees, and the ``friction_mode`` values other than
+       ``"fixed_normal"``, which it applies to the articulated contacts on its propagation rows as
+       well. ``"propagation"`` with ``solve_mode="serial"`` rejects sleeping and requires
        ``"fixed_normal"``.
        ``use_parallel_streams`` overlaps the work of articulation-size groups and
        ``double_buffer`` clears a step's buffers on a side stream, without changing
        results; measure the full step before relying on them.
+       If you are porting a PhysX or Isaac Lab scene, start from Skild's
+       `porting-from-PhysX guide <https://steel.skild.ai/guides/porting-from-physx/>`_,
+       which covers attribute mapping, solver option equivalents, what
+       differs and a migration procedure (see :doc:`/solvers/steel` for
+       the other Skild resources).
    * - :class:`~newton.solvers.SolverSemiImplicit`
      - ``angular_damping``, ``joint_attach_ke``,
        ``joint_attach_kd``, ``enable_tri_contact``.
@@ -503,8 +582,9 @@ A similar force-space spring-damper check is useful for contact stiffness when
 the active solver interprets :attr:`~Model.shape_material_ke` and
 :attr:`~Model.shape_material_kd` as contact stiffness and damping. This check is
 most direct for penalty-style contacts. Solver-specific mappings, such as
-MuJoCo contact parameters and VBD AVBD ramping or contact history, can change
-the practical meaning of stiffness and damping. Define:
+MuJoCo contact parameters, can change the interpretation of stiffness and
+damping. In VBD, finite ALM iterations and contact-history warm-starting
+affect the observed response. Define:
 
 .. list-table::
    :header-rows: 1

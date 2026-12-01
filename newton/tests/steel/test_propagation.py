@@ -6,12 +6,14 @@
 import ctypes
 import inspect
 import unittest
+import warnings
 from unittest.mock import patch
 
 import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.steel import solver_steel
 from newton._src.solvers.steel._testing import kernel_overrides
 from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
@@ -24,6 +26,7 @@ from newton._src.solvers.steel.kernels import (
     PROPAGATION_UNIT_RING,
 )
 from newton._src.solvers.steel.solver_steel import (
+    _ROTATING_WALK_PRIMES,
     _colored_staging_supported,
     _get_color_propagation_prebuild_kernel,
     _SteelTreePlan,
@@ -51,7 +54,15 @@ DENSE_PATH = 0
 PROPAGATION_PATH = 2
 
 
+# Propagation response labels: "propagation" sweeps serially, "colored" uses solve_mode="colored".
 RESPONSES = ("propagation", "colored")
+
+
+def _response(name: str) -> dict:
+    """Return the constructor options of a response label (``"immediate"``, ``"propagation"`` or ``"colored"``)."""
+    if name == "colored":
+        return {"solve_mode": "colored", "articulated_contact_response": "propagation"}
+    return {"articulated_contact_response": name}
 
 
 def _chain(builder, x, n_links, root_z, joint="revolute"):
@@ -206,9 +217,7 @@ def test_native_tree_kernels_match_generic(test, device):
                 for tree_kernel in ("auto", "generic"):
                     model = _scene(device, kind)
                     with kernel_overrides({"propagation_tree_kernel": tree_kernel}):
-                        solver = SolverSteel(
-                            model, iterations=8, articulation_constraint_max=64, **steel_mode_options(response)
-                        )
+                        solver = SolverSteel(model, iterations=8, articulation_constraint_max=64, **_response(response))
                     size = solver._propagation_tree_sizes[0]
                     test.assertEqual(solver._propagation_multidof_tree[size], kind == "ball" and tree_kernel == "auto")
                     state, _ = _step(model, solver)
@@ -221,20 +230,18 @@ def test_native_tree_kernels_match_generic(test, device):
 def test_propagation_row_overflow_is_flagged_and_reset(test, device):
     """Flag a world whose propagation rows exceed their capacity until that world is reset."""
     builder = newton.ModelBuilder()
-    for root_z in (0.3, 3.0):
-        # World 1's chain hangs far above the ground and makes no contact.
+    for root_z in (0.25, 3.0):
+        # World 0's chain rests on the ground through several contacts; world 1's hangs far above it.
         world = newton.ModelBuilder()
         _chain(world, 0.0, 2, root_z)
         builder.add_world(world)
     builder.add_ground_plane()
     model = builder.finalize(device=device)
-    for response, capacity in (
-        # Dense rows hold the two rows of each joint limit; one contact's three rows fit.
-        ("propagation", {"free_body_constraint_max": 1, "articulation_constraint_max": 4}),
-        ("colored", {"free_body_constraint_max": 1, "articulation_constraint_max": 4}),
-    ):
+    # Dense rows hold the two rows of each joint limit; the propagation family holds one contact's three rows.
+    capacity = {"free_body_constraint_max": 1, "articulation_constraint_max": 4, "propagation_constraint_max": 3}
+    for response in ("propagation", "colored"):
         with test.subTest(response=response):
-            solver = SolverSteel(model, **steel_mode_options(response), warn_constraint_overflow=False, **capacity)
+            solver = SolverSteel(model, **_response(response), warn_constraint_overflow=False, **capacity)
             state, contacts = _step(model, solver)
             test.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 1)
             np.testing.assert_array_equal(solver.constraint_overflow.numpy(), [True, False, False])
@@ -255,7 +262,7 @@ def test_captured_steps_match_eager(test, device):
             control = model.control()
 
             def run(capture, model=model, pipeline=pipeline, contacts=contacts, control=control, response=response):
-                solver = SolverSteel(model, articulation_constraint_max=64, **steel_mode_options(response))
+                solver = SolverSteel(model, articulation_constraint_max=64, **_response(response))
                 state_0, state_1 = model.state(), model.state()
                 newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
 
@@ -317,7 +324,7 @@ def test_global_kinematic_floor_moves_articulated_bodies(test, device):
                     iterations=50,
                     articulation_constraint_max=64,
                     friction_anchor_beta=0.0,
-                    **steel_mode_options(response),
+                    **_response(response),
                 )
                 state_0, state_1 = model.state(), model.state()
                 joint_qd = state_0.joint_qd.numpy()
@@ -496,7 +503,7 @@ def test_propagation_matches_immediate_when_converged(test, device):
         for response in ("immediate", *RESPONSES):
             solver = SolverSteel(
                 model,
-                **steel_mode_options(response),
+                **_response(response),
                 iterations=32,
                 friction_anchor_beta=0.0,
                 articulation_constraint_max=capacity,
@@ -742,7 +749,7 @@ def _make_solver(
 ) -> SolverSteel:
     return SolverSteel(
         model,
-        **steel_mode_options(response),
+        **_response(response),
         iterations=8,
         friction_anchor_beta=0.0,
         propagation_cached_response=cached,
@@ -1180,9 +1187,7 @@ def test_options_match_the_immediate_response_at_convergence(test, device):
         _, _, reference = _one_step(model, state, iterations=300, **options)
         for response in RESPONSES:
             with test.subTest(option=name, response=response):
-                solver, contacts, body_qd = _one_step(
-                    model, state, iterations=300, **steel_mode_options(response), **options
-                )
+                solver, contacts, body_qd = _one_step(model, state, iterations=300, **_response(response), **options)
                 count = int(contacts.rigid_contact_count.numpy()[0])
                 test.assertTrue((solver._contact_path.numpy()[:count] == PROPAGATION_PATH).any())
                 np.testing.assert_allclose(body_qd, reference, rtol=0.0, atol=2.0e-3)
@@ -1206,7 +1211,7 @@ def test_restitution_rebounds_on_propagation_rows(test, device):
             state.joint_qd.assign(joint_qd)
             newton.eval_fk(model, state.joint_q, state.joint_qd, state)
             solver, contacts, after = _one_step(
-                model, state, iterations=64, **steel_mode_options(response), enable_joint_limits=True
+                model, state, iterations=64, **_response(response), enable_joint_limits=True
             )
             count = int(contacts.rigid_contact_count.numpy()[0])
             test.assertTrue((solver._contact_path.numpy()[:count] == PROPAGATION_PATH).any())
@@ -1225,9 +1230,7 @@ def test_regularization_weights_reach_the_propagation_rows(test, device):
     state = _settled_state(model, 90)
     for response in RESPONSES:
         with test.subTest(response=response):
-            solver, _, _ = _one_step(
-                model, state, iterations=8, **steel_mode_options(response), contact_regularization=1.0
-            )
+            solver, _, _ = _one_step(model, state, iterations=8, **_response(response), contact_regularization=1.0)
             count = int(solver._propagation_constraint_count.numpy()[0])
             rows = solver._propagation_row_type.numpy()[0, :count] == PGS_CONSTRAINT_TYPE_CONTACT
             penetrating = solver._propagation_phi.numpy()[0, :count] <= 0.0
@@ -1253,7 +1256,7 @@ def test_warm_start_seeds_the_propagation_rows(test, device):
     state = _settled_state(model, 150)
     for response in RESPONSES:
         with test.subTest(response=response):
-            solver = _combination_solver(model, iterations=64, contact_warmstart=True, **steel_mode_options(response))
+            solver = _combination_solver(model, iterations=64, contact_warmstart=True, **_response(response))
             pipeline = _pipeline(model, warmstart=True)
             contacts = pipeline.contacts()
             state_0, state_1 = model.state(), model.state()
@@ -1278,7 +1281,7 @@ def test_mimic_rows_hold_with_propagation(test, device):
     for response in RESPONSES:
         with test.subTest(response=response):
             model = _combination_scene(device, mimic=True)
-            solver = _combination_solver(model, iterations=32, **steel_mode_options(response))
+            solver = _combination_solver(model, iterations=32, **_response(response))
             pipeline = _pipeline(model)
             contacts = pipeline.contacts()
             state_0, state_1 = model.state(), model.state()
@@ -1312,7 +1315,7 @@ PROPAGATION_RESPONSES = ("propagation", "colored")
 REGULARIZED = {"baumgarte": 0.0, "cfm": 0.0, "contact_regularization": 3.0}
 
 
-# (articulated_contact_response, propagation_cached_response)
+# (response label, propagation_cached_response)
 PROPAGATION_ROUTES = (
     ("propagation", False),
     ("propagation", True),
@@ -1430,7 +1433,7 @@ def _linkage_gripper_model(device):
 
 def _coupled_solver(model, response, iterations, cached=False, **kwargs):
     options = {
-        **steel_mode_options(response),
+        **_response(response),
         "propagation_cached_response": cached,
         "friction_anchor_beta": 0.0,
         "articulation_constraint_max": 96,
@@ -1554,7 +1557,7 @@ def test_linkage_gripper_holds_lifted_box(test, device):
         with test.subTest(response=response):
             solver = SolverSteel(
                 model,
-                **steel_mode_options(response),
+                **_response(response),
                 iterations=64,
                 friction_anchor_beta=0.0,
                 contact_friction_gap_max=0.001,
@@ -1746,10 +1749,17 @@ def test_default_routing_keeps_same_articulation_rows_dense(test, device):
     model = _build_scissor_model(device)
     for response in SAME_ARTICULATION_RESPONSES:
         with test.subTest(response=response):
-            solver = SolverSteel(model, iterations=0, cfm=PGS_CFM, **steel_mode_options(response))
+            solver = SolverSteel(model, iterations=0, cfm=PGS_CFM, **_response(response))
             _, contact_count = _step_once(model, solver)
             test.assertGreater(len(_routed_slots(solver, contact_count, DENSE_PATH)), 0)
             test.assertEqual(int(solver._propagation_constraint_count.numpy()[0]), 0)
+
+
+def test_flag_requires_propagation_mode(test, device):
+    """Reject same-articulation propagation rows without the response that solves them."""
+    model = _build_scissor_model(device)
+    with test.assertRaisesRegex(ValueError, "propagation_same_articulation_rows"):
+        SolverSteel(model, **_response("immediate"), propagation_same_articulation_rows=True)
 
 
 def test_cross_response_effective_mass_matches_reference_operator(test, device):
@@ -1771,7 +1781,7 @@ def test_cross_response_effective_mass_matches_reference_operator(test, device):
                 model,
                 iterations=0,
                 cfm=PGS_CFM,
-                **steel_mode_options(response),
+                **_response(response),
                 propagation_same_articulation_rows=True,
             )
             state, routed_count = _step_once(model, solver)
@@ -1842,7 +1852,7 @@ def test_same_articulation_torsion_rows_carry_the_cross_response(test, device):
                 model,
                 iterations=0,
                 cfm=PGS_CFM,
-                **steel_mode_options(response),
+                **_response(response),
                 propagation_same_articulation_rows=True,
                 contact_torsion_device=True,
                 velocity_iterations=0,
@@ -1881,7 +1891,7 @@ def test_closing_gripper_stops_at_finger_contact(test, device):
         with test.subTest(response=response):
             solver = SolverSteel(
                 model,
-                **steel_mode_options(response),
+                **_response(response),
                 propagation_same_articulation_rows=True,
                 iterations=1,
                 articulation_constraint_max=64,
@@ -1935,10 +1945,15 @@ class TestPropagationSameArticulation(unittest.TestCase):
     pass
 
 
+# The dense reference rows run on every device; the propagation response is checked on CUDA.
 for _name in (
     "test_scissor_scene_produces_same_articulation_contact",
     "test_scissor_dense_diagonal_matches_reference",
+):
+    add_function_test(TestPropagationSameArticulation, _name, globals()[_name], devices=get_test_devices())
+for _name in (
     "test_default_routing_keeps_same_articulation_rows_dense",
+    "test_flag_requires_propagation_mode",
     "test_cross_response_effective_mass_matches_reference_operator",
     "test_same_articulation_torsion_rows_carry_the_cross_response",
     "test_closing_gripper_stops_at_finger_contact",
@@ -2106,14 +2121,21 @@ def _first_fit_reference(solver, world=0):
     body_b = solver._color_unit_body_b.numpy()[base : base + n]
     length = solver._color_unit_len.numpy()[base : base + n]
     longest_first = solver.propagation_color_order == "longest_first"
-    return (n, *_first_fit_coloring(contact, body_a, body_b, length, longest_first))
+    # The rotating order of the last coloring, which ran before the step counter advanced.
+    step = int(solver._color_step.numpy()[0]) - 1 if solver.propagation_color_order == "rotating" else None
+    return (n, *_first_fit_coloring(contact, body_a, body_b, length, longest_first, rotation_step=step))
 
 
-def _first_fit_coloring(contact, body_a, body_b, length, longest_first):
-    """Sort units by contact (after row count, longest first, if asked), color first-fit, and counting-sort by color."""
+def _first_fit_coloring(contact, body_a, body_b, length, longest_first, rotation_step=None):
+    """Sort units by contact (after row count, longest first, if asked), color first-fit, and counting-sort by color.
+
+    With ``rotation_step``, walk the contact order as ``propagation_color_order="rotating"`` does on that step.
+    """
     entries = PROPAGATION_COLOR_TAIL + 2
     n = len(contact)
     order = np.lexsort((contact, -np.minimum(length, 15))) if longest_first else np.argsort(contact, kind="stable")
+    if rotation_step is not None:
+        order = order[_rotating_walk(n, rotation_step)]
     used = {}
     color = np.zeros(n, dtype=np.int64)
     for u in order:
@@ -2133,6 +2155,12 @@ def _first_fit_coloring(contact, body_a, body_b, length, longest_first):
         cursor[color[u]] += 1
     row_start = np.concatenate([[0], np.cumsum(length[position_unit])])[:n]
     return color, offsets, row_start, contact[position_unit]
+
+
+def _rotating_walk(n, step):
+    """Positions of the sorted order that ``propagation_color_order="rotating"`` visits on ``step``."""
+    shift = ((step * 0x9E3779B9) % (1 << 32)) % max(n, 1)
+    return (_ROTATING_WALK_PRIMES[step & 7] * np.arange(n, dtype=np.int64) + shift) % n
 
 
 def _sweep_cost(color, length):
@@ -2296,7 +2324,12 @@ def test_coloring_is_deterministic_for_a_fixed_contact_set(test, device):
 
 def test_prebuild_matches_the_first_fit_reference(test, device):
     """Reproduce the host first-fit coloring exactly in either order, with shared and with global used-color masks."""
-    for shape, order in (((6, 6, 3), "longest_first"), ((7, 7, 6), "longest_first"), ((7, 7, 6), "contact")):
+    for shape, order in (
+        ((6, 6, 3), "longest_first"),
+        ((7, 7, 6), "longest_first"),
+        ((7, 7, 6), "contact"),
+        ((6, 6, 3), "rotating"),
+    ):
         with test.subTest(shape=shape, order=order):
             model = _heap(device, *shape)
             # The large heap overflows the rows; the coloring covers the units that were allocated.
@@ -2395,6 +2428,20 @@ def test_color_order_option_is_validated(test, device):
         solver.propagation_color_order = "contact"
 
 
+def test_rotating_walk_is_a_permutation_up_to_its_bound(test, device):
+    """Visit every unit exactly once for unit counts up to the bound, and reject a row capacity at the bound."""
+    bound = _ROTATING_WALK_PRIMES[0]
+    for n in (1, 2, 3, 7, 64, 4096, 65536, bound - 1):
+        for step in (0, 1, 7, 8, 12345):
+            walk = _rotating_walk(n, step)
+            test.assertEqual(len(np.unique(walk)), n, f"n={n} step={step}")
+    # The construction-time bound: at the smallest stride, (a * p) mod n would revisit position 0.
+    test.assertEqual(len(np.unique((bound * np.arange(bound, dtype=np.int64)) % bound)), 1)
+    model = _heap(device, nx=2, ny=2, nz=1)
+    with test.assertRaisesRegex(ValueError, "supports fewer than"):
+        _colored_solver(model, propagation_color_order="rotating", propagation_constraint_max=bound)
+
+
 def test_colored_accepts_a_large_row_budget(test, device):
     """Keep the per-unit coloring state in global scratch, so the row budget is uncapped."""
     model = _heap(device, nx=2, ny=2, nz=1)
@@ -2418,6 +2465,7 @@ for _fn in (
     test_prebuild_matches_the_reference_on_both_sort_paths,
     test_color_order_option_is_validated,
     test_colored_accepts_a_large_row_budget,
+    test_rotating_walk_is_a_permutation_up_to_its_bound,
 ):
     add_function_test(TestSteelColoredScheduling, _fn.__name__, _fn, devices=devices)
 
@@ -2454,7 +2502,7 @@ def _unit_capacity_solver(model, response):
     """Six propagation rows; friction only on the penetrating contact."""
     return SolverSteel(
         model,
-        **steel_mode_options(response),
+        **_response(response),
         iterations=8,
         propagation_cached_response=False,
         friction_anchor_beta=0.0,
@@ -3089,7 +3137,7 @@ def test_contact_trajectory_matches_serial(test, device):
         )
 
 
-def _run_cpu_fingers(device, parallel_tree):
+def _run_fingers(device, parallel_tree):
     model = _build_fingers(device, articulations=2, ragged=True)
     solver = SolverSteel(model, parallel_tree=parallel_tree)
     state, next_state = model.state(), model.state()
@@ -3108,8 +3156,8 @@ class TestSteelCpuTree(unittest.TestCase):
         A requested parallel traversal falls back to the serial one bitwise, and the CPU trajectory
         matches the CUDA solve, whose cooperative kernels do not run on CPU.
         """
-        serial = _run_cpu_fingers("cpu", False)
-        parallel = _run_cpu_fingers("cpu", True)
+        serial = _run_fingers("cpu", False)
+        parallel = _run_fingers("cpu", True)
         for solver in (serial[0], parallel[0]):
             self.assertIsNone(solver._tree_plan)
             self.assertIsNone(solver._composite_inertia_warp_kernel)
@@ -3118,7 +3166,7 @@ class TestSteelCpuTree(unittest.TestCase):
             self.assertTrue(np.isfinite(cpu).all())
             np.testing.assert_array_equal(cpu, fallback)
         if wp.is_cuda_available():
-            cuda = _run_cpu_fingers("cuda:0", False)
+            cuda = _run_fingers("cuda:0", False)
             for cpu, gpu in zip(serial[1:], cuda[1:], strict=True):
                 np.testing.assert_allclose(cpu, gpu, rtol=1.0e-4, atol=1.0e-4)
 
@@ -3239,10 +3287,10 @@ def test_schedule_validation(test, device):
             set_torsion_radius(model, 0.0)
             with test.assertRaisesRegex(NotImplementedError, "contact_compliance.*row_schedule='interleaved'"):
                 SolverSteel(model, row_schedule=schedule, contact_compliance=True, friction_anchor_beta=0.0)
-    for response in ("propagation", "colored"):
+    for response in RESPONSES:
         for schedule in SCHEDULES[1:]:
             with test.subTest(response=response, schedule=schedule):
-                solver = SolverSteel(model, row_schedule=schedule, **steel_mode_options(response))
+                solver = SolverSteel(model, row_schedule=schedule, **_response(response))
                 test.assertEqual(solver.row_schedule, schedule)
 
 
@@ -3315,6 +3363,59 @@ def test_contact_then_internal_gives_internal_rows_the_last_word(test, device):
         changes[schedule] = float(np.abs(after - before).max())
     test.assertLess(changes["contact_then_internal"], 1.0e-4)
     test.assertGreater(changes["interleaved"], 1.0e-3)
+
+
+def test_contact_then_internal_sinks_a_load_on_a_joint_limit(test, device):
+    """Characterize a load on a hard stop at 4 and 16 iterations under contact_then_internal; interleaved holds it.
+
+    For this one-axis hard stop the steady sink is ``(1 + M / m) * g * dt**2 / baumgarte``.
+    """
+    box_mass, link_mass, dt, baumgarte = 4.0, 1.0, 1.0 / 240.0, 0.2
+    builder = newton.ModelBuilder()
+    shape_cfg = newton.ModelBuilder.ShapeConfig(density=0.0)
+    link = builder.add_link(
+        xform=wp.transform(wp.vec3(0.0, 0.0, 0.5), wp.quat_identity()),
+        mass=link_mass,
+        inertia=wp.mat33(np.eye(3) * 1.0e-2),
+    )
+    builder.add_shape_box(link, hx=0.2, hy=0.2, hz=0.05, cfg=shape_cfg)
+    joint = builder.add_joint_prismatic(
+        -1,
+        link,
+        axis=newton.Axis.Z,
+        parent_xform=wp.transform(wp.vec3(0.0, 0.0, 0.5), wp.quat_identity()),
+        limit_lower=0.0,
+        limit_upper=0.5,
+    )
+    builder.add_articulation([joint])
+    box = builder.add_body(
+        xform=wp.transform(wp.vec3(0.0, 0.0, 0.6), wp.quat_identity()),
+        mass=box_mass,
+        inertia=wp.mat33(np.eye(3) * 1.0e-2),
+    )
+    builder.add_shape_box(box, hx=0.05, hy=0.05, hz=0.05, cfg=shape_cfg)
+    model = builder.finalize(device=device)
+    expected_sink = (1.0 + box_mass / link_mass) * 9.81 * dt**2 / baumgarte
+
+    for schedule, iterations in (("contact_then_internal", 4), ("contact_then_internal", 16), ("interleaved", 4)):
+        with test.subTest(schedule=schedule, iterations=iterations):
+            solver = SolverSteel(
+                model, enable_joint_limits=True, iterations=iterations, row_schedule=schedule, baumgarte=baumgarte
+            )
+            pipeline = newton.CollisionPipeline(model)
+            contacts = pipeline.contacts()
+            state_0, state_1, control = model.state(), model.state(), model.control()
+            for _ in range(240):
+                pipeline.collide(state_0, contacts)
+                solver.step(state_0, state_1, control, contacts, dt)
+                state_0, state_1 = state_1, state_0
+            body_q = state_0.body_q.numpy()
+            sink = 0.1 - (body_q[box, 2] - body_q[link, 2])
+            if schedule == "contact_then_internal":
+                test.assertAlmostEqual(float(state_0.joint_q.numpy()[0]), 0.0, delta=1.0e-6)
+                test.assertAlmostEqual(sink, expected_sink, delta=0.05 * expected_sink)
+            else:
+                test.assertLess(abs(sink), 0.05 * expected_sink)
 
 
 def test_propagation_schedules(test, device):
@@ -3476,7 +3577,7 @@ def test_colored_rows_fold_only_with_kinematic_roots(test, device):
     flags = model.body_flags.numpy()
     flags[table] &= ~int(newton.BodyFlags.KINEMATIC)
     model.body_flags.assign(flags)
-    with test.assertWarnsRegex(newton.exceptions.NewtonWarning, "recapture graphs of colored steps"):
+    with test.assertWarnsRegex(newton.NewtonWarning, "recapture graphs of colored steps"):
         solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
     test.assertFalse(solver._has_body_prescribed)
     test.assertFalse(np.any(solver._body_prescribed.numpy()))
@@ -3504,6 +3605,7 @@ def _build_latency_scene(device):
     """Build ``N_WORLDS`` worlds with every latency-mode role, all touching the ground.
 
     Each world has a fixed-base revolute arm with limits, a ball-joint chain on a floating base and a stack of free boxes.
+    Set the root heights so the vertical chains reach the floor at their tips.
     """
     scene = newton.ModelBuilder()
     for _ in range(N_WORLDS):
@@ -3518,7 +3620,7 @@ def _build_latency_scene(device):
                     parent=prev,
                     child=link,
                     axis=wp.vec3(0.0, 1.0, 0.0),
-                    parent_xform=wp.transform(wp.vec3(0.0, 0.0, 0.5 if i == 0 else -0.25), wp.quat_identity()),
+                    parent_xform=wp.transform(wp.vec3(0.0, 0.0, 1.02 if i == 0 else -0.25), wp.quat_identity()),
                     child_xform=wp.transform(wp.vec3(0.0, 0.0, 0.12), wp.quat_identity()),
                     limit_lower=-0.6,
                     limit_upper=0.6,
@@ -3526,7 +3628,7 @@ def _build_latency_scene(device):
             )
             prev = link
         builder.add_articulation(joints)
-        hub = builder.add_link(xform=wp.transform(wp.vec3(0.6, 0.0, 0.5), wp.quat_identity()))
+        hub = builder.add_link(xform=wp.transform(wp.vec3(0.6, 0.0, 0.69), wp.quat_identity()))
         builder.add_shape_box(hub, hx=0.08, hy=0.08, hz=0.08)
         joints = [builder.add_joint_free(hub)]
         prev = hub
@@ -3616,6 +3718,255 @@ class TestKernelParamBytes(unittest.TestCase):
         self.assertGreater(_kernel_param_bytes(_param_layout_oversized), 4096)
 
 
+def _add_hand(builder: newton.ModelBuilder, *, floating: bool, base_z: float, collide: bool) -> None:
+    """A palm with five four-joint fingers (one forking mid-finger) and a fixed leaf: a hand-like tree.
+
+    Every finger joint carries a position drive, so the factorization folds augmented drive stiffness
+    into the joint-space blocks.
+    """
+    cfg = builder.default_shape_cfg.copy()
+    # the links touch only the world: no self-contacts (dense rows) between neighbouring capsules
+    cfg.collision_group = -1
+    if not collide:
+        cfg.has_shape_collision = False
+        cfg.collision_group = 0
+    inertia = wp.mat33(0.003, 0.0002, 0.0001, 0.0002, 0.004, 0.0003, 0.0001, 0.0003, 0.005)
+    palm = builder.add_link(
+        mass=1.0,
+        inertia=inertia,
+        com=wp.vec3(0.01, -0.02, 0.01),
+        xform=wp.transform(wp.vec3(0.0, 0.0, base_z), wp.quat_identity()),
+    )
+    builder.add_shape_box(palm, hx=0.06, hy=0.08, hz=0.02, cfg=cfg)
+    if floating:
+        joints = [builder.add_joint_free(palm)]
+    else:
+        joints = [
+            builder.add_joint_revolute(
+                parent=-1,
+                child=palm,
+                axis=newton.Axis.Z,
+                parent_xform=wp.transform(wp.vec3(0.0, 0.0, base_z), wp.quat_identity()),
+            )
+        ]
+    drive = {"target_ke": 50.0, "target_kd": 2.0, "armature": 0.001}
+    for finger in range(5):
+        parent = palm
+        for segment in range(4):
+            link = builder.add_link(mass=0.05 + 0.01 * segment, inertia=inertia, com=wp.vec3(0.0, 0.0, -0.015))
+            builder.add_shape_capsule(link, radius=0.008, half_height=0.015, cfg=cfg)
+            joints.append(
+                builder.add_joint_revolute(
+                    parent=parent,
+                    child=link,
+                    axis=newton.Axis.Y if segment % 2 else newton.Axis.X,
+                    parent_xform=wp.transform(
+                        wp.vec3(-0.05 + 0.025 * finger, 0.0, -0.04 if segment == 0 else -0.035),
+                        wp.quat_rpy(0.1 * finger, -0.05, 0.02) if segment == 0 else wp.quat_identity(),
+                    ),
+                    **drive,
+                )
+            )
+            parent = link
+            if finger == 2 and segment == 1:
+                side = builder.add_link(mass=0.03, inertia=inertia)
+                builder.add_shape_sphere(side, radius=0.01, cfg=cfg)
+                joints.append(
+                    builder.add_joint_revolute(
+                        parent=parent,
+                        child=side,
+                        axis=newton.Axis.Z,
+                        parent_xform=wp.transform(wp.vec3(0.02, 0.0, -0.01), wp.quat_identity()),
+                        **drive,
+                    )
+                )
+    leaf = builder.add_link(mass=0.1, inertia=inertia)
+    builder.add_shape_box(leaf, hx=0.02, hy=0.02, hz=0.01, cfg=cfg)
+    joints.append(
+        builder.add_joint_fixed(
+            parent=palm, child=leaf, parent_xform=wp.transform(wp.vec3(0.0, 0.09, 0.0), wp.quat_identity())
+        )
+    )
+    builder.add_articulation(joints)
+
+
+def _build_hand_tree_model(device: str, *, floating: bool) -> newton.Model:
+    """Contact-free hand-like trees (:func:`_add_hand`), ``N_WORLDS`` copies."""
+    scene = newton.ModelBuilder()
+    for _ in range(N_WORLDS):
+        builder = newton.ModelBuilder()
+        _add_hand(builder, floating=floating, base_z=1.0, collide=False)
+        scene.add_world(builder)
+    return scene.finalize(device=device)
+
+
+def _level_solver(model: newton.Model, *, level: bool, **solver_kwargs) -> SolverSteel:
+    """A colored solver with the level-parallel tree kernels forced on or off."""
+    with patch.object(solver_steel, "_PROPAGATION_TREE_LEVEL_MIN_SPEEDUP", 1.0 if level else float("inf")):
+        return SolverSteel(
+            model, **steel_mode_options("colored"), iterations=8, articulation_constraint_max=64, **solver_kwargs
+        )
+
+
+def _bits(array: wp.array) -> np.ndarray:
+    return np.ascontiguousarray(array.numpy()).view(np.uint32)
+
+
+_TREE_FACTOR_OUTPUTS = (
+    "_propagation_tree_U",
+    "_propagation_tree_D_chol",
+    "_propagation_tree_D_inv",
+    "_propagation_tree_Ia",
+    "_propagation_body_response",
+    "_propagation_body_response_split",
+)
+
+
+@unittest.skipUnless(wp.get_cuda_device_count() > 0, "requires CUDA")
+class TestPropagationLevelParallelTree(unittest.TestCase):
+    """The level-parallel tree kernels write exactly what the serial joint walk writes."""
+
+    def _assert_level_matches_serial(self, model, *, steps=(1, 15), expect_level=True):
+        solver_l = _level_solver(model, level=True)
+        solver_s = _level_solver(model, level=False)
+        size = solver_l._propagation_tree_sizes[0]
+        self.assertEqual(solver_l._propagation_tree_level[size], expect_level)
+        self.assertFalse(solver_s._propagation_tree_level[size])
+        if not expect_level:
+            return
+        self.assertIn("_level_", solver_l._propagation_factor_kernels[size].key)
+        self.assertIn("_level_", solver_l._propagation_response_kernels[size].key)
+        self.assertTrue(solver_l._propagation_refresh_kernels[size].levels)
+        for n_steps in steps:
+            with self.subTest(n_steps=n_steps):
+                # Contact-free, so both reach bitwise-identical states and factor identical inputs.
+                state_l, _ = _step(model, solver_l, n_steps)
+                state_s, _ = _step(model, solver_s, n_steps)
+                np.testing.assert_array_equal(state_l.joint_q.numpy(), state_s.joint_q.numpy())
+                for name in _TREE_FACTOR_OUTPUTS:
+                    self.assertTrue(np.any(getattr(solver_s, name).numpy() != 0.0), name)
+                    np.testing.assert_array_equal(
+                        _bits(getattr(solver_l, name)), _bits(getattr(solver_s, name)), err_msg=name
+                    )
+        rng = np.random.default_rng(7)
+        v0 = rng.normal(scale=0.5, size=solver_l._v_out.shape).astype(np.float32)
+        for solver in (solver_l, solver_s):
+            solver._v_out.assign(v0)
+            solver._propagation_body_qd.zero_()
+            solver._propagation_refresh_twists(force=True)
+        np.testing.assert_array_equal(_bits(solver_l._propagation_body_qd), _bits(solver_s._propagation_body_qd))
+
+    def test_hand_tree_matches_serial_bitwise(self):
+        """Match the joint walk bitwise on fixed-base and floating hand trees."""
+        for floating in (False, True):
+            with self.subTest(floating=floating):
+                self._assert_level_matches_serial(_build_hand_tree_model("cuda:0", floating=floating))
+
+    def test_free_root_chains_match_serial_bitwise(self):
+        """Match the joint walk on a chain, one joint per level."""
+        model = _build_chain_model("cuda:0", chains=(6,), spheres=())
+        self._assert_level_matches_serial(model, steps=(12,))
+
+    def test_inactive_articulations_are_skipped_like_serial(self):
+        """Keep a sleeping articulation's factor, response and refreshed twists in both walks."""
+        model = _build_hand_tree_model("cuda:0", floating=True)
+        active = np.ones(model.articulation_count, dtype=np.int32)
+        active[1] = 0
+        mask = wp.array(active, dtype=wp.int32, device=model.device)
+        sentinel = 1234.5
+        outputs = (*_TREE_FACTOR_OUTPUTS, "_propagation_body_qd")
+        results = {}
+        with patch.object(SolverSteel, "_propagation_tree_activity", property(lambda _self: mask)):
+            for level in (True, False):
+                solver = _level_solver(model, level=level)
+                self.assertEqual(solver._propagation_tree_level[solver._propagation_tree_sizes[0]], level)
+                for name in outputs:
+                    getattr(solver, name).fill_(sentinel)
+                _step(model, solver)
+                solver._v_out.fill_(0.25)
+                solver._propagation_refresh_twists(force=True)
+                results[level] = {name: getattr(solver, name).numpy() for name in outputs}
+        # One articulation per world.
+        art_bodies = model.body_world.numpy() == 1
+        for name in outputs:
+            with self.subTest(name=name):
+                np.testing.assert_array_equal(
+                    results[True][name].view(np.uint32), results[False][name].view(np.uint32), err_msg=name
+                )
+                self.assertTrue(np.any(results[True][name] != sentinel), name)
+        np.testing.assert_array_equal(results[True]["_propagation_body_qd"][art_bodies], sentinel)
+
+    def test_multidof_trees_keep_the_serial_walk(self):
+        """Leave trees of multi-DOF joints on the joint walk."""
+        self._assert_level_matches_serial(_scene("cuda:0", "ball"), expect_level=False)
+
+    def test_selection_prefers_branched_trees(self):
+        """Select the level kernels for a hand and keep the joint walk for a chain."""
+        hand = SolverSteel(_build_hand_tree_model("cuda:0", floating=True), **steel_mode_options("colored"))
+        chain = SolverSteel(_build_chain_model("cuda:0", chains=(6,), spheres=()), **steel_mode_options("colored"))
+        for solver, expected in ((hand, True), (chain, False)):
+            self.assertEqual(solver._propagation_tree_level[solver._propagation_tree_sizes[0]], expected)
+
+    def test_level_order(self):
+        """Levels respect the tree, and siblings sit in descending-slot runs headed by their run length."""
+        model = _build_hand_tree_model("cuda:0", floating=False)
+        solver = SolverSteel(model, **steel_mode_options("colored"))
+        level_joint, level_run, level_offsets, level_art_start = (a.numpy() for a in solver._propagation_tree_levels)
+        starts = model.articulation_start.numpy()
+        parent_slot = solver._propagation_joint_parent_slot.numpy()
+        for art in range(model.articulation_count):
+            j0, j1 = int(starts[art]), int(starts[art + 1])
+            offsets = level_offsets[level_art_start[art] : level_art_start[art + 1]]
+            # Root; the palm's children (five fingers, the fixed leaf); finger segments, the fork with the third.
+            np.testing.assert_array_equal(np.diff(offsets), [1, 6, 5, 6, 5])
+            order = level_joint[j0:j1]
+            self.assertEqual(sorted(order.tolist()), list(range(j1 - j0)))
+            depth = {}
+            for level in range(len(offsets) - 1):
+                for k in range(offsets[level], offsets[level + 1]):
+                    slot = int(order[k])
+                    parent = int(parent_slot[j0 + slot])
+                    depth[slot] = 0 if parent < 0 else depth[parent] + 1
+                    self.assertEqual(depth[slot], level)
+                    run = int(level_run[j0 + k])
+                    if run:
+                        siblings = order[k : k + run]
+                        self.assertTrue(all(int(parent_slot[j0 + s]) == parent for s in siblings))
+                        self.assertEqual(siblings.tolist(), sorted(siblings.tolist(), reverse=True))
+            # Every non-root joint is in exactly one run.
+            self.assertEqual(int(level_run[j0:j1].sum()), j1 - j0 - 1)
+
+    def test_contact_rollout_matches_serial_bitwise(self):
+        """Drive a deterministic contact solve exactly like the joint walk."""
+        scene = newton.ModelBuilder()
+        for _ in range(2):
+            builder = newton.ModelBuilder()
+            _add_hand(builder, floating=True, base_z=0.17, collide=True)
+            scene.add_world(builder)
+        scene.add_ground_plane()
+        model = scene.finalize(device="cuda:0")
+        rollouts = []
+        for level in (True, False):
+            solver = _level_solver(model, level=level, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+            self.assertEqual(solver._propagation_tree_level[solver._propagation_tree_sizes[0]], level)
+            state_0, state_1 = model.state(), model.state()
+            newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+            pipeline = newton.CollisionPipeline(model, deterministic=True)
+            contacts = pipeline.contacts()
+            control = model.control()
+            history = []
+            for _ in range(40):
+                pipeline.collide(state_0, contacts)
+                solver.step(state_0, state_1, control, contacts, DT)
+                state_0, state_1 = state_1, state_0
+                history.append([state_0.joint_q.numpy().copy(), state_0.joint_qd.numpy().copy()])
+            rollouts.append(history)
+            self.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
+        for k, (a, b) in enumerate(zip(*rollouts, strict=True)):
+            for name, x, y in zip(("joint_q", "joint_qd"), a, b, strict=True):
+                np.testing.assert_array_equal(x, y, err_msg=f"{name} at step {k}")
+
+
 @unittest.skipUnless(wp.get_cuda_device_count() > 0, "requires CUDA")
 class TestSteelLatencyFused(unittest.TestCase):
     """The one-launch colored propagation loop writes exactly what the per-pass launches write."""
@@ -3651,6 +4002,8 @@ class TestSteelLatencyFused(unittest.TestCase):
             self_._latency_fused = True
             loop(self_, *args, **kwargs)
             fused = {k: v.numpy().copy() for k, v in _solver_arrays(self_).items()}
+            for name in ("_v_out", "_propagation_body_qd"):
+                self.assertTrue(np.isfinite(chain[name]).all() and np.isfinite(fused[name]).all(), name)
             for k, a in chain.items():
                 b = fused[k]
                 same = a.shape == b.shape and np.array_equal(
@@ -3665,10 +4018,14 @@ class TestSteelLatencyFused(unittest.TestCase):
             pipeline = newton.CollisionPipeline(model)
             contacts = pipeline.contacts()
             state_0, state_1, control = model.state(), model.state(), model.control()
-            for _ in range(60):
+            newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+            for step in range(60):
                 state_0.clear_forces()
                 pipeline.collide(state_0, contacts)
                 solver.step(state_0, state_1, control, contacts, DT)
+                self.assertTrue(
+                    np.isfinite(state_1.body_qd.numpy()).all(), f"nonfinite body velocity at step {step + 1}"
+                )
                 state_0, state_1 = state_1, state_0
         self.assertEqual(len(checked), 3, "the scene never reached the loop with contacts")
         # The compared calls did work: the loop changed velocities and impulses.
@@ -3678,6 +4035,66 @@ class TestSteelLatencyFused(unittest.TestCase):
     def test_fused_loop_matches_per_pass_launches(self):
         """Match the per-pass launches with trees (a limited arm, a ball chain) and free boxes in every block role."""
         self._check_fused_matches(_build_latency_scene("cuda:0"), iterations=8, enable_joint_limits=True)
+
+    def test_fused_momentum_build_failure_is_reported(self):
+        """An accelerated fused solve reports its compilation error on the selected path."""
+        model = _build_latency_scene("cuda:0")
+        with patch.object(solver_steel.latency_fused, "get_fused_iteration_kernel") as build:
+            build.return_value.module.load.side_effect = RuntimeError("fused kernel load failed")
+            with self.assertRaisesRegex(RuntimeError, "could not compile Nesterov momentum"):
+                SolverSteel(model, **steel_mode_options("colored"), nesterov_momentum=True)
+        build.assert_called_once()
+
+    def test_fused_momentum_reduces_normal_velocity_residual(self):
+        """All eight loaded normal rows of a resting sphere tower should have zero relative velocity."""
+        builder = newton.ModelBuilder()
+        cfg = newton.ModelBuilder.ShapeConfig(mu=0.0, gap=0.002)
+        for i in range(8):
+            body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.05 + 0.1 * i), wp.quat_identity()))
+            builder.add_shape_sphere(body, radius=0.05, cfg=cfg)
+        builder.add_ground_plane(cfg=cfg)
+        model = builder.finalize(device="cuda:0")
+        state = model.state()
+        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+        pipeline = newton.CollisionPipeline(model, deterministic=True)
+        contacts = pipeline.contacts()
+        pipeline.collide(state, contacts)
+        self.assertEqual(contacts.rigid_contact_count.numpy()[0], model.body_count)
+
+        def residual(iterations, momentum):
+            solver = SolverSteel(
+                model,
+                **steel_mode_options("colored"),
+                contact_regularization=0.0,
+                iterations=iterations,
+                nesterov_momentum=momentum,
+                deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            )
+            self.assertTrue(solver._latency_fused)
+            self.assertEqual(solver.nesterov_momentum, momentum is not False)
+            start, output = model.state(), model.state()
+            start.assign(state)
+            solver.step(start, output, model.control(), contacts, 1.0 / 60.0)
+            solver.check_constraint_capacity()
+            return np.max(np.abs(np.diff(output.body_qd.numpy()[:, 2], prepend=0.0)))
+
+        self.assertEqual(residual(2, False), residual(2, None))
+        plain = residual(16, False)
+        self.assertLess(plain, residual(10, False))
+        self.assertLess(residual(10, None), plain)
+
+    def test_fused_loop_with_level_trees_matches(self):
+        """Match the per-pass launches when hand trees take the level-walk refresh inside the fused loop."""
+        scene = newton.ModelBuilder()
+        for _ in range(N_WORLDS):
+            builder = newton.ModelBuilder()
+            _add_hand(builder, floating=True, base_z=0.17, collide=True)
+            scene.add_world(builder)
+        scene.add_ground_plane()
+        model = scene.finalize(device="cuda:0")
+        solver = SolverSteel(model, **steel_mode_options("colored"), iterations=8)
+        self.assertTrue(all(solver._propagation_refresh_kernels[s].levels for s in solver._propagation_tree_sizes))
+        self._check_fused_matches(model, iterations=8)
 
     def test_fused_loop_velocity_passes_match(self):
         """Match the per-pass launches in the velocity pass, which solves its own right-hand side."""
@@ -3691,6 +4108,7 @@ class TestSteelLatencyFused(unittest.TestCase):
             _build_latency_scene("cuda:0"),
             iterations=8,
             enable_joint_limits=True,
+            joint_limit_activation_gap=float("inf"),
             row_schedule="contact_then_internal",
         )
 
@@ -3720,6 +4138,8 @@ class TestSteelLatencyFused(unittest.TestCase):
         pipeline = newton.CollisionPipeline(model, deterministic=True)
         contacts = pipeline.contacts()
         state_0, state_1, control = model.state(), model.state(), model.control()
+
+        newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
 
         def two_steps():
             for src, dst in ((state_0, state_1), (state_1, state_0)):
@@ -3790,16 +4210,22 @@ def _step_d6_contact_case(model, contacts, mode, iterations=2, **options):
     state_in, state_out = model.state(), model.state()
     newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
     newton.eval_fk(model, state_out.joint_q, state_out.joint_qd, state_out)
-    solver = SolverSteel(
-        model,
-        articulated_contact_response=mode,
-        iterations=iterations,
-        velocity_iterations=0,
-        articulation_constraint_max=32,
-        free_body_constraint_max=32,
-        contact_warmstart=False,
-        **options,
-    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        solver = SolverSteel(
+            model,
+            articulated_contact_response=mode,
+            iterations=iterations,
+            velocity_iterations=0,
+            articulation_constraint_max=32,
+            free_body_constraint_max=32,
+            contact_warmstart=False,
+            **options,
+        )
+    # On CPU, solve_mode="colored" warns that it runs the serial sweep; construction emits no other warning.
+    expected = ["solve_mode='colored' runs"] if options.get("solve_mode") == "colored" and model.device.is_cpu else []
+    messages = [str(w.message) for w in caught]
+    assert len(messages) == len(expected) and all(e in m for e, m in zip(expected, messages, strict=True)), messages
     solver.step(state_in, state_out, model.control(), contacts, 1.0 / 120.0)
     rows = (
         int(solver._constraint_count.numpy().sum()),
@@ -3875,6 +4301,12 @@ for _fn in (
     test_captured_schedules_match_eager,
 ):
     add_function_test(TestSteelSchedule, _fn.__name__, _fn, devices=cuda_devices)
+add_function_test(
+    TestSteelSchedule,
+    "test_contact_then_internal_sinks_a_load_on_a_joint_limit",
+    test_contact_then_internal_sinks_a_load_on_a_joint_limit,
+    devices=get_test_devices(),
+)
 
 
 if __name__ == "__main__":

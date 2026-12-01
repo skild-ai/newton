@@ -8,16 +8,19 @@ KAMINO: UNIT TESTS: KINEMATICS: CONSTRAINTS
 import logging
 import unittest
 
+import numpy as np
 import warp as wp
 
+import newton
 from newton import ModelBuilder
+from newton._src.solvers.kamino._src.core.joints import JOINT_TAUMAX
 from newton._src.solvers.kamino._src.core.model import ModelKamino
 from newton._src.solvers.kamino._src.geometry.contacts import ContactsKamino
 from newton._src.solvers.kamino._src.kinematics.constraints import make_unilateral_constraints_info
 from newton._src.solvers.kamino._src.kinematics.limits import LimitsKamino
-from newton._src.solvers.kamino._src.utils.logger import reset_log_level, set_log_level
-from newton.tests.kamino import setup_tests, test_context
+from newton.tests.kamino import setup_test_output, setup_tests, test_context
 from newton.tests.kamino.utils.print import debug_print_data_info, debug_print_model_constraint_info
+from newton.tests.unittest_utils import NewtonTestCase
 from newton.tests.utils.basics import build_boxes_fourbar, make_basics_heterogeneous_builder
 
 logger = logging.getLogger(__name__)
@@ -34,7 +37,7 @@ wp.set_module_options({"enable_backward": False})
 ###
 
 
-class TestKinematicsConstraints(unittest.TestCase):
+class TestKinematicsConstraints(NewtonTestCase):
     def setUp(self):
         # Configs
         if not test_context.setup_done:
@@ -43,17 +46,7 @@ class TestKinematicsConstraints(unittest.TestCase):
         self.default_device = wp.get_device(test_context.device)
         self.verbose = test_context.verbose  # Set to True for verbose output
 
-        # Set debug-level logging to print verbose test output to console
-        if self.verbose:
-            set_log_level(logging.DEBUG)
-            logger.debug("\n")  # Add newline before test output for better readability
-        else:
-            reset_log_level()
-
-    def tearDown(self):
-        self.default_device = None
-        if self.verbose:
-            reset_log_level()
+        setup_test_output(self, verbose=self.verbose)
 
     def test_01_single_model_make_constraints(self):
         """
@@ -154,8 +147,8 @@ class TestKinematicsConstraints(unittest.TestCase):
         logger.debug("contacts.world_active_contacts.ptr:  %s", contacts.world_active_contacts.ptr)
 
         # Check if the data info entity counters point to the same arrays as the limits and contacts containers
-        self.assertTrue(data.info.num_limits.ptr, limits.world_active_limits.ptr)
-        self.assertTrue(data.info.num_contacts.ptr, contacts.world_active_contacts.ptr)
+        self.assertEqual(data.info.num_limits.ptr, limits.world_active_limits.ptr)
+        self.assertEqual(data.info.num_contacts.ptr, contacts.world_active_contacts.ptr)
 
         # Extract numpy arrays from the model info
         model_max_limits = model.size.sum_of_max_limits
@@ -250,8 +243,61 @@ class TestKinematicsConstraints(unittest.TestCase):
         logger.debug("contacts.world_active_contacts.ptr:  %s", contacts.world_active_contacts.ptr)
 
         # Check if the data info entity counters point to the same arrays as the limits and contacts containers
-        self.assertTrue(data.info.num_limits.ptr, limits.world_active_limits.ptr)
-        self.assertTrue(data.info.num_contacts.ptr, contacts.world_active_contacts.ptr)
+        self.assertEqual(data.info.num_limits.ptr, limits.world_active_limits.ptr)
+        self.assertEqual(data.info.num_contacts.ptr, contacts.world_active_contacts.ptr)
+
+    def test_04_heterogeneous_model_joint_constraint_rows(self):
+        """Check contiguous world blocks and dynamic, kinematic, friction, and effort row order."""
+        builder = make_basics_heterogeneous_builder(dynamic_joints=True, implicit_pd=True)
+        builder.joint_friction = [0.1] * builder.joint_dof_count
+        builder.joint_effort_limit = [2.0] * builder.joint_dof_count
+        # Kamino ignores friction on FREE joints with a warning, so leave them without friction or effort limits.
+        for j, joint_type in enumerate(builder.joint_type):
+            if joint_type == newton.JointType.FREE:
+                for dof in range(builder.joint_qd_start[j], builder.joint_qd_start[j] + 6):
+                    builder.joint_friction[dof] = 0.0
+                    builder.joint_effort_limit[dof] = JOINT_TAUMAX
+        model: ModelKamino = ModelKamino.from_newton(builder.finalize(device=self.default_device))
+        data = model.data(device=self.default_device)
+        limits = LimitsKamino(model=model)
+        contacts = ContactsKamino(capacity=[20] * builder.world_count, device=self.default_device)
+        make_unilateral_constraints_info(model=model, data=data, limits=limits, contacts=contacts)
+
+        world_num_dynamic_cts = model.info.num_joint_dynamic_cts.numpy()
+        world_num_friction_cts = model.info.num_joint_friction_cts.numpy()
+        world_num_effort_cts = model.info.num_joint_effort_cts.numpy()
+        self.assertTrue(np.any(world_num_dynamic_cts > 0))
+        self.assertTrue(np.any((world_num_friction_cts > 0) & (world_num_effort_cts > 0)))
+
+        groups = [
+            (
+                getattr(model.joints, f"num_{category}_cts").numpy(),
+                getattr(model.joints, f"{category}_cts_offset_total_cts").numpy(),
+                getattr(model.info, f"joint_{category}_cts_group_offset").numpy(),
+            )
+            for category in ("dynamic", "kinematic", "friction", "effort")
+        ]
+        joint_wid = model.joints.wid.numpy()
+        world_max_total_cts = model.info.max_total_cts.numpy()
+        world_cts_offset = model.info.total_cts_offset.numpy()
+        world_num_joint_cts = model.info.num_joint_bilateral_cts.numpy() + model.info.num_joint_bounded_cts.numpy()
+        np.testing.assert_array_equal(world_cts_offset, np.cumsum(world_max_total_cts) - world_max_total_cts)
+
+        # Enumerate rows independently of the vectorized layout calculation.
+        for w in range(model.size.num_worlds):
+            rows = []
+            for num_cts, cts_offset, group_offset in groups:
+                self.assertEqual(group_offset[w], len(rows))
+                for j in np.flatnonzero(joint_wid == w):
+                    rows.extend(range(cts_offset[j], cts_offset[j] + num_cts[j]))
+            np.testing.assert_array_equal(np.asarray(rows, dtype=np.int64) - world_cts_offset[w], np.arange(len(rows)))
+            self.assertEqual(len(rows), world_num_joint_cts[w])
+
+        np.testing.assert_array_equal(
+            model.info.joint_bounded_cts_group_offset.numpy(), model.info.joint_friction_cts_group_offset.numpy()
+        )
+        np.testing.assert_array_equal(data.info.limit_cts_group_offset.numpy(), world_num_joint_cts)
+        np.testing.assert_array_equal(data.info.contact_cts_group_offset.numpy(), world_num_joint_cts)
 
 
 ###
@@ -260,6 +306,7 @@ class TestKinematicsConstraints(unittest.TestCase):
 
 if __name__ == "__main__":
     # Test setup
+    newton.utils.setup_console_logging()
     setup_tests()
 
     # Run all tests

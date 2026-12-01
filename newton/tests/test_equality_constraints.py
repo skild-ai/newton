@@ -14,6 +14,7 @@ from newton._src.solvers.mujoco.equality import (
     MjcEqualityTargetKind,
     _add_equality_constraint,
 )
+from newton.tests.unittest_utils import MUJOCO_MODULES, requires
 
 
 def _eq_value(builder, name, idx):
@@ -76,6 +77,7 @@ class TestEqualityConstraints(unittest.TestCase):
         main_builder.add_world(namespaced_builder)
         np.testing.assert_array_equal(main_builder.finalize().test.equality_index.numpy(), [0, 1])
 
+    @requires(*MUJOCO_MODULES)
     def test_multiple_constraints(self):
         self.sim_time = 0.0
         self.frame_dt = 1 / 60
@@ -83,8 +85,9 @@ class TestEqualityConstraints(unittest.TestCase):
 
         builder = newton.ModelBuilder()
 
+        asset_path = os.path.join(os.path.dirname(__file__), "assets", "constraints.xml")
         builder.add_mjcf(
-            os.path.join(os.path.dirname(__file__), "assets", "constraints.xml"),
+            asset_path,
             ignore_names=["floor", "ground"],
             up_axis="Z",
             skip_equality_constraints=False,
@@ -136,18 +139,25 @@ class TestEqualityConstraints(unittest.TestCase):
 
         self.assertEqual(self.solver.mj_model.eq_type.shape[0], 5)
 
-        # Check constraint violations
-        nefc = self.solver.mj_data.nefc  # number of active constraints
-        if nefc > 0:
-            efc_pos = self.solver.mj_data.efc_pos[:nefc]  # constraint violations
-            max_violation = np.max(np.abs(efc_pos))
-            self.assertLess(max_violation, 0.01, f"Maximum constraint violation {max_violation} exceeds threshold")
+        # Compare against native MuJoCo on the same MJCF. The asset is intentionally soft
+        # (joint5 uses solreflimit="-100 -1" and the weld a small torquescale), so large
+        # violations and forces are expected; they must match MuJoCo's.
+        mujoco, _ = newton.solvers.SolverMuJoCo.import_mujoco()
+        native_model = mujoco.MjModel.from_xml_path(asset_path)
+        native_model.opt.timestep = self.sim_dt
+        native_model.opt.integrator = mujoco.mjtIntegrator.mjINT_EULER
+        native_model.opt.iterations = 100
+        native_model.opt.ls_iterations = 50
+        native_data = mujoco.MjData(native_model)
+        mujoco.mj_step(native_model, native_data, nstep=200 * 10)
 
-        # Check constraint forces
-        if nefc > 0:
-            efc_force = self.solver.mj_data.efc_force[:nefc]
-            max_force = np.max(np.abs(efc_force))
-            self.assertLess(max_force, 1000.0, f"Maximum constraint force {max_force} seems unreasonably large")
+        nefc = self.solver.mj_data.nefc  # number of active constraints
+        self.assertGreater(nefc, 0)
+        self.assertEqual(nefc, native_data.nefc)
+        for field in ("efc_pos", "efc_force"):
+            values = np.abs(getattr(self.solver.mj_data, field)[:nefc])
+            native_values = np.abs(getattr(native_data, field)[:nefc])
+            np.testing.assert_allclose(values.max(), native_values.max(), rtol=1e-3, err_msg=field)
 
     def test_target_and_objtype_defaults(self):
         # Pure equality rows default to MjcEqualityTargetKind.NONE / target -1 and carry the
@@ -184,8 +194,9 @@ class TestEqualityConstraints(unittest.TestCase):
         )
         np.testing.assert_array_equal(model.mujoco.equality_constraint_target.numpy(), [-1, -1, -1])
 
+    @requires(*MUJOCO_MODULES)
     def test_equality_constraints_not_duplicated_per_world(self):
-        """Test that equality constraints are not duplicated for each world when using separate_worlds=True"""
+        """Test that equality constraints are not duplicated for each world."""
         # Create a simple robot builder with equality constraints
         robot = newton.ModelBuilder()
 
@@ -263,17 +274,14 @@ class TestEqualityConstraints(unittest.TestCase):
         # Should be 2 constraints per world * 3 worlds = 6 total
         self.assertEqual(model.mujoco.equality_constraint_count, 2 * world_count)
 
-        # Create MuJoCo solver with separate_worlds=True
         solver = newton.solvers.SolverMuJoCo(
             model,
-            use_mujoco_cpu=True,
-            separate_worlds=True,
             njmax=100,  # Should be enough for 2 constraints, not 6
             nconmax=50,
         )
 
         # Check that the MuJoCo model has the correct number of equality constraints
-        # With separate_worlds=True, it should only have constraints from one world (2)
+        # The template model should only have constraints from one world (2)
         self.assertEqual(
             solver.mj_model.neq, 2, f"Expected 2 equality constraints in MuJoCo model, got {solver.mj_model.neq}"
         )
@@ -439,7 +447,7 @@ class TestEqualityConstraints(unittest.TestCase):
         builder.add_shape_box(link3, hx=0.3, hy=0.3, hz=0.3)
 
         # Fixed joint between link1 and link2 - defines the merge transform
-        fixed_parent_xform = wp.transform((0.5, 0.1, 0.0), wp.quat_identity())
+        fixed_parent_xform = wp.transform((0.5, 0.1, 0.0), wp.quat_from_axis_angle(wp.vec3(0, 0, 1), 0.4))
         fixed_child_xform = wp.transform((-0.3, 0.0, 0.0), wp.quat_identity())
 
         joint_fixed_base = builder.add_joint_fixed(
@@ -503,6 +511,23 @@ class TestEqualityConstraints(unittest.TestCase):
             relpose=original_relpose,
             label="weld_link2_link3",
         )
+        eq_connect_merged = _add_equality_constraint(
+            builder,
+            constraint_type=newton.solvers.SolverMuJoCo.EqType.CONNECT,
+            body1=link2,
+            body2=link3,
+            anchor=original_anchor,
+            label="connect_link2_link3",
+        )
+        eq_weld_merged_body2 = _add_equality_constraint(
+            builder,
+            constraint_type=newton.solvers.SolverMuJoCo.EqType.WELD,
+            body1=link3,
+            body2=link2,
+            anchor=original_anchor,
+            relpose=original_relpose,
+            label="weld_link3_link2",
+        )
 
         # Compute expected merge transform: parent_xform * inverse(child_xform)
         merge_xform = fixed_parent_xform * wp.transform_inverse(fixed_child_xform)
@@ -512,7 +537,7 @@ class TestEqualityConstraints(unittest.TestCase):
         # Verify initial state
         self.assertEqual(builder.body_count, 4)
         self.assertEqual(builder.joint_count, 4)
-        self.assertEqual(builder._equality_constraint_count, 3)
+        self.assertEqual(builder._equality_constraint_count, 5)
 
         # Collapse fixed joints
         result = builder.collapse_fixed_joints(verbose=False)
@@ -541,6 +566,29 @@ class TestEqualityConstraints(unittest.TestCase):
         self.assertEqual(_eq_value(builder, "equality_constraint_body2", eq_connect), new_link3)
         self.assertEqual(_eq_value(builder, "equality_constraint_body1", eq_weld), new_link1)
         self.assertEqual(_eq_value(builder, "equality_constraint_body2", eq_weld), new_link3)
+        self.assertEqual(_eq_value(builder, "equality_constraint_body1", eq_connect_merged), new_link1)
+        self.assertEqual(_eq_value(builder, "equality_constraint_body2", eq_connect_merged), new_link3)
+        self.assertEqual(_eq_value(builder, "equality_constraint_body1", eq_weld_merged_body2), new_link3)
+        self.assertEqual(_eq_value(builder, "equality_constraint_body2", eq_weld_merged_body2), new_link1)
+
+        # CONNECT anchors use body1's frame; WELD anchors use body2's frame.
+        expected_merged_anchor = wp.transform_point(merge_xform, original_anchor)
+        for eq_idx in (eq_connect_merged, eq_weld_merged_body2):
+            np.testing.assert_allclose(
+                _eq_value(builder, "equality_constraint_anchor", eq_idx),
+                expected_merged_anchor,
+                rtol=1e-5,
+            )
+        # relpose.p is held in body1's frame, so merging body2 only changes relpose's rotation.
+        np.testing.assert_allclose(
+            _eq_value(builder, "equality_constraint_relpose", eq_weld_merged_body2),
+            wp.transform(
+                wp.transform_get_translation(original_relpose),
+                wp.transform_get_rotation(original_relpose) * wp.quat_inverse(wp.transform_get_rotation(merge_xform)),
+            ),
+            rtol=1e-5,
+            atol=1e-7,
+        )
 
         # Verify anchor was transformed correctly
         actual_anchor = _eq_value(builder, "equality_constraint_anchor", eq_weld)
@@ -575,10 +623,11 @@ class TestEqualityConstraints(unittest.TestCase):
         model = builder.finalize()
         self.assertEqual(model.body_count, 3)
         self.assertEqual(model.joint_count, 3)
-        self.assertEqual(model.mujoco.equality_constraint_count, 3)
+        self.assertEqual(model.mujoco.equality_constraint_count, 5)
 
+    @requires(*MUJOCO_MODULES)
     def test_collapse_fixed_joints_keeps_a_satisfied_weld_satisfied(self):
-        """A weld satisfied before collapse_fixed_joints stays satisfied, whichever of its bodies is merged."""
+        """Verify a satisfied weld stays satisfied when collapse_fixed_joints merges either of its bodies."""
 
         def weld_error(body1_pose, body2_pose, anchor, relpose):
             # MuJoCo's weld: body1 * relpose.p == body2 * anchor and body1.q * relpose.q == body2.q

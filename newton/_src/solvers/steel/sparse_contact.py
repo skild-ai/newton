@@ -8,11 +8,14 @@ from functools import cache
 import warp as wp
 
 from .friction import contact_tangent_basis
+from .friction_patches import FrictionPatches
 from .kernels import (
     PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
     ROW_SLOTS_ATOMIC,
     ROW_SLOTS_COUNT,
     WARP_DETERMINISM_OFF,
+    contact_base_rows,
+    contact_row_points,
 )
 
 wp.set_module_options(WARP_DETERMINISM_OFF)
@@ -134,7 +137,7 @@ def _get_sparse_contact_response_kernel(
 #if defined(__CUDA_ARCH__)
             __syncwarp(MASK);
 #endif
-            const int factor_base = group * 36;
+            const long long factor_base = (long long)group * 36;
             for (int node = lane; node < 6; node += stride) {
                 auto value = wp::vec3(0.0f);
                 for (int column = 0; column <= node; ++column) {
@@ -164,11 +167,11 @@ def _get_sparse_contact_response_kernel(
 #pragma unroll
                 for (int row = 0; row < 3; ++row) {
                     if (row >= row_count) continue;
-                    const int response_offset = (row_offset + row) * support_capacity;
+                    const long long response_offset = (long long)(row_offset + row) * support_capacity;
                     const float value = jacobian[row * $PLANE + node];
                     row_dof.data[response_offset + count + node] = offset + node;
                     row_factor.data[response_offset + count + node] = value;
-                    row_free_response.data[(row_offset + row) * row_free_response.shape[2] + count + node] = response.c[row];
+                    row_free_response.data[(long long)(row_offset + row) * row_free_response.shape[2] + count + node] = response.c[row];
                     norm.c[row] += value * response.c[row];
                 }
             }
@@ -198,7 +201,7 @@ def _get_sparse_contact_response_kernel(
 #if defined(__CUDA_ARCH__)
             __syncwarp(MASK);
 #endif
-            const int factor_base = group * inverse_factor.shape[1];
+            const long long factor_base = (long long)group * inverse_factor.shape[1];
             for (int node = lane; node < $N; node += stride) {
                 const unsigned long long bit = 1ull << node;
                 if ((mask & bit) == 0) continue;
@@ -222,7 +225,7 @@ def _get_sparse_contact_response_kernel(
 #pragma unroll
                 for (int row = 0; row < 3; ++row) {
                     if (row >= row_count) continue;
-                    const int response_offset = (row_offset + row) * support_capacity;
+                    const long long response_offset = (long long)(row_offset + row) * support_capacity;
                     row_dof.data[response_offset + index] = offset + node;
                     row_factor.data[response_offset + index] = value.c[row];
                     norm.c[row] += value.c[row] * value.c[row];
@@ -238,7 +241,7 @@ def _get_sparse_contact_response_kernel(
 #pragma unroll
     for (int row = 0; row < 3; ++row) {
         if (row >= row_count) continue;
-        const int response_offset = (row_offset + row) * support_capacity;
+        const long long response_offset = (long long)(row_offset + row) * support_capacity;
         for (int index = count + lane; index < support_capacity; index += stride) {
             row_dof.data[response_offset + index] = -1;
             row_factor.data[response_offset + index] = 0.0f;
@@ -311,6 +314,7 @@ def _get_sparse_contact_response_kernel(
         contact_art_a: wp.array[int],
         contact_art_b: wp.array[int],
         contact_path: wp.array[int],
+        contact_slots_needed: wp.array[int],
         art_group_idx: wp.array[int],
         articulation_response_dof_count: wp.array[int],
         is_free_rigid: wp.array[int],
@@ -323,6 +327,7 @@ def _get_sparse_contact_response_kernel(
         body_q: wp.array[wp.transform],
         contact_shared_anchor: int,
         contact_friction_shared_anchor: int,
+        friction_patches: FrictionPatches,
         permutation: wp.array[int],
         factor_row_offsets: wp.array[int],
         inverse_factor: wp.array2d[float],
@@ -338,9 +343,9 @@ def _get_sparse_contact_response_kernel(
         worker = tid // lanes
         total_contacts = wp.min(contact_count[0], contact_point0.shape[0])
         for c in range(worker, total_contacts, total_num_workers):
-            # Every dense contact owns a normal row and two friction rows.
-            row_count = 3
-            if contact_path[c] != 0 or contact_slot[c] < 0:
+            # A normal row and, for point friction or a surviving patch anchor, two friction rows.
+            row_count = contact_base_rows(contact_slots_needed[c])
+            if contact_path[c] != 0 or contact_slot[c] < 0 or row_count <= 0:
                 continue
             body_a = int(-1)
             body_b = int(-1)
@@ -361,28 +366,28 @@ def _get_sparse_contact_response_kernel(
                     point_a = wp.transform_point(body_q[body_a], contact_point0[c]) - contact_thickness0[c] * normal
                 if body_b >= 0:
                     point_b = wp.transform_point(body_q[body_b], contact_point1[c]) + contact_thickness1[c] * normal
-                friction_point_a = point_a
-                friction_point_b = point_b
-                # Shared anchors put both bodies' points at the witness midpoint.
-                midpoint = 0.5 * (point_a + point_b)
-                if contact_shared_anchor != 0:
-                    point_a = midpoint
-                    point_b = midpoint
-                if contact_shared_anchor != 0 or contact_friction_shared_anchor != 0:
-                    friction_point_a = midpoint
-                    friction_point_b = midpoint
-                tangent0, tangent1 = contact_tangent_basis(normal)
+                tangent0 = wp.vec3(0.0)
+                tangent1 = wp.vec3(0.0)
+                if row_count > 1:
+                    tangent0, tangent1 = contact_tangent_basis(normal)
                 for row in range(3):
+                    if row >= row_count:
+                        continue
                     direction = normal
-                    row_point_a = point_a
-                    row_point_b = point_b
                     if row == 1:
                         direction = tangent0
                     elif row == 2:
                         direction = tangent1
-                    if row > 0:
-                        row_point_a = friction_point_a
-                        row_point_b = friction_point_b
+                    # Shared anchors and patch friction move the row's points as in the dense builder.
+                    row_point_a, row_point_b = contact_row_points(
+                        c,
+                        row,
+                        point_a,
+                        point_b,
+                        contact_shared_anchor,
+                        contact_friction_shared_anchor,
+                        friction_patches,
+                    )
                     # J = [direction, (point - origin) x direction] dot motion.
                     wrench_a = wp.vec3(0.0)
                     wrench_b = wp.vec3(0.0)
@@ -458,7 +463,7 @@ def _get_sparse_contact_response_kernel(
     const int dofs = inverse_permutation.shape[0];
     const int capacity = row_type.shape[1];
     const int support_capacity = row_dof.shape[2];
-    const int factor_base = group * inverse_factor.shape[1];
+    const long long factor_base = (long long)group * inverse_factor.shape[1];
     for (int base = 0; base < 2 * dofs; base += width) {
         const int candidate = base + lane;
         const int local_dof = candidate >> 1;
@@ -471,9 +476,10 @@ def _get_sparse_contact_response_kernel(
             const float position = joint_q.data[q_index];
             const float bound = side == 0 ? joint_limit_lower.data[dof] : joint_limit_upper.data[dof];
             gap = side == 0 ? position - bound : bound - position;
+            float reach = activation_gap.data[dof];
+            if (activation_speed_scale > 0.0f) reach += activation_speed_scale * dt * fabsf(v_hat.data[dof]);
             // |bound| >= MAXVAL (1e10) is the builder's unlimited axis: no row.
-            active = fabsf(bound) < 1.0e10f
-                && (side == 0 ? position <= bound + activation_gap : position >= bound - activation_gap);
+            active = fabsf(bound) < 1.0e10f && (side == 0 ? position <= bound + reach : position >= bound - reach);
         }
 #if defined(__CUDA_ARCH__)
         const unsigned active_mask = __ballot_sync(MASK, active != 0);
@@ -522,7 +528,7 @@ def _get_sparse_contact_response_kernel(
             const int column = inverse_permutation.data[selected_dof];
             const unsigned long long support_mask = dof_mask.data[selected_dof];
             const int row_offset = world * capacity + row;
-            const int response_offset = row_offset * support_capacity;
+            const long long response_offset = (long long)row_offset * support_capacity;
             float norm = 0.0f;
             for (int node = lane; node < dofs; node += width) {
                 const unsigned long long bit = 1ull << node;
@@ -569,7 +575,9 @@ def _build_sparse_joint_limit_rows(
     joint_limit_lower: wp.array[float],
     joint_limit_upper: wp.array[float],
     joint_q: wp.array[float],
-    activation_gap: float,
+    activation_gap: wp.array[float],
+    activation_speed_scale: float,
+    dt: float,
     dof_mask: wp.array[wp.uint64],
     inverse_permutation: wp.array[int],
     factor_lookup: wp.array2d[int],
@@ -600,7 +608,9 @@ def build_sparse_joint_limit_rows(
     joint_limit_lower: wp.array[float],
     joint_limit_upper: wp.array[float],
     joint_q: wp.array[float],
-    activation_gap: float,
+    activation_gap: wp.array[float],
+    activation_speed_scale: float,
+    dt: float,
     dof_mask: wp.array[wp.uint64],
     inverse_permutation: wp.array[int],
     factor_lookup: wp.array2d[int],
@@ -636,6 +646,8 @@ def build_sparse_joint_limit_rows(
         joint_limit_upper,
         joint_q,
         activation_gap,
+        activation_speed_scale,
+        dt,
         dof_mask,
         inverse_permutation,
         factor_lookup,
