@@ -189,6 +189,7 @@ from .kernels import (
     eval_rigid_fk_kinematics,
     eval_rigid_tau,
     eval_rigid_tau_and_augmented_drives,
+    factor_articulated_body,
     factor_diagonal_mass,
     factor_propagation_tree_for_size,
     fill_contact_family_sort_keys,
@@ -207,6 +208,7 @@ from .kernels import (
     gather_JY_to_world,
     gather_propagation_unit_meta,
     gather_tau_to_groups,
+    hinv_jt_articulated_body,
     hinv_jt_diagonal,
     hinv_jt_par_row,
     hinv_jt_par_row_contact_fallback,
@@ -266,6 +268,7 @@ from .kernels import (
     snapshot_propagation_cache_qd_base,
     snapshot_row_warmstart,
     snapshot_step_warmstart,
+    solve_articulated_body_tau,
     solve_compact_diagonal_mass,
     solve_diagonal_mass,
     solve_propagation_tree_dynamics,
@@ -1704,7 +1707,8 @@ class SolverSteel(SolverBase, CouplingInterface):
     - Joint drives: :attr:`~newton.Model.joint_target_ke` and
       :attr:`~newton.Model.joint_target_kd` on PRISMATIC, REVOLUTE and D6 DOFs. By
       default (``drive_mode="augmented"``) they are integrated implicitly by folding
-      ``dt * kd + dt^2 * ke`` into the mass matrix; only the explicit drive force is
+      ``dt * kd + dt^2 * ke`` into the mass matrix (``drive_stiffness_theta`` scales the
+      ``dt^2 * ke`` term down to a symplectic stiffness); only the explicit drive force is
       clamped to :attr:`~newton.Model.joint_effort_limit`, and the implicit stiffness and
       damping response is unbounded, so under a large external load the drive reaction
       can exceed the limit. ``drive_mode="rows"`` instead solves one PGS row per driven DOF with the PhysX articulation force-drive
@@ -2032,6 +2036,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     free_rigid_rolling_friction = _ConstructionOption()
     deterministic = _ConstructionOption()
     nesterov_momentum = _ConstructionOption()
+    drive_stiffness_theta = _ConstructionOption()
 
     @classmethod
     def register_custom_attributes(cls, builder: ModelBuilder) -> None:
@@ -2346,6 +2351,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         free_rigid_rolling_friction: float | None = None,
         deterministic: wp.DeterministicMode | None = None,
         nesterov_momentum: bool | None = None,
+        drive_stiffness_theta: float = 1.0,
     ):
         """Create a Steel solver for a finalized model.
 
@@ -2628,10 +2634,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 together on the friction disk of the current normal impulse: sticking uses the
                 inverse of their 2x2 block, sliding a bounded scalar solve that keeps isotropic
                 maximum dissipation. ``"bisection"`` bisects the normal impulse of each contact
-                and re-solves the 2x2 tangent problem at every probe, so normal and friction
-                impulses are updated together. ``"bisection_desaxce"`` adds the de Saxce
-                maximum-dissipation bias ``mu * |c_T|`` to the normal target velocity of
-                free-body contacts (Le Lidec and Carpentier, 2024). ``"coulomb_newton"`` solves
+                and at every probe solves the tangent pair on the friction disk of that load,
+                as ``"fixed_normal"`` does, so normal and friction impulses are updated
+                together. ``"bisection_desaxce"`` adds the de Saxce maximum-dissipation bias
+                ``mu * |c_T|`` to the normal target velocity of free-body contacts (Le Lidec and
+                Carpentier, 2024); on sliding, spinning contacts it is less accurate than
+                ``"bisection"``. ``"coulomb_newton"`` solves
                 each free-body contact's Coulomb cone exactly with a bracketed scalar Newton
                 iteration on the tangential-force ratio; articulated contacts keep the
                 ``"fixed_normal"`` update. The other modes replace each contact's normal and
@@ -2678,7 +2686,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 compares world-space contact midpoints, so contacts that two bodies carry
                 together farther than ``contact_matching_pos_threshold`` per step can lose their
                 match and start cold; ``contact_matching_body_frame=True`` also matches them in
-                their bodies' frames.
+                their bodies' frames. The ``"bisection"`` and ``"bisection_desaxce"`` friction modes
+                reject it.
             contact_warmstart_decay: Non-negative scale applied to the carried impulses.
             enable_restitution: Apply contact restitution, the only restitution switch. The
                 default ``True`` leaves the shapes' coefficients in charge; they default to
@@ -2986,6 +2995,20 @@ class SolverSteel(SolverBase, CouplingInterface):
                 task's budget). ``True`` enables both on rod models, ``False`` neither. CPU uses plain sweeps, so at a fixed iteration count the
                 device defaults can produce different trajectories. Pass ``False`` for plain Gauss-Seidel
                 sweeps on CUDA. Construction-only.
+            drive_stiffness_theta: Weight ``theta`` in ``[0, 1]`` of the end-of-step position in the
+                spring force of ``drive_mode="augmented"`` drives,
+                ``-ke * (q + theta * dt * qd_next - target)``; damping stays implicit. For an
+                undamped drive-loaded mode of angular frequency ``w`` [rad/s], let
+                ``c = 1 + theta * (w * dt)^2``. ``1`` (the default) is backward Euler: every step
+                removes exactly the fraction ``1 - 1 / c`` of the mode's energy, so a mechanism that
+                flexes on impact and springs back loses rebound energy in proportion to ``dt``. For
+                other values the loss in a single step depends on the state; while the mode
+                oscillates, its amplitude envelope decays by ``c^(-1/2)`` per step. ``0`` is
+                symplectic Euler, as MuJoCo integrates position actuators, and conserves a modified
+                energy in its stable range. Values of at least ``0.5`` are unconditionally stable;
+                below ``0.5`` the step needs ``w * dt < 2 / sqrt(1 - 2 * theta)``, which is
+                ``w * dt < 2`` at ``0``. Values other than ``1`` require ``drive_mode="augmented"``;
+                other values raise :class:`ValueError`. Construction-only.
 
         Raises:
             ValueError: If the world count and the row capacities would pass the ``2**31 - 1`` elements of a
@@ -3116,6 +3139,12 @@ class SolverSteel(SolverBase, CouplingInterface):
         if drive_mode not in ("augmented", "rows"):
             raise ValueError(f"drive_mode must be 'augmented' or 'rows', got {drive_mode!r}")
         self._drive_mode = drive_mode
+        drive_stiffness_theta = float(drive_stiffness_theta)
+        if not 0.0 <= drive_stiffness_theta <= 1.0:
+            raise ValueError(f"drive_stiffness_theta must be in [0, 1], got {drive_stiffness_theta}")
+        if drive_stiffness_theta != 1.0 and drive_mode != "augmented":
+            raise ValueError("drive_stiffness_theta other than 1 requires drive_mode='augmented'")
+        self._drive_stiffness_theta = drive_stiffness_theta
         self._has_drive_rows = drive_mode == "rows" and model.joint_dof_count > 0
         # The fused clamp replaces the velocity-limit rows of driven DOFs, so it only
         # engages where both exist; an inf activation fraction disables velocity limits.
@@ -3153,6 +3182,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
         self._row_schedule = row_schedule
         self._contact_warmstart = bool(contact_warmstart)
+        # A bisection search starts at the carried load, so a jammed contact would keep the largest load it carried.
+        if self._contact_warmstart and friction_mode in ("bisection", "bisection_desaxce"):
+            raise ValueError(f"contact_warmstart=True does not support friction_mode={friction_mode!r}")
         # A subsequent solve in the same step can start from the first solve's
         # patch tractions, even when the step itself starts cold.
         self._momentum_patch_anchors = self._friction_anchors_enabled and (
@@ -3396,6 +3428,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise ValueError("trisolve_kernel must be one of ['auto', 'loop', 'tiled']")
         if self._hinv_jt_kernel not in ("tiled", "par_row", "auto"):
             raise ValueError("hinv_jt_kernel must be one of ['auto', 'par_row', 'tiled']")
+        self._mass_solve = self._kernel_overrides.get("mass_solve", "cholesky")
+        if self._mass_solve not in ("cholesky", "articulated_body"):
+            raise ValueError("mass_solve must be one of ['articulated_body', 'cholesky']")
         self._tile_threads = int(self._kernel_overrides.get("tile_threads", _TILE_THREADS))
         if self._tile_threads not in (32, 64, 128, 256):
             raise ValueError("tile_threads must be one of (32, 64, 128, 256)")
@@ -3586,8 +3621,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         if not self._hinv_jt_writes_world or self._preelim_active or self._sparse_mass_matrix_size is not None:
             self._hinv_jt_diag_sizes = frozenset()
+        self._setup_articulated_body_sizes()
         self._setup_local_solves(model)
         self._setup_paired_response(model)
+        self._keep_dense_factor_groups_on_cholesky()
+        self._hinv_jt_diag_sizes -= self._articulated_body_sizes
 
         # In a single-world batch of similar open rods a contact only touches
         # two articulation factors. World-wide J and Y would reserve one block
@@ -3648,6 +3686,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._check_index_range(model)
         self._allocate_common_buffers(model)
         self._allocate_buffers(model)
+        self._allocate_articulated_body_buffers(model)
         self._allocate_paired_response_buffers(model)
         self._allocate_world_buffers(model)
         self._allocate_mf_buffers(model)
@@ -6727,7 +6766,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         """
         self._sparse_mass_matrix_size = None
         self._sparse_mass_matrix_plan = None
-        if not self._kernel_overrides.get("sparse_mass_matrix", True) or self._sparse_diagonal_contact_solve:
+        if (
+            not self._kernel_overrides.get("sparse_mass_matrix", True)
+            or self._mass_solve == "articulated_body"
+            or self._sparse_diagonal_contact_solve
+        ):
             return
         if self._rod_material is not None or _model_has_bilateral_constraints(model) or self._distance_limit_count:
             return
@@ -7314,8 +7357,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._R_by_size[size] = wp.zeros((1, 1), dtype=wp.float32, device=device)
                 self._tau_by_size[size] = self._qdd_by_size[size] = stand_in
                 continue
-            self._H_by_size[size] = wp.zeros((n_arts, size, size), dtype=wp.float32, device=device)
-            self._L_by_size[size] = wp.zeros((n_arts, size, size), dtype=wp.float32, device=device)
+            if size in self._articulated_body_sizes:
+                # The articulated-body factors replace the dense matrix and its Cholesky factor.
+                self._H_by_size[size] = self._L_by_size[size] = wp.zeros((1, 1, 1), dtype=wp.float32, device=device)
+            else:
+                self._H_by_size[size] = wp.zeros((n_arts, size, size), dtype=wp.float32, device=device)
+                self._L_by_size[size] = wp.zeros((n_arts, size, size), dtype=wp.float32, device=device)
             row_groups = 2 if size == self._packed_rod_size else n_arts
             self._J_by_size[size] = wp.zeros((row_groups, max_constraints, size), dtype=wp.float32, device=device)
             self._Y_by_size[size] = wp.zeros((row_groups, max_constraints, size), dtype=wp.float32, device=device)
@@ -8863,6 +8910,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 continue
             if size in self._tree_dynamics_sizes:
                 continue
+            if size in self._articulated_body_sizes:
+                self._stage2_factor_articulated_body(size, state_aug)
+                continue
             # Fused groups were assembled and factored in stage 1.
             if self._crba_cholesky_kernels_by_size[size] or self._crba_cholesky_warp_kernels_by_size[size]:
                 pass
@@ -8944,6 +8994,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 continue
             if self._execution_plan.use_diagonal_mass(size):
                 self._stage3_solve_diagonal(size, state_aug)
+                continue
+            if size in self._articulated_body_sizes:
+                self._stage3_solve_articulated_body(size, state_aug)
                 continue
             use_tiled = self._trisolve_kernel == "tiled" or (
                 self._trisolve_kernel == "auto" and size > self._small_dof_threshold
@@ -9664,6 +9717,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                     continue
                 if self._execution_plan.use_diagonal_mass(size):
                     self._stage4_hinv_jt_diagonal(size)
+                elif size in self._articulated_body_sizes:
+                    self._stage4_hinv_jt_articulated_body(size)
                 elif self._execution_plan.use_tiled_hinv_jt(size):
                     self._stage4_hinv_jt_tiled(size)
                 else:
@@ -10539,6 +10594,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         model.joint_effort_limit,
                         self._articulation_max_dofs,
                         dt,
+                        self._drive_stiffness_theta,
                         self._dynamics_art_active,
                     ],
                     outputs=[self._aug_row_counts, self._aug_row_dof_index, self._aug_row_K, state_aug._joint_tau],
@@ -10576,6 +10632,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     model.joint_effort_limit,
                     self._articulation_max_dofs,
                     dt,
+                    self._drive_stiffness_theta,
                     walk_active,
                 ],
                 outputs=[
@@ -10664,6 +10721,216 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._serial_kernel_block_dim != "auto":
             return self._serial_kernel_block_dim
         return _serial_launch_block_dim(thread_count, self._sm_count)
+
+    def _setup_articulated_body_sizes(self) -> None:
+        """Select the dense groups whose mass matrix is factored and solved by articulated-body passes."""
+        self._articulated_body_sizes = frozenset()
+        if self._mass_solve != "articulated_body":
+            return
+        # Free rigid bodies read their group's dense Cholesky factor in the free-root velocity
+        # correction, so a group holding any of them (for example free boxes next to a six-DOF
+        # arm) keeps the Cholesky path, not only groups made of free bodies alone.
+        is_free_rigid = self._model_plan.is_free_rigid
+        self._articulated_body_sizes = frozenset(
+            size
+            for size in self._size_groups
+            if size not in (self._sparse_mass_matrix_size, self._sparse_diagonal_response_size)
+            and not self._execution_plan.use_diagonal_mass(size)
+            and not np.any(is_free_rigid[self._group_to_art[size].numpy()] != 0)
+        )
+        if not self._articulated_body_sizes:
+            return
+        # The passes walk joints in index order: a tree joint that precedes its parent would
+        # silently drop its subtree's inertia and bias forces.
+        model = self.model
+        joint_ancestor = model.joint_ancestor.numpy()
+        articulation_start = model.articulation_start.numpy()
+        response_dofs = self._model_plan.response_dof_count
+        for art in range(model.articulation_count):
+            if int(response_dofs[art]) not in self._articulated_body_sizes:
+                continue
+            joints = np.arange(articulation_start[art], self._model_plan.articulation_joint_end[art])
+            unordered = joints[joint_ancestor[joints] >= joints]
+            if unordered.size:
+                raise NotImplementedError(
+                    "mass_solve='articulated_body' requires every tree joint to follow its parent joint; "
+                    f"joint {int(unordered[0])} of articulation {art} precedes its parent joint "
+                    f"{int(joint_ancestor[unordered[0]])}"
+                )
+
+    def _keep_dense_factor_groups_on_cholesky(self) -> None:
+        """Leave the groups whose dense Cholesky factor the paired response or the local solves read on Cholesky.
+
+        Both are selected automatically for small groups (at most 26 DOFs), where the Cholesky path is also the
+        faster one, so the articulated-body solve keeps only the remaining groups.
+        """
+        if not self._articulated_body_sizes:
+            return
+        dense = {self._paired_response_primary_size, self._paired_response_secondary_size}
+        if self._local_internal_fast_path:
+            for counts in (
+                self._local_internal_art_counts,
+                self._local_pair_art_counts,
+                self._local_residual_art_counts,
+            ):
+                dense.update(size for size, count in counts.items() if count)
+        self._articulated_body_sizes -= dense
+
+    def _allocate_articulated_body_buffers(self, model: Model) -> None:
+        """Allocate the articulated-body factors and the per-row scratch of the selected groups."""
+        device = model.device
+        self._ab_S_by_size = {}
+        self._ab_U_by_size = {}
+        self._ab_Dinv_by_size = {}
+        self._ab_diag_by_size = {}
+        self._ab_rhs_by_size = {}
+        self._ab_scratch_by_size = {}
+        self._ab_rows_launch_by_size = {}
+        self._ab_body_I_A = None
+        self._ab_branch_slot = None
+        if not self._articulated_body_sizes:
+            return
+        self._ab_body_I_A = wp.zeros(max(model.body_count, 1), dtype=wp.spatial_matrix, device=device)
+        articulation_start = model.articulation_start.numpy()
+        joint_end = self._model_plan.articulation_joint_end
+        # A joint gets a scratch slot when a child other than the next joint hangs off it; the
+        # next joint hands its result over in registers.
+        joint_ancestor = model.joint_ancestor.numpy()
+        joint_count = model.joint_count
+        joint_art = np.full(joint_count, -1, dtype=np.int64)
+        for art in range(model.articulation_count):
+            joint_art[articulation_start[art] : joint_end[art]] = art
+        children = np.arange(joint_count)
+        in_art = (joint_art >= 0) & (joint_ancestor >= 0)
+        in_art[in_art] &= joint_ancestor[in_art] >= articulation_start[joint_art[in_art]]
+        is_branch = np.zeros(joint_count, dtype=bool)
+        is_branch[joint_ancestor[in_art & (joint_ancestor != children - 1)]] = True
+        # Number the branch joints within their articulation in joint order.
+        running = np.cumsum(is_branch) - is_branch
+        art_base = np.zeros(model.articulation_count, dtype=np.int64)
+        if joint_count:
+            art_base = running[np.minimum(articulation_start[: model.articulation_count], joint_count - 1)]
+        branch_slot = np.full(max(joint_count, 1), -1, dtype=np.int32)
+        member = is_branch & (joint_art >= 0)
+        branch_slot[:joint_count][member] = (running[member] - art_base[joint_art[member]]).astype(np.int32)
+        slots_per_art = np.zeros(model.articulation_count, dtype=np.int64)
+        np.add.at(slots_per_art, joint_art[member], 1)
+        self._ab_branch_slot = wp.array(branch_slot, dtype=wp.int32, device=device)
+        max_constraints = max(self._articulation_constraint_max, 1)
+        for size in self._articulated_body_sizes:
+            n_arts = self._n_arts_by_size[size]
+            arts = self._group_to_art[size].numpy()
+            max_slots = max(int(np.max(slots_per_art[arts])), 1)
+            self._ab_S_by_size[size] = wp.zeros((n_arts, size), dtype=wp.spatial_vector, device=device)
+            self._ab_U_by_size[size] = wp.zeros((n_arts, size), dtype=wp.spatial_vector, device=device)
+            self._ab_Dinv_by_size[size] = wp.zeros((n_arts, size, 6), dtype=wp.float32, device=device)
+            self._ab_diag_by_size[size] = wp.zeros((n_arts, size), dtype=wp.float32, device=device)
+            self._ab_rhs_by_size[size] = wp.zeros((n_arts, 1, size), dtype=wp.float32, device=device)
+            self._ab_scratch_by_size[size] = wp.zeros(
+                (n_arts, max_slots, max_constraints), dtype=wp.spatial_vector, device=device
+            )
+            # Threads per articulation of the row solve: enough to fill the GPU (about 512
+            # resident per SM), each looping over the world's rows, at most one per row.
+            rows_launch = 32
+            while rows_launch < max_constraints and n_arts * rows_launch < 512 * max(self._sm_count, 1):
+                rows_launch *= 2
+            self._ab_rows_launch_by_size[size] = min(rows_launch, max_constraints)
+
+    def _stage2_factor_articulated_body(self, size: int, state_aug: State) -> None:
+        """Factor the augmented mass matrices of an articulated-body group."""
+        model = self.model
+        wp.launch(
+            factor_articulated_body,
+            dim=self._n_arts_by_size[size],
+            inputs=[
+                self._group_to_art[size],
+                model.articulation_start,
+                self._articulation_joint_end,
+                self._articulation_dof_start,
+                self._mass_update_mask,
+                model.joint_ancestor,
+                model.joint_child,
+                model.joint_qd_start,
+                self._ab_branch_slot,
+                state_aug._joint_S_s,
+                state_aug._body_I_s,
+                self._R_by_size[size],
+                size,
+                self._articulation_max_dofs,
+                self._aug_row_counts,
+                self._aug_row_dof_index,
+                self._aug_row_K,
+            ],
+            outputs=[
+                self._ab_body_I_A,
+                self._ab_diag_by_size[size],
+                self._ab_S_by_size[size],
+                self._ab_U_by_size[size],
+                self._ab_Dinv_by_size[size],
+            ],
+            device=model.device,
+            block_dim=self._serial_block_dim(self._n_arts_by_size[size]),
+        )
+
+    def _stage3_solve_articulated_body(self, size: int, state_aug: State) -> None:
+        """Solve the unconstrained accelerations of an articulated-body group."""
+        model = self.model
+        wp.launch(
+            solve_articulated_body_tau,
+            dim=self._n_arts_by_size[size],
+            inputs=[
+                self._group_to_art[size],
+                model.articulation_start,
+                self._articulation_joint_end,
+                self._articulation_dof_start,
+                self._dynamics_art_active,
+                model.joint_ancestor,
+                model.joint_qd_start,
+                self._ab_branch_slot,
+                self._ab_S_by_size[size],
+                self._ab_U_by_size[size],
+                self._ab_Dinv_by_size[size],
+                size,
+                state_aug._joint_tau,
+            ],
+            outputs=[self._ab_rhs_by_size[size], self._ab_scratch_by_size[size], state_aug._joint_qdd],
+            device=model.device,
+            block_dim=self._serial_block_dim(self._n_arts_by_size[size]),
+        )
+
+    def _stage4_hinv_jt_articulated_body(self, size: int) -> None:
+        """Compute the row responses of an articulated-body group."""
+        model = self.model
+        max_constraints = self._articulation_constraint_max
+        rows_launch = self._ab_rows_launch_by_size[size]
+        wp.launch(
+            hinv_jt_articulated_body,
+            dim=self._n_arts_by_size[size] * rows_launch,
+            inputs=[
+                self._group_to_art[size],
+                self._art_to_world,
+                model.articulation_start,
+                self._articulation_joint_end,
+                self._articulation_dof_start,
+                model.joint_ancestor,
+                model.joint_qd_start,
+                self._ab_branch_slot,
+                self._ab_S_by_size[size],
+                self._ab_U_by_size[size],
+                self._ab_Dinv_by_size[size],
+                self._J_by_size[size],
+                self._articulation_world_dof_offset,
+                self._constraint_count,
+                size,
+                max_constraints,
+                rows_launch,
+                int(self._hinv_jt_writes_world),
+            ],
+            outputs=[self._ab_scratch_by_size[size], self._Y_by_size[size], self._J_world, self._Y_world],
+            device=model.device,
+            # Neighbouring threads solve rows of one articulation and share its factor reads.
+            block_dim=32,
+        )
 
     def _stage1_crba(self, state_aug: State, dt: float):
         """Build the joint-space mass matrix of articulations due for a refresh and add drive terms."""
@@ -10759,6 +11026,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 continue
             if size == self._sparse_diagonal_response_size:
                 self._stage1_compact_diagonal_inverse_mass(state_aug, size)
+                continue
+            if size in self._articulated_body_sizes:
+                # The articulated-body factor reads the body inertias directly.
                 continue
             if self._launch_fused_crba_cholesky(state_aug, size):
                 continue
@@ -28138,6 +28408,8 @@ def _synchronize_streams(streams: list) -> None:
 
 
 # Contact updates of the non-default friction modes, spliced into the matrix-free kernel.
+# _MF_BISECTION_FRICTION_SOURCE and contact_block_solve in friction.py repeat this arithmetic; change all three
+# together.
 _DENSE_BISECTION_FRICTION_SOURCE = """
                 int parent_idx = (s_meta_dense[i] >> __DENSE_META_ROW_TYPE_BITS__) - 1;
                 int i_t1 = parent_idx + 1;
@@ -28202,65 +28474,160 @@ _DENSE_BISECTION_FRICTION_SOURCE = """
                                 new_lambda_t1 = 0.0f;
                                 new_lambda_t2 = 0.0f;
                             } else {
-                                float lo = 0.0f;
-                                float hi = fmaxf(
-                                    old_lambda_n * 2.0f,
-                                    (target_vel_n - u_n) / G_nn + old_lambda_n);
-                                hi = fmaxf(hi, 1.0f);
-                                float f_lo = u_n_at_zero - target_vel_n, f_hi = -1.0f;
-
-                                for (int _bi = 0; _bi < 20; _bi++) {
-                                    float mid = 0.5f * (lo + hi);
-                                    float d_n = mid - old_lambda_n;
-                                    float ut1_eff = u_t1 + G_nt1 * d_n;
-                                    float ut2_eff = u_t2 + G_nt2 * d_n;
-
-                                    float det = G_t1t1 * G_t2t2 - G_t1t2 * G_t1t2;
-                                    float d_t1 = 0.0f, d_t2 = 0.0f;
-                                    if (fabsf(det) > 1.0e-20f) {
-                                        d_t1 = (-ut1_eff * G_t2t2 + ut2_eff * G_t1t2) / det;
-                                        d_t2 = ( ut1_eff * G_t1t2 - ut2_eff * G_t1t1) / det;
+                                // A contact with no tangential mobility carries no friction.
+                                const bool tangent_free = G_t1t1 + G_t2t2 <= 1.0e-6f * G_nn;
+                                // A contact whose coupled sticking solution lies inside the cone needs no search. The cofactor solve is
+                                // refined once and accepted only if it leaves the contact at rest; ill-conditioned blocks fall back.
+                                const float minor_nn = G_t1t1 * G_t2t2 - G_t1t2 * G_t1t2;
+                                const float minor_n1 = G_nt2 * G_t1t2 - G_nt1 * G_t2t2;
+                                const float minor_n2 = G_nt1 * G_t1t2 - G_nt2 * G_t1t1;
+                                const float det_block = G_nn * minor_nn + G_nt1 * minor_n1 + G_nt2 * minor_n2;
+                                bool sticks = false;
+                                if (!tangent_free && minor_nn > 0.0f && det_block > 1.0e-6f * G_nn * minor_nn) {
+                                    const float inv_det = 1.0f / det_block;
+                                    const float minor_11 = G_nn * G_t2t2 - G_nt2 * G_nt2;
+                                    const float minor_12 = G_nt1 * G_nt2 - G_nn * G_t1t2;
+                                    const float minor_22 = G_nn * G_t1t1 - G_nt1 * G_nt1;
+                                    const float r_n = u_n - target_vel_n;
+                                    float d_n = 0.0f, d_t1 = 0.0f, d_t2 = 0.0f;
+                                    float e_n = r_n, e_t1 = u_t1, e_t2 = u_t2;
+                                    for (int _refine = 0; _refine < 2; _refine++) {
+                                        d_n -= (minor_nn * e_n + minor_n1 * e_t1 + minor_n2 * e_t2) * inv_det;
+                                        d_t1 -= (minor_n1 * e_n + minor_11 * e_t1 + minor_12 * e_t2) * inv_det;
+                                        d_t2 -= (minor_n2 * e_n + minor_12 * e_t1 + minor_22 * e_t2) * inv_det;
+                                        e_n = r_n + G_nn * d_n + G_nt1 * d_t1 + G_nt2 * d_t2;
+                                        e_t1 = u_t1 + G_nt1 * d_n + G_t1t1 * d_t1 + G_t1t2 * d_t2;
+                                        e_t2 = u_t2 + G_nt2 * d_n + G_t1t2 * d_t1 + G_t2t2 * d_t2;
                                     }
-
-                                    float trial_t1 = old_lambda_t1 + d_t1;
-                                    float trial_t2 = old_lambda_t2 + d_t2;
-                                    float flimit = mu * mid;
-                                    float tmag = sqrtf(trial_t1 * trial_t1 + trial_t2 * trial_t2);
-                                    if (tmag > flimit && tmag > 1.0e-20f) {
-                                        float sc = flimit / tmag;
-                                        trial_t1 *= sc;
-                                        trial_t2 *= sc;
+                                    const float scale = fabsf(r_n) + fabsf(u_t1) + fabsf(u_t2)
+                                        + G_nn * fabsf(d_n) + G_t1t1 * fabsf(d_t1) + G_t2t2 * fabsf(d_t2);
+                                    const float stick_n = old_lambda_n + d_n;
+                                    const float stick_t1 = old_lambda_t1 + d_t1;
+                                    const float stick_t2 = old_lambda_t2 + d_t2;
+                                    if (fabsf(e_n) + fabsf(e_t1) + fabsf(e_t2) <= 1.0e-5f * scale && stick_n >= 0.0f
+                                        && sqrtf(stick_t1 * stick_t1 + stick_t2 * stick_t2) <= mu * stick_n) {
+                                        new_lambda_n = stick_n;
+                                        new_lambda_t1 = stick_t1;
+                                        new_lambda_t2 = stick_t2;
+                                        sticks = true;
                                     }
-
-                                    float d_t1_actual = trial_t1 - old_lambda_t1;
-                                    float d_t2_actual = trial_t2 - old_lambda_t2;
-                                    float u_n_trial = u_n + G_nn * d_n
-                                        + G_nt1 * d_t1_actual
-                                        + G_nt2 * d_t2_actual;
-                                    if (u_n_trial < target_vel_n) { lo = mid; f_lo = u_n_trial - target_vel_n; }
-                                    else { hi = mid; f_hi = u_n_trial - target_vel_n; }
                                 }
-
-                                // Interpolate the root in the final bracket, whose width scales with the initial one.
-                                new_lambda_n = f_hi >= 0.0f ? lo - f_lo * (hi - lo) / (f_hi - f_lo) : 0.5f * (lo + hi);
-                                float d_n_final = new_lambda_n - old_lambda_n;
-                                float ut1_f = u_t1 + G_nt1 * d_n_final;
-                                float ut2_f = u_t2 + G_nt2 * d_n_final;
-                                float det_f = G_t1t1 * G_t2t2 - G_t1t2 * G_t1t2;
-                                float d_t1_f = 0.0f, d_t2_f = 0.0f;
-                                if (fabsf(det_f) > 1.0e-20f) {
-                                    d_t1_f = (-ut1_f * G_t2t2 + ut2_f * G_t1t2) / det_f;
-                                    d_t2_f = ( ut1_f * G_t1t2 - ut2_f * G_t1t1) / det_f;
-                                }
-
-                                new_lambda_t1 = old_lambda_t1 + d_t1_f;
-                                new_lambda_t2 = old_lambda_t2 + d_t2_f;
-                                float flimit_f = mu * new_lambda_n;
-                                float tmag_f = sqrtf(new_lambda_t1 * new_lambda_t1 + new_lambda_t2 * new_lambda_t2);
-                                if (tmag_f > flimit_f && tmag_f > 1.0e-20f) {
-                                    float sc_f = flimit_f / tmag_f;
-                                    new_lambda_t1 *= sc_f;
-                                    new_lambda_t2 *= sc_f;
+                                if (!sticks) {
+                                    // Each probe solves the tangent pair on the friction disk of its load, like fixed_normal, and returns
+                                    // the normal velocity residual of that load and pair.
+                                    float pair_scale, pair_largest, pair_smallest, pair_vx, pair_vy;
+                                    friction_pair_setup(
+                                        G_t1t1, G_t1t2, G_t2t2, pair_scale, pair_largest, pair_smallest, pair_vx, pair_vy);
+                                    // A rank-one tangent block (a one-DoF link) moves only along its axis. While its slip off the axis stays at
+                                    // rounding level at every load, the pair is the clamped axis impulse, since the disk solve would spend the
+                                    // budget on that slip.
+                                    const bool rank_one = !tangent_free && pair_smallest <= 1.0e-6f * pair_largest;
+                                    const float axis_nt = pair_vx * G_nt1 + pair_vy * G_nt2;
+                                    const float axis_tt = pair_scale * pair_largest;
+                                    const float load_scale = fmaxf(old_lambda_n, (target_vel_n - u_n_at_zero) / G_nn);
+                                    const bool clamp_axis = rank_one
+                                        && fabsf(pair_vx * G_nt2 - pair_vy * G_nt1) <= 1.0e-4f * (fabsf(axis_nt) + mu * axis_tt)
+                                        && fabsf(pair_vx * u_t2 - pair_vy * u_t1)
+                                            <= 1.0e-4f * (fabsf(pair_vx * u_t1 + pair_vy * u_t2) + mu * axis_tt * load_scale);
+                                    const auto probe = [&](float lambda_n, float& tangent1, float& tangent2) {
+                                        const float d_n = lambda_n - old_lambda_n;
+                                        const float radius = tangent_free ? 0.0f : fmaxf(mu * lambda_n, 0.0f);
+                                        const float r_t1 = u_t1 + G_nt1 * d_n, r_t2 = u_t2 + G_nt2 * d_n;
+                                        float2 pair;
+                                        if (clamp_axis) {
+                                            const float axis = pair_vx * (old_lambda_t1 - r_t1 / axis_tt)
+                                                + pair_vy * (old_lambda_t2 - r_t2 / axis_tt);
+                                            const float clamped = fminf(fmaxf(axis, -radius), radius);
+                                            pair = make_float2(pair_vx * clamped, pair_vy * clamped);
+                                        } else {
+                                            pair = friction_pair_solve(
+                                                pair_scale, pair_largest, pair_smallest, pair_vx, pair_vy, r_t1, r_t2, old_lambda_t1,
+                                                old_lambda_t2, radius, 1.0f);
+                                        }
+                                        const float mag = sqrtf(pair.x * pair.x + pair.y * pair.y);
+                                        const float sc = mag > radius ? radius / mag : 1.0f;
+                                        tangent1 = pair.x * sc;
+                                        tangent2 = pair.y * sc;
+                                        return u_n + G_nn * d_n + G_nt1 * (tangent1 - old_lambda_t1) + G_nt2 * (tangent2 - old_lambda_t2)
+                                            - target_vel_n;
+                                    };
+                                    // One probe call site keeps one inlined copy of the disk solve. The first probe is the current
+                                    // load, close to the root in later sweeps. Friction can raise the root above the frictionless one,
+                                    // so the bracket doubles until it holds the root; Illinois regula falsi, exact where the residual
+                                    // is linear in the load, narrows it, and the last probe takes the root interpolated in it.
+                                    float lo = 0.0f, f_lo = u_n_at_zero - target_vel_n;
+                                    float hi = 0.0f, f_hi = 0.0f;
+                                    bool bracketed = false, last_probe = false;
+                                    int last_side = 0;
+                                    float x = fmaxf(old_lambda_n, -f_lo / G_nn);
+                                    // A singular block that sticks at every large load has a residual that flattens as the load grows, often
+                                    // with no root. A rank-one tangent block is tested on its axis. The cone's boundary counts as inside.
+                                    const bool jammed = !tangent_free && (rank_one
+                                        ? fabsf(axis_nt) <= mu * axis_tt * (1.0f + 1.0e-5f)
+                                            && G_nn * axis_tt - axis_nt * axis_nt <= 1.0e-4f * G_nn * axis_tt
+                                        : minor_nn > 0.0f && det_block <= 1.0e-6f * G_nn * minor_nn
+                                            && minor_n1 * minor_n1 + minor_n2 * minor_n2 <= mu * mu * minor_nn * minor_nn * (1.0f + 2.0e-5f));
+                                    // A jammed search pursues a root up to 2^15 times its first load; without one it keeps that load.
+                                    const float x_first = x, gap = fabsf(f_lo);
+                                    for (int _it = 0; _it < 64; _it++) {
+                                        const float f_x = probe(x, new_lambda_t1, new_lambda_t2);
+                                        new_lambda_n = x;
+                                        // Until a jammed search brackets a root, a residual within four float32 epsilons of its terms certifies
+                                        // neither a root nor a sign change, so it counts as below the root.
+                                        const float noise = jammed && !bracketed
+                                            ? 4.8e-7f * (fabsf(u_n - target_vel_n) + G_nn * fabsf(x - old_lambda_n)
+                                                + fabsf(G_nt1 * (new_lambda_t1 - old_lambda_t1)) + fabsf(G_nt2 * (new_lambda_t2 - old_lambda_t2)))
+                                            : 0.0f;
+                                        // Within what a 1e-5 relative error in the load would leave. A jammed block, whose load can grow without
+                                        // approaching a root, is held to its starting gap instead.
+                                        if (last_probe || fabsf(f_x) + noise <= (jammed ? 1.0e-5f * gap : 1.0e-5f * G_nn * x)) break;
+                                        if (jammed && f_x < noise) {
+                                            bool sticks_here = false;
+                                            if (clamp_axis || !rank_one) {
+                                                // The probe sticks if its unconstrained tangent pair lies in the cone, within rounding.
+                                                const float r_t1 = u_t1 + G_nt1 * (x - old_lambda_n), r_t2 = u_t2 + G_nt2 * (x - old_lambda_n);
+                                                float stick_t1, stick_t2;
+                                                if (clamp_axis) {
+                                                    const float axis = pair_vx * (old_lambda_t1 - r_t1 / axis_tt) + pair_vy * (old_lambda_t2 - r_t2 / axis_tt);
+                                                    stick_t1 = pair_vx * axis;
+                                                    stick_t2 = pair_vy * axis;
+                                                } else {
+                                                    stick_t1 = old_lambda_t1 - (G_t2t2 * r_t1 - G_t1t2 * r_t2) / minor_nn;
+                                                    stick_t2 = old_lambda_t2 - (G_t1t1 * r_t2 - G_t1t2 * r_t1) / minor_nn;
+                                                }
+                                                sticks_here = stick_t1 * stick_t1 + stick_t2 * stick_t2 <= mu * mu * x * x * (1.0f + 2.0e-5f);
+                                            }
+                                            // A sticking jam keeps its first load, even when its Schur complement is slightly positive: on a jammed block that
+                                            // complement is at float32 rounding, so no root above the probe can be certified. Past the cap, the same.
+                                            if (sticks_here || (!bracketed && x >= 32768.0f * x_first)) {
+                                                if (_it >= 63 || x <= x_first) break;
+                                                x = x_first;
+                                                last_probe = true;
+                                                continue;
+                                            }
+                                        }
+                                        if (f_x < noise) {
+                                            lo = x;
+                                            f_lo = f_x;
+                                            if (last_side < 0) f_hi *= 0.5f;
+                                            last_side = -1;
+                                        } else {
+                                            hi = x;
+                                            f_hi = f_x;
+                                            bracketed = true;
+                                            if (last_side > 0) f_lo *= 0.5f;
+                                            last_side = 1;
+                                        }
+                                        if (!bracketed) {
+                                            x *= 2.0f;
+                                        } else if (hi - lo <= 1.0e-5f * hi || _it >= 62) {
+                                            x = lo - f_lo * (hi - lo) / (f_hi - f_lo);
+                                            last_probe = true;
+                                        } else {
+                                            x = (lo * f_hi - hi * f_lo) / (f_hi - f_lo);
+                                            if (!(x > lo && x < hi)) x = 0.5f * (lo + hi);
+                                        }
+                                    }
                                 }
                             }
 
@@ -28291,7 +28658,8 @@ _DENSE_BISECTION_FRICTION_SOURCE = """
                     new_impulse = new_lambda_t1;
                 }
 """
-# contact_block_solve in friction.py repeats this arithmetic for the colored sweep; change both together.
+# _DENSE_BISECTION_FRICTION_SOURCE and contact_block_solve in friction.py repeat this arithmetic; change all three
+# together.
 _MF_BISECTION_FRICTION_SOURCE = """
                 int i_t1 = mf_par + 1;
                 int i_t2 = mf_par + 2;
@@ -28390,67 +28758,160 @@ _MF_BISECTION_FRICTION_SOURCE = """
                                 new_lambda_t1 = 0.0f;
                                 new_lambda_t2 = 0.0f;
                             } else {
-                                float lo = 0.0f;
-                                float hi = fmaxf(
-                                    old_lambda_n * 2.0f,
-                                    (target_vel_n - u_n) / G_nn + old_lambda_n);
-                                hi = fmaxf(hi, 1.0f);
-                                float f_lo = u_n_at_zero - target_vel_n, f_hi = -1.0f;
-
-                                for (int _bi = 0; _bi < 20; _bi++) {
-                                    float mid = 0.5f * (lo + hi);
-                                    float d_n = mid - old_lambda_n;
-                                    float ut1_eff = u_t1 + G_nt1 * d_n;
-                                    float ut2_eff = u_t2 + G_nt2 * d_n;
-
-                                    float det = G_t1t1 * G_t2t2 - G_t1t2 * G_t1t2;
-                                    float d_t1 = 0.0f, d_t2 = 0.0f;
-                                    if (fabsf(det) > 1.0e-20f) {
-                                        d_t1 = (-ut1_eff * G_t2t2 + ut2_eff * G_t1t2) / det;
-                                        d_t2 = ( ut1_eff * G_t1t2 - ut2_eff * G_t1t1) / det;
+                                // A contact with no tangential mobility carries no friction.
+                                const bool tangent_free = G_t1t1 + G_t2t2 <= 1.0e-6f * G_nn;
+                                // A contact whose coupled sticking solution lies inside the cone needs no search. The cofactor solve is
+                                // refined once and accepted only if it leaves the contact at rest; ill-conditioned blocks fall back.
+                                const float minor_nn = G_t1t1 * G_t2t2 - G_t1t2 * G_t1t2;
+                                const float minor_n1 = G_nt2 * G_t1t2 - G_nt1 * G_t2t2;
+                                const float minor_n2 = G_nt1 * G_t1t2 - G_nt2 * G_t1t1;
+                                const float det_block = G_nn * minor_nn + G_nt1 * minor_n1 + G_nt2 * minor_n2;
+                                bool sticks = false;
+                                if (!tangent_free && minor_nn > 0.0f && det_block > 1.0e-6f * G_nn * minor_nn) {
+                                    const float inv_det = 1.0f / det_block;
+                                    const float minor_11 = G_nn * G_t2t2 - G_nt2 * G_nt2;
+                                    const float minor_12 = G_nt1 * G_nt2 - G_nn * G_t1t2;
+                                    const float minor_22 = G_nn * G_t1t1 - G_nt1 * G_nt1;
+                                    const float r_n = u_n - target_vel_n;
+                                    float d_n = 0.0f, d_t1 = 0.0f, d_t2 = 0.0f;
+                                    float e_n = r_n, e_t1 = u_t1, e_t2 = u_t2;
+                                    for (int _refine = 0; _refine < 2; _refine++) {
+                                        d_n -= (minor_nn * e_n + minor_n1 * e_t1 + minor_n2 * e_t2) * inv_det;
+                                        d_t1 -= (minor_n1 * e_n + minor_11 * e_t1 + minor_12 * e_t2) * inv_det;
+                                        d_t2 -= (minor_n2 * e_n + minor_12 * e_t1 + minor_22 * e_t2) * inv_det;
+                                        e_n = r_n + G_nn * d_n + G_nt1 * d_t1 + G_nt2 * d_t2;
+                                        e_t1 = u_t1 + G_nt1 * d_n + G_t1t1 * d_t1 + G_t1t2 * d_t2;
+                                        e_t2 = u_t2 + G_nt2 * d_n + G_t1t2 * d_t1 + G_t2t2 * d_t2;
                                     }
-                                    float trial_t1 = old_lambda_t1 + d_t1;
-                                    float trial_t2 = old_lambda_t2 + d_t2;
-
-                                    float flimit = mu * mid;
-                                    float tmag = sqrtf(
-                                        trial_t1 * trial_t1 + trial_t2 * trial_t2);
-                                    if (tmag > flimit && tmag > 1.0e-20f) {
-                                        float sc = flimit / tmag;
-                                        trial_t1 *= sc;
-                                        trial_t2 *= sc;
+                                    const float scale = fabsf(r_n) + fabsf(u_t1) + fabsf(u_t2)
+                                        + G_nn * fabsf(d_n) + G_t1t1 * fabsf(d_t1) + G_t2t2 * fabsf(d_t2);
+                                    const float stick_n = old_lambda_n + d_n;
+                                    const float stick_t1 = old_lambda_t1 + d_t1;
+                                    const float stick_t2 = old_lambda_t2 + d_t2;
+                                    if (fabsf(e_n) + fabsf(e_t1) + fabsf(e_t2) <= 1.0e-5f * scale && stick_n >= 0.0f
+                                        && sqrtf(stick_t1 * stick_t1 + stick_t2 * stick_t2) <= mu * stick_n) {
+                                        new_lambda_n = stick_n;
+                                        new_lambda_t1 = stick_t1;
+                                        new_lambda_t2 = stick_t2;
+                                        sticks = true;
                                     }
-                                    float d_t1_actual = trial_t1 - old_lambda_t1;
-                                    float d_t2_actual = trial_t2 - old_lambda_t2;
-                                    float u_n_trial = u_n + G_nn * d_n
-                                        + G_nt1 * d_t1_actual
-                                        + G_nt2 * d_t2_actual;
-                                    if (u_n_trial < target_vel_n) { lo = mid; f_lo = u_n_trial - target_vel_n; }
-                                    else { hi = mid; f_hi = u_n_trial - target_vel_n; }
                                 }
-                                // Interpolate the root in the final bracket, whose width scales with the initial one.
-                                new_lambda_n = f_hi >= 0.0f ? lo - f_lo * (hi - lo) / (f_hi - f_lo) : 0.5f * (lo + hi);
-
-                                float d_n_final = new_lambda_n - old_lambda_n;
-                                float ut1_f = u_t1 + G_nt1 * d_n_final;
-                                float ut2_f = u_t2 + G_nt2 * d_n_final;
-                                float det_f = G_t1t1 * G_t2t2 - G_t1t2 * G_t1t2;
-                                float d_t1_f = 0.0f, d_t2_f = 0.0f;
-                                if (fabsf(det_f) > 1.0e-20f) {
-                                    d_t1_f = (-ut1_f * G_t2t2 + ut2_f * G_t1t2) / det_f;
-                                    d_t2_f = ( ut1_f * G_t1t2 - ut2_f * G_t1t1) / det_f;
-                                }
-                                new_lambda_t1 = old_lambda_t1 + d_t1_f;
-                                new_lambda_t2 = old_lambda_t2 + d_t2_f;
-
-                                float flimit_f = mu * new_lambda_n;
-                                float tmag_f = sqrtf(
-                                    new_lambda_t1 * new_lambda_t1
-                                    + new_lambda_t2 * new_lambda_t2);
-                                if (tmag_f > flimit_f && tmag_f > 1.0e-20f) {
-                                    float sc_f = flimit_f / tmag_f;
-                                    new_lambda_t1 *= sc_f;
-                                    new_lambda_t2 *= sc_f;
+                                if (!sticks) {
+                                    // Each probe solves the tangent pair on the friction disk of its load, like fixed_normal, and returns
+                                    // the normal velocity residual of that load and pair.
+                                    float pair_scale, pair_largest, pair_smallest, pair_vx, pair_vy;
+                                    friction_pair_setup(
+                                        G_t1t1, G_t1t2, G_t2t2, pair_scale, pair_largest, pair_smallest, pair_vx, pair_vy);
+                                    // A rank-one tangent block (a one-DoF link) moves only along its axis. While its slip off the axis stays at
+                                    // rounding level at every load, the pair is the clamped axis impulse, since the disk solve would spend the
+                                    // budget on that slip.
+                                    const bool rank_one = !tangent_free && pair_smallest <= 1.0e-6f * pair_largest;
+                                    const float axis_nt = pair_vx * G_nt1 + pair_vy * G_nt2;
+                                    const float axis_tt = pair_scale * pair_largest;
+                                    const float load_scale = fmaxf(old_lambda_n, (target_vel_n - u_n_at_zero) / G_nn);
+                                    const bool clamp_axis = rank_one
+                                        && fabsf(pair_vx * G_nt2 - pair_vy * G_nt1) <= 1.0e-4f * (fabsf(axis_nt) + mu * axis_tt)
+                                        && fabsf(pair_vx * u_t2 - pair_vy * u_t1)
+                                            <= 1.0e-4f * (fabsf(pair_vx * u_t1 + pair_vy * u_t2) + mu * axis_tt * load_scale);
+                                    const auto probe = [&](float lambda_n, float& tangent1, float& tangent2) {
+                                        const float d_n = lambda_n - old_lambda_n;
+                                        const float radius = tangent_free ? 0.0f : fmaxf(mu * lambda_n, 0.0f);
+                                        const float r_t1 = u_t1 + G_nt1 * d_n, r_t2 = u_t2 + G_nt2 * d_n;
+                                        float2 pair;
+                                        if (clamp_axis) {
+                                            const float axis = pair_vx * (old_lambda_t1 - r_t1 / axis_tt)
+                                                + pair_vy * (old_lambda_t2 - r_t2 / axis_tt);
+                                            const float clamped = fminf(fmaxf(axis, -radius), radius);
+                                            pair = make_float2(pair_vx * clamped, pair_vy * clamped);
+                                        } else {
+                                            pair = friction_pair_solve(
+                                                pair_scale, pair_largest, pair_smallest, pair_vx, pair_vy, r_t1, r_t2, old_lambda_t1,
+                                                old_lambda_t2, radius, 1.0f);
+                                        }
+                                        const float mag = sqrtf(pair.x * pair.x + pair.y * pair.y);
+                                        const float sc = mag > radius ? radius / mag : 1.0f;
+                                        tangent1 = pair.x * sc;
+                                        tangent2 = pair.y * sc;
+                                        return u_n + G_nn * d_n + G_nt1 * (tangent1 - old_lambda_t1) + G_nt2 * (tangent2 - old_lambda_t2)
+                                            - target_vel_n;
+                                    };
+                                    // One probe call site keeps one inlined copy of the disk solve. The first probe is the current
+                                    // load, close to the root in later sweeps. Friction can raise the root above the frictionless one,
+                                    // so the bracket doubles until it holds the root; Illinois regula falsi, exact where the residual
+                                    // is linear in the load, narrows it, and the last probe takes the root interpolated in it.
+                                    float lo = 0.0f, f_lo = u_n_at_zero - target_vel_n;
+                                    float hi = 0.0f, f_hi = 0.0f;
+                                    bool bracketed = false, last_probe = false;
+                                    int last_side = 0;
+                                    float x = fmaxf(old_lambda_n, -f_lo / G_nn);
+                                    // A singular block that sticks at every large load has a residual that flattens as the load grows, often
+                                    // with no root. A rank-one tangent block is tested on its axis. The cone's boundary counts as inside.
+                                    const bool jammed = !tangent_free && (rank_one
+                                        ? fabsf(axis_nt) <= mu * axis_tt * (1.0f + 1.0e-5f)
+                                            && G_nn * axis_tt - axis_nt * axis_nt <= 1.0e-4f * G_nn * axis_tt
+                                        : minor_nn > 0.0f && det_block <= 1.0e-6f * G_nn * minor_nn
+                                            && minor_n1 * minor_n1 + minor_n2 * minor_n2 <= mu * mu * minor_nn * minor_nn * (1.0f + 2.0e-5f));
+                                    // A jammed search pursues a root up to 2^15 times its first load; without one it keeps that load.
+                                    const float x_first = x, gap = fabsf(f_lo);
+                                    for (int _it = 0; _it < 64; _it++) {
+                                        const float f_x = probe(x, new_lambda_t1, new_lambda_t2);
+                                        new_lambda_n = x;
+                                        // Until a jammed search brackets a root, a residual within four float32 epsilons of its terms certifies
+                                        // neither a root nor a sign change, so it counts as below the root.
+                                        const float noise = jammed && !bracketed
+                                            ? 4.8e-7f * (fabsf(u_n - target_vel_n) + G_nn * fabsf(x - old_lambda_n)
+                                                + fabsf(G_nt1 * (new_lambda_t1 - old_lambda_t1)) + fabsf(G_nt2 * (new_lambda_t2 - old_lambda_t2)))
+                                            : 0.0f;
+                                        // Within what a 1e-5 relative error in the load would leave. A jammed block, whose load can grow without
+                                        // approaching a root, is held to its starting gap instead.
+                                        if (last_probe || fabsf(f_x) + noise <= (jammed ? 1.0e-5f * gap : 1.0e-5f * G_nn * x)) break;
+                                        if (jammed && f_x < noise) {
+                                            bool sticks_here = false;
+                                            if (clamp_axis || !rank_one) {
+                                                // The probe sticks if its unconstrained tangent pair lies in the cone, within rounding.
+                                                const float r_t1 = u_t1 + G_nt1 * (x - old_lambda_n), r_t2 = u_t2 + G_nt2 * (x - old_lambda_n);
+                                                float stick_t1, stick_t2;
+                                                if (clamp_axis) {
+                                                    const float axis = pair_vx * (old_lambda_t1 - r_t1 / axis_tt) + pair_vy * (old_lambda_t2 - r_t2 / axis_tt);
+                                                    stick_t1 = pair_vx * axis;
+                                                    stick_t2 = pair_vy * axis;
+                                                } else {
+                                                    stick_t1 = old_lambda_t1 - (G_t2t2 * r_t1 - G_t1t2 * r_t2) / minor_nn;
+                                                    stick_t2 = old_lambda_t2 - (G_t1t1 * r_t2 - G_t1t2 * r_t1) / minor_nn;
+                                                }
+                                                sticks_here = stick_t1 * stick_t1 + stick_t2 * stick_t2 <= mu * mu * x * x * (1.0f + 2.0e-5f);
+                                            }
+                                            // A sticking jam keeps its first load, even when its Schur complement is slightly positive: on a jammed block that
+                                            // complement is at float32 rounding, so no root above the probe can be certified. Past the cap, the same.
+                                            if (sticks_here || (!bracketed && x >= 32768.0f * x_first)) {
+                                                if (_it >= 63 || x <= x_first) break;
+                                                x = x_first;
+                                                last_probe = true;
+                                                continue;
+                                            }
+                                        }
+                                        if (f_x < noise) {
+                                            lo = x;
+                                            f_lo = f_x;
+                                            if (last_side < 0) f_hi *= 0.5f;
+                                            last_side = -1;
+                                        } else {
+                                            hi = x;
+                                            f_hi = f_x;
+                                            bracketed = true;
+                                            if (last_side > 0) f_lo *= 0.5f;
+                                            last_side = 1;
+                                        }
+                                        if (!bracketed) {
+                                            x *= 2.0f;
+                                        } else if (hi - lo <= 1.0e-5f * hi || _it >= 62) {
+                                            x = lo - f_lo * (hi - lo) / (f_hi - f_lo);
+                                            last_probe = true;
+                                        } else {
+                                            x = (lo * f_hi - hi * f_lo) / (f_hi - f_lo);
+                                            if (!(x > lo && x < hi)) x = 0.5f * (lo + hi);
+                                        }
+                                    }
                                 }
                             }
                             d_n_total = new_lambda_n - old_lambda_n;
