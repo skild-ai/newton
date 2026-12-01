@@ -53,6 +53,7 @@ def pgs_implicit_adjoint(
     smooth_normal: int,
     regularization: float,
     slide_tolerance: float,
+    skip_world: wp.array[int],
     M: wp.array3d[float],
     row_class: wp.array2d[int],
     perm: wp.array2d[int],
@@ -63,11 +64,17 @@ def pgs_implicit_adjoint(
     smooth_bar: wp.array2d[float],
     status: wp.array[int],
 ):
-    """One world: build M, factor it with partial pivoting, solve M^T u = lambda_bar, scatter -B^T u."""
+    """One world: build M, factor it with partial pivoting, solve M^T u = lambda_bar, scatter -B^T u.
+
+    Worlds with ``skip_world[world] != 0`` are left to another adjoint.
+    """
     world = wp.tid()
     m = row_count[world]
     if m == 0:
         return
+    if skip_world:
+        if skip_world[world] != 0:
+            return
     unsupported = int(0)
     for i in range(m):
         for j in range(m):
@@ -285,6 +292,7 @@ def pgs_implicit_adjoint_tiled(
     smooth_normal: int,
     regularization: float,
     slide_tolerance: float,
+    skip_world: wp.array[int],
     M: wp.array3d[float],
     row_class: wp.array2d[int],
     perm: wp.array2d[int],
@@ -300,6 +308,9 @@ def pgs_implicit_adjoint_tiled(
     m = row_count[world]
     if m == 0:
         return
+    if skip_world:
+        if skip_world[world] != 0:
+            return
     # Build: lane j % LANES owns column j of every row, so the build needs no barrier.
     for i in range(m):
         for j in range(lane, m, LANES):
