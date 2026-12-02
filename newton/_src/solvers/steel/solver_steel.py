@@ -32,6 +32,7 @@ from ...sim import (
     StateFlags,
 )
 from ...sim.articulation import eval_fk, eval_jacobian, eval_mass_matrix
+from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT
 from ...utils.deprecation import warn_deprecation
 from ..coupled.interface import CouplingInterface
 from ..coupled.model_view import ModelView
@@ -4162,9 +4163,12 @@ class SolverSteel(SolverBase, CouplingInterface):
         model = self.model
         if not model.shape_count or model.shape_material_friction_mode is None:
             return
+        modes = model.shape_material_friction_mode.numpy()
+        if not np.any(modes & (FRICTION_ROLLING_BIT | FRICTION_TORSIONAL_BIT)):
+            return
         torsion_radius = self._contact_torsion_shape_radius
         radii = torsion_radius.numpy() if torsion_radius is not None else np.zeros(model.shape_count)
-        rolling, torsional = unsupplied_angular_friction(self, radii)
+        rolling, torsional = unsupplied_angular_friction(self, modes, radii)
         limits = []
         if rolling:
             limits.append("does not support rolling friction")

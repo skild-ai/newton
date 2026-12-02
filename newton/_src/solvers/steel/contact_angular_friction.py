@@ -103,7 +103,7 @@ def validate_free_rigid_angular_friction(solver) -> None:
         _check_gated_coefficients(solver.model, values)
 
 
-def unsupplied_angular_friction(solver, torsion_radius: np.ndarray) -> tuple[bool, bool]:
+def unsupplied_angular_friction(solver, modes: np.ndarray, torsion_radius: np.ndarray) -> tuple[bool, bool]:
     """Return whether a shape requests rolling, or torsional, friction that no row supplies.
 
     Each candidate contact pair is checked: it gets free-body angular rows when both bodies are on the free-body route
@@ -112,7 +112,6 @@ def unsupplied_angular_friction(solver, torsion_radius: np.ndarray) -> tuple[boo
     rows nothing supplies a free-body pair, and a requesting shape with no candidate pair needs its own radius.
     """
     model = solver.model
-    modes = model.shape_material_friction_mode.numpy()
     rolling_requested = modes & FRICTION_ROLLING_BIT != 0
     torsional_requested = modes & FRICTION_TORSIONAL_BIT != 0
     shape_body = model.shape_body.numpy()
