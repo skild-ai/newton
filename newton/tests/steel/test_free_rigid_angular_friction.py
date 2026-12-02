@@ -910,6 +910,30 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
                     warnings.simplefilter("error", newton.NewtonWarning)
                     solver.notify_model_changed(flags)
 
+    def test_torsion_warning_asks_for_a_new_solver_for_radii_set_after_construction(self):
+        """Radii set after constructing without torsion supply nothing and warn to rebuild; set before, they supply."""
+        torsional = newton.ShapeFrictionMode.SLIDING_TORSIONAL
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        SolverSteel.register_custom_attributes(builder)
+        builder.add_ground_plane()
+        inertia = wp.mat33(*(np.eye(3) * 0.4 * _MASS * _RADIUS**2).astype(np.float32).ravel())
+        pose = wp.transform((0.0, 0.0, _RADIUS), wp.quat_identity())
+        sphere = builder.add_link(xform=pose, mass=_MASS, inertia=inertia, lock_inertia=True)
+        joint = builder.add_joint_revolute(-1, sphere, axis=wp.vec3(0.0, 0.0, 1.0), parent_xform=pose)
+        builder.add_articulation([joint])
+        builder.add_shape_sphere(sphere, radius=_RADIUS, cfg=newton.ModelBuilder.ShapeConfig(density=0.0))
+        model = builder.finalize()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", newton.NewtonWarning)
+            solver = SolverSteel(model, iterations=8, contact_warmstart=False)
+        model.shape_material_friction_mode.fill_(int(torsional))
+        model.steel.min_torsional_patch_radius.fill_(0.01)
+        with self.assertWarnsRegex(newton.NewtonWarning, "construct a new solver"):
+            solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", newton.NewtonWarning)
+            SolverSteel(model, iterations=8, contact_warmstart=False)
+
     def test_torsion_warning_needs_supported_geometry_on_both_shapes(self):
         """A hinged sphere's radius supplies its contact with a box floor but not with a triangle-mesh floor."""
         torsional = newton.ShapeFrictionMode.SLIDING_TORSIONAL

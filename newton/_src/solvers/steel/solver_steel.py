@@ -4168,14 +4168,21 @@ class SolverSteel(SolverBase, CouplingInterface):
             return
         torsion_radius = self._contact_torsion_shape_radius
         radii = torsion_radius.numpy() if torsion_radius is not None else np.zeros(model.shape_count)
-        rolling, torsional = unsupplied_angular_friction(self, modes, radii)
+        # Patch torsion is fixed at construction, so a radius set on a solver built without it supplies nothing.
+        rolling, torsional = unsupplied_angular_friction(
+            self, modes, radii if self._contact_torsion_enabled else np.zeros_like(radii)
+        )
         limits = []
         if rolling:
             limits.append("does not support rolling friction")
         if torsional:
-            limits.append(
+            limit = (
                 "applies torsional friction only to contacts of shapes with a positive steel:min_torsional_patch_radius"
             )
+            if not self._contact_torsion_enabled and np.any(radii > 0.0):
+                if not unsupplied_angular_friction(self, modes, radii)[1]:
+                    limit += " when it is constructed; construct a new solver to use the radii set since"
+            limits.append(limit)
         if limits:
             warnings.warn(f"SolverSteel {' and '.join(limits)}.", NewtonWarning, stacklevel=3)
 
