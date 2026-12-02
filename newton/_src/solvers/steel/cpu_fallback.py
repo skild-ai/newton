@@ -25,6 +25,7 @@ from .kernels import (
     PGS_CONSTRAINT_TYPE_JOINT_TARGET,
     PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT,
 )
+from .speed_limits import project_speed_limits_cpu
 
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 
@@ -385,37 +386,24 @@ def pgs_solve_mf_gs_cpu(
         # Velocity limits last: dense joint velocity limits, the fused clamp of driven DOFs,
         # then free-body velocity limits.
         if velocity_limit_pass != 0:
-            for i in range(m_dense):
-                if world_row_type[world, i] != PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT:
-                    continue
-                denom = world_diag[world, i]
-                if denom <= 0.0:
-                    continue
-                # Stateless projection onto the velocity box: each visit applies only the
-                # impulse needed for the current overshoot.
-                residual = _dense_dot(J_world, world, i, v_scratch, D) + rhs_bias[world, i]
-                delta_impulse = float(0.0)
-                if residual < 0.0:
-                    delta_impulse = -residual / denom
-                world_impulses[world, i] = delta_impulse
-                if delta_impulse != 0.0:
-                    changed = 1
-                    _dense_apply(Y_world, world, i, delta_impulse, v_scratch, D)
-
-            if fuse_vel_limits != 0:
-                for i in range(m_dense):
-                    if world_row_type[world, i] != PGS_CONSTRAINT_TYPE_JOINT_TARGET:
-                        continue
-                    denom = world_diag[world, i]
-                    if denom <= 0.0:
-                        continue
-                    qdot_max = drive_vel_limit[world, i]
-                    jv = _dense_dot(J_world, world, i, v_scratch, D)
-                    if wp.abs(jv) > qdot_max:
-                        delta_clamp = (wp.min(wp.max(jv, -qdot_max), qdot_max) - jv) / denom
-                        if delta_clamp != 0.0:
-                            changed = 1
-                            _dense_apply(Y_world, world, i, delta_clamp, v_scratch, D)
+            if (
+                project_speed_limits_cpu(
+                    world,
+                    m_dense,
+                    D,
+                    fuse_vel_limits,
+                    world_row_type,
+                    world_diag,
+                    rhs_bias,
+                    drive_vel_limit,
+                    J_world,
+                    Y_world,
+                    world_impulses,
+                    v_scratch,
+                )
+                != 0
+            ):
+                changed = 1
 
             for i in range(mf_contact_end, m_mf):
                 if mf_row_type[world, i] != PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT:

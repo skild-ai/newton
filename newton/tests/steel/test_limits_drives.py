@@ -1259,8 +1259,64 @@ def test_fused_clamp_holds_limit_through_impact(test, device):
     test.assertLessEqual(speed, QDOT_MAX * LIMIT_TOL)
 
 
+def test_coupled_driven_speed_limits(test, device):
+    """Keep both sliders within their speed limits and preserve passive link momentum."""
+    builder = newton.ModelBuilder(gravity=(0, 0, 0))
+    joints = []
+    for i, mass in enumerate((1.0, 25.0, 1.0)):
+        body = builder.add_link(mass=mass, inertia=wp.mat33(np.eye(3)))
+        joints.append(
+            builder.add_joint_prismatic(
+                i - 1,
+                body,
+                axis=newton.Axis.X,
+                armature=0.0,
+                target_ke=1.0 if i < 2 else 0.0,
+                velocity_limit=1.0 if i < 2 else MAXVAL,
+                effort_limit=1.0 if i < 2 else MAXVAL,
+            )
+        )
+    builder.add_articulation(joints)
+    model = builder.finalize(device=device)
+    dt = 1.0 / 60.0
+    control = model.control()
+    # Impulses for free rates [2, 2, 0] and [2, -4, 0]. The latter must
+    # release the first upper bound when the second lower bound engages.
+    cases = (([106, 104, 4], [1, 1, 2]), ([-50, -52, -2], [-23 / 26, -1, -3 / 26]))
+    for fused in (False, True):
+        with test.subTest(fused=fused):
+            solver = SolverSteel(
+                model,
+                iterations=32,
+                drive_mode="rows",
+                enable_joint_velocity_limits=True,
+                fuse_joint_velocity_limits=fused,
+                nesterov_momentum=False,
+                enable_sleeping=False,
+                velocity_iterations=0,
+                articulated_contact_response="immediate",
+                solve_mode="serial",
+            )
+            for impulse, expected in cases:
+                control.joint_f.assign(np.asarray(impulse, dtype=np.float32) / dt)
+                control.joint_target_q.assign(np.asarray(expected, dtype=np.float32) * dt)
+                state, result = model.state(), model.state()
+                newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+                solver.step(state, result, control, None, dt)
+                np.testing.assert_allclose(result.joint_qd.numpy(), expected, atol=2e-4)
+                np.testing.assert_allclose(result.joint_q.numpy(), np.array(expected) * dt, atol=1e-5)
+
+
 class TestSteelFusedVelocityLimitOrdering(unittest.TestCase):
     pass
+
+
+add_function_test(
+    TestSteelFusedVelocityLimitOrdering,
+    "test_coupled_driven_speed_limits",
+    test_coupled_driven_speed_limits,
+    devices=all_devices,
+)
 
 
 for _name, _func in (

@@ -270,6 +270,7 @@ from .sparse_contact import (
 )
 from .sparse_mass_matrix import _get_crba_sparse_factor_kernel, _SparseMassMatrixPlan, solve_sparse_mass_matrix
 from .sparse_pgs import _get_pgs_solve_sparse_kernel
+from .speed_limits import SPEED_LIMIT_BLOCK
 
 # SolverSteel rejects models with ``requires_grad``, so no kernel needs an adjoint.
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
@@ -1799,7 +1800,9 @@ class SolverSteel(SolverBase, CouplingInterface):
       DISTANCE joint raises :class:`NotImplementedError` when limits are enabled, whatever its
       current bounds, since bounds are read every step. Joint limits are not enforced by default. Joint velocity limits
       (:attr:`~newton.Model.joint_velocity_limit`) are enforced as rows when
-      ``enable_joint_velocity_limits`` is set.
+      ``enable_joint_velocity_limits`` is set. Each sweep jointly projects the admitted speed
+      bounds through the articulated mass response. The speed phase stops at a residual of
+      ``1e-5 * max(1, speed_limit)`` or after 64 passes, with up to eight active faces per block.
     - Experimental dry joint friction: with ``enable_joint_friction=True``,
       :attr:`~newton.Model.joint_friction` of PRISMATIC, REVOLUTE, BALL and D6 DOFs bounds one
       row per DOF.
@@ -17918,7 +17921,7 @@ def _get_pgs_solve_mf_gs_kernel(
             }}
             const unsigned vlim_serial_mask = __ballot_sync(MASK, vlim_serial);
             const int vlim_first = vlim_serial_mask != 0u ? __ffs(vlim_serial_mask) - 1 : 32;
-            if (vlim_satisfied && lane < vlim_first) s_lam_dense[vlim_base + lane] = 0.0f;
+            if (speed_pass == 0 && vlim_satisfied && lane < vlim_first) s_lam_dense[vlim_base + lane] = 0.0f;
             __syncwarp();
             if (vlim_first == 32) {{
                 vlim_base += 32;
@@ -17937,15 +17940,13 @@ def _get_pgs_solve_mf_gs_kernel(
                 for (int d = lane; d < {D}; d += 32) my_sum += J_world.data[row_base + d] * s_v[d];
                 jv = warp_sum(my_sum);
             }}
-            // Stateless projection onto the velocity box: each visit applies only the
-            // impulse needed for the current overshoot.
-            float residual = jv + s_rhs_dense[i];
-            float delta_impulse = residual < 0.0f ? -residual / denom : 0.0f;
-            if (lane == 0) s_lam_dense[i] = delta_impulse;
-            if (delta_impulse != 0.0f) {{
+            const float correction = -jv - s_rhs_dense[i];
+            if (speed_pass == 0 && lane == 0) s_lam_dense[i] = 0.0f;
+            if (correction > 1e-5f * fmaxf(1.0f, s_rhs_dense[i])) {{
+                project_speed(i, correction, denom);
+                speed_adjusted = true;
                 iteration_changed = 1;
                 {clamp_marker}
-                for (int d = lane; d < {D}; d += 32) s_v[d] += Y_world.data[row_base + d] * delta_impulse;
             }}
             vlim_base = i + 1;
             __syncwarp();
@@ -17954,10 +17955,8 @@ def _get_pgs_solve_mf_gs_kernel(
         else ""
     )
 
-    # Stateless clamp of driven DOFs (PhysX PxClamp on the joint velocity): an overshoot
-    # gets the impulse that returns the DOF exactly to its limit. It runs where the
-    # velocity-limit rows run, after the contact rows, so the limit keeps the last word
-    # in an under-converged sweep; the drive impulse itself is left unchanged.
+    # Fused drives contribute their velocity bounds to the same block as dedicated rows.
+    # Their motor impulse remains separate from the speed reaction.
     fused_velocity_clamp_pass = (
         f"""
         for (int i = 0; i < m_dense; i++) {{
@@ -17969,19 +17968,40 @@ def _get_pgs_solve_mf_gs_kernel(
             float my_sum = 0.0f;
             for (int d = lane; d < {D}; d += 32) my_sum += J_world.data[row_base + d] * s_v[d];
             float jv = warp_sum(my_sum);
-            if (fabsf(jv) > qdot_max) {{
-                float delta_impulse = (fminf(fmaxf(jv, -qdot_max), qdot_max) - jv) / denom;
-                if (delta_impulse != 0.0f) {{
-                    iteration_changed = 1;
+            const float correction = fminf(fmaxf(jv, -qdot_max), qdot_max) - jv;
+            if (fabsf(correction) > 1e-5f * fmaxf(1.0f, qdot_max)) {{
+                project_speed(i, correction, denom);
+                speed_adjusted = true;
+                iteration_changed = 1;
                 {clamp_marker}
-                    for (int d = lane; d < {D}; d += 32) s_v[d] += Y_world.data[row_base + d] * delta_impulse;
-                }}
             }}
             __syncwarp();
         }}"""
         if fuse_vel_limits
         else ""
     )
+    joint_speed_projection = ""
+    if has_dense_velocity_limit_rows or fuse_vel_limits:
+        joint_speed_projection = f"""
+        auto speed_cross = [&](int a, int b) {{
+            float sum = 0;
+            for (int d = lane; d < {D}; d += 32)
+                sum += J_world.data[jy_world_base + a * {D} + d] * Y_world.data[jy_world_base + b * {D} + d];
+            return warp_sum(sum);
+        }};
+        auto speed_apply = [&](int row, float impulse) {{
+            if (lane == 0 && (s_meta_dense[row] & {type_mask}) == {vlim_type}) s_lam_dense[row] += impulse;
+            for (int d = lane; d < {D}; d += 32) s_v[d] += Y_world.data[jy_world_base + row * {D} + d] * impulse;
+            __syncwarp();
+        }};
+        {SPEED_LIMIT_BLOCK}
+        for (int speed_pass = 0; speed_pass < 64; ++speed_pass) {{
+            bool speed_adjusted = false;
+            {dense_velocity_limit_pass}
+            {fused_velocity_clamp_pass}
+            if (!speed_adjusted) break;
+        }}
+        """
     drive_shared_declarations = (
         f"""
     __shared__ float s_drive_target_dense[{M_D}];
@@ -18671,8 +18691,7 @@ def _get_pgs_solve_mf_gs_kernel(
         // then free-body velocity limits.
         if (velocity_limit_pass) {{
 {clamp_snapshot}
-{dense_velocity_limit_pass}
-{fused_velocity_clamp_pass}
+{joint_speed_projection}
         for (int i = mf_contact_end; i < m_mf; i++) {{
             int4 meta = *reinterpret_cast<const int4*>(&mf_meta.data[off_meta + i * 4]);
             if ((meta.w & {MF_META_ROW_TYPE_MASK}) != {int(PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT)}) continue;
