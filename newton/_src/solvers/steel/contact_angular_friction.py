@@ -15,6 +15,7 @@ against free bodies or static and kinematic geometry) receive them.
 import numpy as np
 import warp as wp
 
+from ...geometry.flags import ShapeFlags
 from ...sim import ShapeFrictionMode
 from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT
 from ...sim.shape_contact_pairs import _shape_contact_pair_override, _shape_contact_pair_topology
@@ -109,9 +110,15 @@ def unsupplied_angular_friction(solver, modes: np.ndarray, torsion_radius: np.nd
     Each candidate contact pair is checked: it gets free-body angular rows when both bodies are on the free-body route
     and either shape enables the row (condim or override, mode not ``NONE``); off that route torsional friction comes
     from a positive ``torsion_radius`` [m] on either shape when contact torsion supports both geometries. Without the
-    rows nothing supplies a free-body pair, and a requesting shape with no candidate pair needs its own radius.
+    rows nothing supplies a free-body pair, and a requesting shape with no candidate pair needs its own radius. A
+    body-variant row that the current selection leaves empty is no shape and has no pairs.
     """
     model = solver.model
+    present = None
+    if model._has_variant_rows:
+        # The pipeline gives an empty variant row, whose selection cleared its collision flags, no contacts.
+        colliding = model.shape_flags.numpy() & int(ShapeFlags.COLLIDE_SHAPES | ShapeFlags.COLLIDE_PARTICLES) != 0
+        present = colliding | ~model._shape_variant_row.numpy()
     rolling_requested = modes & FRICTION_ROLLING_BIT != 0
     torsional_requested = modes & FRICTION_TORSIONAL_BIT != 0
     shape_body = model.shape_body.numpy()
@@ -125,11 +132,11 @@ def unsupplied_angular_friction(solver, modes: np.ndarray, torsion_radius: np.nd
         rolling_rows = enabled & ((solver._free_rigid_rolling_friction is not None) | (values >= 6))
     rows = solver._free_rigid_angular_rows
     none = np.zeros_like(on_route)
-    rolling = _has_unsupplied_pair(model, rolling_requested, on_route, rolling_rows, none, none, rows)
+    rolling = _has_unsupplied_pair(model, rolling_requested, on_route, rolling_rows, none, none, rows, present)
     # Patch torsion, host and device, builds a row only when both shapes have supported geometry.
     geometry = np.isin(model.shape_type.numpy(), _SUPPORTED_TYPES)
     torsional = _has_unsupplied_pair(
-        model, torsional_requested, on_route, spin_rows, torsion_radius > 0.0, geometry, rows
+        model, torsional_requested, on_route, spin_rows, torsion_radius > 0.0, geometry, rows, present
     )
     return rolling, torsional
 
@@ -364,12 +371,16 @@ def _has_unsupplied_pair(
     radius: np.ndarray,
     geometry: np.ndarray,
     rows_enabled: bool,
+    present: np.ndarray | None,
 ) -> bool:
     """Whether a candidate pair has a request that neither its rows nor a torsion radius supply.
 
     A radius supplies a pair off the free-body route whose shapes both have supported torsion ``geometry``; nothing
-    supplies a free-body pair without the rows. A requesting shape with no candidate pair needs its own radius.
+    supplies a free-body pair without the rows. A requesting shape with no candidate pair needs its own radius. Only
+    ``present`` shapes count (all for ``None``).
     """
+    if present is not None:
+        requested = requested & present
     if not np.any(requested):
         return False
     # Category bits per shape: requested, on route, enables the row, has a torsion radius, supported torsion geometry.
@@ -388,16 +399,18 @@ def _has_unsupplied_pair(
     authored, pairs = _shape_contact_pair_override(model)
     if authored:
         pairs = np.empty((0, 2), dtype=np.int32) if pairs is None else pairs.numpy().reshape((-1, 2))
+        if present is not None:
+            pairs = pairs[present[pairs[:, 0]] & present[pairs[:, 1]]]
         if np.any(weights[categories[pairs[:, 0]], categories[pairs[:, 1]]]):
             return True
     else:
         topology = _shape_contact_pair_topology(model)
-        if topology.count_pairs(categories=categories, weights=weights).any():
+        if topology.count_pairs(present, categories=categories, weights=weights).any():
             return True
         if rows_enabled or not np.any(lone):
             return False
         shapes = np.flatnonzero(lone)
-        return bool(np.any(_candidate_partner_counts(topology, shapes) == 0))
+        return bool(np.any(_candidate_partner_counts(topology, shapes, present) == 0))
     if rows_enabled:
         return False
     paired = np.zeros(len(requested), dtype=bool)
@@ -418,12 +431,13 @@ def _route_body_mask(solver) -> np.ndarray:
     return route
 
 
-def _candidate_partner_counts(topology, shapes: np.ndarray) -> np.ndarray:
+def _candidate_partner_counts(topology, shapes: np.ndarray, shape_mask: np.ndarray | None = None) -> np.ndarray:
     """Count the candidate pair partners of ``shapes`` from per-world, group and body counts, without building pairs.
 
-    Follows the topology's pair rules: both shapes collide, different bodies, compatible worlds and groups, no filter.
+    Follows the topology's pair rules: both shapes collide and are in ``shape_mask``, different bodies, compatible
+    worlds and groups, no filter.
     """
-    active = topology._active()
+    active = topology._active(shape_mask)
     world, group, body = topology.shape_world, topology.shape_group, topology.shape_body
     population = np.flatnonzero(active)
     queries = shapes[active[shapes]]
