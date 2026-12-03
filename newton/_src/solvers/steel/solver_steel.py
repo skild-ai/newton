@@ -17995,6 +17995,8 @@ def _get_pgs_solve_mf_gs_kernel(
             __syncwarp();
         }};
         {SPEED_LIMIT_BLOCK}
+        // Each pass has data-dependent pivots. Unrolling duplicates the complete solve.
+        #pragma unroll 1
         for (int speed_pass = 0; speed_pass < 64; ++speed_pass) {{
             bool speed_adjusted = false;
             {dense_velocity_limit_pass}
