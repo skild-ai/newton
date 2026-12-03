@@ -2714,6 +2714,7 @@ def _eval_fk_id_uncached(
             parent_v_s,
             parent_a_s,
             origin,
+            start,
             gravity_s,
             joint_type,
             joint_q_start,

@@ -285,6 +285,122 @@ def test_drive_stiffness_theta_matches_default(test, device):
             test.assertAlmostEqual(analytic, fd, delta=2.0e-3 * max(1.0, abs(fd)))
 
 
+def _build_non_root_free(device, layout, requires_grad=True):
+    """A torque-free body on a FREE joint that is not its articulation's first; return the model and the body.
+
+    ``layout`` is ``"second_free_root"`` (after a spinning free root) or ``"below_moving_link"`` (below a revolute
+    link of a spinning free root). The body sits 1.5 m from the articulation origin with an off-origin COM.
+    """
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    newton.solvers.SolverSteel.register_custom_attributes(builder)
+    inertia = wp.mat33(*np.diag((0.1, 0.2, 0.3)).flatten())
+
+    def link(x, y):
+        return builder.add_link(
+            xform=wp.transform((x, y, 1.0), wp.quat_identity()),
+            mass=1.3,
+            com=wp.vec3(0.05, -0.03, 0.02),
+            inertia=inertia,
+        )
+
+    root = link(1.5, 0.0)
+    joints = [builder.add_joint_free(root)]
+    parent, anchor = -1, wp.transform_identity()
+    if layout == "below_moving_link":
+        parent = link(1.5, 0.5)
+        tilt = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.3)
+        joints.append(
+            builder.add_joint_revolute(
+                root, parent, axis=newton.Axis.Z, parent_xform=wp.transform((0.0, 0.5, 0.0), tilt)
+            )
+        )
+        anchor = wp.transform((-1.5, -0.5, 0.0), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.4))
+    body = link(0.0, 0.0)
+    joints.append(builder.add_joint_free(parent=parent, child=body, parent_xform=anchor))
+    builder.add_articulation(joints)
+    model = builder.finalize(device=device, requires_grad=requires_grad)
+    model.steel.rigid_body_angular_damping.zero_()
+    model.steel.rigid_body_linear_damping.zero_()
+    joint_qd = model.joint_qd.numpy()
+    joint_qd[0:6] = (0.3, 0.1, -0.2, -1.0, 2.5, 0.7)
+    if layout == "below_moving_link":
+        joint_qd[6] = 1.5
+    model.joint_qd.assign(joint_qd)
+    # Give the body a world twist and let eval_ik express it in its joint's moving parent frame.
+    state = model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+    body_qd = state.body_qd.numpy()
+    body_qd[body] = (0.5, -0.2, 0.1, 3.0, 2.0, 1.0)
+    state.body_qd.assign(body_qd)
+    newton.eval_ik(model, state, model.joint_q, model.joint_qd)
+    return model, body
+
+
+def test_non_root_free_joint_matches_default(test, device):
+    """A FREE joint below the articulation root takes its twist at the child COM, as in the default step."""
+    steps = 60
+    for layout in ("second_free_root", "below_moving_link"):
+        results = {}
+        for differentiable in (False, True):
+            model, body = _build_non_root_free(device, layout, requires_grad=differentiable)
+            inputs = {
+                "joint_q": model.joint_q.numpy(),
+                "joint_qd": model.joint_qd.numpy(),
+                "joint_f": np.zeros(model.joint_dof_count, np.float32),
+                "joint_target_q": np.zeros(model.control().joint_target_q.shape[0], np.float32),
+                "joint_target_qd": np.zeros(model.joint_dof_count, np.float32),
+            }
+            solver = SolverSteel(model, differentiable=differentiable)
+            start, _, _ = _rollout(model, solver, inputs, 0)
+            com_velocity_0 = start.body_qd.numpy()[body][:3].copy()
+            final, _, _ = _rollout(model, solver, inputs, steps)
+            results[differentiable] = (final.joint_qd.numpy(), final.body_qd.numpy()[body][:3])
+        with test.subTest(layout=layout):
+            np.testing.assert_allclose(results[True][0], results[False][0], rtol=0.0, atol=1.0e-4)
+            # Torque-free: the COM keeps its velocity up to first-order integration error (0.2 here); a twist
+            # read at the articulation origin accelerates it by -(alpha x r + omega x (omega x r)), a drift above 10.
+            drift = np.linalg.norm(results[True][1] - com_velocity_0) / np.linalg.norm(com_velocity_0)
+            test.assertLess(drift, 0.5)
+
+    model, _ = _build_non_root_free(device, "below_moving_link")
+    solver = SolverSteel(model, differentiable=True)
+    inputs = {
+        "joint_q": model.joint_q.numpy(),
+        "joint_qd": model.joint_qd.numpy(),
+        "joint_f": np.zeros(model.joint_dof_count, np.float32),
+        "joint_target_q": np.zeros(model.control().joint_target_q.shape[0], np.float32),
+        "joint_target_qd": np.zeros(model.joint_dof_count, np.float32),
+    }
+    rng = np.random.default_rng(3)
+    wq = wp.array(rng.normal(size=model.joint_coord_count).astype(np.float32), device=device)
+    wqd = wp.array(rng.normal(size=model.joint_dof_count).astype(np.float32), device=device)
+
+    def loss_of(values, tape=None):
+        final, initial, _ = _rollout(model, solver, values, 3, tape=tape)
+        loss = wp.zeros(1, dtype=float, device=device, requires_grad=True)
+        with tape if tape is not None else contextlib.nullcontext():
+            wp.launch(
+                _weighted_loss,
+                dim=max(model.joint_coord_count, model.joint_dof_count),
+                inputs=[final.joint_q, wq, final.joint_qd, wqd],
+                outputs=[loss],
+                device=device,
+            )
+        return loss, initial
+
+    tape = wp.Tape()
+    loss, initial = loss_of(inputs, tape)
+    tape.backward(loss)
+    direction = rng.normal(size=model.joint_dof_count).astype(np.float32)
+    direction /= np.linalg.norm(direction)
+    analytic = float(initial.joint_qd.grad.numpy() @ direction)
+    eps = 1.0e-2
+    plus = dict(inputs, joint_qd=inputs["joint_qd"] + eps * direction)
+    minus = dict(inputs, joint_qd=inputs["joint_qd"] - eps * direction)
+    fd = (loss_of(plus)[0].numpy()[0] - loss_of(minus)[0].numpy()[0]) / (2.0 * eps)
+    test.assertAlmostEqual(analytic, fd, delta=2.0e-3 * max(1.0, abs(fd)))
+
+
 def test_gradient_matches_finite_difference(test, device):
     steps = 3
     eps = 1.0e-2
@@ -3190,6 +3306,7 @@ for _device in get_test_devices():
         test_contact_forward_matches_default,
         test_articulated_depenetration_clamp_matches_default,
         test_drive_stiffness_theta_matches_default,
+        test_non_root_free_joint_matches_default,
         test_contact_gradient_matches_finite_difference,
         test_friction_gradient_matches_finite_difference,
         test_sphere_multistep_gradient_flow,
