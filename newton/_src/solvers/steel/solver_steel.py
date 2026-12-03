@@ -3061,7 +3061,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ``Control.joint_target_q`` and ``Control.joint_target_qd``; model parameters are not validated
                 gradient inputs. Free-joint quaternion gradients are meaningful along tangent directions of
                 the unit quaternion. Unlike the default step, it does not refresh ``state_in.body_q`` in place.
-                Solver observables and ``State.body_parent_f`` are computed from the taped impulses.
+                Solver observables are computed from the taped impulses.
 
                 Contacts run with point or patch friction, shared friction anchors, restitution, contact
                 torsion, free-body rolling and torsional friction, contact regularization and worlds that mix
