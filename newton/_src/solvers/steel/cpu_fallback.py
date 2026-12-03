@@ -43,8 +43,6 @@ def reject_cpu_unsupported_features(solver, *, enable_sleeping: bool) -> None:
         unsupported.append(f"friction_mode={solver._friction_mode!r}")
     if solver._enable_joint_friction:
         unsupported.append("enable_joint_friction=True")
-    if solver._free_rigid_angular_rows:
-        unsupported.append("free-rigid torsional/rolling friction (steel:condim >= 4 or free_rigid_*_friction)")
     if unsupported:
         raise NotImplementedError(
             "SolverSteel on CPU does not support " + ", ".join(unsupported) + "; these features require CUDA."

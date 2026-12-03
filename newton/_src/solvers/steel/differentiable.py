@@ -23,6 +23,7 @@ from ...geometry.utils import scan_with_total
 from ...sim import Contacts, Control, Model, State
 from ...sim.articulation import eval_fk
 from ...sim.enums import BodyFlags, JointType
+from .contact_angular_friction import free_rigid_friction_modes
 from .contact_torsion import _contact_groups, _flag_torsion_overflow, _group_budget, validate_torsion_step
 from .differentiable_barrier import (
     BARRIER_DAMPED,
@@ -497,7 +498,6 @@ class DifferentiableStep:
                 diagnostics = self.buffers(state_out).diagnostics()
                 for array in (diagnostics.adjoint_out, diagnostics.adjoint_in, diagnostics.flags):
                     array.zero_()
-            solver._step += 1
             return state_out
         b = self.buffers(state_out)
         if self.world_diagnostics:
@@ -825,7 +825,6 @@ class DifferentiableStep:
                 record_tape=False,
             )
             self._record_world_adjoint(b, state_out, None, leaving=False)
-        solver._step += 1
         return state_out
 
     def _record_world_adjoint(self, b: _StepBuffers, state: State, control: Control | None, leaving: bool) -> None:
@@ -983,7 +982,8 @@ class DifferentiableStep:
                 solver._contact_gap_limit,
                 solver._friction_gap,
                 solver._friction_patches.view,
-                int(solver._free_rigid_angular_rows),
+                solver._angular_status,
+                free_rigid_friction_modes(solver),
                 solver._free_rigid_mu_torsional,
                 solver._free_rigid_mu_rolling,
                 ordered,
@@ -1068,6 +1068,7 @@ class DifferentiableStep:
                 contacts.rigid_contact_max if has_contacts else 0,
                 int(solver._has_responding_global),
                 solver.constraint_overflow,
+                solver._overflow_causes,
             ],
             device=device,
             record_tape=False,
@@ -1123,6 +1124,7 @@ class DifferentiableStep:
                 solver._rigid_body_max_depenetration_velocity,
                 solver._body_to_articulation,
                 solver._dummy_is_free_rigid if solver._is_free_rigid is None else solver._is_free_rigid,
+                free_rigid_friction_modes(solver),
                 solver._free_rigid_mu_torsional,
                 solver._free_rigid_mu_rolling,
                 int(solver._contact_friction_shared_anchor),
@@ -1175,6 +1177,7 @@ class DifferentiableStep:
                     model.shape_body,
                     b.body_q,
                     int(solver._contact_shared_anchor),
+                    free_rigid_friction_modes(solver),
                     solver._free_rigid_mu_torsional,
                     solver._free_rigid_mu_rolling,
                     int(solver._contact_friction_shared_anchor),
@@ -1920,7 +1923,12 @@ class DifferentiableStep:
             contact_gap_limit=solver._contact_gap_limit,
             friction_gap_limit=solver._friction_gap,
             shape_material_mu=solver._shape_mu,
-            angular_mu=(solver._free_rigid_mu_torsional, solver._free_rigid_mu_rolling, solver._free_rigid_route_body)
+            angular_mu=(
+                solver._free_rigid_mu_torsional,
+                solver._free_rigid_mu_rolling,
+                solver._free_rigid_route_body,
+                free_rigid_friction_modes(solver),
+            )
             if solver._free_rigid_angular_rows
             else None,
             dt=dt,
@@ -1990,7 +1998,7 @@ class DifferentiableStep:
         observables: SolverBase.Observables | None,
         stage_qd: wp.array,
     ) -> None:
-        """CONTACT_F and BODY_PARENT_F, and State.body_parent_f, from this step's solved impulses, on the tape."""
+        """CONTACT_F and BODY_PARENT_F from this step's solved impulses, on the tape."""
         # Deferred: the solver module imports this one.
         from ..solver import SolverBase  # noqa: PLC0415
 
@@ -2001,16 +2009,9 @@ class DifferentiableStep:
         contact_f = (
             observables.contact_f if observables is not None and observables.is_requested(contact_kind) else None
         )
-        parent_targets = [
-            target
-            for target in (
-                observables.body_parent_f
-                if observables is not None and observables.is_requested(parent_kind)
-                else None,
-                state_out.body_parent_f,
-            )
-            if target is not None
-        ]
+        body_parent_f = (
+            observables.body_parent_f if observables is not None and observables.is_requested(parent_kind) else None
+        )
         c = b.contacts if contacts is not None else None
         inv_dt = 1.0 / dt
         if contact_f is not None:
@@ -2024,9 +2025,8 @@ class DifferentiableStep:
                     outputs=[contact_f],
                     device=device,
                 )
-        if not parent_targets:
+        if body_parent_f is None:
             return
-        body_parent_f = parent_targets[0]
         if not model.articulation_count:
             body_parent_f.zero_()
         else:
@@ -2161,8 +2161,6 @@ class DifferentiableStep:
                 outputs=[body_parent_f],
                 device=device,
             )
-        for target in parent_targets[1:]:
-            wp.copy(target, body_parent_f)
 
     def finish_friction_patches(self, b: _StepBuffers, state_out: State, contacts: Contacts | None, dt: float) -> None:
         """Cache the solved patch friction and the poses for the next step's history, as the default step does."""
@@ -3213,6 +3211,7 @@ def _dense_contact_rows(
     max_depenetration_velocity: wp.array[float],
     body_to_articulation: wp.array[int],
     is_free_rigid: wp.array[int],
+    shape_material_friction_mode: wp.array[wp.int32],
     free_rigid_mu_torsional: wp.array[float],
     free_rigid_mu_rolling: wp.array[float],
     contact_friction_shared_anchor: int,
@@ -3349,7 +3348,7 @@ def _dense_contact_rows(
                     ) + surface_contact_target(contact_surface_velocity, c, tangent)
                 # build_mf_angular_friction_rows: free-rigid rolling pair and spin rows after the sliding pair.
                 torsional, rolling = free_rigid_angular_friction_coefficients(
-                    shape0[c], shape1[c], free_rigid_mu_torsional, free_rigid_mu_rolling
+                    shape0[c], shape1[c], shape_material_friction_mode, free_rigid_mu_torsional, free_rigid_mu_rolling
                 )
                 for row_offset in range(3, slots_needed[c]):
                     angular_type, angular_mu, axis = _free_rigid_angular_row(
@@ -3437,6 +3436,7 @@ def _dense_contact_jacobian(
     shape_body: wp.array[int],
     body_q: wp.array[wp.transform],
     contact_shared_anchor: int,
+    shape_material_friction_mode: wp.array[wp.int32],
     free_rigid_mu_torsional: wp.array[float],
     free_rigid_mu_rolling: wp.array[float],
     contact_friction_shared_anchor: int,
@@ -3489,7 +3489,7 @@ def _dense_contact_jacobian(
             if slots_needed[c] >= 3:
                 row_total = 3
             torsional, rolling = free_rigid_angular_friction_coefficients(
-                shape0[c], shape1[c], free_rigid_mu_torsional, free_rigid_mu_rolling
+                shape0[c], shape1[c], shape_material_friction_mode, free_rigid_mu_torsional, free_rigid_mu_rolling
             )
             for row_offset in range(3, slots_needed[c]):
                 _angular_type, _angular_mu, axis = _free_rigid_angular_row(

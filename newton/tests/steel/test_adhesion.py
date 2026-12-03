@@ -372,7 +372,7 @@ def test_validation(test, device):
             SolverSteel(model, **options)
     solver = SolverSteel(model)
     _set_adhesion(model, ceiling, -1.0)
-    flags = model.get_attribute_update_flags("steel:adhesion")
+    flags = model.get_attribute_notify_flags("steel:adhesion")
     test.assertEqual(flags, newton.ModelFlags.SHAPE_PROPERTIES)
     with test.assertRaisesRegex(ValueError, "steel:adhesion"):
         solver.notify_model_changed(flags)

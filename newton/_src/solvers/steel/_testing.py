@@ -19,8 +19,43 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     A solver reads the overrides once at construction and keeps them. Tasks and threads that
     inherit this context see the overrides; others do not. Keys: ``cholesky_kernel``, ``trisolve_kernel``,
     ``hinv_jt_kernel``, ``tile_threads``, ``serial_kernel_block_dim``,
-    ``sparse_mass_matrix``, ``diagonal_mass``, ``propagation_tree_kernel`` and the
-    ``colored_*`` sweep variants.
+    ``sparse_mass_matrix``, ``diagonal_mass``, ``propagation_tree_kernel``, ``mass_solve`` and the
+    ``colored_*`` sweep variants. ``mass_solve="articulated_body"`` replaces the dense Cholesky
+    factor, solve and ``H^-1 J^T`` of the dense articulation groups with articulated-body passes.
+
+    ``closure_direct_factor="sparse"`` replaces the serial sweep over loop-closure rows by the
+    experimental sparse direct solve (see ``closure_direct_sparse.py``), tuned by
+    ``closure_direct_eps`` (row regularization, default ``1e-3``), ``closure_direct_bias``
+    (``"baumgarte"`` or ``"implicit"`` with ``closure_direct_timeconst`` [s] and
+    ``closure_direct_dampratio``), ``closure_direct_pivot_floor`` and ``closure_direct_pivot_shift``
+    (defaults ``1e-4`` and ``1e-3``: a world whose factor meets a pivot at or below the floor times its
+    diagonal entry of ``K``, which float32 cannot resolve, is factored again with the shift times
+    ``diag(K)`` added, also in the refinements' proximal term; ``_closure_direct_sparse.status[0]``
+    counts those refactors), ``closure_ds_threads`` (threads per world block),
+    ``closure_ds_bc`` (update columns per pass) and ``closure_ds_timing`` (per-world phase times).
+    The shift trades accuracy along the nearly singular direction for a finite factor: on a flat scissor's
+    opening mode the shifted solve's velocities differ from the unshifted solution by tens of percent (the first
+    steps of flat 6- and 8-unit scissors land 12-17% off a 256-iteration serial sweep instead of 1-3%), while
+    worlds whose factor never meets the floor run the unshifted arithmetic. Where that mode's accuracy matters,
+    use the serial sweep.
+    ``closure_direct_contacts="elim"`` adds contact rows to it: their responses come from the
+    closure factor and ``closure_direct_contact_sweeps`` (default 16) sweeps solve them
+    (``closure_ds_contact_warps`` and ``closure_ds_contact_rows_per_warp`` shape the response phase).
+    The closure rows' impulses include their share of each contact push, so ``H (v_out - v_hat) = J^T lambda`` holds
+    over all rows whenever the pivot shift does not fire (when it does, the contact responses use the shifted ``K``
+    and the balance misses the shift's share), and ``body_parent_f`` carries the contact loads. Where a closure has
+    redundant rows (a BALL closure on a planar loop needs two of its three), the regularization, not the physics,
+    sets how the reaction splits along the redundant direction: the split is self-balancing and leaves
+    ``J^T lambda`` unchanged, but ``body_parent_f`` can differ from the serial sweep's along that axis. On the
+    landing four-bar at rest that is a hinge-axial squeeze of about 3 N at ``closure_direct_eps=1e-3`` and 0.07 N at
+    ``1e-4``; under the landing impact it reaches about 200 N on the non-root bodies, about half the serial sweep's
+    parent force, while the in-plane part stays within the serial sweeps' own spread (about 0.1% of the closure
+    force at ``1e-4`` with 64 sweeps).
+    The sparse direct solve is correct on either mass solve, but on large looped mechanisms the dense Cholesky
+    mass solve dominates the step (the Hoberman flower at resolution 2, one world: 199 ms per frame against
+    2.37 ms with ``mass_solve="articulated_body"``), so pair it with the articulated-body solve there. Past the
+    device's shared memory for its tiled triangular solve (157 DOFs at 99 KiB per block), the Cholesky
+    mass solve raises :class:`ValueError` at construction and suggests the articulated-body solve.
     """
     token = _KERNEL_OVERRIDES.set(dict(overrides))
     try:

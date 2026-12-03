@@ -4,6 +4,7 @@
 """Mass-matrix assembly, diagonal mass, refresh cadence and model notifications of SolverSteel."""
 
 import gc
+import math
 import unittest
 import weakref
 
@@ -17,6 +18,7 @@ from newton._src.solvers.steel.friction_patches import _GEOMETRY_FIELDS
 from newton._src.solvers.steel.kernels import accumulate_group_diag_worlds, compute_composite_inertia
 from newton._src.solvers.steel.solver_steel import _get_composite_inertia_warp_kernel, _get_hinv_jt_kernel
 from newton.solvers import SolverSteel
+from newton.tests.steel._fixtures import _build_four_bar, _build_mixed_response_model, _loop_anchor_gap
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
 
 
@@ -432,19 +434,48 @@ def _run_trajectory(model, solver, num_steps):
 
 
 def test_mass_refresh_cadence_follows_interval(test, device, solve_mode="serial"):
-    """Refresh every articulation's factorization on every ``interval``-th step only."""
-    model = _build_model(device)
-    solver = SolverSteel(model, update_mass_matrix_interval=2)
+    """Keep eager and captured refresh masks on cadence, including a selected-world reset."""
+    model = _build_model(device, ground=False)
+    for interval in (-1, 0, 2**31, 2**32 + 1):
+        with test.subTest(interval=interval), test.assertRaisesRegex(ValueError, "update_mass_matrix_interval"):
+            SolverSteel(model, solve_mode=solve_mode, update_mass_matrix_interval=interval)
+
+    boundary_solver = SolverSteel(model, solve_mode=solve_mode, update_mass_matrix_interval=2**31 - 1)
+    boundary_state = _make_initial_state(model)
+    boundary_out = model.state()
+    boundary_control = model.control()
+    boundary_solver.step(boundary_state, boundary_out, boundary_control, None, DT)
+    boundary_solver._mass_update_phase.fill_(2**31 - 2)
+    for expected in ([0, 0], [1, 1]):
+        boundary_solver.step(boundary_state, boundary_out, boundary_control, None, DT)
+        test.assertEqual(boundary_solver._mass_update_mask.numpy().tolist(), expected)
+
+    solver = SolverSteel(model, solve_mode=solve_mode, update_mass_matrix_interval=4)
     state_0 = _make_initial_state(model)
     state_1 = model.state()
-    pipeline = newton.CollisionPipeline(model)
-    contacts = pipeline.contacts()
     control = model.control()
-    for step_index, expected in enumerate(([1, 1], [0, 0], [1, 1], [0, 0])):
-        pipeline.collide(state_0, contacts)
-        solver.step(state_0, state_1, control, contacts, DT)
+    for step_index, expected in enumerate(([1, 1], [0, 0], [0, 0], [0, 0], [1, 1])):
+        solver.step(state_0, state_1, control, None, DT)
         state_0, state_1 = state_1, state_0
         test.assertEqual(solver._mass_update_mask.numpy().tolist(), expected, f"step {step_index}")
+
+    if wp.get_device(device).is_cuda:
+        # Capture a reuse step at phase 1; capture itself does not advance the device phase.
+        with wp.ScopedCapture(device) as capture:
+            solver.step(state_0, state_1, control, None, DT)
+        masks = []
+        for _ in range(5):
+            wp.capture_launch(capture.graph)
+            masks.append(solver._mass_update_mask.numpy().tolist())
+        test.assertEqual(masks, [[0, 0], [0, 0], [0, 0], [1, 1], [0, 0]])
+
+        # Only world 0 requests an extra refresh at phase 2; the shared cadence continues.
+        solver.reset(state_0, world_mask=wp.array([True, False, False], dtype=wp.bool, device=device))
+        masks = []
+        for _ in range(3):
+            wp.capture_launch(capture.graph)
+            masks.append(solver._mass_update_mask.numpy().tolist())
+        test.assertEqual(masks, [[1, 0], [0, 0], [1, 1]])
 
 
 def test_stale_factorization_stays_close_to_interval_one(test, device, solve_mode="serial"):
@@ -491,31 +522,85 @@ def test_timestep_change_forces_a_refresh(test, device, solve_mode="serial"):
 
 
 def test_captured_two_substep_replay_matches_eager(test, device, solve_mode="serial"):
-    """Replay two captured substeps, including the first-step allocations, like eager stepping."""
-    graph_model = _build_model(device, ground=False)
-    eager_model = _build_model(device, ground=False)
-    graph_solver = SolverSteel(graph_model, update_mass_matrix_interval=2)
-    eager_solver = SolverSteel(eager_model, update_mass_matrix_interval=2)
-    graph_a, graph_b = _make_initial_state(graph_model), graph_model.state()
-    eager_a, eager_b = _make_initial_state(eager_model), eager_model.state()
-    graph_control, eager_control = graph_model.control(), eager_model.control()
+    """Match eager refreshes with first-use capture and with a graph shorter than the refresh interval."""
+    for interval, warmup_steps in ((2, 0), (4, 2)):
+        graph_model = _build_model(device, ground=False)
+        eager_model = _build_model(device, ground=False)
+        graph_solver = SolverSteel(graph_model, solve_mode=solve_mode, update_mass_matrix_interval=interval)
+        eager_solver = SolverSteel(eager_model, solve_mode=solve_mode, update_mass_matrix_interval=interval)
+        graph_a, graph_b = _make_initial_state(graph_model), graph_model.state()
+        eager_a, eager_b = _make_initial_state(eager_model), eager_model.state()
+        graph_control, eager_control = graph_model.control(), eager_model.control()
 
-    def two_substeps(solver, state_in, state_out, control):
-        for _ in range(2):
-            solver.step(state_in, state_out, control, None, DT)
-            for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
-                wp.copy(getattr(state_in, name), getattr(state_out, name))
+        def two_substeps(solver, state_in, state_out, control):
+            for _ in range(2):
+                solver.step(state_in, state_out, control, None, DT)
+                for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
+                    wp.copy(getattr(state_in, name), getattr(state_out, name))
 
-    # The very first launches of graph_solver happen inside the capture.
-    with wp.ScopedCapture(device) as capture:
-        two_substeps(graph_solver, graph_a, graph_b, graph_control)
-    for _ in range(64):
-        wp.capture_launch(capture.graph)
-        two_substeps(eager_solver, eager_a, eager_b, eager_control)
-    for name in ("joint_q", "joint_qd"):
-        captured = getattr(graph_a, name).numpy()
-        test.assertTrue(np.isfinite(captured).all(), f"{name} became non-finite under graph replay")
-        np.testing.assert_allclose(captured, getattr(eager_a, name).numpy(), rtol=0.0, atol=2.0e-6, err_msg=name)
+        # The second case warms up steps 0 and 1, then captures only reuse steps 2 and 3.
+        for _ in range(warmup_steps // 2):
+            two_substeps(graph_solver, graph_a, graph_b, graph_control)
+            two_substeps(eager_solver, eager_a, eager_b, eager_control)
+        if warmup_steps:
+            # A deliberate configuration jump makes a permanently stale factorization diverge clearly.
+            joint_q = np.tile(np.asarray(INITIAL_JOINT_Q, dtype=np.float32) + np.asarray([0.8, -1.0, 0.6]), 2)
+            graph_a.joint_q.assign(joint_q)
+            eager_a.joint_q.assign(joint_q)
+        with wp.ScopedCapture(device) as capture:
+            two_substeps(graph_solver, graph_a, graph_b, graph_control)
+        for reset in (False, True):
+            if reset:
+                graph_solver.reset(graph_a)
+                eager_solver.reset(eager_a)
+            for _ in range(4 if reset else 64):
+                wp.capture_launch(capture.graph)
+                two_substeps(eager_solver, eager_a, eager_b, eager_control)
+            for name in ("joint_q", "joint_qd"):
+                captured = getattr(graph_a, name).numpy()
+                test.assertTrue(np.isfinite(captured).all(), f"{name} became non-finite under graph replay")
+                np.testing.assert_allclose(
+                    captured, getattr(eager_a, name).numpy(), rtol=0.0, atol=2.0e-6, err_msg=name
+                )
+
+
+def test_captured_replay_keeps_the_refresh_cadence(test, device, solve_mode="serial"):
+    """Replay graphs captured at an odd or even step, of one or three steps, with eager stepping's cadence."""
+    for options in ({}, {"double_buffer": True, "parallel_tree": True, "reuse_kinematics": True}):
+        for warm, steps_per_graph in ((1, 1), (2, 1), (1, 3), (2, 3)):
+            with test.subTest(options=options, warm=warm, steps_per_graph=steps_per_graph):
+                runs = []
+                for _ in range(2):
+                    model = _build_model(device, ground=False)
+                    solver = SolverSteel(model, update_mass_matrix_interval=2, **options)
+                    runs.append((solver, _make_initial_state(model), model.state(), model.control()))
+
+                def advance(run, count):
+                    solver, state_in, state_out, control = run
+                    for _ in range(count):
+                        solver.step(state_in, state_out, control, None, DT)
+                        for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
+                            wp.copy(getattr(state_in, name), getattr(state_out, name))
+
+                graph_run, eager_run = runs
+                for _ in range(warm):
+                    advance(graph_run, 1)
+                    advance(eager_run, 1)
+                with wp.ScopedCapture(device) as capture:
+                    advance(graph_run, steps_per_graph)
+                for replay in range(8):
+                    wp.capture_launch(capture.graph)
+                    advance(eager_run, steps_per_graph)
+                    # The last captured step refreshes exactly when the matching eager step does.
+                    test.assertEqual(
+                        graph_run[0]._mass_update_mask.numpy().tolist(),
+                        eager_run[0]._mass_update_mask.numpy().tolist(),
+                        f"replay {replay}",
+                    )
+                for name in ("joint_q", "joint_qd"):
+                    np.testing.assert_array_equal(
+                        getattr(graph_run[1], name).numpy(), getattr(eager_run[1], name).numpy(), err_msg=name
+                    )
 
 
 class TestSteelMassUpdateInterval(unittest.TestCase):
@@ -528,8 +613,10 @@ for _name in (
     "test_model_change_request_refreshes_a_reuse_step",
     "test_timestep_change_forces_a_refresh",
     "test_captured_two_substep_replay_matches_eager",
+    "test_captured_replay_keeps_the_refresh_cadence",
 ):
-    serial_devices = devices if _name == "test_captured_two_substep_replay_matches_eager" else get_test_devices()
+    captured = _name.startswith("test_captured_")
+    serial_devices = devices if captured else get_test_devices()
     add_function_test(TestSteelMassUpdateInterval, _name, globals()[_name], devices=serial_devices)
 
 
@@ -1396,6 +1483,397 @@ add_function_test(
     test_tiled_response_diagonal_matches_dense_reference,
     devices=get_cuda_test_devices(),
 )
+
+
+def _build_mixed_floating_tree(device, num_worlds=2):
+    """Build a floating base with revolute, ball, prismatic and fixed joints, armature and position drives."""
+    b = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    base = b.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.4), wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.3)))
+    b.add_shape_box(base, hx=0.2, hy=0.1, hz=0.05)
+    joints = [b.add_joint_free(child=base)]
+    upper = b.add_link()
+    b.add_shape_box(upper, hx=0.12, hy=0.03, hz=0.03)
+    joints.append(
+        b.add_joint_revolute(
+            parent=base,
+            child=upper,
+            axis=wp.vec3(0.0, 1.0, 0.0),
+            parent_xform=wp.transform(wp.vec3(0.2, 0.0, 0.0), wp.quat_identity()),
+            child_xform=wp.transform(wp.vec3(-0.12, 0.0, 0.0), wp.quat_identity()),
+        )
+    )
+    lower = b.add_link()
+    b.add_shape_sphere(lower, radius=0.05)
+    joints.append(
+        b.add_joint_ball(
+            parent=upper,
+            child=lower,
+            parent_xform=wp.transform(wp.vec3(0.12, 0.0, 0.0), wp.quat_identity()),
+            child_xform=wp.transform(wp.vec3(-0.05, 0.0, 0.0), wp.quat_identity()),
+        )
+    )
+    slider = b.add_link()
+    b.add_shape_box(slider, hx=0.04, hy=0.04, hz=0.04)
+    joints.append(
+        b.add_joint_prismatic(
+            parent=base,
+            child=slider,
+            axis=wp.vec3(0.0, 0.0, 1.0),
+            parent_xform=wp.transform(wp.vec3(-0.2, 0.0, 0.0), wp.quat_identity()),
+        )
+    )
+    weight = b.add_link()
+    b.add_shape_box(weight, hx=0.03, hy=0.08, hz=0.02)
+    joints.append(
+        b.add_joint_fixed(
+            parent=slider, child=weight, parent_xform=wp.transform(wp.vec3(0.0, 0.0, 0.06), wp.quat_identity())
+        )
+    )
+    b.add_articulation(joints)
+    for dof in range(b.joint_dof_count):
+        b.joint_armature[dof] = 0.01
+    for dof, coord in ((6, 7), (10, 12)):  # the revolute and prismatic DOFs
+        b.joint_target_ke[dof] = 40.0
+        b.joint_target_kd[dof] = 2.0
+        b.joint_target_mode[dof] = int(newton.JointTargetMode.POSITION)
+        b.joint_target_q[coord] = 0.4
+    world = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    world.replicate(b, num_worlds, spacing=(2.0, 0.0, 0.0))
+    world.add_ground_plane()
+    return world.finalize(device=device)
+
+
+def _run_mass_solve(model, mass_solve, steps, dt, **options):
+    """Step ``model`` from rest with the given mass solve and return the solver and final state."""
+    with kernel_overrides({"mass_solve": mass_solve}):
+        solver = SolverSteel(model, **options)
+    state_in, state_out = model.state(), model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state_in)
+    pipeline = newton.CollisionPipeline(model, broad_phase="nxn")
+    contacts = pipeline.contacts()
+    control = model.control()
+    for _ in range(steps):
+        state_in.clear_forces()
+        pipeline.collide(state_in, contacts)
+        solver.step(state_in, state_out, control, contacts, dt)
+        state_in, state_out = state_out, state_in
+    return solver, state_in
+
+
+def test_articulated_body_solve_matches_cholesky_on_a_mixed_tree(test, device):
+    """Match the Cholesky solve on a floating tree with every joint type, armature, drives and contacts.
+
+    Both drive modes run with passive joint damping, whose implicit term ``dt * joint_damping`` joins the mass-matrix
+    diagonal in either mode.
+    """
+    model = _build_mixed_floating_tree(device)
+    damping = np.zeros(model.joint_dof_count, dtype=np.float32)
+    damping[6::10] = 3.0  # the revolute DOF of each world
+    model.joint_damping.assign(damping)
+    for drive_mode in ("augmented", "rows"):
+        with test.subTest(drive_mode=drive_mode):
+            reference, expected = _run_mass_solve(model, "cholesky", 60, 1.0 / 240.0, drive_mode=drive_mode)
+            solver, result = _run_mass_solve(model, "articulated_body", 60, 1.0 / 240.0, drive_mode=drive_mode)
+            test.assertEqual(reference._articulated_body_sizes, frozenset())
+            test.assertTrue(solver._articulated_body_sizes)
+            np.testing.assert_allclose(result.joint_q.numpy(), expected.joint_q.numpy(), rtol=0.0, atol=2.0e-4)
+            np.testing.assert_allclose(result.joint_qd.numpy(), expected.joint_qd.numpy(), rtol=0.0, atol=2.0e-3)
+
+
+def test_articulated_body_solve_matches_cholesky_on_a_four_bar(test, device):
+    """Match the Cholesky solve on a driven four-bar loop whose tip link reaches its limits."""
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.replicate(_build_four_bar(tip_limits=(-0.2, 0.2)), 2)
+    builder.joint_target_q[0] = 0.6
+    model = builder.finalize(device=device)
+    _, expected = _run_mass_solve(model, "cholesky", 120, 1.0 / 240.0)
+    solver, result = _run_mass_solve(model, "articulated_body", 120, 1.0 / 240.0)
+    test.assertTrue(solver._articulated_body_sizes)
+    np.testing.assert_allclose(result.joint_q.numpy(), expected.joint_q.numpy(), rtol=0.0, atol=2.0e-4)
+    test.assertLess(_loop_anchor_gap(model, result), 1.0e-3)
+
+
+def _build_branched_ball_tree(device, num_worlds=2):
+    """Build a floating base with a ball chain, a revolute side chain off its first link and a second ball chain."""
+    b = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, 0.0))
+    base = b.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()))
+    b.add_shape_box(base, hx=0.15, hy=0.1, hz=0.05)
+    joints = [b.add_joint_free(child=base)]
+
+    def attach(parent, offset, kind, half):
+        child = b.add_link()
+        b.add_shape_box(child, hx=half, hy=0.03, hz=0.03)
+        xform_p = wp.transform(wp.vec3(*offset), wp.quat_identity())
+        xform_c = wp.transform(wp.vec3(-half, 0.0, 0.0), wp.quat_identity())
+        if kind == "ball":
+            joints.append(b.add_joint_ball(parent=parent, child=child, parent_xform=xform_p, child_xform=xform_c))
+        else:
+            joints.append(
+                b.add_joint_revolute(
+                    parent=parent, child=child, axis=wp.vec3(0.0, 0.0, 1.0), parent_xform=xform_p, child_xform=xform_c
+                )
+            )
+        return child
+
+    # Joint order: chain A (ball, ball, ball), a revolute side chain off A's first link, then chain C
+    # off the base, so the branch points are the base and a link inside chain A.
+    a1 = attach(base, (0.15, 0.0, 0.0), "ball", 0.08)
+    a2 = attach(a1, (0.08, 0.0, 0.0), "ball", 0.07)
+    attach(a2, (0.07, 0.0, 0.0), "ball", 0.06)
+    s1 = attach(a1, (0.0, 0.05, 0.0), "revolute", 0.05)
+    attach(s1, (0.05, 0.0, 0.0), "revolute", 0.04)
+    c1 = attach(base, (-0.15, 0.0, 0.0), "ball", 0.08)
+    attach(c1, (0.08, 0.0, 0.0), "ball", 0.07)
+    b.add_articulation(joints)
+    for dof in range(b.joint_dof_count):
+        b.joint_armature[dof] = 0.005
+    # Keep the links out of contact so the comparison stays free of contact rows.
+    for shape in range(b.shape_count):
+        b.shape_collision_group[shape] = 2 + shape
+    world = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, 0.0))
+    world.replicate(b, num_worlds, spacing=(2.0, 0.0, 0.0))
+    return world.finalize(device=device)
+
+
+def test_articulated_body_solve_matches_cholesky_on_a_branched_ball_tree(test, device):
+    """Match the Cholesky solve where a branch point sits inside a chain and sibling chains follow it."""
+    model = _build_branched_ball_tree(device)
+    rng = np.random.default_rng(3)
+    model.joint_qd.assign(rng.uniform(-2.0, 2.0, model.joint_dof_count).astype(np.float32))
+    _, expected = _run_mass_solve(model, "cholesky", 120, 1.0 / 240.0)
+    solver, result = _run_mass_solve(model, "articulated_body", 120, 1.0 / 240.0)
+    test.assertTrue(solver._articulated_body_sizes)
+    # Without contacts the two solves differ by float32 roundoff only (about 3e-7 rad after 120 steps).
+    np.testing.assert_allclose(result.joint_q.numpy(), expected.joint_q.numpy(), rtol=0.0, atol=1.0e-5)
+    np.testing.assert_allclose(result.joint_qd.numpy(), expected.joint_qd.numpy(), rtol=0.0, atol=1.0e-4)
+
+
+def test_articulated_body_solve_is_stable_on_a_long_ball_chain(test, device):
+    """Match the default solve on a 20-link ball chain, where an asymmetric 3x3 joint block once grew without bound."""
+    b = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    joints, parent = [], -1
+    for i in range(20):
+        link = b.add_link()
+        b.add_shape_capsule(link, radius=0.01, half_height=0.02)
+        joints.append(
+            b.add_joint_ball(
+                parent=parent,
+                child=link,
+                parent_xform=wp.transform(wp.vec3(0.0, 0.0, 2.0 if i == 0 else -0.05), wp.quat_identity()),
+            )
+        )
+        parent = link
+    b.add_articulation(joints)
+    for shape in range(b.shape_count):
+        b.shape_collision_group[shape] = 2 + shape
+    model = b.finalize(device=device)
+    rng = np.random.default_rng(5)
+    q = model.joint_q.numpy()
+    for i in range(20):
+        axis = rng.normal(size=3)
+        axis /= np.linalg.norm(axis)
+        q[4 * i : 4 * i + 4] = wp.quat_from_axis_angle(wp.vec3(*axis), float(rng.uniform(0.2, 1.0)))
+    model.joint_q.assign(q)
+    model.joint_qd.assign(rng.uniform(-1.0, 1.0, model.joint_dof_count).astype(np.float32))
+    qd0 = model.joint_qd.numpy().copy()
+    _, expected = _run_mass_solve(model, "cholesky", 1, 1.0 / 240.0)
+    solver, result = _run_mass_solve(model, "articulated_body", 1, 1.0 / 240.0)
+    test.assertTrue(solver._articulated_body_sizes)
+    # Compare the velocity change of one step, which is what the mass solve produces. On this chain (no armature,
+    # light links) float32 Cholesky and articulated-body results differ by about 1% on CPU and CUDA alike; the
+    # unsymmetrized joint block was off by more than 100%.
+    dqd_ref = expected.joint_qd.numpy() - qd0
+    np.testing.assert_allclose(result.joint_qd.numpy() - qd0, dqd_ref, rtol=0.0, atol=5.0e-2 * np.abs(dqd_ref).max())
+
+
+def _build_arm_and_free_box(device, revolutes):
+    """Build a fixed-base revolute arm and a free anisotropic box per world, spinning, above the ground."""
+    b = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    parent = -1
+    joints = []
+    for i in range(revolutes):
+        link = b.add_link()
+        b.add_shape_box(link, hx=0.1, hy=0.03, hz=0.03)
+        joints.append(
+            b.add_joint_revolute(
+                parent=parent,
+                child=link,
+                axis=(wp.vec3(0.0, 0.0, 1.0), wp.vec3(0.0, 1.0, 0.0), wp.vec3(1.0, 0.0, 0.0))[i % 3],
+                parent_xform=wp.transform(wp.vec3(0.1, 0.0, 0.0) if i else wp.vec3(0.0, 0.0, 0.6), wp.quat_identity()),
+                child_xform=wp.transform(wp.vec3(-0.1, 0.0, 0.0), wp.quat_identity()),
+                armature=0.002,
+            )
+        )
+        parent = link
+    b.add_articulation(joints)
+    box = b.add_body(xform=wp.transform(wp.vec3(1.0, 0.0, 0.3), wp.quat_rpy(0.3, 0.2, 0.1)))
+    b.add_shape_box(box, hx=0.08, hy=0.04, hz=0.02)
+    world = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    world.replicate(b, 2, spacing=(3.0, 0.0, 0.0))
+    world.add_ground_plane()
+    model = world.finalize(device=device)
+    model.joint_qd.assign(np.random.default_rng(0).uniform(-3.0, 3.0, model.joint_dof_count).astype(np.float32))
+    return model
+
+
+def test_articulated_body_solve_keeps_free_bodies_on_cholesky(test, device):
+    """Keep a size group holding free rigid bodies on Cholesky: their velocity correction reads its dense factor."""
+    # A six-DOF arm shares size group 6 with the free boxes; velocity iterations keep the local solves off.
+    model = _build_arm_and_free_box(device, revolutes=6)
+    _, expected = _run_mass_solve(model, "cholesky", 20, 1.0 / 240.0, velocity_iterations=1)
+    solver, result = _run_mass_solve(model, "articulated_body", 20, 1.0 / 240.0, velocity_iterations=1)
+    np.testing.assert_allclose(result.joint_q.numpy(), expected.joint_q.numpy(), rtol=0.0, atol=1.0e-5)
+    test.assertNotIn(6, solver._articulated_body_sizes)
+
+
+def test_articulated_body_solve_keeps_local_and_paired_groups_on_cholesky(test, device):
+    """Keep the groups that the local or paired solves read on Cholesky, matching the Cholesky-only result."""
+    # An arm of at most 16 DOFs and one free body per world selects the local solves; 17 to 26
+    # DOFs with more rows than one response chunk select the paired response.
+    for dof_count, constraint_max, fast_path in (
+        (9, 32, "_local_internal_fast_path"),
+        (20, 64, "_paired_response_primary_size"),
+    ):
+        with test.subTest(dof_count=dof_count):
+            model = _build_mixed_response_model(
+                device, world_count=4, dof_count=dof_count, static_plane=True, friction=0.5
+            )
+            options = {"articulation_constraint_max": constraint_max}
+            _, expected = _run_mass_solve(model, "cholesky", 30, 1.0 / 240.0, **options)
+            solver, result = _run_mass_solve(model, "articulated_body", 30, 1.0 / 240.0, **options)
+            test.assertTrue(getattr(solver, fast_path))
+            test.assertNotIn(dof_count, solver._articulated_body_sizes)
+            np.testing.assert_allclose(result.joint_q.numpy(), expected.joint_q.numpy(), rtol=0.0, atol=1.0e-5)
+
+
+def _build_link_with_massless_leaves(device, leaves):
+    """Build a fixed-base revolute link, optionally with massless leaves on a revolute and a two-axis D6."""
+    b = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    link = b.add_link()
+    b.add_shape_box(link, hx=0.1, hy=0.03, hz=0.03)
+    joints = [
+        b.add_joint_revolute(
+            parent=-1,
+            child=link,
+            axis=wp.vec3(0.0, 1.0, 0.0),
+            parent_xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()),
+            child_xform=wp.transform(wp.vec3(-0.1, 0.0, 0.0), wp.quat_identity()),
+        )
+    ]
+    if leaves:
+        tip = wp.transform(wp.vec3(0.1, 0.0, 0.0), wp.quat_identity())
+        joints.append(b.add_joint_revolute(link, b.add_link(), axis=wp.vec3(0.0, 0.0, 1.0), parent_xform=tip))
+        axes = [newton.ModelBuilder.JointDofConfig(axis=axis) for axis in (newton.Axis.X, newton.Axis.Z)]
+        joints.append(b.add_joint_d6(link, b.add_link(), angular_axes=axes, parent_xform=tip))
+    b.add_articulation(joints)
+    model = b.finalize(device=device)
+    qd = np.zeros(model.joint_dof_count, dtype=np.float32)
+    qd[0] = 1.0
+    model.joint_qd.assign(qd)
+    return model
+
+
+def test_articulated_body_solve_handles_massless_links(test, device):
+    """Give massless DOFs without armature a zero response, like a zero Cholesky pivot, instead of NaN."""
+    # Massless leaves exert nothing on the root, which must swing as it does without them.
+    _, expected = _run_mass_solve(_build_link_with_massless_leaves(device, False), "cholesky", 20, 1.0 / 240.0)
+    _, result = _run_mass_solve(_build_link_with_massless_leaves(device, True), "articulated_body", 20, 1.0 / 240.0)
+    test.assertTrue(np.all(np.isfinite(result.joint_qd.numpy())))
+    np.testing.assert_allclose(result.joint_q.numpy()[:1], expected.joint_q.numpy(), rtol=0.0, atol=1.0e-6)
+
+
+def test_articulated_body_solve_rejects_joints_before_their_parent(test, device):
+    """Reject an articulation whose tree joint precedes its parent joint instead of dropping its subtree."""
+    b = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    links = [b.add_link() for _ in range(3)]
+    for link in links:
+        b.add_shape_box(link, hx=0.1, hy=0.03, hz=0.03)
+    xform = wp.transform(wp.vec3(0.1, 0.0, 0.0), wp.quat_identity())
+    leaf = b.add_joint_revolute(parent=links[1], child=links[2], axis=wp.vec3(0.0, 0.0, 1.0), parent_xform=xform)
+    root = b.add_joint_revolute(parent=-1, child=links[0], axis=wp.vec3(0.0, 1.0, 0.0))
+    middle = b.add_joint_revolute(parent=links[0], child=links[1], axis=wp.vec3(0.0, 1.0, 0.0), parent_xform=xform)
+    b.add_articulation([leaf, root, middle])
+    model = b.finalize(device=device)
+    with test.assertRaisesRegex(NotImplementedError, "follow its parent joint"):
+        with kernel_overrides({"mass_solve": "articulated_body"}):
+            SolverSteel(model)
+
+
+def test_articulated_body_solve_follows_the_refresh_interval(test, device):
+    """Match the Cholesky solve with a refresh interval above one, and captured replay with eager stepping.
+
+    Between scheduled refreshes the articulated-body factor reads the inertias the masked refresh writes.
+    """
+    model = _build_mixed_floating_tree(device)
+    _, expected = _run_mass_solve(model, "cholesky", 60, 1.0 / 240.0, update_mass_matrix_interval=3)
+    solver, result = _run_mass_solve(model, "articulated_body", 60, 1.0 / 240.0, update_mass_matrix_interval=3)
+    test.assertTrue(solver._articulated_body_sizes)
+    np.testing.assert_allclose(result.joint_q.numpy(), expected.joint_q.numpy(), rtol=0.0, atol=2.0e-4)
+    np.testing.assert_allclose(result.joint_qd.numpy(), expected.joint_qd.numpy(), rtol=0.0, atol=2.0e-3)
+    if not wp.get_device(device).is_cuda:
+        return
+    runs = []
+    for _ in range(2):
+        with kernel_overrides({"mass_solve": "articulated_body"}):
+            run_solver = SolverSteel(model, update_mass_matrix_interval=2)
+        state_in, state_out = model.state(), model.state()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state_in)
+        runs.append((run_solver, state_in, state_out, model.control()))
+
+    def advance(run):
+        run_solver, state_in, state_out, control = run
+        run_solver.step(state_in, state_out, control, None, 1.0 / 240.0)
+        for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
+            wp.copy(getattr(state_in, name), getattr(state_out, name))
+
+    advance(runs[0])
+    advance(runs[1])
+    with wp.ScopedCapture(device) as capture:
+        advance(runs[0])
+    for _ in range(9):
+        wp.capture_launch(capture.graph)
+        advance(runs[1])
+    for name in ("joint_q", "joint_qd"):
+        np.testing.assert_array_equal(getattr(runs[0][1], name).numpy(), getattr(runs[1][1], name).numpy())
+
+
+def test_cholesky_mass_solve_rejects_a_trisolve_past_shared_memory(test, device):
+    """A chain whose tiled triangular solve exceeds shared memory raises at construction and suggests the AB solve.
+
+    The tiled solve keeps the whole ``n x n`` float32 factor in shared memory and has no fallback kernel, so
+    without the check the first step fails to launch. The chain is the smallest whose factor alone exceeds the
+    device's per-block limit.
+    """
+    dofs = math.isqrt(int(device.max_shared_memory_per_block) // 4) + 1
+    model = _build_chain_model(device, num_links=dofs, num_worlds=1)
+    with test.assertRaisesRegex(ValueError, rf"{dofs}-DOF articulation .* mass_solve='articulated_body'"):
+        SolverSteel(model)
+    with kernel_overrides({"mass_solve": "articulated_body"}):
+        solver = SolverSteel(model)
+    test.assertIn(dofs, solver._articulated_body_sizes)
+
+
+class TestSteelArticulatedBodySolve(unittest.TestCase):
+    pass
+
+
+for _func in (
+    test_articulated_body_solve_matches_cholesky_on_a_mixed_tree,
+    test_articulated_body_solve_matches_cholesky_on_a_four_bar,
+    test_articulated_body_solve_follows_the_refresh_interval,
+    test_articulated_body_solve_matches_cholesky_on_a_branched_ball_tree,
+    test_articulated_body_solve_is_stable_on_a_long_ball_chain,
+    test_articulated_body_solve_keeps_free_bodies_on_cholesky,
+    test_articulated_body_solve_handles_massless_links,
+    test_articulated_body_solve_rejects_joints_before_their_parent,
+):
+    add_function_test(TestSteelArticulatedBodySolve, _func.__name__, _func, devices=get_test_devices())
+# The local and paired solves and the tiled triangular solve run on CUDA only.
+for _func in (
+    test_articulated_body_solve_keeps_local_and_paired_groups_on_cholesky,
+    test_cholesky_mass_solve_rejects_a_trisolve_past_shared_memory,
+):
+    add_function_test(TestSteelArticulatedBodySolve, _func.__name__, _func, devices=get_cuda_test_devices())
 
 
 if __name__ == "__main__":

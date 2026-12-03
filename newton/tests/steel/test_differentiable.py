@@ -21,11 +21,17 @@ from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_FRICTION,
     PGS_CONSTRAINT_TYPE_TORSION,
 )
-from newton.solvers import SolverSteel, steel
+from newton.solvers import steel
 from newton.tests.steel._fixtures import set_torsion_radius
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 _DT = 1.0 / 120.0
+
+
+def SolverSteel(model, **kwargs):
+    """Construct Steel on plain sweeps, the forward law the differentiable step mirrors."""
+    kwargs.setdefault("nesterov_momentum", False)
+    return newton.solvers.SolverSteel(model, **kwargs)
 
 
 def _build_chain(device, *, drives=False, gravity=-9.81, requires_grad=True):
@@ -206,6 +212,8 @@ def test_rejects_unsupported_configs(test, device):
                 enable_joint_velocity_limits=True,
             )
 
+    # The CUDA default turns momentum on; the differentiable step resolves it to plain sweeps.
+    test.assertFalse(newton.solvers.SolverSteel(model, differentiable=True).nesterov_momentum)
     solver = SolverSteel(model, differentiable=True)
     state = model.state(requires_grad=True)
     with test.assertRaisesRegex(ValueError, "distinct input and output states"):
@@ -2360,7 +2368,7 @@ def _build_gripper(device, *, requires_grad=True, round_fingers=False):
     The box carries the speed and depenetration bounds of production task objects.
     """
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
-    SolverSteel.register_custom_attributes(builder)
+    newton.solvers.SolverSteel.register_custom_attributes(builder)
     cfg = newton.ModelBuilder.ShapeConfig(mu=0.8, restitution=0.0)
     builder.add_ground_plane(cfg=cfg)
     # The rigid-body bounds production task objects carry.
@@ -2630,7 +2638,7 @@ def test_drive_rows_gradient_matches_finite_difference(test, device):
 def _build_speed_limited_boxes(device, *, requires_grad=True):
     """Two free boxes with a 1 m/s and 2 rad/s speed limit, one on the ground and one in the air."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
-    SolverSteel.register_custom_attributes(builder)
+    newton.solvers.SolverSteel.register_custom_attributes(builder)
     cfg = newton.ModelBuilder.ShapeConfig(mu=0.3, restitution=0.0)
     builder.add_ground_plane(cfg=cfg)
     for height in (0.0995, 1.0):
@@ -2912,10 +2920,6 @@ def _observed_rollout(model, options, inputs, steps, *, differentiable, tape=Non
     solver = SolverSteel(model, differentiable=differentiable, **options)
     pipeline = newton.CollisionPipeline(model, rigid_contact_max=64)
     contacts = pipeline.contacts()
-    with warnings.catch_warnings():
-        # State.body_parent_f is deprecated in favor of observables; both are compared here.
-        warnings.simplefilter("ignore", DeprecationWarning)
-        model.request_state_attributes("body_parent_f")
     states = [model.state(requires_grad=True) for _ in range(steps + 1)]
     states[0].joint_q.assign(inputs["joint_q"])
     states[0].joint_qd.assign(inputs["joint_qd"])
@@ -2933,7 +2937,6 @@ def _observed_rollout(model, options, inputs, steps, *, differentiable, tape=Non
             (
                 observables.contact_f.numpy().copy(),
                 observables.body_parent_f.numpy().copy(),
-                states[k + 1].body_parent_f.numpy().copy(),
             )
         )
     return states, control, observables, records
@@ -3015,7 +3018,6 @@ def test_observables_match_default(test, device):
         for k, (expected, actual) in enumerate(zip(reference, result, strict=True)):
             with test.subTest(scene=name, step=k):
                 test.assertGreater(float(np.abs(expected[0]).max()), 0.0)
-                np.testing.assert_array_equal(expected[2], expected[1])
                 for value, value_ref in zip(actual, expected, strict=True):
                     np.testing.assert_allclose(value, value_ref, rtol=1.0e-4, atol=1.0e-3)
 
@@ -3032,7 +3034,7 @@ def test_observables_gradient_matches_finite_difference(test, device):
     def loss_of(joint_f, tape=None):
         values = {**inputs, "joint_f": joint_f}
         _, control, observables, records = _observed_rollout(model, options, values, 3, differentiable=True, tape=tape)
-        contact, parent, _ = records[-1]
+        contact, parent = records[-1]
         return float(np.sum(contact_weights * contact) + np.sum(parent_weights * parent)), control, observables
 
     tape = wp.Tape()

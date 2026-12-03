@@ -1,0 +1,1 @@
+Fix `SolverSteel` stepping slower with sparse mass factors at large world counts: the sparse contact rows index with 32-bit offsets again, and a scene whose sparse contact rows (worlds x `articulation_constraint_max` x the row support computed across contact endpoints) would hold more than 2**31 - 1 elements keeps the dense factors, which index with 64-bit offsets.
