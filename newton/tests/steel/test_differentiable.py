@@ -240,6 +240,51 @@ def test_forward_matches_default(test, device):
                     np.testing.assert_allclose(actual, expected, rtol=0.0, atol=2.0e-4)
 
 
+def test_drive_stiffness_theta_matches_default(test, device):
+    """Augmented drives with drive_stiffness_theta below one follow the default step and its finite differences."""
+    inputs = _random_inputs(_build_chain(device, drives=True), seed=0)
+    for theta in (0.0, 0.5):
+        model = _build_chain(device, drives=True, requires_grad=False)
+        reference, _, _ = _rollout(model, SolverSteel(model, drive_stiffness_theta=theta), inputs, 20, rotate=True)
+        model = _build_chain(device, drives=True)
+        solver = SolverSteel(model, differentiable=True, drive_stiffness_theta=theta)
+        result, _, _ = _rollout(model, solver, inputs, 20)
+        with test.subTest(theta=theta):
+            if wp.get_device(device).is_cpu:
+                np.testing.assert_array_equal(result.joint_qd.numpy(), reference.joint_qd.numpy())
+            else:
+                np.testing.assert_allclose(result.joint_qd.numpy(), reference.joint_qd.numpy(), rtol=0.0, atol=2.0e-4)
+
+        ones_q = wp.ones(model.joint_coord_count, dtype=float, device=device)
+        ones_qd = wp.ones(model.joint_dof_count, dtype=float, device=device)
+
+        def loss_of(values, tape=None, solver=solver, model=model, ones_q=ones_q, ones_qd=ones_qd):
+            final, _, control = _rollout(model, solver, values, 3, tape=tape)
+            loss = wp.zeros(1, dtype=float, device=device, requires_grad=True)
+            with tape if tape is not None else contextlib.nullcontext():
+                wp.launch(
+                    _weighted_loss,
+                    dim=max(model.joint_coord_count, model.joint_dof_count),
+                    inputs=[final.joint_q, ones_q, final.joint_qd, ones_qd],
+                    outputs=[loss],
+                    device=device,
+                )
+            return loss, control
+
+        tape = wp.Tape()
+        loss, control = loss_of(inputs, tape)
+        tape.backward(loss)
+        direction = np.ones(model.joint_dof_count, np.float32) / np.sqrt(model.joint_dof_count)
+        analytic = float(control.joint_target_q.grad.numpy() @ direction)
+        eps = 1.0e-2
+        plus = dict(inputs, joint_target_q=inputs["joint_target_q"] + eps * direction)
+        minus = dict(inputs, joint_target_q=inputs["joint_target_q"] - eps * direction)
+        fd = (loss_of(plus)[0].numpy()[0] - loss_of(minus)[0].numpy()[0]) / (2.0 * eps)
+        with test.subTest(theta=theta, gradient="joint_target_q"):
+            test.assertGreater(abs(fd), 1.0e-3)
+            test.assertAlmostEqual(analytic, fd, delta=2.0e-3 * max(1.0, abs(fd)))
+
+
 def test_gradient_matches_finite_difference(test, device):
     steps = 3
     eps = 1.0e-2
@@ -473,6 +518,32 @@ def test_contact_forward_matches_default(test, device):
         with test.subTest(attribute=attribute):
             # The default sweep recomputes J v every iteration and rounds differently.
             np.testing.assert_allclose(actual, expected, rtol=0.0, atol=1.0e-5)
+
+
+def test_articulated_depenetration_clamp_matches_default(test, device):
+    """The max depenetration velocity bounds articulated contact rows as in the default step."""
+    inputs = _contact_inputs(_build_box_chain_on_plane(device))
+    # 1 cm of penetration, so the Baumgarte term exceeds the clamp.
+    inputs["joint_q"][2] -= 0.008
+    inputs["joint_qd"][:] = 0.0
+    results = {}
+    for differentiable, clamp in ((False, None), (False, 0.02), (True, 0.02)):
+        model = _build_box_chain_on_plane(device, requires_grad=differentiable)
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=64)
+        solver = SolverSteel(model, differentiable=differentiable, iterations=8, **_CONTACT_OPTIONS)
+        if clamp is not None:
+            solver._rigid_body_max_depenetration_velocity.fill_(clamp)
+        states = [model.state(requires_grad=True) for _ in range(4)]
+        states[0].joint_q.assign(inputs["joint_q"])
+        states[0].joint_qd.assign(inputs["joint_qd"])
+        newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+        contacts = pipeline.contacts()
+        for k in range(3):
+            pipeline.collide(states[k], contacts)
+            solver.step(states[k], states[k + 1], model.control(), contacts, _DT)
+        results[differentiable, clamp] = states[-1].joint_qd.numpy()
+    test.assertGreater(float(np.abs(results[False, None] - results[False, 0.02]).max()), 1.0e-2)
+    np.testing.assert_allclose(results[True, 0.02], results[False, 0.02], rtol=0.0, atol=1.0e-5)
 
 
 def test_contact_gradient_matches_finite_difference(test, device):
@@ -1038,6 +1109,30 @@ def test_frictional_impact_matches_default(test, device):
         model, {"friction_anchor_beta": 0.0}, [0.0, 0.0, 0.102, 0, 0, 0, 1], qd0, dt
     )
     np.testing.assert_allclose(tape_jacobian, fd_jacobian, rtol=0.0, atol=2.0e-3)
+
+
+def test_frictionless_mode_matches_default(test, device):
+    """Shapes with ShapeFrictionMode.NONE slide without friction, on free and articulated contact rows."""
+    q0 = [0.0, 0.0, 0.099, 0.0, 0.0, 0.0, 1.0]
+    qd0 = np.array([0.5, 0.0, 0.0, 0.0, 0.0, 0.0], np.float32)
+    for scene in ("free_box", "box_chain"):
+        results = {}
+        for differentiable in (False, True):
+            if scene == "free_box":
+                model = _build_free_shape(device, "box", requires_grad=differentiable)
+            else:
+                model = _build_box_chain_on_plane(device, requires_grad=differentiable)
+                model.shape_material_mu.fill_(0.5)
+            model.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.NONE))
+            solver = SolverSteel(model, differentiable=differentiable, friction_anchor_beta=0.0)
+            start = model.joint_q.numpy().copy()
+            start[:7] = q0
+            velocity = np.zeros(model.joint_dof_count, np.float32)
+            velocity[:6] = qd0
+            results[differentiable] = _free_body_rollout(model, solver, start, velocity, 6, _DT)[0][-1].joint_qd.numpy()
+        with test.subTest(scene=scene):
+            test.assertAlmostEqual(float(results[False][0]), 0.5, delta=1.0e-3)
+            np.testing.assert_allclose(results[True], results[False], rtol=0.0, atol=1.0e-5)
 
 
 def test_contact_law_options(test, device):
@@ -3093,6 +3188,8 @@ for _device in get_test_devices():
         test_linear_damping_matches_default_and_scales_adjoint,
         test_repeated_backward_is_stable,
         test_contact_forward_matches_default,
+        test_articulated_depenetration_clamp_matches_default,
+        test_drive_stiffness_theta_matches_default,
         test_contact_gradient_matches_finite_difference,
         test_friction_gradient_matches_finite_difference,
         test_sphere_multistep_gradient_flow,
@@ -3103,6 +3200,7 @@ for _device in get_test_devices():
         test_sliding_box_velocity_jacobian,
         test_frictional_impact_matches_default,
         test_contact_law_options,
+        test_frictionless_mode_matches_default,
         test_isotropic_friction_orientation_gradient,
         test_friction_pair_off_diagonal_gradient,
         test_friction_pair_gradient_scale_invariance,

@@ -61,6 +61,7 @@ from .kernels import (
     WARP_DETERMINISM_OFF,
     _anchor_to_world,
     _compute_body_net_wrench,
+    _contact_mu,
     _gyro_skew,
     _is_identity_rotation,
     accumulate_contact_wrenches_from_impulses,
@@ -73,7 +74,6 @@ from .kernels import (
     allocate_world_contact_slots,
     apply_free_root_transport_to_predictor,
     assign_world_contact_slots,
-    combine_shape_coefficients,
     compute_composite_inertia,
     compute_contact_spatial_force_from_impulses,
     compute_link_transform,
@@ -81,6 +81,7 @@ from .kernels import (
     compute_physx_pgs_drive_desc,
     compute_velocity_predictor,
     compute_world_contact_bias,
+    contact_max_depenetration_velocity,
     contact_rebound_velocity,
     contact_restitution_fires,
     copy_unarticulated_body_state,
@@ -644,6 +645,7 @@ class DifferentiableStep:
                 solver._passive_joint_damping,
                 b.tau_rigid,
                 dt,
+                solver._drive_stiffness_theta,
                 int(solver._drive_mode == "augmented"),
             ],
             outputs=[b.tau, b.drive_K],
@@ -1116,6 +1118,7 @@ class DifferentiableStep:
                 solver._prescribed_articulation,
                 b.articulation_origin,
                 solver._shape_mu,
+                model.shape_material_friction_mode,
                 solver._shape_restitution,
                 solver._friction_combine_id,
                 solver._restitution_combine_id,
@@ -2930,6 +2933,7 @@ def _augmented_drives_by_dof(
     joint_damping: wp.array[float],
     tau_in: wp.array[float],
     dt: float,
+    stiffness_theta: float,
     augmented: int,
     # outputs
     tau_out: wp.array[float],
@@ -2948,19 +2952,19 @@ def _augmented_drives_by_dof(
     if augmented != 0 and hinge:
         ke = joint_target_ke[dof]
         kd = joint_target_kd[dof]
-        if ke > 0.0 or kd > 0.0:
-            K_drive = ke * dt * dt + kd * dt
-            if K_drive > 0.0:
-                axis = dof - joint_qd_start[joint]
-                q = joint_q[joint_q_start[joint] + axis]
-                qd = joint_qd[dof]
-                target_pos = joint_target_pos[joint_target_q_start[joint] + axis]
-                u0 = -(ke * (q - target_pos + dt * qd) + kd * (qd - joint_target_vel[dof]))
-                effort_limit = joint_effort_limit[dof]
-                if effort_limit > 0.0:
-                    u0 = wp.clamp(u0, -effort_limit, effort_limit)
-                value = value + u0
-                K = K_drive
+        # Activity uses the backward-Euler diagonal, as in prepare_articulation_augmented_drives.
+        if (ke > 0.0 or kd > 0.0) and ke * dt * dt + kd * dt > 0.0:
+            K_drive = stiffness_theta * ke * dt * dt + kd * dt
+            axis = dof - joint_qd_start[joint]
+            q = joint_q[joint_q_start[joint] + axis]
+            qd = joint_qd[dof]
+            target_pos = joint_target_pos[joint_target_q_start[joint] + axis]
+            u0 = -(ke * (q - target_pos + stiffness_theta * dt * qd) + kd * (qd - joint_target_vel[dof]))
+            effort_limit = joint_effort_limit[dof]
+            if effort_limit > 0.0:
+                u0 = wp.clamp(u0, -effort_limit, effort_limit)
+            value = value + u0
+            K = K_drive
     if hinge or type == JointType.BALL:
         K += wp.max(joint_damping[dof], 0.0) * dt
     tau_out[dof] = value
@@ -3203,6 +3207,7 @@ def _dense_contact_rows(
     prescribed_articulation: wp.array[int],
     articulation_origin: wp.array[wp.vec3],
     shape_material_mu: wp.array[float],
+    contact_friction_mode: wp.array[wp.int32],
     shape_material_restitution: wp.array[float],
     friction_combine: int,
     restitution_combine: int,
@@ -3248,7 +3253,7 @@ def _dense_contact_rows(
                 body_a = shape_body[shape0[c]]
             if shape1[c] >= 0:
                 body_b = shape_body[shape1[c]]
-            mu = combine_shape_coefficients(shape0[c], shape1[c], shape_material_mu, friction_combine)
+            mu = _contact_mu(shape0[c], shape1[c], shape_material_mu, contact_friction_mode, friction_combine)
             point_a, point_b = _contact_world_points(
                 c, point0, point1, normal, body_a, body_b, margin0, margin1, body_q
             )
@@ -3276,18 +3281,9 @@ def _dense_contact_rows(
                 body_v_s,
                 restitution_velocity_threshold,
             )
-            # compute_mf_effective_mass_and_rhs clamps free-body depenetration; articulated rows are unclamped.
-            free_a = body_a < 0 or body_to_articulation[body_a] < 0 or is_free_rigid[body_to_articulation[body_a]] != 0
-            free_b = body_b < 0 or body_to_articulation[body_b] < 0 or is_free_rigid[body_to_articulation[body_b]] != 0
-            max_depenetration = float(1.0e20)
-            if free_a and free_b:
-                if body_a >= 0:
-                    max_depenetration = max_depenetration_velocity[body_a]
-                if body_b >= 0:
-                    depenetration_b = max_depenetration_velocity[body_b]
-                    if depenetration_b > 0.0 and wp.isfinite(depenetration_b) and depenetration_b < max_depenetration:
-                        max_depenetration = depenetration_b
-            row_max_depenetration[world, slot] = max_depenetration
+            row_max_depenetration[world, slot] = contact_max_depenetration_velocity(
+                body_a, body_b, max_depenetration_velocity
+            )
             row_parent[world, slot] = -1
             row_mu[world, slot] = mu
             row_phi[world, slot] = phi
