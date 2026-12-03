@@ -1802,7 +1802,9 @@ class SolverSteel(SolverBase, CouplingInterface):
       (:attr:`~newton.Model.joint_velocity_limit`) are enforced as rows when
       ``enable_joint_velocity_limits`` is set. Each sweep jointly projects the admitted speed
       bounds through the articulated mass response. The speed phase stops at a residual of
-      ``1e-5 * max(1, speed_limit)`` or after 64 passes, with up to eight active faces per block.
+      ``1e-5 * max(1, speed_limit)``. The active-set loop permits 64 passes and stores up to
+      eight independent faces. Larger or dependent sets retain their impulses and switch to dual
+      coordinate descent with a total budget of 1024 passes.
     - Experimental dry joint friction: with ``enable_joint_friction=True``,
       :attr:`~newton.Model.joint_friction` of PRISMATIC, REVOLUTE, BALL and D6 DOFs bounds one
       row per DOF.
@@ -7591,6 +7593,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         self._cpu_mf_meta_rhs = None
         self._cpu_mf_gs_v = None
+        self._cpu_speed_dual = None
         self._mf_gs_row_phases = False
         self._split_momentum = None
         self._pgs_solve_mf_gs_kernel = None
@@ -7702,6 +7705,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 # CPU fallback: _launch_mf_gs_phase runs the world-serial twin of the native kernel.
                 self._pgs_solve_mf_gs_kernels = {}
                 self._pgs_solve_mf_gs_kernel = pgs_solve_mf_gs_cpu
+                self._cpu_speed_dual = wp.empty(
+                    self._impulses.shape if self._enable_joint_velocity_limits else (1, 1),
+                    dtype=float,
+                    device=model.device,
+                )
                 self._cpu_mf_gs_v = wp.zeros(
                     (self._world_count, self._max_world_dofs), dtype=float, device=model.device
                 )
@@ -14181,7 +14189,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 int(friction_start_iteration),
                 int(iteration_offset),
             ],
-            outputs=[self._impulses, self._mf_impulses, self._cpu_mf_gs_v, self._v_out],
+            outputs=[self._impulses, self._mf_impulses, self._cpu_mf_gs_v, self._cpu_speed_dual, self._v_out],
             device=self.model.device,
         )
 
@@ -17912,7 +17920,7 @@ def _get_pgs_solve_mf_gs_kernel(
                     const int unit = i - vlim_lo < {U} ? s_vlim_unit[i - vlim_lo] : 0;
                     if (unit > 0) {{
                         const float v_unit = s_v[(unit - 1) >> 1];
-                        if ((((unit - 1) & 1) ? -v_unit : v_unit) + s_rhs_dense[i] < 0.0f) vlim_serial = 1;
+                        if (speed_block.iterative || (((unit - 1) & 1) ? -v_unit : v_unit) + s_rhs_dense[i] < 0.0f) vlim_serial = 1;
                         else vlim_satisfied = 1;
                     }} else {{
                         vlim_serial = 1;
@@ -17940,9 +17948,10 @@ def _get_pgs_solve_mf_gs_kernel(
                 for (int d = lane; d < {D}; d += 32) my_sum += J_world.data[row_base + d] * s_v[d];
                 jv = warp_sum(my_sum);
             }}
-            const float correction = -jv - s_rhs_dense[i];
+            const float old = speed_block.iterative ? speed_dual(i) : 0.0f;
+            const float correction = fmaxf(-jv - s_rhs_dense[i], -denom * old);
             if (speed_pass == 0 && lane == 0) s_lam_dense[i] = 0.0f;
-            if (correction > 1e-5f * fmaxf(1.0f, s_rhs_dense[i])) {{
+            if (fabsf(correction) > 1e-5f * fmaxf(1.0f, s_rhs_dense[i])) {{
                 project_speed(i, correction, denom);
                 speed_adjusted = true;
                 iteration_changed = 1;
@@ -17968,7 +17977,8 @@ def _get_pgs_solve_mf_gs_kernel(
             float my_sum = 0.0f;
             for (int d = lane; d < {D}; d += 32) my_sum += J_world.data[row_base + d] * s_v[d];
             float jv = warp_sum(my_sum);
-            const float correction = fminf(fmaxf(jv, -qdot_max), qdot_max) - jv;
+            const float old = speed_block.iterative ? speed_dual(i) : 0.0f;
+            const float correction = fminf(fmaxf(jv - denom * old, -qdot_max), qdot_max) - jv;
             if (fabsf(correction) > 1e-5f * fmaxf(1.0f, qdot_max)) {{
                 project_speed(i, correction, denom);
                 speed_adjusted = true;
@@ -17983,6 +17993,16 @@ def _get_pgs_solve_mf_gs_kernel(
     joint_speed_projection = ""
     if has_dense_velocity_limit_rows or fuse_vel_limits:
         joint_speed_projection = f"""
+        float speed_dual_storage[({M_D} + 31) / 32];
+        auto speed_dual = [&](int row) {{
+            return __shfl_sync(MASK, speed_dual_storage[row / 32], row % 32);
+        }};
+        auto speed_clear_dual = [&]() {{
+            for (int k = 0; k < ({M_D} + 31) / 32; ++k) speed_dual_storage[k] = 0;
+        }};
+        auto speed_add_dual = [&](int row, float delta) {{
+            if (lane == row % 32) speed_dual_storage[row / 32] += delta;
+        }};
         auto speed_cross = [&](int a, int b) {{
             float sum = 0;
             for (int d = lane; d < {D}; d += 32)
@@ -17997,7 +18017,7 @@ def _get_pgs_solve_mf_gs_kernel(
         {SPEED_LIMIT_BLOCK}
         // Each pass has data-dependent pivots. Unrolling duplicates the complete solve.
         #pragma unroll 1
-        for (int speed_pass = 0; speed_pass < 64; ++speed_pass) {{
+        for (int speed_pass = 0; speed_pass < (speed_block.iterative ? 1024 : 64); ++speed_pass) {{
             bool speed_adjusted = false;
             {dense_velocity_limit_pass}
             {fused_velocity_clamp_pass}

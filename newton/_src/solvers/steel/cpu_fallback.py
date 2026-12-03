@@ -151,6 +151,7 @@ def pgs_solve_mf_gs_cpu(
     world_impulses: wp.array2d[float],
     mf_impulses: wp.array2d[float],
     v_scratch: wp.array2d[float],
+    speed_dual_scratch: wp.array2d[float],
     v_out: wp.array[float],
 ):
     """World-serial twin of ``_get_pgs_solve_mf_gs_kernel`` (fixed-normal friction).
@@ -400,6 +401,7 @@ def pgs_solve_mf_gs_cpu(
                     Y_world,
                     world_impulses,
                     v_scratch,
+                    speed_dual_scratch,
                 )
                 != 0
             ):

@@ -18,6 +18,7 @@ struct SteelSpeedStep {
 
 struct SteelSpeedLimitBlock {
     enum { capacity = 8 };
+    bool iterative = false;
     int count = 0, rows[capacity];
     float reaction[capacity], inverse[capacity][capacity];
 
@@ -44,7 +45,12 @@ struct SteelSpeedLimitBlock {
     }
 
     inline void project(int row, float correction, float diagonal, SteelSpeedStep& step) {
-        if (count == capacity) count = 0;
+        if (count == capacity) {
+            step.count = 0;
+            step.impulse = 0;
+            iterative = true;
+            return;
+        }
         int slot[capacity];
         step.count = count;
         step.impulse = 0;
@@ -67,7 +73,11 @@ struct SteelSpeedLimitBlock {
                 pivot -= step.column[slot[k]] * direction[k];
             }
             // Dependent faces cannot provide an independent search direction.
-            if (!(pivot > 1e-5f * diagonal)) { count = 0; pivot = diagonal; }
+            if (!(pivot > 1e-5f * diagonal)) {
+                if (step.impulse != 0) { rows[count] = row; reaction[count++] = step.impulse; }
+                iterative = true;
+                return;
+            }
             float impulse = correction / pivot;
             float fraction = 1;
             int leaving = -1;
@@ -109,6 +119,12 @@ struct SteelSpeedLimitBlock {
 
 SteelSpeedLimitBlock speed_block;
 auto project_speed = [&](int row, float correction, float diagonal) {
+    if (speed_block.iterative) {
+        const float delta = correction / diagonal;
+        speed_add_dual(row, delta);
+        speed_apply(row, delta);
+        return;
+    }
     SteelSpeedStep step;
     #pragma unroll 1
     for (int k = 0; k < speed_block.count; ++k) step.column[k] = speed_cross(speed_block.rows[k], row);
@@ -117,7 +133,13 @@ auto project_speed = [&](int row, float correction, float diagonal) {
     for (int k = 0; k < step.count; ++k) {
         if (step.delta[k] != 0.0f) speed_apply(step.rows[k], step.delta[k]);
     }
-    speed_apply(row, step.impulse);
+    if (step.impulse != 0.0f) speed_apply(row, step.impulse);
+    if (speed_block.iterative) {
+        // Carry every existing reaction into dual coordinate descent.
+        speed_clear_dual();
+        #pragma unroll 1
+        for (int k = 0; k < speed_block.count; ++k) speed_add_dual(speed_block.rows[k], speed_block.reaction[k]);
+    }
 };
 """
 
@@ -128,6 +150,9 @@ auto project_speed = [&](int row, float correction, float diagonal) {
     const int drive_type = {int(PGS_CONSTRAINT_TYPE_JOINT_TARGET)};
     """
     + """
+    auto speed_dual = [&](int row) { return wp::index(dual_scratch, world, row); };
+    auto speed_add_dual = [&](int row, float delta) { wp::index(dual_scratch, world, row) += delta; };
+    auto speed_clear_dual = [&]() { for (int i = 0; i < nrows; ++i) wp::index(dual_scratch, world, i) = 0; };
     auto speed_cross = [&](int a, int b) {
         float cross = 0;
         for (int d = 0; d < dofs; ++d) cross += wp::index(J, world, a, d) * wp::index(Y, world, b, d);
@@ -141,7 +166,7 @@ auto project_speed = [&](int row, float correction, float diagonal) {
     + SPEED_LIMIT_BLOCK
     + """
     int changed = 0;
-    for (int pass = 0; pass < 64; ++pass) {
+    for (int pass = 0; pass < (speed_block.iterative ? 1024 : 64); ++pass) {
         bool adjusted = false;
         // Dedicated rows precede the fused clamps in the velocity-limit phase.
         for (int family = 0; family <= (fused != 0); ++family) {
@@ -153,7 +178,9 @@ auto project_speed = [&](int row, float correction, float diagonal) {
                 if (!family && !pass) wp::index(impulses, world, row) = 0;
                 float speed = 0;
                 for (int d = 0; d < dofs; ++d) speed += wp::index(J, world, row, d) * wp::index(v, world, d);
-                const float correction = family ? wp::min(wp::max(speed, -limit), limit) - speed : wp::max(-limit - speed, 0.0f);
+                const float old = speed_block.iterative ? speed_dual(row) : 0.0f;
+                const float correction = family ? wp::min(wp::max(speed - diag * old, -limit), limit) - speed
+                                                : wp::max(-limit - speed, -diag * old);
                 if (wp::abs(correction) <= 1e-5f * wp::max(1.0f, limit)) continue;
                 project_speed(row, correction, diag);
                 adjusted = true;
@@ -178,6 +205,7 @@ def project_speed_limits_cpu(
     Y: wp.array3d[float],
     impulses: wp.array2d[float],
     v: wp.array2d[float],
+    dual_scratch: wp.array2d[float],
 ) -> int:
     """Project admitted speed bounds and return whether an impulse was applied."""
     ...
