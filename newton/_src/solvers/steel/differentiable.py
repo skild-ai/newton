@@ -78,8 +78,8 @@ from .kernels import (
     assign_world_contact_slots,
     compute_composite_inertia,
     compute_contact_spatial_force_from_impulses,
+    compute_link_kinematics,
     compute_link_transform,
-    compute_link_velocity,
     compute_physx_pgs_drive_desc,
     compute_velocity_predictor,
     compute_world_contact_bias,
@@ -106,6 +106,7 @@ from .kernels import (
     subtract_arrays,
     surface_contact_target,
     update_qdd_from_velocity,
+    write_body_dynamics,
     zero_unattached_parent_wrenches,
 )
 
@@ -672,8 +673,10 @@ class DifferentiableStep:
                 device=device,
             )
             stage_qd = b.qd_prescaled
+        # The serial pass is the joint-chain kinematics only; the bodies' inertia and bias wrenches, a third of
+        # its work and most of its adjoint's, run one body per thread.
         wp.launch(
-            _eval_fk_id_uncached,
+            _eval_fk_kinematics_uncached,
             dim=model.articulation_count,
             inputs=[
                 model.articulation_start,
@@ -690,23 +693,27 @@ class DifferentiableStep:
                 model.joint_axis,
                 model.joint_dof_dim,
                 model.body_com,
+            ],
+            outputs=[b.body_q, b.body_q_com, b.articulation_origin, b.joint_S_s, b.body_v_s, b.body_a_s],
+            device=device,
+        )
+        wp.launch(
+            _body_dynamics,
+            dim=model.body_count,
+            inputs=[
+                solver._body_to_articulation,
+                b.articulation_origin,
+                b.body_q_com,
                 model.body_mass,
                 model.body_inertia,
                 model.body_world,
                 model.body_disable_gravity,
                 model.gravity,
+                b.body_v_s,
+                b.body_a_s,
                 self.body_inertia_terms,
             ],
-            outputs=[
-                b.body_q,
-                b.body_q_com,
-                b.articulation_origin,
-                b.joint_S_s,
-                b.body_I_s,
-                b.body_v_s,
-                b.body_f_s,
-                b.body_a_s,
-            ],
+            outputs=[b.body_I_s, b.body_f_s],
             device=device,
         )
         wp.launch(
@@ -3645,7 +3652,7 @@ class _GradientPool:
 
 
 @wp.kernel
-def _eval_fk_id_uncached(
+def _eval_fk_kinematics_uncached(
     articulation_start: wp.array[int],
     joint_type: wp.array[int],
     joint_parent: wp.array[int],
@@ -3660,23 +3667,16 @@ def _eval_fk_id_uncached(
     joint_axis: wp.array[wp.vec3],
     joint_dof_dim: wp.array2d[int],
     body_com: wp.array[wp.vec3],
-    body_mass: wp.array[float],
-    body_inertia: wp.array[wp.mat33],
-    body_world: wp.array[int],
-    body_disable_gravity: wp.array[bool],
-    gravity: wp.array[wp.vec3],
-    body_inertia_terms: wp.array2d[float],
     # outputs
     body_q: wp.array[wp.transform],
     body_q_com: wp.array[wp.transform],
     articulation_origin: wp.array[wp.vec3],
     joint_S_s: wp.array[wp.spatial_vector],
-    body_I_s: wp.array[wp.spatial_matrix],
     body_v_s: wp.array[wp.spatial_vector],
-    body_f_s: wp.array[wp.spatial_vector],
     body_a_s: wp.array[wp.spatial_vector],
 ):
-    """eval_rigid_fk_id without the loop-carried parent cache, whose reverse replay is invalid."""
+    """The joint-chain pass of eval_rigid_fk_id without the loop-carried parent cache, whose reverse replay is
+    invalid: poses, motion subspaces, velocities and velocity-product accelerations."""
     index = wp.tid()
     start = articulation_start[index]
     end = articulation_start[index + 1]
@@ -3708,24 +3708,19 @@ def _eval_fk_id_uncached(
 
     for i in range(start, end):
         parent = joint_parent[i]
-        child = joint_child[i]
-        gravity_s = wp.vec3()
-        if not body_disable_gravity[child]:
-            gravity_s = gravity[body_world[child]]
         parent_v_s = wp.spatial_vector()
         parent_a_s = wp.spatial_vector()
         if parent >= 0:
             parent_v_s = body_v_s[parent]
             parent_a_s = body_a_s[parent]
-        compute_link_velocity(
+        compute_link_kinematics(
             i,
             parent,
-            child,
+            joint_child[i],
             parent_v_s,
             parent_a_s,
             origin,
             start,
-            gravity_s,
             joint_type,
             joint_q_start,
             joint_qd_start,
@@ -3733,20 +3728,55 @@ def _eval_fk_id_uncached(
             joint_qd,
             joint_axis,
             joint_dof_dim,
-            body_mass,
-            body_inertia,
-            1,
-            0,
             body_q,
             body_q_com,
             joint_X_p,
             joint_S_s,
-            body_I_s,
-            body_inertia_terms,
             body_v_s,
-            body_f_s,
             body_a_s,
         )
+
+
+@wp.kernel
+def _body_dynamics(
+    body_to_articulation: wp.array[int],
+    articulation_origin: wp.array[wp.vec3],
+    body_q_com: wp.array[wp.transform],
+    body_mass: wp.array[float],
+    body_inertia: wp.array[wp.mat33],
+    body_world: wp.array[int],
+    body_disable_gravity: wp.array[bool],
+    gravity: wp.array[wp.vec3],
+    body_v_s: wp.array[wp.spatial_vector],
+    body_a_s: wp.array[wp.spatial_vector],
+    body_inertia_terms: wp.array2d[float],
+    # outputs
+    body_I_s: wp.array[wp.spatial_matrix],
+    body_f_s: wp.array[wp.spatial_vector],
+):
+    """The per-joint tail of eval_rigid_fk_id, one articulated body per thread: spatial inertia and bias wrench."""
+    body = wp.tid()
+    articulation = body_to_articulation[body]
+    if articulation < 0:
+        return
+    gravity_s = wp.vec3()
+    if not body_disable_gravity[body]:
+        gravity_s = gravity[body_world[body]]
+    write_body_dynamics(
+        body,
+        articulation_origin[articulation],
+        gravity_s,
+        body_q_com[body],
+        body_mass[body],
+        body_inertia[body],
+        body_v_s[body],
+        body_a_s[body],
+        1,
+        0,
+        body_I_s,
+        body_inertia_terms,
+        body_f_s,
+    )
 
 
 @wp.kernel
