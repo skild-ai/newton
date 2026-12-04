@@ -602,7 +602,7 @@ class DifferentiableStep:
                 else:
                     b.layout_flags().zero_()
         # Deferred: the solver module imports this one.
-        from .solver_steel import _flag_disabled_tree_joints  # noqa: PLC0415
+        from .solver_steel import _flag_disabled_tree_joints, _get_cholesky_kernel  # noqa: PLC0415
 
         # Bodies outside every articulation keep their prescribed, stop-gradient state.
         unarticulated = solver._unarticulated_bodies
@@ -816,14 +816,26 @@ class DifferentiableStep:
                 record_tape=False,
             )
             self._record_crba_adjoint(b, size, n_arts)
-            wp.launch(
-                _factor_dense,
-                dim=n_arts,
-                inputs=[b.H[size], solver._R_by_size[size], size, b.factor_tmp[size]],
-                outputs=[b.L[size]],
-                device=device,
-                record_tape=not self._parallel_cholesky_adjoint,
-            )
+            if self._parallel_cholesky_adjoint and wp.get_device(device).is_cuda:
+                # One block per articulation factors in shared memory; the adjoint is recorded below.
+                wp.launch_tiled(
+                    _get_cholesky_kernel(size, wp.get_device(device).arch, solver._tile_threads),
+                    dim=[n_arts],
+                    inputs=[b.H[size], solver._R_by_size[size], solver._group_to_art[size], self.mass_update_mask],
+                    outputs=[b.L[size]],
+                    block_dim=solver._tile_threads,
+                    device=device,
+                    record_tape=False,
+                )
+            else:
+                wp.launch(
+                    _factor_dense,
+                    dim=n_arts,
+                    inputs=[b.H[size], solver._R_by_size[size], size, b.factor_tmp[size]],
+                    outputs=[b.L[size]],
+                    device=device,
+                    record_tape=not self._parallel_cholesky_adjoint,
+                )
             if self._parallel_cholesky_adjoint:
                 self._record_cholesky_adjoint(b.H[size], b.L[size], b.factor_tmp[size], size, n_arts)
             wp.launch(
