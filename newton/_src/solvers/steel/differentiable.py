@@ -295,10 +295,11 @@ class DifferentiableOptions:
     """Replace the contact gap bias of ``pgs_adjoint="barrier"`` by a softplus of width ``dt sqrt(C_ii e)`` with a
     sigmoid-blended Baumgarte slope, in the backward only. The derivative includes the width's dependence on ``C_ii``."""
     deterministic_adjoint: bool = True
-    """With ``deterministic=RUN_TO_RUN``, also reduce the backward's atomic adds in a fixed order, so repeated backward
-    passes are bitwise identical. Warp's ordered reductions keep a record per atomic add, which grows with the
-    world count and the row capacity and can exceed device memory or Warp's array size limit at a few hundred worlds.
-    False keeps the fixed row order of the forward and uses plain atomics in the backward."""
+    """With ``deterministic=RUN_TO_RUN``, also reduce the backward's shared-read atomic adds in a fixed order. Known
+    issue: repeated backward passes are not bitwise identical on every scene. Warp's ordered reductions keep a record
+    per atomic add, which grows with the world count and the row capacity and can exceed device memory or Warp's
+    array size limit at a few hundred worlds. False keeps the fixed row order of the forward and uses plain atomics in
+    the backward."""
     world_diagnostics: bool = False
     """Record per-world adjoint norms and non-finite flags for every step; read them with
     :meth:`~newton.solvers.SolverSteel.differentiable_diagnostics`."""

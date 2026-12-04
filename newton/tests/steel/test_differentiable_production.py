@@ -9,6 +9,7 @@ import warp as wp
 
 import newton
 from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_TORSION
+from newton._src.solvers.steel.solver_steel import SteelStepHistory
 from newton.solvers import SolverSteel, steel
 from newton.tests.steel._fixtures import set_torsion_radius
 from newton.tests.steel.test_differentiable import (
@@ -391,6 +392,16 @@ def test_step_history_restore_repeats_a_step(test, device):
             np.testing.assert_array_equal(taped[-1].joint_qd.numpy(), reference[-1].joint_qd.numpy())
 
 
+def test_step_history_rejects_mass_matrix_interval(test, device):
+    """The history omits the mass-matrix refresh cadence, so a solver that reuses factors cannot save or restore it."""
+    model = _build_box_chain_on_plane(device, requires_grad=False)
+    solver = _solver(model, {**_CONTACT_OPTIONS, "nesterov_momentum": False, "update_mass_matrix_interval": 2})
+    with test.assertRaisesRegex(ValueError, "update_mass_matrix_interval=1"):
+        solver.save_step_history()
+    with test.assertRaisesRegex(ValueError, "update_mass_matrix_interval=1"):
+        solver.restore_step_history(SteelStepHistory(solver))
+
+
 def test_production_patch_gradient_matches_finite_difference(test, device):
     """Patch friction with the production forward: implicit and barrier against central differences of it."""
     for scene, floors in ((_sliding_boxes(), (0.999, 0.97)), (_held_grasps(), (0.999, 0.99))):
@@ -514,6 +525,7 @@ for _device in get_test_devices():
         test_backward_keeps_barrier_flags,
         test_production_patch_forward_matches_default_bitwise,
         test_step_history_restore_repeats_a_step,
+        test_step_history_rejects_mass_matrix_interval,
         test_production_patch_gradient_matches_finite_difference,
         test_production_velocity_limit_impulses_reproduce_forward,
     ):
