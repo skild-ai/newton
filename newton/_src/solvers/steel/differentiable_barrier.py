@@ -134,25 +134,104 @@ def _mobile(Wm: wp.array3d[wp.float64], world: int, a: int) -> bool:
     return Wm[world, a, a] >= _TINY_MOBILITY
 
 
-@wp.func
-def _sync():
-    """Block-wide barrier: a reduction orders earlier global writes before later reads."""
-    return wp.tile_extract(wp.tile_sum(wp.tile(0.0)), 0)
+@wp.func_native(
+    """
+#if defined(__CUDA_ARCH__)
+__syncthreads();
+#endif
+"""
+)
+def _sync(): ...
 
 
+@wp.func_native(
+    """
+auto v = x;
+#if defined(__CUDA_ARCH__)
+for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
+#endif
+return v;
+"""
+)
+def _warp_sum(x: wp.float64) -> wp.float64: ...
+
+
+@wp.func_native(
+    """
+auto v = x;
+#if defined(__CUDA_ARCH__)
+for (int o = 16; o > 0; o >>= 1) v = fmax(v, __shfl_xor_sync(0xffffffff, v, o));
+#endif
+return v;
+"""
+)
+def _warp_max(x: wp.float64) -> wp.float64: ...
+
+
+@wp.func_native(
+    """
+auto v = x;
+#if defined(__CUDA_ARCH__)
+for (int o = 16; o > 0; o >>= 1) v = fmin(v, __shfl_xor_sync(0xffffffff, v, o));
+#endif
+return v;
+"""
+)
+def _warp_min(x: wp.float64) -> wp.float64: ...
+
+
+@wp.func_native(
+    """
+auto v = value;
+int r = row;
+int l = lane;
+#if defined(__CUDA_ARCH__)
+for (int o = 16; o > 0; o >>= 1) {
+    auto ov = __shfl_xor_sync(0xffffffff, v, o);
+    int orow = __shfl_xor_sync(0xffffffff, r, o);
+    int ol = __shfl_xor_sync(0xffffffff, l, o);
+    if (ov > v || (ov == v && ol < l)) {
+        v = ov;
+        r = orow;
+        l = ol;
+    }
+}
+#endif
+return r;
+"""
+)
+def _warp_argmax_row(value: wp.float64, row: int, lane: int) -> int: ...
+
+
+# One-warp worlds reduce with shuffles; wider blocks reduce through shared-memory tiles.
 @wp.func
-def _sum(x: wp.float64) -> wp.float64:
+def _sum(x: wp.float64, lanes: int) -> wp.float64:
+    if lanes == 32:
+        return _warp_sum(x)
     return wp.tile_extract(wp.tile_sum(wp.tile(x)), 0)
 
 
 @wp.func
-def _max(x: wp.float64) -> wp.float64:
+def _max(x: wp.float64, lanes: int) -> wp.float64:
+    if lanes == 32:
+        return _warp_max(x)
     return wp.tile_extract(wp.tile_max(wp.tile(x)), 0)
 
 
 @wp.func
-def _min(x: wp.float64) -> wp.float64:
+def _min(x: wp.float64, lanes: int) -> wp.float64:
+    if lanes == 32:
+        return _warp_min(x)
     return wp.tile_extract(wp.tile_min(wp.tile(x)), 0)
+
+
+@wp.func
+def _argmax_row(value: wp.float64, row: int, lane: int, lanes: int) -> int:
+    """The row of the largest value, the lowest lane on ties."""
+    if lanes == 32:
+        return _warp_argmax_row(value, row, lane)
+    winner = wp.tile_extract(wp.tile_argmax(wp.tile(value)), 0)
+    return wp.tile_extract(wp.tile(row), winner)
 
 
 @wp.func
@@ -171,7 +250,7 @@ def _row_dot(
     part = wp.float64(0.0)
     for j in range(start + lane, end, lanes):
         part += M[world, i, j] * vec[world, row, j]
-    return _sum(part)
+    return _sum(part, lanes)
 
 
 @wp.func
@@ -302,7 +381,7 @@ def _error(
         if not wp.isfinite(z):
             z = wp.float64(1.0e300)
         worst = wp.max(worst, z)
-    return _max(worst)
+    return _max(worst, lanes)
 
 
 @wp.func
@@ -438,7 +517,7 @@ def _factor(
             part = wp.float64(0.0)
             for j in range(lane, k, lanes):
                 part += wp.abs(Am[world, i, j])
-            total = _sum(part)
+            total = _sum(part, lanes)
             if lane == 0:
                 Am[world, i, i] = Am[world, i, i] + damping * wp.max(total, wp.float64(1.0e-12))
     for i in range(lane, k, lanes):
@@ -455,9 +534,8 @@ def _factor(
             if value > best:
                 best = value
                 best_row = i
-        winner = wp.tile_extract(wp.tile_argmax(wp.tile(best)), 0)
-        pivot = wp.tile_extract(wp.tile(best_row), winner)
-        magnitude = _max(best)
+        pivot = _argmax_row(best, best_row, lane, lanes)
+        magnitude = _max(best, lanes)
         if not (magnitude > wp.float64(1.0e-30)) or not (magnitude < wp.float64(1.0e300)):
             ok = 0
             break
@@ -689,7 +767,7 @@ def _step(
                 vec[world, V_DV, a + 2],
                 cap,
             )
-    return _min(cap)
+    return _min(cap, lanes)
 
 
 @wp.func
@@ -720,7 +798,7 @@ def _gap(
             v2 = vec[world, V_V, a + 2] + step * vec[world, V_DV, a + 2]
             g = (g + mu * pn * eta + t1 * v1 + t2 * v2) / wp.float64(3.0)
         total += g
-    return _sum(total)
+    return _sum(total, lanes)
 
 
 @wp.func
@@ -982,7 +1060,7 @@ def pgs_barrier_adjoint(
                     + wp.abs(s) * tail / (wp.float64(1.0) + tail)
                 )
                 vec[world, V_WIDTH_SLOPE, a] = (spec - beta) / h * d_soft * width / (wp.float64(2.0) * w)
-    total_energy = _sum(local_energy)
+    total_energy = _sum(local_energy, lanes)
 
     # Warm start: hard impulses lifted into the cone interior; zero-load witnesses start at the scalar root.
     for a in range(lane, k, lanes):
@@ -1157,7 +1235,7 @@ def pgs_barrier_adjoint(
     for i in range(lane, k, lanes):
         if not wp.isfinite(vec[world, V_DV, i]):
             bad = wp.float64(1.0)
-    if _max(bad) > zero:
+    if _max(bad, lanes) > zero:
         if lane == 0:
             handled[world] = 0
             residual[world] = 0.0
