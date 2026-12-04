@@ -296,8 +296,8 @@ class DifferentiableOptions:
     propagation solves, ``parallel_tree`` and ``update_mass_matrix_interval > 1`` (whose stale mass matrix the
     adjoint treats as fresh). Without an active :class:`warp.Tape` only the default step runs."""
     forward_residual_tolerance: float = 1.0e-3
-    """Largest per-row relative-velocity change [m/s or rad/s] one further plain sweep may make at the production
-    forward's impulses before the world is flagged :attr:`DifferentiableDiagnostics.FORWARD_UNCONVERGED`. Checked
+    """Largest row relative-velocity change ``|C (lambda' - lambda)|`` [m/s or rad/s] one further plain sweep may
+    make at the production forward's impulses before the world is flagged :attr:`DifferentiableDiagnostics.FORWARD_UNCONVERGED`. Checked
     only with :attr:`world_diagnostics`."""
     forward_residual_policy: Literal["flag", "zero", "refine"] = "flag"
     """What an unconverged production-forward world gets: ``"flag"`` keeps its adjoint, ``"zero"`` zeroes its input
@@ -1899,7 +1899,7 @@ class DifferentiableStep:
             wp.launch(
                 _forward_residual,
                 dim=worlds,
-                inputs=[c.row_count, c.diag, lam, first, self.forward_residual_tolerance],
+                inputs=[c.row_count, c.C, lam, first, self.forward_residual_tolerance],
                 outputs=[diagnostics.forward_residual, diagnostics.flags],
                 device=device,
                 record_tape=False,
@@ -5660,18 +5660,23 @@ def _gather_contact_rows(
 @wp.kernel(enable_backward=False)
 def _forward_residual(
     row_count: wp.array[int],
-    diag: wp.array2d[float],
+    C: wp.array3d[float],
     impulses: wp.array2d[float],
     swept: wp.array2d[float],
     tolerance: float,
     residual: wp.array[float],
     flags: wp.array[int],
 ):
-    """Largest ``C_ii |lambda' - lambda|`` of one further sweep per world; sets or clears FORWARD_UNCONVERGED."""
+    """Largest row relative-velocity change ``|C (lambda' - lambda)|_i`` of one further sweep per world; sets or
+    clears FORWARD_UNCONVERGED. Impulse shifts between redundant rows that leave the velocity unchanged do not count."""
     world = wp.tid()
+    m = row_count[world]
     largest = float(0.0)
-    for i in range(row_count[world]):
-        change = diag[world, i] * wp.abs(swept[world, i] - impulses[world, i])
+    for i in range(m):
+        change = float(0.0)
+        for j in range(m):
+            change += C[world, i, j] * (swept[world, j] - impulses[world, j])
+        change = wp.abs(change)
         if not wp.isfinite(change):
             change = wp.inf
         largest = wp.max(largest, change)
