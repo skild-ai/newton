@@ -1863,10 +1863,13 @@ class DifferentiableStep:
             self._guard_scratch = tuple(wp.zeros((worlds, rows), dtype=wp.float32, device=device) for _ in range(3))
         first, second, residuals = self._guard_scratch
 
+        tiled = self._tiled_sweeps and wp.get_device(device).is_cuda
+
         def sweep(source, target):
             wp.launch(
-                _dense_pgs_sweep,
-                dim=worlds,
+                _dense_pgs_sweep_tiled if tiled else _dense_pgs_sweep,
+                dim=(worlds, TILE_LANES) if tiled else worlds,
+                block_dim=TILE_LANES if tiled else 256,
                 inputs=[
                     c.row_count,
                     c.diag,
@@ -1896,11 +1899,20 @@ class DifferentiableStep:
 
         def measure():
             sweep(lam, first)
+            diagnostics.forward_residual.zero_()
             wp.launch(
-                _forward_residual,
+                _forward_row_residual,
+                dim=(worlds, rows),
+                inputs=[c.row_count, c.C, lam, first],
+                outputs=[diagnostics.forward_residual],
+                device=device,
+                record_tape=False,
+            )
+            wp.launch(
+                _flag_unconverged_worlds,
                 dim=worlds,
-                inputs=[c.row_count, c.C, lam, first, self.forward_residual_tolerance],
-                outputs=[diagnostics.forward_residual, diagnostics.flags],
+                inputs=[diagnostics.forward_residual, self.forward_residual_tolerance],
+                outputs=[diagnostics.flags],
                 device=device,
                 record_tape=False,
             )
@@ -5658,31 +5670,36 @@ def _gather_contact_rows(
 
 
 @wp.kernel(enable_backward=False)
-def _forward_residual(
+def _forward_row_residual(
     row_count: wp.array[int],
     C: wp.array3d[float],
     impulses: wp.array2d[float],
     swept: wp.array2d[float],
-    tolerance: float,
     residual: wp.array[float],
-    flags: wp.array[int],
 ):
-    """Largest row relative-velocity change ``|C (lambda' - lambda)|_i`` of one further sweep per world; sets or
-    clears FORWARD_UNCONVERGED. Impulse shifts between redundant rows that leave the velocity unchanged do not count."""
-    world = wp.tid()
+    """Row i's relative-velocity change ``|C (lambda' - lambda)|_i`` of one further sweep, max-reduced per world.
+
+    Impulse shifts between redundant rows that leave the velocity unchanged do not count.
+    """
+    world, i = wp.tid()
     m = row_count[world]
-    largest = float(0.0)
-    for i in range(m):
-        change = float(0.0)
-        for j in range(m):
-            change += C[world, i, j] * (swept[world, j] - impulses[world, j])
-        change = wp.abs(change)
-        if not wp.isfinite(change):
-            change = wp.inf
-        largest = wp.max(largest, change)
-    residual[world] = largest
+    if i >= m:
+        return
+    change = float(0.0)
+    for j in range(m):
+        change += C[world, i, j] * (swept[world, j] - impulses[world, j])
+    change = wp.abs(change)
+    if not wp.isfinite(change):
+        change = wp.inf
+    wp.atomic_max(residual, world, change)
+
+
+@wp.kernel(enable_backward=False)
+def _flag_unconverged_worlds(residual: wp.array[float], tolerance: float, flags: wp.array[int]):
+    """Set or clear FORWARD_UNCONVERGED from the world's residual."""
+    world = wp.tid()
     bits = flags[world] - (flags[world] & _FORWARD_UNCONVERGED)
-    if largest > tolerance:
+    if residual[world] > tolerance:
         bits = bits | _FORWARD_UNCONVERGED
     flags[world] = bits
 
