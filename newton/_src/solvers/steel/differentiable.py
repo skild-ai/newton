@@ -44,7 +44,8 @@ from .differentiable_implicit import (
 from .friction import contact_tangent_basis
 from .friction_patches import (
     FrictionPatches,
-    _pose_motion,
+    _PatchFrame,
+    _world_point,
     finish_patch_impulses,
     link_patch_rows,
 )
@@ -255,14 +256,15 @@ class DifferentiableOptions:
     ``"truncated"`` differentiates only the last :attr:`truncated_sweeps` sweeps and treats the impulses entering
     them as constant. ``"implicit"`` differentiates the complementarity conditions at the final impulses with one
     dense solve per world, so its cost does not grow with the iteration count; it assumes a converged solve, treats
-    friction coefficients as constant, and requires no friction patches (``friction_anchor_beta=0``) or PhysX drive
-    rows. Mimic rows are held as equalities, and joint and rigid-body velocity-limit rows while their impulse is
-    positive. A velocity-limit impulse only grows during the solve, so on coupled DOFs it can stay positive with the
-    row's velocity inside the limit; that value depends on the sweep history. A world with such a row, or with rows it
-    cannot otherwise linearize, or whose system is singular, gets NaN input adjoints. ``"barrier"`` keeps the hard
-    forward and differentiates a log-barrier problem on the same rows instead (see :attr:`barrier_energy`); it has the
-    same requirements as ``"implicit"``, and worlds with rows other than contacts, point friction, free-body rolling and
-    spin rows, contact torsion, joint and velocity limits and mimic rows fall back to the implicit adjoint."""
+    friction coefficients as constant, and requires no PhysX drive rows. Friction patches pool each region's normal
+    load in the friction cone. Mimic rows are held as equalities, and joint and rigid-body velocity-limit rows while
+    their impulse is positive. A velocity-limit impulse only grows during the solve, so on coupled DOFs it can stay
+    positive with the row's velocity inside the limit; that value depends on the sweep history. A world with such a
+    row, or with rows it cannot otherwise linearize, or whose system is singular, gets NaN input adjoints.
+    ``"barrier"`` keeps the hard forward and differentiates a log-barrier problem on the same rows instead (see
+    :attr:`barrier_energy`); it has the same requirements as ``"implicit"``, and worlds with rows other than contacts,
+    point or patch friction, free-body rolling and spin rows, contact torsion, joint and velocity limits and mimic rows
+    fall back to the implicit adjoint."""
     truncated_sweeps: int = 1
     """Sweeps differentiated by ``pgs_adjoint="truncated"``."""
     implicit_regularization: float = 1.0e-2
@@ -512,13 +514,15 @@ class DifferentiableStep:
         self.body_inertia_terms = wp.zeros((1, 12), dtype=wp.float32, device=device)
         self.pgs_adjoint = options.pgs_adjoint
         if self.pgs_adjoint in ("implicit", "barrier"):
-            self._validate_implicit(solver._friction_anchors_enabled, solver._drive_mode == "rows")
+            self._validate_implicit(solver._drive_mode == "rows")
         self.pgs_truncate = options.truncated_sweeps
         self.implicit_regularization = options.implicit_regularization
         self.implicit_slide_tolerance = 1.0e-3
         self._implicit_scratch = None
         self._barrier_scratch = None
         self._guard_scratch = None
+        # The step whose patches the solver's carried history holds, so the next step can chain to its buffers.
+        self._patch_history_buffers = None
         self.barrier_energy = options.barrier_energy
         self.barrier_iterations = options.barrier_iterations
         self.barrier_damped_residual = options.barrier_damped_residual
@@ -532,9 +536,10 @@ class DifferentiableStep:
         # Cumulative [barrier worlds, damped worlds, hard-row fallback worlds, band contacts dropped, band rows]
         # seen by the barrier adjoint.
         self.barrier_status = wp.zeros(5, dtype=wp.int32, device=device)
-        # Test switches: the serial factorization adjoint, and serial untaped sweeps on CUDA.
+        # Test switches: the serial factorization adjoint, serial untaped sweeps on CUDA, and the patch history chain.
         self._parallel_cholesky_adjoint = True
         self._tiled_sweeps = True
+        self._patch_history_chain = True
         # Cumulative [unsupported rows, singular pivots] seen by the implicit adjoint.
         self.implicit_status = wp.zeros(2, dtype=wp.int32, device=device)
         self.world_diagnostics = options.world_diagnostics
@@ -1085,7 +1090,7 @@ class DifferentiableStep:
             self._reserve_velocity_limit_rows(c, v_hat)
         patches = solver._friction_anchors_enabled and has_contacts
         if patches:
-            self._build_friction_patches(b, c, contacts, dt)
+            self._build_friction_patches(b, c, state_in, contacts, dt)
         wp.launch(
             allocate_world_contact_slots,
             dim=threads,
@@ -1235,6 +1240,16 @@ class DifferentiableStep:
         all_rows = c.row_count
         if self.backward_contact_band is not None and has_contacts:
             all_rows = self._append_band_rows(b, c, contacts)
+            if patches:
+                # Band rows belong to no patch region: each is its own ring.
+                wp.launch(
+                    _label_band_rings,
+                    dim=(solver._world_count, c.rows),
+                    inputs=[c.row_count, all_rows],
+                    outputs=[c.ring],
+                    device=device,
+                    record_tape=False,
+                )
         rows = c.rows
         for size in solver._size_groups:
             n_arts = solver._n_arts_by_size[size]
@@ -1438,7 +1453,7 @@ class DifferentiableStep:
         iterations = solver._iterations
         is_cuda = wp.get_device(device).is_cuda
         if self.pgs_adjoint in ("implicit", "barrier"):
-            self._validate_implicit(patches, drives)
+            self._validate_implicit(drives)
         if self.production_forward:
             self._gather_forward_impulses(b, c, contacts)
             if self.world_diagnostics:
@@ -1580,10 +1595,9 @@ class DifferentiableStep:
 
         tape.record_func(backward, [H, L])
 
-    def _validate_implicit(self, patches: bool, drives: bool) -> None:
+    def _validate_implicit(self, drives: bool) -> None:
         """Raise for forward laws the implicit adjoint does not linearize; rows that only appear at runtime poison their world."""
         checks = (
-            (patches, "friction_anchor_beta=0 (no friction patches)"),
             (drives, "no PhysX drive rows"),
             (self.pgs_adjoint == "barrier" and self.smooth_contact is not None, "smooth_contact=None"),
         )
@@ -1629,6 +1643,8 @@ class DifferentiableStep:
                     lam.grad,
                     *self._row_law_inputs(c, row_w),
                     int(smooth),
+                    int(solver._friction_anchors_enabled),
+                    c.ring,
                     regularization,
                     tolerance,
                     None,
@@ -1734,6 +1750,8 @@ class DifferentiableStep:
                         pair_b,
                         *law,
                         self.implicit_slide_tolerance,
+                        int(solver._friction_anchors_enabled),
+                        c.ring,
                         self.barrier_energy,
                         solver._baumgarte,
                         solver._contact_speculative_scale,
@@ -1780,6 +1798,8 @@ class DifferentiableStep:
                     lam.grad,
                     *law,
                     0,
+                    int(solver._friction_anchors_enabled),
+                    c.ring,
                     self.implicit_regularization,
                     self.implicit_slide_tolerance,
                     handled,
@@ -2207,11 +2227,13 @@ class DifferentiableStep:
                 record_tape=False,
             )
 
-    def _build_friction_patches(self, b: _StepBuffers, c: _ContactBuffers, contacts: Contacts, dt: float) -> None:
+    def _build_friction_patches(
+        self, b: _StepBuffers, c: _ContactBuffers, state_in: State, contacts: Contacts, dt: float
+    ) -> None:
         """Build this step's friction patches with the default's builder, off the tape.
 
-        The anchors' body-frame points and the patch history are frozen; the rows follow the anchors with the
-        step's poses.
+        The anchors' body-frame points are frozen; the rows follow the anchors with the step's poses, and the carried
+        displacement's derivative chains to the previous step's poses and displacement (_patch_history_delta).
         """
         solver = self.solver
         model = solver.model
@@ -2246,7 +2268,7 @@ class DifferentiableStep:
         for name in ("weight", "next_contact", "point_a", "point_b", "phi"):
             wp.copy(getattr(c.patch_view, name), getattr(view, name))
         wp.copy(c.patch_source, solver._friction_patches.current.source)
-        wp.copy(c.patch_previous_q, solver._friction_patches.previous_q)
+        self._record_patch_history(b, c, state_in, contacts)
         wp.launch(
             _patch_local_points,
             dim=c.capacity,
@@ -2262,6 +2284,73 @@ class DifferentiableStep:
             outputs=[c.patch_local_a, c.patch_local_b],
             device=model.device,
             record_tape=False,
+        )
+
+    def _record_patch_history(self, b: _StepBuffers, c: _ContactBuffers, state_in: State, contacts: Contacts) -> None:
+        """Record the carried displacement's derivative: frozen carry maps off the tape, then the taped delta.
+
+        The chain links to the previous step's buffers only when they hold the history this build carried; otherwise
+        (first step, another solver's state) the history is a constant, as for anchors born before a tape.
+        """
+        solver = self.solver
+        device = solver.model.device
+        patches = solver._friction_patches
+        previous = getattr(state_in, "_steel_differentiable_buffers", None)
+        linked = (
+            self._patch_history_chain
+            and previous is not None
+            and previous is self._patch_history_buffers
+            and previous.contacts is not None
+            and previous.contacts.patch_delta.shape == c.patch_delta.shape
+        )
+        wp.copy(c.patch_history_previous_q, previous.body_q if linked else patches.previous_q)
+        previous_q = previous.body_q if linked else c.patch_history_previous_q
+        previous_delta = previous.contacts.patch_delta if linked else c.patch_history_zero
+        n = c.patch_delta.shape[0]
+        wp.launch(
+            _patch_history_coefficients,
+            dim=n,
+            inputs=[
+                contacts.rigid_contact_count,
+                patches.current,
+                patches.previous,
+                patches.view.point_a,
+                c.patch_q0,
+                c.patch_history_previous_q,
+            ],
+            outputs=[
+                c.patch_history_source,
+                c.patch_history_partner,
+                c.patch_history_carry,
+                c.patch_history_carry_partner,
+                c.patch_history_normal,
+                c.patch_history_bodies,
+            ],
+            device=device,
+            record_tape=False,
+        )
+        c.patch_delta.zero_()
+        c.patch_delta_row.zero_()
+        wp.launch(
+            _patch_history_delta,
+            dim=n,
+            inputs=[
+                c.count,
+                c.patch_history_source,
+                c.patch_history_partner,
+                c.patch_history_carry,
+                c.patch_history_carry_partner,
+                c.patch_history_normal,
+                c.patch_history_bodies,
+                c.patch_view.point_a,
+                b.body_q,
+                c.patch_q0,
+                previous_q,
+                c.patch_history_previous_q,
+                previous_delta,
+            ],
+            outputs=[c.patch_delta, c.patch_delta_row],
+            device=device,
         )
 
     def _link_patch_rows(self, c: _ContactBuffers, contacts: Contacts) -> None:
@@ -2476,6 +2565,7 @@ class DifferentiableStep:
             return
         if contacts is None:
             solver._friction_patches.previous.valid.zero_()
+            self._patch_history_buffers = None
             return
         c = b.contacts
         model = solver.model
@@ -2507,6 +2597,7 @@ class DifferentiableStep:
             )
         with _untaped():
             solver._friction_patches.store(_PoseView(c.patch_q0))
+        self._patch_history_buffers = b
 
     def _reserve_rigid_velocity_limit_rows(self, c: _ContactBuffers, v_hat: wp.array) -> None:
         """The free bodies' velocity-limit rows, which the matrix-free route reserves after its contact rows."""
@@ -2744,7 +2835,7 @@ class DifferentiableStep:
                 c.patch_view.point_a if patches else c.patch_local_a,
                 c.patch_view.phi if patches else c.patch_phi_unused,
                 c.patch_source if patches else route.slot,
-                c.patch_previous_q if patches else c.patch_q0,
+                c.patch_delta_row if patches else c.patch_local_a,
                 c.patch_local_a,
                 c.patch_local_b,
                 c.patch_q0,
@@ -3221,8 +3312,19 @@ class _ContactBuffers:
         self.patch_view.enabled = patch_view.enabled
         for name in ("weight", "next_contact", "point_a", "point_b", "phi"):
             setattr(self.patch_view, name, wp.empty_like(getattr(patch_view, name), requires_grad=False))
-        self.patch_source = zeros(patch_view.point_a.shape[0], wp.int32, False)
-        self.patch_previous_q = zeros(max(solver.model.body_count, 1), wp.transform, False)
+        patch_capacity = patch_view.point_a.shape[0]
+        self.patch_source = zeros(patch_capacity, wp.int32, False)
+        # Carried displacement: zero-valued, differentiable canonical (a - b) and row-oriented deltas per anchor.
+        self.patch_delta = zeros(patch_capacity, wp.vec3)
+        self.patch_delta_row = zeros(patch_capacity, wp.vec3)
+        self.patch_history_zero = zeros(patch_capacity, wp.vec3, False)
+        self.patch_history_previous_q = zeros(max(solver.model.body_count, 1), wp.transform, False)
+        self.patch_history_source = zeros(patch_capacity, wp.int32, False)
+        self.patch_history_partner = zeros(patch_capacity, wp.int32, False)
+        self.patch_history_carry = zeros(patch_capacity, wp.mat33, False)
+        self.patch_history_carry_partner = zeros(patch_capacity, wp.mat33, False)
+        self.patch_history_normal = zeros(patch_capacity, wp.vec3, False)
+        self.patch_history_bodies = zeros(patch_capacity, wp.vec3i, False)
         patch_iterations = solver._iterations if solver._friction_anchors_enabled else 0
         self.pair_load = [zeros((worlds, rows)) for _ in range(patch_iterations)]
         self.pair_load_dummy = zeros((1, 1))
@@ -3980,7 +4082,7 @@ def _dense_contact_friction_rows(
     patch_point: wp.array[wp.vec3],
     patch_phi: wp.array[wp.vec2],
     patch_source: wp.array[int],
-    patch_previous_q: wp.array[wp.transform],
+    patch_delta_row: wp.array[wp.vec3],
     patch_local_a: wp.array[wp.vec3],
     patch_local_b: wp.array[wp.vec3],
     patch_q0: wp.array[wp.transform],
@@ -4017,15 +4119,9 @@ def _dense_contact_friction_rows(
                 friction_b = _patch_point(body_q, patch_q0, body_b, patch_point[c], patch_local_b[c])
                 spring = patch_phi[c]
                 if patch_source[c] >= 0:
-                    # The carried displacement is history; this step's pose increment at the location is not.
-                    location = patch_point[c]
-                    motion = _pose_motion(body_q, patch_previous_q, body_a, location) - _pose_motion(
-                        body_q, patch_previous_q, body_b, location
-                    )
-                    motion -= _pose_motion(patch_q0, patch_previous_q, body_a, location) - _pose_motion(
-                        patch_q0, patch_previous_q, body_b, location
-                    )
-                    spring += wp.vec2(wp.dot(t0, motion), wp.dot(t1, motion))
+                    # Zero-valued; carries the carried displacement's derivative (_patch_history_delta).
+                    delta = patch_delta_row[c]
+                    spring += wp.vec2(wp.dot(t0, delta), wp.dot(t1, delta))
             for k in range(2):
                 tangent = t0
                 if k == 1:
@@ -5544,6 +5640,150 @@ def _patch_point(
     return result
 
 
+@wp.func
+def _pose_motion_smooth(q: wp.array[wp.transform], previous_q: wp.array[wp.transform], body: int, point: wp.vec3):
+    """friction_patches._pose_motion without its unchanged-pose shortcut, so the derivative exists at rest."""
+    motion = wp.vec3(0.0)
+    if body >= 0:
+        current = q[body]
+        previous = previous_q[body]
+        x0 = wp.transform_get_translation(previous)
+        x1 = wp.transform_get_translation(current)
+        rotation = wp.transform_get_rotation(current) * wp.quat_inverse(wp.transform_get_rotation(previous))
+        if rotation[3] < 0.0:
+            rotation = -rotation
+        vector = wp.vec3(rotation[0], rotation[1], rotation[2])
+        sine = wp.length(vector)
+        angular = 2.0 * vector
+        translation = x1 - x0
+        linear = translation
+        if sine > 1.0e-6:
+            half_angle = wp.atan2(sine, rotation[3])
+            axis = vector / sine
+            angular = (2.0 * half_angle) * axis
+            scale = half_angle * rotation[3] / sine
+            linear = scale * translation + (1.0 - scale) * wp.dot(axis, translation) * axis
+        motion = linear + wp.cross(angular, point - 0.5 * (x0 + x1))
+    return motion
+
+
+@wp.func
+def _carry_map(
+    q: wp.array[wp.transform], previous_q: wp.array[wp.transform], body: int, old_normal: wp.vec3, normal: wp.vec3
+) -> wp.mat33:
+    """_carried_displacement as a matrix on the previous step's world displacement: body-a rotation, then transport."""
+    rotation = wp.identity(n=3, dtype=float)
+    transported = old_normal
+    if body >= 0:
+        current = wp.quat_to_matrix(wp.transform_get_rotation(q[body]))
+        rotation = current * wp.transpose(wp.quat_to_matrix(wp.transform_get_rotation(previous_q[body])))
+        transported = current * old_normal
+    cosine = wp.dot(transported, normal)
+    if cosine > 0.0:
+        skew = wp.skew(wp.cross(transported, normal))
+        rotation = (wp.identity(n=3, dtype=float) + skew + skew * skew / (1.0 + cosine)) * rotation
+    return rotation
+
+
+@wp.kernel(enable_backward=False)
+def _patch_history_coefficients(
+    contact_count: wp.array[int],
+    frame: _PatchFrame,
+    prev: _PatchFrame,
+    location: wp.array[wp.vec3],
+    q: wp.array[wp.transform],
+    previous_q: wp.array[wp.transform],
+    # outputs
+    source: wp.array[int],
+    partner: wp.array[int],
+    carry: wp.array[wp.mat33],
+    carry_partner: wp.array[wp.mat33],
+    normal: wp.array[wp.vec3],
+    bodies: wp.array[wp.vec3i],
+):
+    """Per anchor, the build's carried displacement as a linear map of the previous anchors' displacements.
+
+    The maps hold the build's poses and normals fixed; they include the two-anchor interpolation and the projection.
+    """
+    c = wp.tid()
+    source[c] = -1
+    partner[c] = -1
+    if c >= wp.min(contact_count[0], frame.source.shape[0]):
+        return
+    p = frame.source[c]
+    if p < 0:
+        return
+    a = frame.body_a[c]
+    b = frame.body_b[c]
+    n = frame.normal[c]
+    carried = _carry_map(q, previous_q, a, prev.normal[p], n)
+    carried_partner = wp.mat33(0.0)
+    other = frame.partner[c]
+    if other >= 0:
+        other_map = _carry_map(q, previous_q, a, prev.normal[other], n)
+        old_center = 0.5 * (_world_point(q, a, prev.anchor_a[p]) + _world_point(q, b, prev.anchor_b[p]))
+        other_center = 0.5 * (_world_point(q, a, prev.anchor_a[other]) + _world_point(q, b, prev.anchor_b[other]))
+        span = other_center - old_center
+        span -= n * wp.dot(span, n)
+        # error = (e_c + e_p) / 2 + spin cross(n, x - mid), spin = (e_p - e_c) . cross(n, span) / |span|^2.
+        lever = wp.cross(n, location[c] - 0.5 * (old_center + other_center))
+        spin = wp.outer(lever, wp.cross(n, span) / wp.length_sq(span))
+        carried_partner = (0.5 * wp.identity(n=3, dtype=float) + spin) * other_map
+        carried = (0.5 * wp.identity(n=3, dtype=float) - spin) * carried
+    projection = wp.identity(n=3, dtype=float) - wp.outer(n, n)
+    source[c] = p
+    partner[c] = other
+    carry[c] = projection * carried
+    carry_partner[c] = projection * carried_partner
+    normal[c] = n
+    bodies[c] = wp.vec3i(a, b, frame.flipped[c])
+
+
+@wp.kernel
+def _patch_history_delta(
+    contact_count: wp.array[int],
+    source: wp.array[int],
+    partner: wp.array[int],
+    carry: wp.array[wp.mat33],
+    carry_partner: wp.array[wp.mat33],
+    normal: wp.array[wp.vec3],
+    bodies: wp.array[wp.vec3i],
+    location: wp.array[wp.vec3],
+    body_q: wp.array[wp.transform],
+    body_q_value: wp.array[wp.transform],
+    previous_q: wp.array[wp.transform],
+    previous_q_value: wp.array[wp.transform],
+    previous_delta: wp.array[wp.vec3],
+    # outputs
+    delta: wp.array[wp.vec3],
+    delta_row: wp.array[wp.vec3],
+):
+    """Each anchor's carried displacement as a zero value with its derivative in this and the previous step's poses.
+
+    ``body_q_value`` and ``previous_q_value`` are bitwise copies, so the motion difference is exactly zero.
+    """
+    c = wp.tid()
+    if c >= contact_count[0] or source[c] < 0:
+        return
+    error = carry[c] * previous_delta[source[c]]
+    if partner[c] >= 0:
+        error += carry_partner[c] * previous_delta[partner[c]]
+    ids = bodies[c]
+    point = location[c]
+    motion = _pose_motion_smooth(body_q, previous_q, ids[0], point) - _pose_motion_smooth(
+        body_q, previous_q, ids[1], point
+    )
+    motion -= _pose_motion_smooth(body_q_value, previous_q_value, ids[0], point) - _pose_motion_smooth(
+        body_q_value, previous_q_value, ids[1], point
+    )
+    n = normal[c]
+    error += motion - n * wp.dot(motion, n)
+    delta[c] = error
+    if ids[2] != 0:
+        error = -error
+    delta_row[c] = error
+
+
 @wp.kernel
 def _patch_rings(
     row_count: wp.array[int],
@@ -5764,6 +6004,13 @@ def _zero_band_impulses(row_count: wp.array[int], total_row_count: wp.array[int]
     world, row = wp.tid()
     if row >= row_count[world] and row < total_row_count[world]:
         impulses[world, row] = 0.0
+
+
+@wp.kernel(enable_backward=False)
+def _label_band_rings(row_count: wp.array[int], total_row_count: wp.array[int], ring: wp.array2d[int]):
+    world, row = wp.tid()
+    if row >= row_count[world] and row < total_row_count[world]:
+        ring[world, row] = row
 
 
 @wp.kernel(enable_backward=False)

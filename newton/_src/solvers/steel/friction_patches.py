@@ -97,6 +97,8 @@ class _PatchFrame:
     tangent_impulse: wp.array[wp.vec3]
     # Per sorted pair start: nonzero when a frozen pair's contacts differ from the previous frame's.
     carry_failed: wp.array[int]
+    # Per anchor: the previous anchor its carried displacement was interpolated with, else -1.
+    partner: wp.array[int]
 
 
 @wp.func
@@ -178,6 +180,7 @@ def _prepare(
     frame.valid[c] = 0
     frame.used[c] = 0
     frame.source[c] = -1
+    frame.partner[c] = -1
     frame.eligible[c] = 0
     frame.tangent_impulse[c] = wp.vec3(0.0)
     frame.carry_failed[c] = 0
@@ -1104,6 +1107,7 @@ def _build(
                         span -= n * wp.dot(span, n)
                         span_sq = wp.length_sq(span)
                         if span_sq > 1.0e-8 * r * r:
+                            frame.partner[c] = partner
                             other_error = _carried_displacement(q, prev, partner, n)
                             spin = wp.dot(other_error - error, wp.cross(n, span)) / span_sq
                             error = 0.5 * (error + other_error) + spin * wp.cross(
@@ -1580,6 +1584,7 @@ class _FrictionPatchState:
             "region_stop",
             "second",
             "carry_failed",
+            "partner",
         ):
             setattr(frame, field, wp.zeros(n, dtype=int, device=device))
         return frame
