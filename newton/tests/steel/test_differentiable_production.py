@@ -444,6 +444,27 @@ def test_step_history_rejects_mass_matrix_interval(test, device):
         solver.restore_step_history(SteelStepHistory(solver))
 
 
+def test_step_history_rejects_another_solver(test, device):
+    """Saving into or restoring from another solver's history raises and leaves the history unchanged."""
+    model = _build_box_chain_on_plane(device, requires_grad=False)
+    options = {**_CONTACT_OPTIONS, "nesterov_momentum": False, "contact_warmstart": True}
+    a, b = _solver(model, options), _solver(model, options)
+    inputs = _contact_inputs(model)
+    _rollout(model, a, inputs, 3)
+    _rollout(model, b, {**inputs, "joint_qd": 0.0 * inputs["joint_qd"]}, 1)
+    history = a.save_step_history()
+    saved = {name: array.numpy().copy() for name, array in history.warmstart.items()}
+    test.assertTrue(any(not np.array_equal(value, getattr(b, name).numpy()) for name, value in saved.items()))
+    with test.assertRaisesRegex(ValueError, "another solver"):
+        b.save_step_history(history)
+    with test.assertRaisesRegex(ValueError, "another solver"):
+        b.restore_step_history(history)
+    for name, value in saved.items():
+        with test.subTest(buffer=name):
+            np.testing.assert_array_equal(history.warmstart[name].numpy(), value)
+    a.restore_step_history(a.save_step_history(history))
+
+
 def test_production_patch_gradient_matches_finite_difference(test, device):
     """Patch friction with the production forward: implicit and barrier against central differences of it."""
     for scene, floors in ((_sliding_boxes(), (0.999, 0.97)), (_held_grasps(), (0.999, 0.99))):
@@ -569,6 +590,7 @@ for _device in get_test_devices():
         test_production_patch_forward_matches_default_bitwise,
         test_step_history_restore_repeats_a_step,
         test_step_history_rejects_mass_matrix_interval,
+        test_step_history_rejects_another_solver,
         test_production_patch_gradient_matches_finite_difference,
         test_production_velocity_limit_impulses_reproduce_forward,
     ):

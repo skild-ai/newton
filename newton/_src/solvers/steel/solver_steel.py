@@ -9837,7 +9837,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     def save_step_history(self, history: SteelStepHistory | None = None) -> SteelStepHistory:
         """Copy the history a step carries into the next (friction-patch anchors, contact warm start).
 
-        Pass a previous result to reuse its buffers, as inside a captured graph. Restore it with
+        Pass a previous result of this solver to reuse its buffers, as inside a captured graph. Restore it with
         :meth:`restore_step_history` before replaying a step, e.g. a recomputed forward inside a backward pass.
         Requires ``update_mass_matrix_interval=1``: the mass-matrix refresh cadence and cached factors are not saved.
 
@@ -9845,7 +9845,7 @@ class SolverSteel(SolverBase, CouplingInterface):
 
             The carried state covered may change without prior notice.
         """
-        self._check_step_history_supported()
+        self._check_step_history(history)
         if history is None:
             history = SteelStepHistory(self)
         for name, copy in history.warmstart.items():
@@ -9861,17 +9861,17 @@ class SolverSteel(SolverBase, CouplingInterface):
 
             The carried state covered may change without prior notice.
         """
-        self._check_step_history_supported()
-        if history.solver is not self:
-            raise ValueError("history was saved from another solver")
+        self._check_step_history(history)
         for name, copy in history.warmstart.items():
             wp.copy(getattr(self, name), copy)
         if history.patches is not None:
             self._friction_patches.copy_history(history.patches, restore=True)
 
-    def _check_step_history_supported(self) -> None:
+    def _check_step_history(self, history: SteelStepHistory | None) -> None:
         if self._update_mass_matrix_interval != 1:
             raise ValueError("step history requires update_mass_matrix_interval=1")
+        if history is not None and history.solver is not self:
+            raise ValueError("history belongs to another solver")
 
     def differentiable_diagnostics(self, state_out: State) -> DifferentiableDiagnostics:
         """Return the per-world backward diagnostics of the step that wrote ``state_out``.
