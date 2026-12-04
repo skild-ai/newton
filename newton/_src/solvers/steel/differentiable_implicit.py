@@ -26,7 +26,9 @@ active equation adds ``D_i`` and differentiates it in ``diag_i``. Friction coeff
 row kinds or a zero pivot get NaN gradients.
 
 A velocity-limit impulse only grows during the solve, so it can stop at ``lambda > 0`` with ``w > 0`` (stuck). Its
-value then depends on the sweep history, which no fixed-point linearization sees, so such a world is unsupported too.
+value then depends on the sweep history, which no fixed-point linearization sees, so such a world is unsupported too,
+unless ``freeze_stuck``: then the stuck impulse is a constant, as the production forward's history-dependent
+velocity-limit impulses are.
 """
 
 from __future__ import annotations
@@ -221,6 +223,7 @@ def pgs_implicit_adjoint(
     ring: wp.array2d[int],
     regularization: float,
     slide_tolerance: float,
+    freeze_stuck: int,
     skip_world: wp.array[int],
     M: wp.array3d[float],
     row_class: wp.array2d[int],
@@ -265,7 +268,7 @@ def pgs_implicit_adjoint(
                     row_class[world, i] = ROW_ACTIVE
                 else:
                     M[world, i, i] = 1.0
-                    if state == LIMIT_ROW_STUCK:
+                    if state == LIMIT_ROW_STUCK and freeze_stuck == 0:
                         row_class[world, i] = ROW_UNSUPPORTED
                         unsupported += 1
         elif kind == PGS_CONSTRAINT_TYPE_FRICTION or kind == PGS_CONSTRAINT_TYPE_CONTACT_ROLLING:
@@ -524,6 +527,7 @@ def pgs_implicit_adjoint_tiled(
     ring: wp.array2d[int],
     regularization: float,
     slide_tolerance: float,
+    freeze_stuck: int,
     skip_world: wp.array[int],
     M: wp.array3d[float],
     row_class: wp.array2d[int],
@@ -568,7 +572,7 @@ def pgs_implicit_adjoint_tiled(
                         M[world, i, j] = C[world, i, j] + wp.where(i == j, reg, 0.0)
                     if lane == 0:
                         row_class[world, i] = ROW_ACTIVE
-                elif state == LIMIT_ROW_STUCK:
+                elif state == LIMIT_ROW_STUCK and freeze_stuck == 0:
                     unsupported += 1
                     if lane == 0:
                         row_class[world, i] = ROW_UNSUPPORTED

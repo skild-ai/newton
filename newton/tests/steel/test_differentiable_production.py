@@ -14,11 +14,14 @@ from newton.tests.steel._fixtures import set_torsion_radius
 from newton.tests.steel.test_differentiable import (
     _CONTACT_OPTIONS,
     _DT,
+    _LIMIT_FORCE,
     _arm_on_box_inputs,
     _build_arm_on_box_stack,
     _build_box_chain_on_plane,
+    _build_limited_chain,
     _build_slider_on_plane,
     _contact_inputs,
+    _limited_rollout,
 )
 from newton.tests.steel.test_differentiable_implicit import (
     _PATCH_DT,
@@ -455,6 +458,34 @@ def test_immobile_spin_row_keeps_gradients_finite(test, device):
             test.assertEqual(solver._differentiable_step.implicit_status.numpy().tolist(), [0, 0])
 
 
+def test_production_velocity_limit_impulses_reproduce_forward(test, device):
+    """Joint velocity-limit rows at their bound: the linearization reproduces the default step's velocities."""
+    options = {
+        "enable_joint_limits": True,
+        "enable_joint_velocity_limits": True,
+        "velocity_limit_activation_fraction": 0.7,
+        "nesterov_momentum": wp.get_device(device).is_cuda,
+    }
+    model = _build_limited_chain(device, velocity_limit=1.5)
+    solver = _solver(model, options, _options())
+    tape = wp.Tape()
+    states, _ = _limited_rollout(model, solver, 4.0 * _LIMIT_FORCE, 30, tape=tape)
+    held = 0
+    for state in states[1:]:
+        diagnostics = solver.differentiable_diagnostics(state)
+        test.assertLess(float(diagnostics.forward_mismatch.numpy().max()), 1.0e-4)
+        rows = state._steel_differentiable_buffers.contacts
+        count = int(rows.row_count.numpy()[0])
+        kinds = rows.row_type.numpy()[0, :count]
+        impulses = rows.impulses[solver._iterations].numpy()[0, :count]
+        held += int(np.sum((kinds == 4) & (impulses > 0.0)))
+    test.assertGreater(held, 0)
+    # Impulses the stateless projection left inside the limit are history: held constant, not a NaN world.
+    tape.backward(grads={states[-1].joint_qd: wp.ones_like(states[-1].joint_qd)})
+    test.assertTrue(np.all(np.isfinite(states[0].joint_qd.grad.numpy())))
+    test.assertEqual(solver._differentiable_step.implicit_status.numpy().tolist(), [0, 0])
+
+
 def test_backward_keeps_barrier_flags(test, device):
     """The leaving pass rewrites only the adjoint bit; the barrier's fallback bit survives the backward."""
     model = _build_box_chain_on_plane(device)
@@ -484,6 +515,7 @@ for _device in get_test_devices():
         test_production_patch_forward_matches_default_bitwise,
         test_step_history_restore_repeats_a_step,
         test_production_patch_gradient_matches_finite_difference,
+        test_production_velocity_limit_impulses_reproduce_forward,
     ):
         add_function_test(TestSteelDifferentiableProduction, _test.__name__, _test, devices=[_device])
     if _device.is_cuda:

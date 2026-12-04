@@ -521,6 +521,7 @@ class DifferentiableStep:
         self._implicit_scratch = None
         self._barrier_scratch = None
         self._guard_scratch = None
+        self._velocity_limit_scratch = None
         self._patch_history_kept = None
         # The step whose patches the solver's carried history holds, so the next step can chain to its buffers.
         self._patch_history_buffers = None
@@ -1462,7 +1463,7 @@ class DifferentiableStep:
         if self.pgs_adjoint in ("implicit", "barrier"):
             self._validate_implicit(drives)
         if self.production_forward:
-            self._gather_forward_impulses(b, c, contacts)
+            self._gather_forward_impulses(b, c, contacts, v_hat, rhs)
             if self.world_diagnostics:
                 self._check_forward_residual(b, c, rhs, row_w)
             iterations = 0
@@ -1654,6 +1655,7 @@ class DifferentiableStep:
                     c.ring,
                     regularization,
                     tolerance,
+                    int(self.production_forward),
                     None,
                     M,
                     row_class,
@@ -1809,6 +1811,7 @@ class DifferentiableStep:
                     c.ring,
                     self.implicit_regularization,
                     self.implicit_slide_tolerance,
+                    int(self.production_forward),
                     handled,
                     M,
                     row_class,
@@ -1821,7 +1824,9 @@ class DifferentiableStep:
 
         tape.record_func(backward, [c.C, rhs, c.phi, lam, c.diag])
 
-    def _gather_forward_impulses(self, b: _StepBuffers, c: _ContactBuffers, contacts: Contacts | None) -> None:
+    def _gather_forward_impulses(
+        self, b: _StepBuffers, c: _ContactBuffers, contacts: Contacts | None, v_hat: wp.array, rhs: wp.array
+    ) -> None:
         """Copy the default step's solved rows into this layout's final impulses; unmapped rows set FORWARD_LAYOUT."""
         solver = self.solver
         device = solver.model.device
@@ -1844,27 +1849,100 @@ class DifferentiableStep:
             device=device,
             record_tape=False,
         )
-        if contacts is None:
-            return
+        if contacts is not None:
+            wp.launch(
+                _gather_contact_rows,
+                dim=c.capacity,
+                inputs=[
+                    c.count,
+                    c.world,
+                    c.slot,
+                    c.slots_needed,
+                    c.row_count,
+                    c.row_type,
+                    *solver._contact_row_impulse_inputs(),
+                    solver._row_type,
+                    solver._mf_row_type,
+                    propagation_row_type,
+                    int(solver._contact_torsion_enabled),
+                    c.torsion_group,
+                    solver._contact_torsion_group,
+                ],
+                outputs=[lam, flags],
+                device=device,
+                record_tape=False,
+            )
+        if solver._enable_joint_velocity_limits:
+            self._gather_velocity_limit_impulses(b, c, v_hat, rhs)
+
+    def _gather_velocity_limit_impulses(
+        self, b: _StepBuffers, c: _ContactBuffers, v_hat: wp.array, rhs: wp.array
+    ) -> None:
+        """Joint velocity-limit rows: the default step's projection is stateless and keeps only its last visit's
+        impulse, so the accumulated impulses are solved from the velocity it applied, ``C_ll lambda_l = J_l
+        (qd_forward - v_hat - Y lambda_others)``. Rows its sweeps left inside the limit with a positive impulse are
+        history; the implicit adjoint holds them constant (``freeze_stuck``)."""
+        solver = self.solver
+        device = solver.model.device
+        worlds, rows = solver._world_count, solver._articulation_constraint_max
+        lam = c.impulses[solver._iterations]
+        if self._velocity_limit_scratch is None:
+            dofs = solver.model.joint_dof_count
+            self._velocity_limit_scratch = (
+                wp.zeros(dofs, dtype=wp.float32, device=device),
+                wp.zeros((worlds, rows), dtype=wp.float32, device=device),
+            )
+        v_partial, w = self._velocity_limit_scratch
+        kind = int(PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT)
         wp.launch(
-            _gather_contact_rows,
-            dim=c.capacity,
-            inputs=[
-                c.count,
-                c.world,
-                c.slot,
-                c.slots_needed,
-                c.row_count,
-                c.row_type,
-                *solver._contact_row_impulse_inputs(),
-                solver._row_type,
-                solver._mf_row_type,
-                propagation_row_type,
-                int(solver._contact_torsion_enabled),
-                c.torsion_group,
-                solver._contact_torsion_group,
-            ],
-            outputs=[lam, flags],
+            _zero_rows_of_kind, dim=(worlds, rows), inputs=[c.row_count, c.row_type, kind], outputs=[lam], device=device
+        )
+        w.zero_()
+        for size in solver._size_groups:
+            n_arts = solver._n_arts_by_size[size]
+            wp.launch(
+                _apply_impulses_world_par_dof,
+                dim=n_arts * size,
+                inputs=[
+                    solver._group_to_art[size],
+                    solver._art_to_world,
+                    solver._articulation_dof_start,
+                    size,
+                    n_arts,
+                    c.row_count,
+                    c.Y[size],
+                    lam,
+                    v_hat,
+                ],
+                outputs=[v_partial],
+                device=device,
+                record_tape=False,
+            )
+        for size in solver._size_groups:
+            n_arts = solver._n_arts_by_size[size]
+            wp.launch(
+                _velocity_limit_row_change,
+                dim=(n_arts, rows),
+                inputs=[
+                    solver._group_to_art[size],
+                    solver._art_to_world,
+                    solver._articulation_dof_start,
+                    size,
+                    c.row_count,
+                    c.row_type,
+                    c.J[size],
+                    b.forward_joint_qd,
+                    v_partial,
+                ],
+                outputs=[w],
+                device=device,
+                record_tape=False,
+            )
+        wp.launch(
+            _solve_velocity_limit_impulses,
+            dim=worlds,
+            inputs=[c.row_count, c.row_type, c.C, w],
+            outputs=[lam],
             device=device,
             record_tape=False,
         )
@@ -6506,3 +6584,58 @@ def _forward_mismatch(
         for i in range(joint_qd_start[joint], joint_qd_start[joint + 1]):
             largest = wp.max(largest, wp.abs(shadow_qd[i] - forward_qd[i]))
     mismatch[world] = largest
+
+
+@wp.kernel(enable_backward=False)
+def _zero_rows_of_kind(row_count: wp.array[int], row_type: wp.array2d[int], kind: int, impulses: wp.array2d[float]):
+    world, row = wp.tid()
+    if row < row_count[world] and row_type[world, row] == kind:
+        impulses[world, row] = 0.0
+
+
+@wp.kernel(enable_backward=False)
+def _velocity_limit_row_change(
+    group_to_art: wp.array[int],
+    art_to_world: wp.array[int],
+    art_dof_start: wp.array[int],
+    n_dofs: int,
+    row_count: wp.array[int],
+    row_type: wp.array2d[int],
+    J_group: wp.array3d[float],
+    forward_qd: wp.array[float],
+    partial_qd: wp.array[float],
+    change: wp.array2d[float],
+):
+    """``J_l (qd_forward - qd_partial)`` of each velocity-limit row, summed over the world's articulations."""
+    idx, row = wp.tid()
+    art = group_to_art[idx]
+    world = art_to_world[art]
+    if world < 0 or row >= row_count[world] or row_type[world, row] != PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT:
+        return
+    start = art_dof_start[art]
+    value = float(0.0)
+    for d in range(n_dofs):
+        value += J_group[idx, row, d] * (forward_qd[start + d] - partial_qd[start + d])
+    if value != 0.0:
+        wp.atomic_add(change, world, row, value)
+
+
+@wp.kernel(enable_backward=False)
+def _solve_velocity_limit_impulses(
+    row_count: wp.array[int],
+    row_type: wp.array2d[int],
+    C: wp.array3d[float],
+    change: wp.array2d[float],
+    impulses: wp.array2d[float],
+):
+    """Projected Gauss-Seidel on the velocity-limit block ``C_ll lambda_l = change``; the impulses only push."""
+    world = wp.tid()
+    m = row_count[world]
+    for _sweep in range(256):
+        for i in range(m):
+            if row_type[world, i] == PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT and C[world, i, i] > 0.0:
+                value = change[world, i]
+                for j in range(m):
+                    if j != i and row_type[world, j] == PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT:
+                        value -= C[world, i, j] * impulses[world, j]
+                impulses[world, i] = wp.max(value / C[world, i, i], 0.0)
