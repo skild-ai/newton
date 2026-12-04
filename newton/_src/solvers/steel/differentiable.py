@@ -304,8 +304,8 @@ class DifferentiableOptions:
     """Record per-world adjoint norms and non-finite flags for every step; read them with
     :meth:`~newton.solvers.SolverSteel.differentiable_diagnostics`."""
     zero_nonfinite_adjoints: bool = False
-    """Zero a world's non-finite input-state and control adjoints when the backward leaves each step, so one
-    diverged world cannot spread NaN to the batch. Requires :attr:`world_diagnostics`."""
+    """Drop a step's contribution to a world's input-state and control adjoints when the backward leaves it with a
+    non-finite one, so one diverged world cannot spread NaN to the batch. Requires :attr:`world_diagnostics`."""
     forward: Literal["mirrored", "production"] = "mirrored"
     """``"mirrored"`` runs the step's own fixed-selection forward. ``"production"`` runs the default Steel step as
     the forward, so its output equals the default step's bitwise under every option the default step takes, and
@@ -318,9 +318,10 @@ class DifferentiableOptions:
     make at the production forward's impulses before the world is flagged :attr:`DifferentiableDiagnostics.FORWARD_UNCONVERGED`. Checked
     only with :attr:`world_diagnostics`."""
     forward_residual_policy: Literal["flag", "zero", "refine"] = "flag"
-    """What an unconverged production-forward world gets: ``"flag"`` keeps its adjoint, ``"zero"`` zeroes its input
-    adjoints when the backward leaves the step, ``"refine"`` linearizes at the impulses after
-    :attr:`forward_refine_sweeps` more plain sweeps (the forward is unchanged) and zeroes worlds still unconverged.
+    """What an unconverged production-forward world gets: ``"flag"`` keeps its adjoint, ``"zero"`` drops the step's
+    contribution to its input-state and control adjoints (gradients reaching them by other paths are kept),
+    ``"refine"`` linearizes at the impulses after :attr:`forward_refine_sweeps` more plain sweeps (the forward is
+    unchanged) and drops the step of worlds still unconverged.
     Refining moves the linearization away from the impulses the forward applied, so it does not make the adjoint
     match differences of the forward more closely."""
     forward_refine_sweeps: int = 16
@@ -641,7 +642,7 @@ class DifferentiableStep:
         if wp._src.context.runtime.tape is not None:
             b.gradients.zero()
         if self.world_diagnostics:
-            self._record_world_adjoint(b, state_in, control, leaving=True)
+            self._record_world_adjoint(b, state_in, state_out, control, leaving=True)
         # The wrench recursion accumulates into body_ft_s; buffers are reused when a state is stepped into again.
         b.body_ft_s.zero_()
         if unarticulated.size:
@@ -994,14 +995,16 @@ class DifferentiableStep:
                 device=device,
                 record_tape=False,
             )
-            self._record_world_adjoint(b, state_out, control, leaving=False)
+            self._record_world_adjoint(b, state_in, state_out, control, leaving=False)
         return state_out
 
-    def _record_world_adjoint(self, b: _StepBuffers, state: State, control: Control, leaving: bool) -> None:
-        """Record a callback that measures, flags and optionally zeroes the world adjoints of ``state``.
+    def _record_world_adjoint(
+        self, b: _StepBuffers, state_in: State, state_out: State, control: Control, leaving: bool
+    ) -> None:
+        """Record a callback that measures, flags and optionally rejects the world adjoints of the step.
 
-        Recorded first, it runs after the step's adjoint (``leaving``); recorded last, before it, where it also
-        snapshots the control adjoints that zeroing a flagged world restores.
+        Recorded first, it runs after the step's adjoint (``leaving``) on ``state_in``; recorded last, before it on
+        ``state_out``, where it also snapshots the input and control adjoints that a rejected world gets back.
         """
         tape = wp._src.context.runtime.tape
         if tape is None:
@@ -1010,15 +1013,18 @@ class DifferentiableStep:
         diagnostics = b.diagnostics()
         joints, bodies = self._world_joints, self._world_bodies
         zero_flags = int(_FORWARD_UNCONVERGED) if self.zero_unconverged else 0
+        state = state_in if leaving else state_out
         controls = (control.joint_f, control.joint_target_q, control.joint_target_qd)
-        snapshots = b.control_snapshots(controls) if zero_flags else (None, None, None)
+        inputs = (state_in.joint_q, state_in.joint_qd, state_in.body_f, *controls)
+        rejecting = zero_flags != 0 or self.zero_nonfinite_adjoints
+        snapshots = b.adjoint_snapshots(inputs) if rejecting else (None,) * len(inputs)
 
         def grad(array):
             return None if array is None else array.grad
 
         def backward():
             if not leaving:
-                for source, snapshot in zip(controls, snapshots, strict=True):
+                for source, snapshot in zip(inputs, snapshots, strict=True):
                     if snapshot is not None and source.grad is not None:
                         wp.copy(snapshot, source.grad)
             wp.launch(
@@ -3655,7 +3661,7 @@ class _StepBuffers:
         self.contacts = None
         self.observables = None
         self._diagnostics = None
-        self._control_snapshots = None
+        self._adjoint_snapshots = None
         self._forward = None
         self._layout_flags = None
         self.H = {}
@@ -3737,14 +3743,14 @@ class _StepBuffers:
             self._layout_flags = wp.zeros(max(model.world_count, 1), dtype=wp.int32, device=model.device)
         return self._layout_flags
 
-    def control_snapshots(self, controls: tuple) -> tuple:
-        """Per-step copies of the control adjoints, taken before this step's backward."""
-        if self._control_snapshots is None:
-            self._control_snapshots = tuple(
+    def adjoint_snapshots(self, inputs: tuple) -> tuple:
+        """Per-step copies of the input-state and control adjoints, taken before this step's backward."""
+        if self._adjoint_snapshots is None:
+            self._adjoint_snapshots = tuple(
                 None if array is None or array.grad is None else wp.empty_like(array.grad, requires_grad=False)
-                for array in controls
+                for array in inputs
             )
-        return self._control_snapshots
+        return self._adjoint_snapshots
 
     def observable_buffers(self) -> _ObservableBuffers:
         if self.observables is None:
@@ -6906,16 +6912,19 @@ def _world_adjoint_norm(
     zero_nonfinite: int,
     flag_nonfinite: int,
     zero_flags: int,
+    snapshot_joint_q: wp.array[float],
+    snapshot_joint_qd: wp.array[float],
+    snapshot_body_f: wp.array[wp.spatial_vector],
     snapshot_joint_f: wp.array[float],
     snapshot_target_q: wp.array[float],
     snapshot_target_qd: wp.array[float],
     norm: wp.array[float],
     flags: wp.array[int],
 ):
-    """One world: the norm of its adjoints, the NONFINITE_ADJOINT flag, and optionally zeroing them.
+    """One world: the norm of its adjoints, the NONFINITE_ADJOINT flag, and optionally rejecting the step.
 
-    A world carrying a ``zero_flags`` bit has its state adjoints zeroed and its control adjoints restored to the
-    snapshot taken before the step's backward, which drops this step's contribution.
+    A rejected world (a ``zero_flags`` bit, or a non-finite adjoint under ``zero_nonfinite``) gets back the input and
+    control adjoints snapshotted before the step's backward, which drops only this step's contribution.
     """
     world = wp.tid()
     total = wp.float64(0.0)
@@ -6962,36 +6971,43 @@ def _world_adjoint_norm(
     if flag_nonfinite != 0:
         # Keep the forward's and the barrier's bits; only the adjoint bit is this pass's.
         flags[world] = (flags[world] - (flags[world] & _NONFINITE_ADJOINT)) | bad * _NONFINITE_ADJOINT
-    flagged = (flags[world] & zero_flags) != 0
-    if not flagged and (zero_nonfinite == 0 or bad == 0):
+    if (flags[world] & zero_flags) == 0 and (zero_nonfinite == 0 or bad == 0):
         return
     for k in range(world_joint_start[world], world_joint_start[world + 1]):
         joint = world_joints[k]
-        for i in range(joint_q_start[joint], joint_q_start[joint + 1]):
-            if joint_q:
-                joint_q[i] = 0.0
+        if joint_q:
+            for i in range(joint_q_start[joint], joint_q_start[joint + 1]):
+                joint_q[i] = _kept_adjoint(snapshot_joint_q, i)
         for i in range(joint_qd_start[joint], joint_qd_start[joint + 1]):
             if joint_qd:
-                joint_qd[i] = 0.0
+                joint_qd[i] = _kept_adjoint(snapshot_joint_qd, i)
             if control_joint_f:
-                if flagged and snapshot_joint_f:
-                    control_joint_f[i] = snapshot_joint_f[i]
-                elif not wp.isfinite(control_joint_f[i]):
-                    control_joint_f[i] = 0.0
+                control_joint_f[i] = _kept_adjoint(snapshot_joint_f, i)
             if control_target_qd:
-                if flagged and snapshot_target_qd:
-                    control_target_qd[i] = snapshot_target_qd[i]
-                elif not wp.isfinite(control_target_qd[i]):
-                    control_target_qd[i] = 0.0
+                control_target_qd[i] = _kept_adjoint(snapshot_target_qd, i)
         if control_target_q:
             for i in range(joint_target_q_start[joint], joint_target_q_start[joint + 1]):
-                if flagged and snapshot_target_q:
-                    control_target_q[i] = snapshot_target_q[i]
-                elif not wp.isfinite(control_target_q[i]):
-                    control_target_q[i] = 0.0
-    for k in range(world_body_start[world], world_body_start[world + 1]):
-        if body_f:
-            body_f[world_bodies[k]] = wp.spatial_vector()
+                control_target_q[i] = _kept_adjoint(snapshot_target_q, i)
+    if body_f:
+        for k in range(world_body_start[world], world_body_start[world + 1]):
+            body_f[world_bodies[k]] = _kept_adjoint(snapshot_body_f, world_bodies[k])
+
+
+@wp.func
+def _kept_adjoint(snapshot: wp.array[float], i: int) -> float:
+    """The snapshotted adjoint, or zero when it is missing or not finite."""
+    if snapshot:
+        if wp.isfinite(snapshot[i]):
+            return snapshot[i]
+    return 0.0
+
+
+@wp.func
+def _kept_adjoint(snapshot: wp.array[wp.spatial_vector], i: int) -> wp.spatial_vector:
+    if snapshot:
+        if wp.isfinite(snapshot[i]):
+            return snapshot[i]
+    return wp.spatial_vector()
 
 
 @wp.func

@@ -296,6 +296,48 @@ def test_residual_guard_flags_zeroes_and_refines(test, device):
             np.testing.assert_allclose(refined[key], value, rtol=1.0e-3, atol=1.0e-4)
 
 
+def test_residual_guard_keeps_independent_input_adjoints(test, device):
+    """A rejected world drops only the step's contribution: a loss term on the input state keeps its gradient.
+
+    The loss is ``sum(final_qd) + k * sum(initial_qd)``, so raising ``k`` by one adds one to every initial-velocity
+    derivative whatever the step contributes.
+    """
+    unconverged = steel.DifferentiableDiagnostics.FORWARD_UNCONVERGED
+    model, inputs = _two_world_box_chain(device)
+    half = model.joint_dof_count // 2
+    options = {**_CONTACT_OPTIONS, "iterations": 1, "nesterov_momentum": False}
+    cases = {
+        "flag": {"forward_residual_policy": "flag"},
+        "zero": {"forward_residual_policy": "zero"},
+        "refine": {"forward_residual_policy": "refine", "forward_refine_sweeps": 1},
+        "nonfinite": {"zero_nonfinite_adjoints": True},
+    }
+    for adjoint in ("implicit", "barrier"):
+        for name, kwargs in cases.items():
+            solver = _solver(model, options, _options(adjoint, forward_residual_tolerance=1.0e-6, **kwargs))
+            gradients = []
+            for k in (0.0, 1.0):
+                tape = wp.Tape()
+                states, _, _ = _rollout(model, solver, inputs, 1, tape=tape)
+                final = np.ones(model.joint_dof_count, np.float32)
+                if name == "nonfinite":
+                    final[:half] = np.nan
+                tape.backward(
+                    grads={
+                        states[-1].joint_qd: wp.array(final, dtype=float, device=device),
+                        states[0].joint_qd: wp.full(model.joint_dof_count, k, dtype=float, device=device),
+                    }
+                )
+                gradients.append(states[0].joint_qd.grad.numpy().astype(np.float64))
+            flags = solver.differentiable_diagnostics(states[-1]).flags.numpy()
+            with test.subTest(adjoint=adjoint, case=name):
+                test.assertTrue(flags[0] & unconverged)
+                test.assertFalse(flags[1] & unconverged)
+                np.testing.assert_allclose(gradients[1] - gradients[0], 1.0, atol=1.0e-5)
+                if name != "flag":
+                    np.testing.assert_array_equal(gradients[0][:half], 0.0)
+
+
 def test_production_forward_without_tape_runs_default_step_only(test, device):
     model = _build_box_chain_on_plane(device)
     solver = _solver(model, {**_CONTACT_OPTIONS, "nesterov_momentum": False}, _options())
@@ -520,6 +562,7 @@ for _device in get_test_devices():
         test_production_gradient_matches_finite_difference,
         test_production_gradient_matches_mirrored,
         test_residual_guard_flags_zeroes_and_refines,
+        test_residual_guard_keeps_independent_input_adjoints,
         test_production_forward_without_tape_runs_default_step_only,
         test_production_forward_rejects_unsupported_configs,
         test_backward_keeps_barrier_flags,
