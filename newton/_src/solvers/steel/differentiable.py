@@ -621,6 +621,8 @@ class DifferentiableStep:
                     array.zero_()
             return state_out
         b = self.buffers(state_out)
+        if wp._src.context.runtime.tape is not None:
+            b.gradients.zero()
         if self.world_diagnostics:
             self._record_world_adjoint(b, state_in, control, leaving=True)
         # The wrench recursion accumulates into body_ft_s; buffers are reused when a state is stepped into again.
@@ -1044,6 +1046,9 @@ class DifferentiableStep:
         # Every contact row takes a dense slot, including free-body rows the default budgets as matrix-free.
         max_rows = solver._articulation_constraint_max
         c = b.contact_buffers(contacts)
+        if wp._src.context.runtime.tape is not None:
+            # The step's intermediate adjoints start at zero, so a backward needs only the user arrays zeroed.
+            c.gradients.zero()
         has_contacts = contacts is not None
         c.count.zero_()
         for src, dst in (
@@ -3322,8 +3327,10 @@ class _StepBuffers:
         model = solver.model
         device = model.device
 
+        self.gradients = _GradientPool(device)
+
         def zeros(shape, dtype=wp.float32):
-            return wp.zeros(shape, dtype=dtype, device=device, requires_grad=True)
+            return self.gradients.array(shape, dtype)
 
         bodies, dofs = model.body_count, model.joint_dof_count
         self.body_q = zeros(bodies, wp.transform)
@@ -3362,6 +3369,7 @@ class _StepBuffers:
             self.H[size] = zeros((n_arts, size, size))
             self.L[size] = zeros((n_arts, size, size))
             self.factor_tmp[size] = zeros((n_arts, 2, size, size))
+        self.gradients.allocate()
 
     def diagnostics(self) -> DifferentiableDiagnostics:
         if self._diagnostics is None:
@@ -3398,6 +3406,8 @@ class _StepBuffers:
             self._forward[:4], (state_out.joint_q, state_out.joint_qd, state_out.body_q, state_out.body_qd), strict=True
         ):
             wp.copy(target, source)
+        for shadow in self._forward[4:]:
+            shadow.grad.zero_()
 
     @property
     def forward_joint_q(self) -> wp.array:
@@ -3473,8 +3483,12 @@ class _ContactBuffers:
         worlds, rows = solver._world_count, solver._articulation_constraint_max + band_rows
         self.rows = rows
 
+        self.gradients = _GradientPool(device)
+
         def zeros(shape, dtype=wp.float32, requires_grad=True):
-            return wp.zeros(shape, dtype=dtype, device=device, requires_grad=requires_grad)
+            if requires_grad:
+                return self.gradients.array(shape, dtype)
+            return wp.zeros(shape, dtype=dtype, device=device)
 
         self.count = zeros(1, wp.int32, False)
         self.point0 = zeros(capacity, wp.vec3, False)
@@ -3588,6 +3602,42 @@ class _ContactBuffers:
             self.J[size] = zeros((n_arts, rows, size))
             self.Y[size] = zeros((n_arts, rows, size))
             self.Y_tmp[size] = zeros((n_arts, rows, size), requires_grad=False)
+        self.gradients.allocate()
+
+
+class _GradientPool:
+    """One allocation backing the gradients of a buffer set's arrays, so one memset zeroes them all."""
+
+    _ALIGN = 256
+
+    def __init__(self, device):
+        self.device = device
+        self.arrays = []
+        self.buffer = None
+
+    def array(self, shape, dtype) -> wp.array:
+        array = wp.zeros(shape, dtype=dtype, device=self.device)
+        self.arrays.append(array)
+        return array
+
+    def allocate(self) -> None:
+        """Give every array requested so far a gradient view into one zeroed buffer."""
+        offsets, total = [], 0
+        for array in self.arrays:
+            offsets.append(total)
+            total += -(-array.capacity // self._ALIGN) * self._ALIGN
+        self.buffer = wp.zeros(max(total, 1), dtype=wp.uint8, device=self.device)
+        for array, offset in zip(self.arrays, offsets, strict=True):
+            array.grad = wp.array(
+                ptr=self.buffer.ptr + offset,
+                dtype=array.dtype,
+                shape=array.shape,
+                capacity=array.capacity,
+                device=self.device,
+            )
+
+    def zero(self) -> None:
+        self.buffer.zero_()
 
 
 @wp.kernel
