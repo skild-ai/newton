@@ -440,7 +440,6 @@ def test_immobile_spin_row_keeps_gradients_finite(test, device):
         newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
         control = model.control(requires_grad=True)
         control.joint_target_q.assign(np.array([0.0, 0.01, 0.01], np.float32))
-        control.joint_f.assign(np.array([0.5, 0.0, 0.0], np.float32))
         pipeline.collide(states[0], contacts)
         test.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
         tape = wp.Tape()
