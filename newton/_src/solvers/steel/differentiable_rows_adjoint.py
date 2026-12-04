@@ -316,6 +316,8 @@ def project_tau_adjoint_joint(
 def crba_adjoint_dof(
     group_to_art: wp.array[int],
     articulation_dof_start: wp.array[int],
+    dof_start: wp.array[int],
+    dof_entries: wp.array[int],
     crba_body: wp.array3d[int],
     crba_dofs: wp.array3d[int],
     joint_S_s: wp.array[wp.spatial_vector],
@@ -327,23 +329,26 @@ def crba_adjoint_dof(
     joint_S_s_bar: wp.array[wp.spatial_vector],
     drive_K_bar: wp.array[float],
 ):
-    """H_rc = S_a . I_c S_d (+ K on the diagonal): the adjoint into one DOF's motion subspace and drive stiffness."""
+    """H_rc = S_a . I_c S_d (+ K on the diagonal): the adjoint into one DOF's motion subspace and drive stiffness,
+    over the entries naming the DOF in order."""
     group, local = wp.tid()
     dof = articulation_dof_start[group_to_art[group]] + local
+    key = group * size + local
     total = wp.spatial_vector()
-    for row in range(size):
-        for col in range(size):
-            body = crba_body[group, row, col]
-            h = H_bar[group, row, col]
-            if body < 0 or h == 0.0:
-                continue
-            a = crba_dofs[group, row, 2 * col]
-            d = crba_dofs[group, row, 2 * col + 1]
-            inertia = body_I_c[body]
-            if a == dof:
-                total += h * (inertia * joint_S_s[d])
-            if d == dof:
-                total += h * (wp.transpose(inertia) * joint_S_s[a])
+    for e in range(dof_start[key], dof_start[key + 1]):
+        flat = dof_entries[e]
+        row = (flat // size) % size
+        col = flat % size
+        h = H_bar[group, row, col]
+        if h == 0.0:
+            continue
+        a = crba_dofs[group, row, 2 * col]
+        d = crba_dofs[group, row, 2 * col + 1]
+        inertia = body_I_c[crba_body[group, row, col]]
+        if a == dof:
+            total += h * (inertia * joint_S_s[d])
+        if d == dof:
+            total += h * (wp.transpose(inertia) * joint_S_s[a])
     joint_S_s_bar[dof] = joint_S_s_bar[dof] + total
     if drive_K_bar and drive_K[dof] > 0.0:
         drive_K_bar[dof] = drive_K_bar[dof] + H_bar[group, local, local]
@@ -351,10 +356,8 @@ def crba_adjoint_dof(
 
 @wp.kernel
 def crba_adjoint_body(
-    body_to_articulation: wp.array[int],
-    articulation_response_dof_count: wp.array[int],
-    art_group_idx: wp.array[int],
-    crba_body: wp.array3d[int],
+    body_start: wp.array[int],
+    body_entries: wp.array[int],
     crba_dofs: wp.array3d[int],
     joint_S_s: wp.array[wp.spatial_vector],
     size: int,
@@ -362,24 +365,21 @@ def crba_adjoint_body(
     # outputs, accumulated
     body_I_c_bar: wp.array[wp.spatial_matrix],
 ):
-    """H_rc = S_a . I_c S_d: the adjoint into one body's composite inertia, over its group's entries in order."""
+    """H_rc = S_a . I_c S_d: the adjoint into one body's composite inertia, over its entries in order."""
     body = wp.tid()
-    art = body_to_articulation[body]
-    if art < 0 or articulation_response_dof_count[art] != size:
+    start = body_start[body]
+    end = body_start[body + 1]
+    if end == start:
         return
-    group = art_group_idx[art]
     total = wp.spatial_matrix()
-    found = int(0)
-    for row in range(size):
-        for col in range(size):
-            if crba_body[group, row, col] != body:
-                continue
-            h = H_bar[group, row, col]
-            if h == 0.0:
-                continue
+    for e in range(start, end):
+        flat = body_entries[e]
+        group = flat // (size * size)
+        row = (flat // size) % size
+        col = flat % size
+        h = H_bar[group, row, col]
+        if h != 0.0:
             total += h * wp.outer(
                 joint_S_s[crba_dofs[group, row, 2 * col]], joint_S_s[crba_dofs[group, row, 2 * col + 1]]
             )
-            found = 1
-    if found != 0:
-        body_I_c_bar[body] = body_I_c_bar[body] + total
+    body_I_c_bar[body] = body_I_c_bar[body] + total

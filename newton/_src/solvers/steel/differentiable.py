@@ -456,6 +456,7 @@ class DifferentiableStep:
         # order crba_fill_par_dof forms dot(S_ancestor, I_c * S_descendant); -1 marks a zero entry.
         self.crba_body = {}
         self.crba_dofs = {}
+        self.crba_gathers = {}
         dof_start = solver._model_plan.articulation_dof_start
         for size in solver._size_groups:
             arts = np.flatnonzero(solver._model_plan.response_dof_count == size)
@@ -479,6 +480,7 @@ class DifferentiableStep:
                         dofs[group, r, c] = (ancestor, descendant)
             self.crba_body[size] = wp.array(body, dtype=wp.int32, device=device)
             self.crba_dofs[size] = wp.array(dofs.reshape(len(arts), size, size * 2), dtype=wp.int32, device=device)
+            self.crba_gathers[size] = _crba_gathers(body, dofs, dof_start[arts], model.body_count, device)
         self.mass_update_mask = wp.ones(model.articulation_count, dtype=wp.int32, device=device)
         # Ordered rows: each size group's articulations listed per world, for the fixed-order sums.
         self.world_groups_by_size = {}
@@ -1655,12 +1657,15 @@ class DifferentiableStep:
         H, crba_body, crba_dofs = b.H[size], self.crba_body[size], self.crba_dofs[size]
 
         def backward():
+            dof_start, dof_entries, body_start, body_entries = self.crba_gathers[size]
             wp.launch(
                 rows_adjoint.crba_adjoint_dof,
                 dim=(n_arts, size),
                 inputs=[
                     solver._group_to_art[size],
                     solver._articulation_dof_start,
+                    dof_start,
+                    dof_entries,
                     crba_body,
                     crba_dofs,
                     b.joint_S_s,
@@ -1676,10 +1681,8 @@ class DifferentiableStep:
                 rows_adjoint.crba_adjoint_body,
                 dim=solver.model.body_count,
                 inputs=[
-                    solver._body_to_articulation,
-                    solver._articulation_response_dof_count,
-                    solver._art_group_idx,
-                    crba_body,
+                    body_start,
+                    body_entries,
                     crba_dofs,
                     b.joint_S_s,
                     size,
@@ -6649,3 +6652,33 @@ def _forward_mismatch(
         for i in range(joint_qd_start[joint], joint_qd_start[joint + 1]):
             largest = wp.max(largest, wp.abs(shadow_qd[i] - forward_qd[i]))
     mismatch[world] = largest
+
+
+def _crba_gathers(body: np.ndarray, dofs: np.ndarray, art_dof_start: np.ndarray, body_count: int, device):
+    """Static CSR lists of one size group's mass-matrix entries: per (group, local DOF) the entries naming the DOF,
+    per body the entries of its composite inertia, as flat ``(group * size + row) * size + col`` indices."""
+    groups, size = body.shape[0], body.shape[1]
+    flat = np.arange(groups * size * size, dtype=np.int64)
+    valid = body.reshape(-1) >= 0
+    base = np.repeat(np.asarray(art_dof_start, dtype=np.int64), size * size)
+    local_a = dofs[..., 0].reshape(-1) - base
+    local_d = dofs[..., 1].reshape(-1) - base
+    group = flat // (size * size)
+    keys = np.concatenate([(group * size + local_a)[valid], (group * size + local_d)[valid & (local_d != local_a)]])
+    items = np.concatenate([flat[valid], flat[valid & (local_d != local_a)]])
+    order = np.argsort(keys, kind="stable")
+    dof_start = np.concatenate(([0], np.cumsum(np.bincount(keys, minlength=groups * size)))).astype(np.int32)
+    body_keys = body.reshape(-1)[valid].astype(np.int64)
+    body_order = np.argsort(body_keys, kind="stable")
+    body_start = np.concatenate(([0], np.cumsum(np.bincount(body_keys, minlength=body_count)))).astype(np.int32)
+
+    def device_array(values):
+        values = np.asarray(values, dtype=np.int32)
+        return wp.array(values if values.size else np.zeros(1, np.int32), dtype=wp.int32, device=device)
+
+    return (
+        device_array(dof_start),
+        device_array(items[order]),
+        device_array(body_start),
+        device_array(flat[valid][body_order]),
+    )
