@@ -295,14 +295,16 @@ class DifferentiableOptions:
     ``pgs_adjoint="implicit"`` or ``"barrier"`` and accepts Nesterov momentum, contact warm start, colored and
     propagation solves, ``parallel_tree`` and ``update_mass_matrix_interval > 1`` (whose stale mass matrix the
     adjoint treats as fresh). Without an active :class:`warp.Tape` only the default step runs."""
-    forward_residual_tolerance: float = 1.0e-3
+    forward_residual_tolerance: float = 1.0e-2
     """Largest row relative-velocity change ``|C (lambda' - lambda)|`` [m/s or rad/s] one further plain sweep may
     make at the production forward's impulses before the world is flagged :attr:`DifferentiableDiagnostics.FORWARD_UNCONVERGED`. Checked
     only with :attr:`world_diagnostics`."""
     forward_residual_policy: Literal["flag", "zero", "refine"] = "flag"
     """What an unconverged production-forward world gets: ``"flag"`` keeps its adjoint, ``"zero"`` zeroes its input
     adjoints when the backward leaves the step, ``"refine"`` linearizes at the impulses after
-    :attr:`forward_refine_sweeps` more plain sweeps (the forward is unchanged) and zeroes worlds still unconverged."""
+    :attr:`forward_refine_sweeps` more plain sweeps (the forward is unchanged) and zeroes worlds still unconverged.
+    Refining moves the linearization away from the impulses the forward applied, so it does not make the adjoint
+    match differences of the forward more closely."""
     forward_refine_sweeps: int = 16
     """Plain sweeps of ``forward_residual_policy="refine"``."""
 
