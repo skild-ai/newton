@@ -150,10 +150,7 @@ def test_implicit_sliding_gradient_matches_finite_difference(test, device):
 
 def test_implicit_rejects_unlinearized_laws(test, device):
     model = _build_slider_on_plane(device)
-    for name, options in (
-        ("friction patches", {**_FRICTION_OPTIONS, "friction_anchor_beta": None}),
-        ("joint velocity limits", {**_FRICTION_OPTIONS, "enable_joint_velocity_limits": True}),
-    ):
+    for name, options in (("friction patches", {**_FRICTION_OPTIONS, "friction_anchor_beta": None}),):
         with test.subTest(case=name), test.assertRaises(NotImplementedError):
             SolverSteel(
                 model,

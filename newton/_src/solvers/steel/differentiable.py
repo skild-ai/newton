@@ -69,6 +69,7 @@ from .kernels import (
     accumulate_torsion_wrenches_from_impulses,
     advance_world_contact_counters,
     allocate_joint_velocity_limit_slots,
+    allocate_mimic_slots,
     allocate_physx_drive_slots,
     allocate_rigid_velocity_limit_slots,
     allocate_world_contact_slots,
@@ -96,6 +97,7 @@ from .kernels import (
     joint_limit_effective_gap,
     mixed_contact_restitution,
     populate_joint_velocity_limit_J_for_size,
+    populate_mimic_J_for_size,
     populate_physx_drive_J_for_size,
     prescribed_relative_contact_target,
     remove_free_root_transport_from_qdd,
@@ -139,6 +141,7 @@ _taped_zero_unattached_parent_wrenches = _taped(zero_unattached_parent_wrenches)
 _taped_subtract_arrays = _taped(subtract_arrays)
 _taped_populate_physx_drive_J_for_size = _taped(populate_physx_drive_J_for_size)
 _taped_compute_physx_pgs_drive_desc = _taped(compute_physx_pgs_drive_desc)
+_taped_populate_mimic_J_for_size = _taped(populate_mimic_J_for_size)
 
 
 @contextmanager
@@ -179,11 +182,12 @@ def validate_differentiable_model(solver: SolverSteel) -> None:
     plan = solver._model_plan
     checks = (
         (solver._velocity_limits_fused, "fuse_joint_velocity_limits=False"),
-        (solver._mimic_count or solver._connect_count, "no mimic or loop-closing joints"),
+        (solver._connect_count, "no loop-closing joints"),
         (
             not np.array_equal(plan.articulation_joint_end, solver.model.articulation_start.numpy()[1:]),
-            "no mimic or loop-closing joints",
+            "no loop-closing joints",
         ),
+        (solver._preelim_active, "enable_bilateral_preelimination=False"),
         (solver._adhesion_enabled, "no steel:adhesion"),
         (solver._distance_limit_count, "no DISTANCE joint limits"),
     )
@@ -763,6 +767,7 @@ class DifferentiableStep:
             or solver._enable_joint_velocity_limits
             or solver._has_rigid_body_velocity_limits
             or solver._has_drive_rows
+            or solver._mimic_count
         ):
             v_out = self._solve_dense_rows(b, state_in, control, contacts, v_out, dt)
         wp.launch(
@@ -949,6 +954,8 @@ class DifferentiableStep:
         drives = solver._has_drive_rows
         if drives:
             self._reserve_drive_rows(c, state_in, control)
+        if solver._mimic_count:
+            self._reserve_mimic_rows(c, state_in.joint_q)
         if solver._enable_joint_limits:
             self._reserve_joint_limit_rows(c, state_in.joint_q, v_hat, dt)
         if solver._enable_joint_velocity_limits:
@@ -1538,7 +1545,6 @@ class DifferentiableStep:
             (patches, "friction_anchor_beta=0 (no friction patches)"),
             (drives, "no PhysX drive rows"),
             (solver._contact_torsion_enabled, "no contact torsion"),
-            (solver._enable_joint_velocity_limits, "enable_joint_velocity_limits=False"),
             (self.pgs_adjoint == "barrier" and self.smooth_contact is not None, "smooth_contact=None"),
         )
         for unsupported, requirement in checks:
@@ -1719,13 +1725,68 @@ class DifferentiableStep:
             bands.append((4 * TILE_LANES, split, self.barrier_max_slots))
         return bands
 
-    def _reserve_rows(self, launch, slot_counter: wp.array, world_index=None) -> None:
+    def _reserve_rows(self, launch, slot_counter: wp.array, world_index=None, ordered: bool = False) -> None:
         """Reserve one row family like the default's _reserve_rows: per world in articulation order if ordered."""
         solver = self.solver
         world_index = solver._articulation_world_index if world_index is None else world_index
         # The reservation scans launch without record_tape; the rows they reserve are frozen topology.
         with _untaped():
-            solver._reserve_rows(world_index, slot_counter, launch)
+            solver._reserve_rows(world_index, slot_counter, launch, ordered=ordered)
+
+    def _reserve_mimic_rows(self, c: _ContactBuffers, joint_q: wp.array) -> None:
+        """The default's mimic rows; their violation ``phi`` is taped from ``joint_q``."""
+        solver = self.solver
+        model = solver.model
+
+        def launch(mode):
+            wp.launch(
+                allocate_mimic_slots,
+                dim=solver._mimic_count,
+                inputs=[
+                    solver._mimic_equality,
+                    solver._equality_enabled,
+                    solver._mimic_world,
+                    solver._articulation_constraint_max,
+                ],
+                outputs=[
+                    solver._mimic_slot,
+                    c.slot_counter,
+                    solver._dense_first_rejected_slot,
+                    solver._row_dropped_dense,
+                    mode,
+                    solver._row_cursor,
+                ],
+                device=model.device,
+                record_tape=False,
+            )
+
+        self._reserve_rows(launch, c.slot_counter, solver._mimic_world_index, ordered=True)
+        for size in solver._size_groups:
+            if size not in solver._mimic_sizes:
+                continue
+            wp.launch(
+                _taped_populate_mimic_J_for_size,
+                dim=solver._n_arts_by_size[size],
+                inputs=[
+                    solver._articulation_dof_start,
+                    solver._art_to_world,
+                    solver._group_to_art[size],
+                    solver._mimic_slot,
+                    solver._mimic_art_start,
+                    solver._mimic_art_list,
+                    solver._mimic_dof0,
+                    solver._mimic_dof1,
+                    solver._mimic_q0,
+                    solver._mimic_q1,
+                    solver._mimic_equality,
+                    solver._mimic_owner,
+                    solver._equality_polycoef,
+                    solver._joint_mimic_coeffs,
+                    joint_q,
+                ],
+                outputs=[c.J[size], c.row_type, c.row_parent, c.row_mu, c.phi, c.target_velocity],
+                device=model.device,
+            )
 
     def _reserve_drive_rows(self, c: _ContactBuffers, state_in: State, control: Control) -> None:
         """allocate_physx_drive_slots off the tape; the rows' targets and errors are written on it."""
