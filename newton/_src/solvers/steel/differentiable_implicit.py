@@ -19,13 +19,16 @@ per world. Row equations:
 - free-body rolling pairs as sliding pairs (radius ``mu_r lambda_n``); a free-body spin row as a sticking spin row, or
   ``dtau = s mu_s dlambda_n`` at its bound
 
-where ``w = rhs + C lambda`` and ``eps_i = regularization * C_ii`` damps the backward system only. A contact row
-regularized by the forward (``row_w < 1``) solves ``w_i + D_i lambda_i = 0`` with ``D_i = diag_i (1 - row_w) / row_w``,
-so its active equation adds ``D_i`` and differentiates it in ``diag_i``. Friction coefficients are constant. Worlds
-with other row kinds or a zero pivot get NaN gradients.
+where ``w = rhs + C lambda``, ``lambda_n`` is the pair's normal load (with friction patches, the sum over its region's
+ring of normal rows) and ``eps_i = regularization * C_ii`` damps the backward system only. A contact row regularized
+by the forward (``row_w < 1``) solves ``w_i + D_i lambda_i = 0`` with ``D_i = diag_i (1 - row_w) / row_w``, so its
+active equation adds ``D_i`` and differentiates it in ``diag_i``. Friction coefficients are constant. Worlds with other
+row kinds or a zero pivot get NaN gradients.
 
 A velocity-limit impulse only grows during the solve, so it can stop at ``lambda > 0`` with ``w > 0`` (stuck). Its
-value then depends on the sweep history, which no fixed-point linearization sees, so such a world is unsupported too.
+value then depends on the sweep history, which no fixed-point linearization sees, so such a world is unsupported too,
+unless ``freeze_stuck``: then the stuck impulse is a constant, as the production forward's history-dependent
+velocity-limit impulses are.
 """
 
 from __future__ import annotations
@@ -137,6 +140,13 @@ def spin_slide_entry(
 
 
 @wp.func
+def _immobile_held(row_class: int, mobility: float) -> bool:
+    """A row the linearization holds at ``w = 0`` whose own mobility ``C_ii`` is zero."""
+    held = row_class == ROW_ACTIVE or row_class == ROW_STICK or row_class == ROW_SPIN_STICK
+    return held and mobility <= 0.0
+
+
+@wp.func
 def regularized_compliance(
     world: int, i: int, regularize: int, row_type: wp.array2d[int], row_w: wp.array2d[float]
 ) -> float:
@@ -184,6 +194,14 @@ def limit_row_state(
     return LIMIT_ROW_STUCK
 
 
+@wp.func
+def _in_ring(row_type: wp.array2d[int], ring: wp.array2d[int], patches: int, world: int, parent: int, j: int):
+    """Whether row ``j`` is a normal row whose load bounds the friction pair of normal row ``parent``."""
+    if patches == 0:
+        return j == parent
+    return row_type[world, j] == PGS_CONSTRAINT_TYPE_CONTACT and ring[world, j] == ring[world, parent]
+
+
 @wp.kernel
 def pgs_implicit_adjoint(
     row_count: wp.array[int],
@@ -201,8 +219,11 @@ def pgs_implicit_adjoint(
     torsion_group: wp.array2d[int],
     torsion_radius: wp.array2d[float],
     smooth_normal: int,
+    patches: int,
+    ring: wp.array2d[int],
     regularization: float,
     slide_tolerance: float,
+    freeze_stuck: int,
     skip_world: wp.array[int],
     M: wp.array3d[float],
     row_class: wp.array2d[int],
@@ -247,14 +268,17 @@ def pgs_implicit_adjoint(
                     row_class[world, i] = ROW_ACTIVE
                 else:
                     M[world, i, i] = 1.0
-                    if state == LIMIT_ROW_STUCK:
+                    if state == LIMIT_ROW_STUCK and freeze_stuck == 0:
                         row_class[world, i] = ROW_UNSUPPORTED
                         unsupported += 1
         elif kind == PGS_CONSTRAINT_TYPE_FRICTION or kind == PGS_CONSTRAINT_TYPE_CONTACT_ROLLING:
             parent = row_parent[world, i]
             if i == pair_first_row(kind, parent) and i + 1 < m:
                 sib = i + 1
-                load = lam[world, parent]
+                load = float(0.0)
+                for j in range(m):
+                    if _in_ring(row_type, ring, patches, world, parent, j):
+                        load += lam[world, j]
                 mu = row_mu[world, i]
                 radius = mu * load
                 t0 = lam[world, i]
@@ -285,7 +309,9 @@ def pgs_implicit_adjoint(
                     alpha += regularization * 0.5 * (C[world, i, i] + C[world, sib, sib])
                     M[world, i, i] = d0
                     M[world, i, sib] = d1
-                    M[world, i, parent] = M[world, i, parent] - mu
+                    for j in range(m):
+                        if _in_ring(row_type, ring, patches, world, parent, j):
+                            M[world, i, j] = M[world, i, j] - mu
                     for j in range(m):
                         M[world, sib, j] = p0 * C[world, i, j] + p1 * C[world, sib, j]
                     M[world, sib, i] = M[world, sib, i] + alpha * p0
@@ -296,7 +322,7 @@ def pgs_implicit_adjoint(
             parent = row_parent[world, i]
             bound = wp.max(row_mu[world, i] * lam[world, parent], 0.0)
             tau = lam[world, i]
-            if bound <= 0.0:
+            if bound <= 0.0 or C[world, i, i] <= 0.0:
                 M[world, i, i] = 1.0
             elif wp.abs(tau) < bound * (1.0 - slide_tolerance):
                 for j in range(m):
@@ -310,7 +336,8 @@ def pgs_implicit_adjoint(
         elif kind == PGS_CONSTRAINT_TYPE_TORSION and torsion != 0:
             bound = spin_bound(world, i, m, row_type, row_parent, row_mu, torsion_group, torsion_radius, lam)
             tau = lam[world, i]
-            if bound <= 0.0:
+            # A spin row without mobility (e.g. between two bodies whose relative spin no DOF moves) stays at zero.
+            if bound <= 0.0 or C[world, i, i] <= 0.0:
                 M[world, i, i] = 1.0
             elif wp.abs(tau) < bound * (1.0 - slide_tolerance):
                 for j in range(m):
@@ -328,6 +355,13 @@ def pgs_implicit_adjoint(
             M[world, i, i] = 1.0
             row_class[world, i] = ROW_UNSUPPORTED
             unsupported += 1
+    # A held row without mobility (no DOF moves its velocity) keeps its impulse: it adds no equation.
+    for i in range(m):
+        if _immobile_held(row_class[world, i], C[world, i, i]):
+            for j in range(m):
+                M[world, i, j] = 0.0
+            M[world, i, i] = 1.0
+            row_class[world, i] = ROW_FROZEN
 
     # In-place LU with partial pivoting: row k of the factors is original row perm[k].
     for i in range(m):
@@ -489,8 +523,11 @@ def pgs_implicit_adjoint_tiled(
     torsion_group: wp.array2d[int],
     torsion_radius: wp.array2d[float],
     smooth_normal: int,
+    patches: int,
+    ring: wp.array2d[int],
     regularization: float,
     slide_tolerance: float,
+    freeze_stuck: int,
     skip_world: wp.array[int],
     M: wp.array3d[float],
     row_class: wp.array2d[int],
@@ -535,7 +572,7 @@ def pgs_implicit_adjoint_tiled(
                         M[world, i, j] = C[world, i, j] + wp.where(i == j, reg, 0.0)
                     if lane == 0:
                         row_class[world, i] = ROW_ACTIVE
-                elif state == LIMIT_ROW_STUCK:
+                elif state == LIMIT_ROW_STUCK and freeze_stuck == 0:
                     unsupported += 1
                     if lane == 0:
                         row_class[world, i] = ROW_UNSUPPORTED
@@ -544,6 +581,12 @@ def pgs_implicit_adjoint_tiled(
             if i == pair_first_row(kind, parent) and i + 1 < m:
                 sib = i + 1
                 load = lam[world, parent]
+                if patches != 0:
+                    part_load = float(0.0)
+                    for j in range(lane, m, LANES):
+                        if _in_ring(row_type, ring, patches, world, parent, j):
+                            part_load += lam[world, j]
+                    load = wp.tile_extract(wp.tile_sum(wp.tile(part_load)), 0)
                 mu = row_mu[world, i]
                 radius = mu * load
                 t0 = lam[world, i]
@@ -575,7 +618,9 @@ def pgs_implicit_adjoint_tiled(
                         alpha += regularization * 0.5 * (C[world, i, i] + C[world, sib, sib])
                         for j in range(lane, m, LANES):
                             radial = wp.where(j == i, d0, 0.0) + wp.where(j == sib, d1, 0.0)
-                            M[world, i, j] = radial - wp.where(j == parent, mu, 0.0)
+                            M[world, i, j] = radial - wp.where(
+                                _in_ring(row_type, ring, patches, world, parent, j), mu, 0.0
+                            )
                             M[world, sib, j] = (
                                 p0 * C[world, i, j]
                                 + p1 * C[world, sib, j]
@@ -589,7 +634,7 @@ def pgs_implicit_adjoint_tiled(
             parent = row_parent[world, i]
             bound = wp.max(row_mu[world, i] * lam[world, parent], 0.0)
             tau = lam[world, i]
-            if bound > 0.0:
+            if bound > 0.0 and C[world, i, i] > 0.0:
                 if wp.abs(tau) < bound * (1.0 - slide_tolerance):
                     reg = regularization * C[world, i, i]
                     for j in range(lane, m, LANES):
@@ -605,7 +650,7 @@ def pgs_implicit_adjoint_tiled(
         elif kind == PGS_CONSTRAINT_TYPE_TORSION and torsion != 0:
             bound = spin_bound(world, i, m, row_type, row_parent, row_mu, torsion_group, torsion_radius, lam)
             tau = lam[world, i]
-            if bound > 0.0:
+            if bound > 0.0 and C[world, i, i] > 0.0:
                 if wp.abs(tau) < bound * (1.0 - slide_tolerance):
                     reg = regularization * C[world, i, i]
                     for j in range(lane, m, LANES):
@@ -624,9 +669,17 @@ def pgs_implicit_adjoint_tiled(
             unsupported += 1
             if lane == 0:
                 row_class[world, i] = ROW_UNSUPPORTED
+    _barrier()
+    for i in range(m):
+        if _immobile_held(row_class[world, i], C[world, i, i]):
+            for j in range(lane, m, LANES):
+                M[world, i, j] = wp.where(i == j, 1.0, 0.0)
+    _barrier()
     if lane == 0:
         for i in range(m):
             perm[world, i] = i
+            if _immobile_held(row_class[world, i], C[world, i, i]):
+                row_class[world, i] = ROW_FROZEN
     _barrier()
 
     # LU with partial pivoting: lane i % LANES owns row i during elimination.

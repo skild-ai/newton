@@ -8,15 +8,27 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_TORSION
 from newton.solvers import SolverSteel, steel
+from newton.tests.steel._fixtures import set_torsion_radius
 from newton.tests.steel.test_differentiable import (
     _CONTACT_OPTIONS,
     _DT,
+    _LIMIT_FORCE,
     _arm_on_box_inputs,
     _build_arm_on_box_stack,
     _build_box_chain_on_plane,
+    _build_limited_chain,
     _build_slider_on_plane,
     _contact_inputs,
+    _limited_rollout,
+)
+from newton.tests.steel.test_differentiable_implicit import (
+    _PATCH_DT,
+    _PATCH_OPTIONS,
+    _build_patch_boxes,
+    _held_grasps,
+    _sliding_boxes,
 )
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
@@ -307,6 +319,173 @@ def test_production_forward_rejects_unsupported_configs(test, device):
             _solver(model, {**_CONTACT_OPTIONS, "nesterov_momentum": False, **kwargs}, _options())
 
 
+def _patch_rollout(device, options, *, differentiable, recompute_at=None, steps=24):
+    """Pushed boxes on patch friction; with ``recompute_at``, that step is solved twice around a history restore."""
+    worlds = 3
+    model = _build_patch_boxes(device, worlds, requires_grad=differentiable)
+    solver = _solver(model, options, _options() if differentiable else None)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64 * worlds, contact_matching="latest")
+    contacts = pipeline.contacts()
+    states = [model.state(requires_grad=differentiable) for _ in range(steps + 1)]
+    newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+    control = model.control()
+    joint_f = np.zeros((worlds, 6), np.float32)
+    joint_f[:, 0] = (6.0, 15.0, 30.0)
+    joint_f[:, 5] = 0.3
+    history = None
+    for k in range(steps):
+        control.joint_f.assign((joint_f if k >= 8 else 0.0 * joint_f).reshape(-1))
+        pipeline.collide(states[k], contacts)
+        if k == recompute_at:
+            history = solver.save_step_history()
+            solver.step(states[k], states[k + 1], control, contacts, _PATCH_DT)
+            first = states[k + 1].joint_qd.numpy().copy()
+            solver.restore_step_history(history)
+        tape = wp.Tape() if differentiable else None
+        if tape is not None:
+            tape.__enter__()
+        solver.step(states[k], states[k + 1], control, contacts, _PATCH_DT)
+        if tape is not None:
+            tape.__exit__(None, None, None)
+        if k == recompute_at:
+            np.testing.assert_array_equal(states[k + 1].joint_qd.numpy(), first)
+    return states, solver
+
+
+def _patch_option_sets(device):
+    sets = {"patches": {**_PATCH_OPTIONS, "iterations": 16, "nesterov_momentum": False}}
+    sets["patches_warmstart"] = {**sets["patches"], "contact_warmstart": True}
+    if wp.get_device(device).is_cuda:
+        sets["patches_nesterov"] = {**_PATCH_OPTIONS, "iterations": 16}
+        sets["patches_nesterov_warmstart"] = {**sets["patches_nesterov"], "contact_warmstart": True}
+    return sets
+
+
+def test_production_patch_forward_matches_default_bitwise(test, device):
+    """friction_anchor_beta=0.2: the production forward is the default step, and the gather reproduces it."""
+    for name, options in _patch_option_sets(device).items():
+        reference, _ = _patch_rollout(device, options, differentiable=False)
+        result, solver = _patch_rollout(device, options, differentiable=True)
+        with test.subTest(options=name):
+            for k in range(1, len(result)):
+                for attribute in ("joint_q", "joint_qd", "body_q", "body_qd"):
+                    np.testing.assert_array_equal(
+                        getattr(result[k], attribute).numpy(), getattr(reference[k], attribute).numpy()
+                    )
+                diagnostics = solver.differentiable_diagnostics(result[k])
+                test.assertLess(float(diagnostics.forward_mismatch.numpy().max()), 1.0e-4)
+                test.assertFalse(np.any(diagnostics.flags.numpy() & steel.DifferentiableDiagnostics.FORWARD_LAYOUT))
+                # The guard sweeps patch rows against their region's pooled load, as the solve does.
+                test.assertLess(float(diagnostics.forward_residual.numpy().max()), 1.0e-3)
+
+
+def test_step_history_restore_repeats_a_step(test, device):
+    """save/restore_step_history around a repeated step: the repeat and the rest of the rollout are unchanged."""
+    for name, options in _patch_option_sets(device).items():
+        with test.subTest(options=name):
+            reference, _ = _patch_rollout(device, options, differentiable=False)
+            repeated, _ = _patch_rollout(device, options, differentiable=False, recompute_at=14)
+            np.testing.assert_array_equal(repeated[-1].joint_qd.numpy(), reference[-1].joint_qd.numpy())
+            # The production forward recomputed inside a tape, as a checkpointing trainer does.
+            taped, _ = _patch_rollout(device, options, differentiable=True, recompute_at=14)
+            np.testing.assert_array_equal(taped[-1].joint_qd.numpy(), reference[-1].joint_qd.numpy())
+
+
+def test_production_patch_gradient_matches_finite_difference(test, device):
+    """Patch friction with the production forward: implicit and barrier against central differences of it."""
+    for scene, floors in ((_sliding_boxes(), (0.999, 0.97)), (_held_grasps(), (0.999, 0.99))):
+        for adjoint, floor in zip(("implicit", "barrier"), floors, strict=True):
+            cosines, plan = scene.cosines(device, adjoint, forward="production")
+            with test.subTest(scene=scene.build.__name__, adjoint=adjoint):
+                test.assertEqual(plan.implicit_status.numpy().tolist(), [0, 0])
+                test.assertTrue(np.all(cosines > floor), cosines)
+
+
+def _build_closed_jaws(device):
+    """Two prismatic pads of one articulation pressed together: their contact's spin row has no mobility."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    newton.solvers.SolverSteel.register_custom_attributes(builder)
+    cfg = newton.ModelBuilder.ShapeConfig(mu=1.0, restitution=0.0)
+    base = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01))
+    joints = [builder.add_joint_revolute(-1, base, axis=(0.0, 0.0, 1.0), armature=0.01)]
+    for side in (-1.0, 1.0):
+        pad = builder.add_link(
+            mass=0.2,
+            inertia=wp.mat33(np.eye(3) * 2.0e-4),
+            xform=wp.transform(wp.vec3(0.0149 * side, 0.0, 0.0), wp.quat_identity()),
+        )
+        builder.add_shape_box(pad, hx=0.015, hy=0.03, hz=0.03, cfg=cfg)
+        joints.append(
+            builder.add_joint_prismatic(
+                base,
+                pad,
+                parent_xform=wp.transform(wp.vec3(0.0149 * side, 0.0, 0.0), wp.quat_identity()),
+                axis=(-side, 0.0, 0.0),
+                target_ke=300.0,
+                target_kd=20.0,
+                armature=0.01,
+            )
+        )
+    builder.add_articulation(joints)
+    model = builder.finalize(device=device, requires_grad=True)
+    set_torsion_radius(model, 0.01)
+    return model
+
+
+def test_immobile_spin_row_keeps_gradients_finite(test, device):
+    """A torsion group whose spin row no DOF moves is held at zero, instead of a singular adjoint system."""
+    for adjoint in ("implicit", "barrier"):
+        model = _build_closed_jaws(device)
+        solver = _solver(model, {"friction_anchor_beta": 0.0, "nesterov_momentum": False}, _options(adjoint))
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=64)
+        contacts = pipeline.contacts()
+        states = [model.state(requires_grad=True) for _ in range(2)]
+        newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+        control = model.control(requires_grad=True)
+        control.joint_target_q.assign(np.array([0.0, 0.01, 0.01], np.float32))
+        pipeline.collide(states[0], contacts)
+        test.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
+        tape = wp.Tape()
+        with tape:
+            solver.step(states[0], states[1], control, contacts, _DT)
+        rows = states[1]._steel_differentiable_buffers.contacts
+        spin = rows.row_type.numpy()[0, : rows.row_count.numpy()[0]] == PGS_CONSTRAINT_TYPE_TORSION
+        test.assertTrue(np.any(spin))
+        tape.backward(grads={states[1].joint_qd: wp.ones_like(states[1].joint_qd)})
+        with test.subTest(adjoint=adjoint):
+            test.assertTrue(np.all(np.isfinite(states[0].joint_qd.grad.numpy())))
+            test.assertTrue(np.all(np.isfinite(control.joint_target_q.grad.numpy())))
+            test.assertEqual(solver._differentiable_step.implicit_status.numpy().tolist(), [0, 0])
+
+
+def test_production_velocity_limit_impulses_reproduce_forward(test, device):
+    """Joint velocity-limit rows at their bound: the linearization reproduces the default step's velocities."""
+    options = {
+        "enable_joint_limits": True,
+        "enable_joint_velocity_limits": True,
+        "velocity_limit_activation_fraction": 0.7,
+        "nesterov_momentum": wp.get_device(device).is_cuda,
+    }
+    model = _build_limited_chain(device, velocity_limit=1.5)
+    solver = _solver(model, options, _options())
+    tape = wp.Tape()
+    states, _ = _limited_rollout(model, solver, 4.0 * _LIMIT_FORCE, 30, tape=tape)
+    held = 0
+    for state in states[1:]:
+        diagnostics = solver.differentiable_diagnostics(state)
+        test.assertLess(float(diagnostics.forward_mismatch.numpy().max()), 1.0e-4)
+        rows = state._steel_differentiable_buffers.contacts
+        count = int(rows.row_count.numpy()[0])
+        kinds = rows.row_type.numpy()[0, :count]
+        impulses = rows.impulses[solver._iterations].numpy()[0, :count]
+        held += int(np.sum((kinds == 4) & (impulses > 0.0)))
+    test.assertGreater(held, 0)
+    # Impulses the stateless projection left inside the limit are history: held constant, not a NaN world.
+    tape.backward(grads={states[-1].joint_qd: wp.ones_like(states[-1].joint_qd)})
+    test.assertTrue(np.all(np.isfinite(states[0].joint_qd.grad.numpy())))
+    test.assertEqual(solver._differentiable_step.implicit_status.numpy().tolist(), [0, 0])
+
+
 def test_backward_keeps_barrier_flags(test, device):
     """The leaving pass rewrites only the adjoint bit; the barrier's fallback bit survives the backward."""
     model = _build_box_chain_on_plane(device)
@@ -333,8 +512,20 @@ for _device in get_test_devices():
         test_production_forward_without_tape_runs_default_step_only,
         test_production_forward_rejects_unsupported_configs,
         test_backward_keeps_barrier_flags,
+        test_production_patch_forward_matches_default_bitwise,
+        test_step_history_restore_repeats_a_step,
+        test_production_patch_gradient_matches_finite_difference,
+        test_production_velocity_limit_impulses_reproduce_forward,
     ):
         add_function_test(TestSteelDifferentiableProduction, _test.__name__, _test, devices=[_device])
+    if _device.is_cuda:
+        # Contact torsion is CUDA-only.
+        add_function_test(
+            TestSteelDifferentiableProduction,
+            test_immobile_spin_row_keeps_gradients_finite.__name__,
+            test_immobile_spin_row_keeps_gradients_finite,
+            devices=[_device],
+        )
 
 
 if __name__ == "__main__":

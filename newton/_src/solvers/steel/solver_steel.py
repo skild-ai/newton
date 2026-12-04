@@ -1709,6 +1709,20 @@ class _FrictionGapOption(_StepOption):
         super().__set__(instance, value)
 
 
+class SteelStepHistory:
+    """Buffers of :meth:`SolverSteel.save_step_history`: the carried patch anchors and warm-start impulses."""
+
+    def __init__(self, solver: "SolverSteel"):
+        self.solver = solver
+        self.warmstart = {
+            name: wp.empty_like(value)
+            for name, value in vars(solver).items()
+            if name.startswith("_ws_") and isinstance(value, wp.array)
+        }
+        patches = solver._friction_patches
+        self.patches = patches.history_buffers() if solver._friction_anchors_enabled and patches.view.enabled else None
+
+
 class SolverSteel(SolverBase, CouplingInterface):
     """Reduced-coordinate articulated dynamics with a projected Gauss-Seidel constraint solve.
 
@@ -9819,6 +9833,38 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._status_snapshot_event = wp.Event(device)
             wp.get_stream(device).record_event(self._status_snapshot_event)
         self._status_snapshot_checked = False
+
+    def save_step_history(self, history: SteelStepHistory | None = None) -> SteelStepHistory:
+        """Copy the history a step carries into the next (friction-patch anchors, contact warm start).
+
+        Pass a previous result to reuse its buffers, as inside a captured graph. Restore it with
+        :meth:`restore_step_history` before replaying a step, e.g. a recomputed forward inside a backward pass.
+
+        .. experimental::
+
+            The carried state covered may change without prior notice.
+        """
+        if history is None:
+            history = SteelStepHistory(self)
+        for name, copy in history.warmstart.items():
+            wp.copy(copy, getattr(self, name))
+        if history.patches is not None:
+            self._friction_patches.copy_history(history.patches)
+        return history
+
+    def restore_step_history(self, history: SteelStepHistory) -> None:
+        """Restore the history saved by :meth:`save_step_history` into this solver.
+
+        .. experimental::
+
+            The carried state covered may change without prior notice.
+        """
+        if history.solver is not self:
+            raise ValueError("history was saved from another solver")
+        for name, copy in history.warmstart.items():
+            wp.copy(getattr(self, name), copy)
+        if history.patches is not None:
+            self._friction_patches.copy_history(history.patches, restore=True)
 
     def differentiable_diagnostics(self, state_out: State) -> DifferentiableDiagnostics:
         """Return the per-world backward diagnostics of the step that wrote ``state_out``.
