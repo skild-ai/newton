@@ -106,8 +106,13 @@ def test_production_band_forward_is_default(test, device):
             banded.step(state, output, controls[1], band_contacts, 1.0 / 240.0)
         tape.backward(grads={output.joint_qd: wp.ones(band_model.joint_dof_count, dtype=float, device=device)})
         test.assertTrue(np.all(np.isfinite(state.joint_qd.grad.numpy())))
-        band_rows += int(banded.differentiable_diagnostics(output).band_rows.numpy().sum())
+        diagnostics = banded.differentiable_diagnostics(output)
+        band_rows += int(diagnostics.band_rows.numpy().sum())
         with test.subTest(step=k):
+            # The linearization reproduces the default step from the gathered impulses, torsion spin rows included.
+            test.assertLess(float(diagnostics.forward_mismatch.numpy().max()), 1.0e-3)
+            layout = diagnostics.flags.numpy() & steel.DifferentiableDiagnostics.FORWARD_LAYOUT
+            test.assertFalse(np.any(layout))
             np.testing.assert_array_equal(output.joint_qd.numpy(), states[k + 1].joint_qd.numpy())
             np.testing.assert_array_equal(output.joint_q.numpy(), states[k + 1].joint_q.numpy())
     test.assertGreater(band_rows, 0)

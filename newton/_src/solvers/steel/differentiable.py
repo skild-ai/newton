@@ -2093,6 +2093,9 @@ class DifferentiableStep:
                 solver._row_type,
                 solver._mf_row_type,
                 propagation_row_type,
+                int(solver._contact_torsion_enabled),
+                c.torsion_group,
+                solver._contact_torsion_group,
             ],
             outputs=[lam, flags],
             device=device,
@@ -6594,12 +6597,16 @@ def _gather_contact_rows(
     dense_row_type: wp.array2d[int],
     mf_row_type: wp.array2d[int],
     propagation_row_type: wp.array2d[int],
+    torsion: int,
+    torsion_group: wp.array2d[int],
+    forward_torsion_group: wp.array2d[int],
     impulses: wp.array2d[float],
     flags: wp.array[int],
 ):
     """Copy each contact's solved rows from the default step's family and slot to this layout's slot.
 
-    A contact whose rows the default step dropped keeps zero impulses, as the forward applied none.
+    A contact whose rows the default step dropped keeps zero impulses, as the forward applied none. A contact in a
+    torsion group also copies its group's spin row, which both layouts name per normal row.
     """
     c = wp.tid()
     if c >= contact_count[0]:
@@ -6638,6 +6645,20 @@ def _gather_contact_rows(
         if kind != row_type[world, row]:
             wp.atomic_or(flags, world, _FORWARD_LAYOUT)
         impulses[world, row] = value
+    if torsion == 0:
+        return
+    spin = torsion_group[world, first]
+    if spin < 0:
+        return
+    forward_spin = int(-1)
+    if path == 0:
+        forward_spin = forward_torsion_group[world, source]
+    if forward_spin < 0 or forward_spin >= count or dense_row_type[world, forward_spin] != PGS_CONSTRAINT_TYPE_TORSION:
+        # A spin row the default step solved elsewhere (the propagation family) or not at all.
+        wp.atomic_or(flags, world, _FORWARD_LAYOUT)
+        return
+    # Every member of the group writes the same value.
+    impulses[world, spin] = dense_impulses[world, forward_spin]
 
 
 @wp.kernel(enable_backward=False)
