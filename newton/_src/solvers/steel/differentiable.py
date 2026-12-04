@@ -519,6 +519,7 @@ class DifferentiableStep:
         self.implicit_slide_tolerance = 1.0e-3
         self._implicit_scratch = None
         self._hinv_adjoint_scratch = {}
+        self._torsion_gather_scratch = None
         self._barrier_scratch = None
         self._guard_scratch = None
         self.barrier_energy = options.barrier_energy
@@ -1238,7 +1239,10 @@ class DifferentiableStep:
         if patches:
             self._link_patch_rows(c, contacts)
         if solver._contact_torsion_enabled and has_contacts:
-            self._append_torsion_rows(b, c, contacts)
+            if self.production_forward:
+                self._gather_torsion_rows(b, c)
+            else:
+                self._append_torsion_rows(b, c, contacts)
         all_rows = c.row_count
         if self.backward_contact_band is not None and has_contacts:
             all_rows = self._append_band_rows(b, c, contacts)
@@ -3103,6 +3107,89 @@ class DifferentiableStep:
             wp.copy(diagnostics.band_dropped, c.band_dropped)
         self._contact_rows(b, c, contacts, c.band_route, False)
         return c.total_row_count
+
+    def _gather_torsion_rows(self, b: _StepBuffers, c: _ContactBuffers) -> None:
+        """Append the default step's spin rows, in its order, from its device grouping; capturable.
+
+        Each contact of a default-step group points its normal row at the group's spin row; the group's lead
+        writes the row (coefficient, radius, target) and its Jacobian follows the lead normal on the tape.
+        """
+        solver = self.solver
+        device = solver.model.device
+        worlds = solver._world_count
+        flags = b.diagnostics().flags if self.world_diagnostics else b.layout_flags()
+        if self._torsion_gather_scratch is None or self._torsion_gather_scratch[1].shape[0] != c.capacity:
+            self._torsion_gather_scratch = (
+                wp.zeros((worlds, 2), dtype=wp.int32, device=device),
+                wp.zeros((c.capacity, 5), dtype=wp.int32, device=device),
+                wp.zeros(c.capacity, dtype=wp.vec3, device=device),
+            )
+        bases, entries, normals = self._torsion_gather_scratch
+        c.torsion_group.fill_(-1)
+        wp.launch(
+            _torsion_row_bases,
+            dim=worlds,
+            inputs=[solver._constraint_count, solver._row_type, c.rows],
+            outputs=[bases, c.row_count, c.slot_counter, flags, self.status.row_dropped_dense],
+            device=device,
+            record_tape=False,
+        )
+        wp.launch(
+            _gather_torsion_groups,
+            dim=c.capacity,
+            inputs=[
+                c.count,
+                c.world,
+                c.slot,
+                c.normal,
+                c.shape0,
+                c.shape1,
+                solver.model.shape_body,
+                solver._contact_path,
+                solver._contact_slot,
+                solver._contact_torsion_group,
+                solver._row_type,
+                solver._row_parent,
+                solver._row_mu,
+                solver._target_velocity,
+                solver._torsion_row_radius,
+                bases,
+                c.rows,
+            ],
+            outputs=[
+                c.torsion_group,
+                c.row_type,
+                c.row_parent,
+                c.row_mu,
+                c.phi,
+                c.target_velocity,
+                c.row_rebound_velocity,
+                c.row_max_depenetration,
+                c.torsion_radius,
+                entries,
+                normals,
+            ],
+            device=device,
+            record_tape=False,
+        )
+        for size in solver._size_groups:
+            wp.launch(
+                self._ordered(_torsion_jacobian),
+                dim=(c.capacity, size),
+                inputs=[
+                    entries,
+                    normals,
+                    size,
+                    solver._body_to_articulation,
+                    solver._articulation_response_dof_count,
+                    solver._art_group_idx,
+                    solver._articulation_dof_start,
+                    self.body_dof_chain,
+                    b.joint_S_s,
+                ],
+                outputs=[c.J[size]],
+                device=device,
+            )
 
     def _append_torsion_rows(self, b: _StepBuffers, c: _ContactBuffers, contacts: Contacts) -> None:
         """Append one spin row per touching contact group, as the default host torsion preparation does.
@@ -5343,6 +5430,118 @@ def _write_torsion_rows(
     torsion_radius[world, row] = coefficients[e, 1]
 
 
+@wp.kernel(enable_backward=False)
+def _torsion_row_bases(
+    forward_count: wp.array[int],
+    forward_row_type: wp.array2d[int],
+    max_rows: int,
+    # outputs
+    bases: wp.array2d[int],
+    row_count: wp.array[int],
+    slot_counter: wp.array[int],
+    flags: wp.array[int],
+    dropped: wp.array[int],
+):
+    """Per world: the default step's first spin row and this layout's, and the spin rows appended after the others.
+
+    The default step appends its spin rows after every other dense row; a world where they are not last, or do
+    not fit, sets FORWARD_LAYOUT.
+    """
+    world = wp.tid()
+    count = forward_count[world]
+    first = count
+    for row in range(count):
+        if forward_row_type[world, row] == PGS_CONSTRAINT_TYPE_TORSION:
+            first = row
+            break
+    for row in range(first, count):
+        if forward_row_type[world, row] != PGS_CONSTRAINT_TYPE_TORSION:
+            flags[world] = flags[world] | _FORWARD_LAYOUT
+    base = row_count[world]
+    bases[world, 0] = first
+    bases[world, 1] = base
+    spin = count - first
+    if base + spin > max_rows:
+        flags[world] = flags[world] | _FORWARD_LAYOUT
+        dropped[world] = dropped[world] + base + spin - max_rows
+        spin = wp.max(max_rows - base, 0)
+    row_count[world] = base + spin
+    slot_counter[world] = wp.max(slot_counter[world], base + spin)
+
+
+@wp.kernel(enable_backward=False)
+def _gather_torsion_groups(
+    contact_count: wp.array[int],
+    contact_world: wp.array[int],
+    contact_slot: wp.array[int],
+    contact_normal: wp.array[wp.vec3],
+    shape0: wp.array[int],
+    shape1: wp.array[int],
+    shape_body: wp.array[int],
+    forward_path: wp.array[int],
+    forward_slot: wp.array[int],
+    forward_torsion_group: wp.array2d[int],
+    forward_row_type: wp.array2d[int],
+    forward_row_parent: wp.array2d[int],
+    forward_row_mu: wp.array2d[float],
+    forward_target: wp.array2d[float],
+    forward_radius: wp.array2d[float],
+    bases: wp.array2d[int],
+    max_rows: int,
+    # outputs
+    torsion_group: wp.array2d[int],
+    row_type: wp.array2d[int],
+    row_parent: wp.array2d[int],
+    row_mu: wp.array2d[float],
+    row_phi: wp.array2d[float],
+    row_target_velocity: wp.array2d[float],
+    row_rebound_velocity: wp.array2d[float],
+    row_max_depenetration: wp.array2d[float],
+    torsion_radius: wp.array2d[float],
+    entries: wp.array2d[int],
+    normals: wp.array[wp.vec3],
+):
+    """Map each contact's default-step spin row to this layout; the group's lead writes the row and its entry."""
+    c = wp.tid()
+    entries[c, 1] = -1
+    if c >= contact_count[0] or forward_path[c] != 0:
+        return
+    slot = contact_slot[c]
+    source = forward_slot[c]
+    if slot < 0 or source < 0:
+        return
+    world = contact_world[c]
+    forward_spin = forward_torsion_group[world, source]
+    if forward_spin < 0 or forward_row_type[world, forward_spin] != PGS_CONSTRAINT_TYPE_TORSION:
+        return
+    row = bases[world, 1] + forward_spin - bases[world, 0]
+    if forward_spin < bases[world, 0] or row >= max_rows:
+        return
+    torsion_group[world, slot] = row
+    if forward_row_parent[world, forward_spin] != source:
+        return
+    row_type[world, row] = PGS_CONSTRAINT_TYPE_TORSION
+    row_parent[world, row] = slot
+    row_mu[world, row] = forward_row_mu[world, forward_spin]
+    row_phi[world, row] = 0.0
+    row_target_velocity[world, row] = forward_target[world, forward_spin]
+    row_rebound_velocity[world, row] = 0.0
+    row_max_depenetration[world, row] = 0.0
+    torsion_radius[world, row] = forward_radius[world, forward_spin]
+    body_a = int(-1)
+    body_b = int(-1)
+    if shape0[c] >= 0:
+        body_a = shape_body[shape0[c]]
+    if shape1[c] >= 0:
+        body_b = shape_body[shape1[c]]
+    entries[c, 0] = world
+    entries[c, 1] = row
+    entries[c, 2] = slot
+    entries[c, 3] = body_a
+    entries[c, 4] = body_b
+    normals[c] = -contact_normal[c]
+
+
 @wp.kernel
 def _torsion_jacobian(
     rows: wp.array2d[int],
@@ -5360,6 +5559,8 @@ def _torsion_jacobian(
     """Spin-row Jacobian of prepare_torsion_rows: the lead normal's angular projection of each chain DOF."""
     e, dof = wp.tid()
     row = rows[e, 1]
+    if row < 0:
+        return
     body_a = rows[e, 3]
     body_b = rows[e, 4]
     normal = normals[e]
