@@ -3629,7 +3629,8 @@ class _GradientPool:
         for array in self.arrays:
             offsets.append(total)
             total += -(-array.capacity // self._ALIGN) * self._ALIGN
-        self.buffer = wp.zeros(max(total, 1), dtype=wp.uint8, device=self.device)
+        # 128-byte elements keep the element count of multi-GB pools inside Warp's 32-bit array shapes.
+        self.buffer = wp.zeros(max(total // self._ALIGN * 2, 1), dtype=wp.mat44d, device=self.device)
         for array, offset in zip(self.arrays, offsets, strict=True):
             array.grad = wp.array(
                 ptr=self.buffer.ptr + offset,
