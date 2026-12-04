@@ -510,8 +510,9 @@ def test_patch_anchor_birth_gradient_matches_finite_difference(test, device):
 def test_patch_grasp_gradient_matches_finite_difference(test, device):
     """Flat pads holding a lifted box: two pooled patches per grasp, against central differences per world."""
     scene = _held_grasps()
-    # The barrier differentiates its smoothed problem, not the hard forward the differences see.
-    for adjoint, floor in (("implicit", 0.999), ("barrier", 0.99)):
+    # The barrier differentiates its smoothed problem, not the hard forward the differences see. On CUDA the
+    # first world's cosine varies between runs with the atomics' summation order.
+    for adjoint, floor in (("implicit", 0.995), ("barrier", 0.99)):
         cosines, plan = scene.cosines(device, adjoint)
         with test.subTest(adjoint=adjoint):
             test.assertEqual(plan.implicit_status.numpy().tolist(), [0, 0])
