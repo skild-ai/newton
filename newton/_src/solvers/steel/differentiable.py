@@ -76,7 +76,6 @@ from .kernels import (
     allocate_world_contact_slots,
     apply_free_root_transport_to_predictor,
     assign_world_contact_slots,
-    compute_composite_inertia,
     compute_contact_spatial_force_from_impulses,
     compute_link_kinematics,
     compute_link_transform,
@@ -124,7 +123,6 @@ def _taped(kernel: wp.Kernel) -> wp.Kernel:
     return wp.kernel(kernel.func, enable_backward=True, module=wp.get_module(__name__))
 
 
-_taped_compute_composite_inertia = _taped(compute_composite_inertia)
 _taped_compute_velocity_predictor = _taped(compute_velocity_predictor)
 _taped_apply_free_root_transport_to_predictor = _taped(apply_free_root_transport_to_predictor)
 _taped_update_qdd_from_velocity = _taped(update_qdd_from_velocity)
@@ -458,6 +456,7 @@ class DifferentiableStep:
         self.crba_body = {}
         self.crba_dofs = {}
         self.crba_gathers = {}
+        self.composite_lists = _composite_inertia_lists(model, solver._articulation_joint_end.numpy(), device)
         dof_start = solver._model_plan.articulation_dof_start
         for size in solver._size_groups:
             arts = np.flatnonzero(solver._model_plan.response_dof_count == size)
@@ -786,20 +785,17 @@ class DifferentiableStep:
             outputs=[b.tau, b.drive_K],
             device=device,
         )
+        # Each body sums its subtree's spatial inertias, and its adjoint its ancestors' (static lists, no atomics).
+        subtree_start, subtree = self.composite_lists[:2]
         wp.launch(
-            _taped_compute_composite_inertia,
-            dim=model.articulation_count,
-            inputs=[
-                model.articulation_start,
-                solver._articulation_joint_end,
-                self.mass_update_mask,
-                model.joint_ancestor,
-                model.joint_child,
-                b.body_I_s,
-            ],
+            rows_adjoint.composite_inertia,
+            dim=model.body_count,
+            inputs=[subtree_start, subtree, b.body_I_s],
             outputs=[b.body_I_c],
             device=device,
+            record_tape=False,
         )
+        self._record_composite_inertia_adjoint(b)
         for size in solver._size_groups:
             n_arts = solver._n_arts_by_size[size]
             wp.launch(
@@ -1754,6 +1750,25 @@ class DifferentiableStep:
             )
 
         tape.record_func(backward, [L, b.tau, b.joint_qdd])
+
+    def _record_composite_inertia_adjoint(self, b: _StepBuffers) -> None:
+        """Record the composite inertia's adjoint: each body's spatial inertia collects its ancestors' adjoints."""
+        tape = wp._src.context.runtime.tape
+        if tape is None:
+            return
+        model = self.solver.model
+        ancestor_start, ancestors = self.composite_lists[2:]
+
+        def backward():
+            wp.launch(
+                rows_adjoint.composite_inertia_adjoint,
+                dim=model.body_count,
+                inputs=[ancestor_start, ancestors, b.body_I_c.grad],
+                outputs=[b.body_I_s.grad],
+                device=model.device,
+            )
+
+        tape.record_func(backward, [b.body_I_s, b.body_I_c])
 
     def _record_hinv_jt_adjoint(self, L: wp.array, J: wp.array, Y: wp.array, row_count: wp.array, size: int) -> None:
         """Record the atomic-free adjoint of Y = H^-1 J^T into J and the Cholesky factor."""
@@ -6833,3 +6848,36 @@ def _crba_gathers(body: np.ndarray, dofs: np.ndarray, art_dof_start: np.ndarray,
         device_array(body_start),
         device_array(flat[valid][body_order]),
     )
+
+
+def _composite_inertia_lists(model, articulation_joint_end: np.ndarray, device):
+    """CSR lists over bodies: each articulated tree body's subtree (descendants first, itself last) and its
+    ancestors (itself first), from the tree joints of every articulation."""
+    joint_child = model.joint_child.numpy()
+    joint_ancestor = model.joint_ancestor.numpy()
+    articulation_start = model.articulation_start.numpy()
+    subtrees = [[] for _ in range(max(model.body_count, 1))]
+    chains = [[] for _ in range(max(model.body_count, 1))]
+    for art in range(model.articulation_count):
+        start = int(articulation_start[art])
+        for joint in range(start, int(articulation_joint_end[art])):
+            body = int(joint_child[joint])
+            walk = joint
+            while walk >= start:
+                chains[body].append(int(joint_child[walk]))
+                walk = int(joint_ancestor[walk])
+        for joint in range(int(articulation_joint_end[art]) - 1, start - 1, -1):
+            body = int(joint_child[joint])
+            for ancestor in chains[body]:
+                subtrees[ancestor].append(body)
+
+    def csr(lists):
+        counts = np.array([len(x) for x in lists], dtype=np.int64)
+        start = np.concatenate(([0], np.cumsum(counts))).astype(np.int32)
+        flat = np.array([v for x in lists for v in x], dtype=np.int32)
+        return (
+            wp.array(start, dtype=wp.int32, device=device),
+            wp.array(flat if flat.size else np.zeros(1, np.int32), dtype=wp.int32, device=device),
+        )
+
+    return (*csr(subtrees), *csr(chains))

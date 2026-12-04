@@ -449,3 +449,43 @@ def dense_solve_adjoint_factor(
     if b > a:
         return
     L_bar[g, a, b] = L_bar[g, a, b] - (U[g, a] * Z[g, b] + X[g, a] * Wt[g, b])
+
+
+@wp.kernel
+def composite_inertia(
+    subtree_start: wp.array[int],
+    subtree: wp.array[int],
+    body_I_s: wp.array[wp.spatial_matrix],
+    # outputs
+    body_I_c: wp.array[wp.spatial_matrix],
+):
+    """compute_composite_inertia one body per thread: the sum of its subtree's spatial inertias."""
+    body = wp.tid()
+    start = subtree_start[body]
+    end = subtree_start[body + 1]
+    if end == start:
+        return
+    total = wp.spatial_matrix()
+    for e in range(start, end):
+        total += body_I_s[subtree[e]]
+    body_I_c[body] = total
+
+
+@wp.kernel
+def composite_inertia_adjoint(
+    ancestor_start: wp.array[int],
+    ancestors: wp.array[int],
+    body_I_c_bar: wp.array[wp.spatial_matrix],
+    # outputs, accumulated
+    body_I_s_bar: wp.array[wp.spatial_matrix],
+):
+    """Each body's spatial inertia enters its own and every ancestor's composite."""
+    body = wp.tid()
+    start = ancestor_start[body]
+    end = ancestor_start[body + 1]
+    if end == start:
+        return
+    total = wp.spatial_matrix()
+    for e in range(start, end):
+        total += body_I_c_bar[ancestors[e]]
+    body_I_s_bar[body] = body_I_s_bar[body] + total
