@@ -383,3 +383,69 @@ def crba_adjoint_body(
                 joint_S_s[crba_dofs[group, row, 2 * col]], joint_S_s[crba_dofs[group, row, 2 * col + 1]]
             )
     body_I_c_bar[body] = body_I_c_bar[body] + total
+
+
+@wp.kernel
+def dense_solve_adjoint_rows(
+    L: wp.array3d[float],
+    tau: wp.array[float],
+    qdd_bar: wp.array[float],
+    group_to_art: wp.array[int],
+    articulation_dof_start: wp.array[int],
+    n: int,
+    # outputs
+    Z: wp.array2d[float],
+    X: wp.array2d[float],
+    Wt: wp.array2d[float],
+    U: wp.array2d[float],
+    tau_bar: wp.array[float],
+):
+    """qdd = L^-T L^-1 tau per articulation: z = L^-1 tau, x = L^-T z, w = L^-1 qdd_bar, u = L^-T w (= tau_bar)."""
+    g = wp.tid()
+    start = articulation_dof_start[group_to_art[g]]
+    for i in range(n):
+        value = tau[start + i]
+        bar = qdd_bar[start + i]
+        for k in range(i):
+            value -= L[g, i, k] * Z[g, k]
+            bar -= L[g, i, k] * Wt[g, k]
+        diag = L[g, i, i]
+        z = float(0.0)
+        w = float(0.0)
+        if diag != 0.0:
+            z = value / diag
+            w = bar / diag
+        Z[g, i] = z
+        Wt[g, i] = w
+    for i_rev in range(n):
+        i = n - 1 - i_rev
+        value = Z[g, i]
+        bar = Wt[g, i]
+        for k in range(i + 1, n):
+            value -= L[g, k, i] * X[g, k]
+            bar -= L[g, k, i] * U[g, k]
+        diag = L[g, i, i]
+        x = float(0.0)
+        u = float(0.0)
+        if diag != 0.0:
+            x = value / diag
+            u = bar / diag
+        X[g, i] = x
+        U[g, i] = u
+        tau_bar[start + i] = tau_bar[start + i] + u
+
+
+@wp.kernel
+def dense_solve_adjoint_factor(
+    Z: wp.array2d[float],
+    X: wp.array2d[float],
+    Wt: wp.array2d[float],
+    U: wp.array2d[float],
+    # outputs, accumulated
+    L_bar: wp.array3d[float],
+):
+    """L_bar = -(u z^T + x w^T) on the lower triangle the solves read."""
+    g, a, b = wp.tid()
+    if b > a:
+        return
+    L_bar[g, a, b] = L_bar[g, a, b] - (U[g, a] * Z[g, b] + X[g, a] * Wt[g, b])

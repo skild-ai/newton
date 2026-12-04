@@ -523,6 +523,7 @@ class DifferentiableStep:
         self._implicit_scratch = None
         self._hinv_adjoint_scratch = {}
         self._torsion_gather_scratch = None
+        self._solve_adjoint_scratch = {}
         self._barrier_scratch = None
         self._guard_scratch = None
         self.barrier_energy = options.barrier_energy
@@ -540,6 +541,8 @@ class DifferentiableStep:
         self.barrier_status = wp.zeros(5, dtype=wp.int32, device=device)
         # Test switches: the serial factorization adjoint, and serial untaped sweeps on CUDA.
         self._parallel_cholesky_adjoint = True
+        # Test switch: the serial per-articulation Cholesky in place of the default step's tiled one on CUDA.
+        self._tiled_cholesky = True
         self._tiled_sweeps = True
         # Cumulative [unsupported rows, singular pivots] seen by the implicit adjoint.
         self.implicit_status = wp.zeros(2, dtype=wp.int32, device=device)
@@ -816,7 +819,7 @@ class DifferentiableStep:
                 record_tape=False,
             )
             self._record_crba_adjoint(b, size, n_arts)
-            if self._parallel_cholesky_adjoint and wp.get_device(device).is_cuda:
+            if self._tiled_cholesky and self._parallel_cholesky_adjoint and wp.get_device(device).is_cuda:
                 # One block per articulation factors in shared memory; the adjoint is recorded below.
                 wp.launch_tiled(
                     _get_cholesky_kernel(size, wp.get_device(device).arch, solver._tile_threads),
@@ -851,7 +854,9 @@ class DifferentiableStep:
                 ],
                 outputs=[b.joint_qdd],
                 device=device,
+                record_tape=False,
             )
+            self._record_dense_solve_adjoint(b, size, n_arts)
         wp.launch(
             _taped_compute_velocity_predictor,
             dim=model.joint_dof_count,
@@ -1717,6 +1722,38 @@ class DifferentiableStep:
             )
 
         tape.record_func(backward, [b.joint_S_s, b.body_I_c, H])
+
+    def _record_dense_solve_adjoint(self, b: _StepBuffers, size: int, n_arts: int) -> None:
+        """Record the atomic-free adjoint of one size group's qdd = H^-1 tau into tau and the Cholesky factor."""
+        tape = wp._src.context.runtime.tape
+        if tape is None:
+            return
+        solver = self.solver
+        device = solver.model.device
+        scratch = self._solve_adjoint_scratch.get(size)
+        if scratch is None:
+            scratch = tuple(wp.zeros((n_arts, size), dtype=wp.float32, device=device) for _ in range(4))
+            self._solve_adjoint_scratch[size] = scratch
+        Z, X, Wt, U = scratch
+        L = b.L[size]
+
+        def backward():
+            wp.launch(
+                rows_adjoint.dense_solve_adjoint_rows,
+                dim=n_arts,
+                inputs=[L, b.tau, b.joint_qdd.grad, solver._group_to_art[size], solver._articulation_dof_start, size],
+                outputs=[Z, X, Wt, U, b.tau.grad],
+                device=device,
+            )
+            wp.launch(
+                rows_adjoint.dense_solve_adjoint_factor,
+                dim=(n_arts, size, size),
+                inputs=[Z, X, Wt, U],
+                outputs=[L.grad],
+                device=device,
+            )
+
+        tape.record_func(backward, [L, b.tau, b.joint_qdd])
 
     def _record_hinv_jt_adjoint(self, L: wp.array, J: wp.array, Y: wp.array, row_count: wp.array, size: int) -> None:
         """Record the atomic-free adjoint of Y = H^-1 J^T into J and the Cholesky factor."""
