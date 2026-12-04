@@ -13,9 +13,13 @@ per world. Row equations:
 - sticking friction pair: ``dw_t + eps dlambda_t = 0`` on both rows
 - sliding friction pair, ``lambda_t = mu lambda_n d``: ``d^T dlambda_t = mu dlambda_n`` and
   ``(alpha + eps) p^T dlambda_t + p^T dw_t = 0`` with ``p`` perpendicular to ``d`` and ``w_t = -alpha lambda_t``
+- sticking spin row (``|tau| < r (mu sum lambda_n - sum |lambda_t|)`` over its group): ``dw + eps dtau = 0``
+- sliding spin row: ``dtau = s r (mu sum dlambda_n - sum d|lambda_t|)`` with ``s = sign(tau)``
 
-where ``w = rhs + C lambda`` and ``eps_i = regularization * C_ii`` damps the backward system only (the forward solve
-has no such compliance). Friction coefficients are constant. Worlds with other row kinds or a zero pivot get NaN gradients.
+where ``w = rhs + C lambda`` and ``eps_i = regularization * C_ii`` damps the backward system only. A contact row
+regularized by the forward (``row_w < 1``) solves ``w_i + D_i lambda_i = 0`` with ``D_i = diag_i (1 - row_w) / row_w``,
+so its active equation adds ``D_i`` and differentiates it in ``diag_i``. Friction coefficients are constant. Worlds
+with other row kinds or a zero pivot get NaN gradients.
 """
 
 from __future__ import annotations
@@ -26,6 +30,7 @@ from .kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_FRICTION,
     PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
+    PGS_CONSTRAINT_TYPE_TORSION,
     WARP_DETERMINISM_OFF,
 )
 
@@ -38,6 +43,92 @@ ROW_STICK = wp.constant(3)
 ROW_SLIDE_RADIAL = wp.constant(4)
 ROW_SLIDE_TANGENT = wp.constant(5)
 ROW_UNSUPPORTED = wp.constant(6)
+ROW_SPIN_STICK = wp.constant(7)
+ROW_SPIN_SLIDE = wp.constant(8)
+
+
+@wp.func
+def has_tangent_pair(row_type: wp.array2d[int], row_parent: wp.array2d[int], world: int, n: int, m: int):
+    """Whether normal row n is followed by its own sliding pair."""
+    return (
+        n + 2 < m
+        and row_type[world, n + 1] == PGS_CONSTRAINT_TYPE_FRICTION
+        and row_parent[world, n + 1] == n
+        and row_type[world, n + 2] == PGS_CONSTRAINT_TYPE_FRICTION
+        and row_parent[world, n + 2] == n
+    )
+
+
+@wp.func
+def spin_bound(
+    world: int,
+    spin: int,
+    m: int,
+    row_type: wp.array2d[int],
+    row_parent: wp.array2d[int],
+    row_mu: wp.array2d[float],
+    torsion_group: wp.array2d[int],
+    torsion_radius: wp.array2d[float],
+    lam: wp.array2d[float],
+) -> float:
+    """Spin bound of _dense_torsion_sweep at ``lam``: ``r max(mu sum lambda_n - sum |lambda_t|, 0)`` over the group."""
+    load = float(0.0)
+    sliding = float(0.0)
+    for n in range(m):
+        if row_type[world, n] == PGS_CONSTRAINT_TYPE_CONTACT and torsion_group[world, n] == spin:
+            load += wp.max(lam[world, n], 0.0)
+            if has_tangent_pair(row_type, row_parent, world, n, m):
+                a = lam[world, n + 1]
+                b = lam[world, n + 2]
+                sliding += wp.sqrt(a * a + b * b)
+    return torsion_radius[world, spin] * wp.max(wp.max(row_mu[world, spin], 0.0) * load - sliding, 0.0)
+
+
+@wp.func
+def spin_slide_entry(
+    world: int,
+    spin: int,
+    j: int,
+    m: int,
+    sign_radius: float,
+    row_type: wp.array2d[int],
+    row_parent: wp.array2d[int],
+    row_mu: wp.array2d[float],
+    torsion_group: wp.array2d[int],
+    lam: wp.array2d[float],
+) -> float:
+    """d/d lambda_j of ``tau - s r (mu sum lambda_n - sum |lambda_t|)``, the sliding spin row's equation."""
+    if j == spin:
+        return 1.0
+    kind = row_type[world, j]
+    if kind == PGS_CONSTRAINT_TYPE_CONTACT and torsion_group[world, j] == spin:
+        return -sign_radius * wp.max(row_mu[world, spin], 0.0)
+    if kind == PGS_CONSTRAINT_TYPE_FRICTION:
+        parent = row_parent[world, j]
+        if (
+            parent >= 0
+            and torsion_group[world, parent] == spin
+            and has_tangent_pair(row_type, row_parent, world, parent, m)
+        ):
+            a = lam[world, parent + 1]
+            b = lam[world, parent + 2]
+            norm = wp.sqrt(a * a + b * b)
+            if norm > 0.0:
+                return sign_radius * lam[world, j] / norm
+    return 0.0
+
+
+@wp.func
+def regularized_compliance(
+    world: int, i: int, regularize: int, row_type: wp.array2d[int], row_w: wp.array2d[float]
+) -> float:
+    """``(1 - w) / w`` of a contact row the forward regularizes, else 0; the row's compliance is this times diag."""
+    if regularize == 0 or row_type[world, i] != PGS_CONSTRAINT_TYPE_CONTACT:
+        return 0.0
+    w = row_w[world, i]
+    if w >= 1.0 or w <= 0.0:
+        return 0.0
+    return (1.0 - w) / w
 
 
 @wp.kernel
@@ -50,6 +141,12 @@ def pgs_implicit_adjoint(
     rhs: wp.array2d[float],
     lam: wp.array2d[float],
     lam_bar: wp.array2d[float],
+    row_diag: wp.array2d[float],
+    row_w: wp.array2d[float],
+    regularize: int,
+    torsion: int,
+    torsion_group: wp.array2d[int],
+    torsion_radius: wp.array2d[float],
     smooth_normal: int,
     regularization: float,
     slide_tolerance: float,
@@ -62,6 +159,7 @@ def pgs_implicit_adjoint(
     C_bar: wp.array3d[float],
     rhs_bar: wp.array2d[float],
     smooth_bar: wp.array2d[float],
+    row_diag_bar: wp.array2d[float],
     status: wp.array[int],
 ):
     """One world: build M, factor it with partial pivoting, solve M^T u = lambda_bar, scatter -B^T u.
@@ -89,7 +187,8 @@ def pgs_implicit_adjoint(
             elif lam[world, i] > 0.0:
                 for j in range(m):
                     M[world, i, j] = C[world, i, j]
-                M[world, i, i] = M[world, i, i] + regularization * C[world, i, i]
+                compliance = regularized_compliance(world, i, regularize, row_type, row_w) * row_diag[world, i]
+                M[world, i, i] = M[world, i, i] + regularization * C[world, i, i] + compliance
                 row_class[world, i] = ROW_ACTIVE
             else:
                 M[world, i, i] = 1.0
@@ -135,6 +234,23 @@ def pgs_implicit_adjoint(
                     M[world, sib, sib] = M[world, sib, sib] + alpha * p1
                     row_class[world, i] = ROW_SLIDE_RADIAL
                     row_class[world, sib] = ROW_SLIDE_TANGENT
+        elif kind == PGS_CONSTRAINT_TYPE_TORSION and torsion != 0:
+            bound = spin_bound(world, i, m, row_type, row_parent, row_mu, torsion_group, torsion_radius, lam)
+            tau = lam[world, i]
+            if bound <= 0.0:
+                M[world, i, i] = 1.0
+            elif wp.abs(tau) < bound * (1.0 - slide_tolerance):
+                for j in range(m):
+                    M[world, i, j] = C[world, i, j]
+                M[world, i, i] = M[world, i, i] + regularization * C[world, i, i]
+                row_class[world, i] = ROW_SPIN_STICK
+            else:
+                sign_radius = wp.sign(tau) * torsion_radius[world, i]
+                for j in range(m):
+                    M[world, i, j] = spin_slide_entry(
+                        world, i, j, m, sign_radius, row_type, row_parent, row_mu, torsion_group, lam
+                    )
+                row_class[world, i] = ROW_SPIN_SLIDE
         else:
             M[world, i, i] = 1.0
             row_class[world, i] = ROW_UNSUPPORTED
@@ -195,8 +311,12 @@ def pgs_implicit_adjoint(
     for i in range(m):
         cls = row_class[world, i]
         b = float(0.0)
-        if cls == ROW_ACTIVE or cls == ROW_STICK:
+        if cls == ROW_ACTIVE or cls == ROW_STICK or cls == ROW_SPIN_STICK:
             b = -u[world, i]
+            if cls == ROW_ACTIVE:
+                compliance = regularized_compliance(world, i, regularize, row_type, row_w)
+                if compliance != 0.0:
+                    row_diag_bar[world, i] = row_diag_bar[world, i] + b * compliance * lam[world, i]
         elif cls == ROW_SLIDE_RADIAL:
             t0 = lam[world, i]
             t1 = lam[world, i + 1]
@@ -289,6 +409,12 @@ def pgs_implicit_adjoint_tiled(
     rhs: wp.array2d[float],
     lam: wp.array2d[float],
     lam_bar: wp.array2d[float],
+    row_diag: wp.array2d[float],
+    row_w: wp.array2d[float],
+    regularize: int,
+    torsion: int,
+    torsion_group: wp.array2d[int],
+    torsion_radius: wp.array2d[float],
     smooth_normal: int,
     regularization: float,
     slide_tolerance: float,
@@ -301,6 +427,7 @@ def pgs_implicit_adjoint_tiled(
     C_bar: wp.array3d[float],
     rhs_bar: wp.array2d[float],
     smooth_bar: wp.array2d[float],
+    row_diag_bar: wp.array2d[float],
     status: wp.array[int],
 ):
     """pgs_implicit_adjoint with one warp per world: lanes split columns while building, rows while factoring."""
@@ -325,7 +452,10 @@ def pgs_implicit_adjoint_tiled(
                 if lane == 0:
                     row_class[world, i] = ROW_SMOOTH
             elif lam[world, i] > 0.0:
-                reg = regularization * C[world, i, i]
+                reg = (
+                    regularization * C[world, i, i]
+                    + regularized_compliance(world, i, regularize, row_type, row_w) * row_diag[world, i]
+                )
                 for j in range(lane, m, LANES):
                     M[world, i, j] = C[world, i, j] + wp.where(i == j, reg, 0.0)
                 if lane == 0:
@@ -376,6 +506,24 @@ def pgs_implicit_adjoint_tiled(
                         if lane == 0:
                             row_class[world, i] = ROW_SLIDE_RADIAL
                             row_class[world, sib] = ROW_SLIDE_TANGENT
+        elif kind == PGS_CONSTRAINT_TYPE_TORSION and torsion != 0:
+            bound = spin_bound(world, i, m, row_type, row_parent, row_mu, torsion_group, torsion_radius, lam)
+            tau = lam[world, i]
+            if bound > 0.0:
+                if wp.abs(tau) < bound * (1.0 - slide_tolerance):
+                    reg = regularization * C[world, i, i]
+                    for j in range(lane, m, LANES):
+                        M[world, i, j] = C[world, i, j] + wp.where(i == j, reg, 0.0)
+                    if lane == 0:
+                        row_class[world, i] = ROW_SPIN_STICK
+                else:
+                    sign_radius = wp.sign(tau) * torsion_radius[world, i]
+                    for j in range(lane, m, LANES):
+                        M[world, i, j] = spin_slide_entry(
+                            world, i, j, m, sign_radius, row_type, row_parent, row_mu, torsion_group, lam
+                        )
+                    if lane == 0:
+                        row_class[world, i] = ROW_SPIN_SLIDE
         else:
             unsupported += 1
             if lane == 0:
@@ -449,8 +597,12 @@ def pgs_implicit_adjoint_tiled(
     for i in range(m):
         cls = row_class[world, i]
         b = float(0.0)
-        if cls == ROW_ACTIVE or cls == ROW_STICK:
+        if cls == ROW_ACTIVE or cls == ROW_STICK or cls == ROW_SPIN_STICK:
             b = -u[world, i]
+            if cls == ROW_ACTIVE and lane == 0:
+                compliance = regularized_compliance(world, i, regularize, row_type, row_w)
+                if compliance != 0.0:
+                    row_diag_bar[world, i] = row_diag_bar[world, i] + b * compliance * lam[world, i]
         elif cls == ROW_SLIDE_RADIAL:
             t0 = lam[world, i]
             t1 = lam[world, i + 1]

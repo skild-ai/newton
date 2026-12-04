@@ -2573,15 +2573,32 @@ _PRODUCTION_PROFILE = {
 }
 
 
-def _build_gripper(device, *, requires_grad=True, round_fingers=False):
+def _build_gripper(device, *, requires_grad=True, round_fingers=False, worlds=1):
     """A lift and two prismatic fingers squeezing a free box on the ground, with contact torsion on every shape.
 
-    The box carries the speed and depenetration bounds of production task objects.
+    The box carries the speed and depenetration bounds of production task objects. ``worlds > 1`` replicates the
+    gripper and box over a shared ground.
     """
-    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
-    newton.solvers.SolverSteel.register_custom_attributes(builder)
     cfg = newton.ModelBuilder.ShapeConfig(mu=0.8, restitution=0.0)
-    builder.add_ground_plane(cfg=cfg)
+    if worlds == 1:
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+        newton.solvers.SolverSteel.register_custom_attributes(builder)
+        builder.add_ground_plane(cfg=cfg)
+        _add_gripper(builder, cfg, round_fingers)
+    else:
+        robot = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+        newton.solvers.SolverSteel.register_custom_attributes(robot)
+        _add_gripper(robot, cfg, round_fingers)
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+        newton.solvers.SolverSteel.register_custom_attributes(builder)
+        builder.replicate(robot, worlds, spacing=(1.0, 0.0, 0.0))
+        builder.add_ground_plane(cfg=cfg)
+    model = builder.finalize(device=device, requires_grad=requires_grad)
+    set_torsion_radius(model, 0.01)
+    return model
+
+
+def _add_gripper(builder, cfg, round_fingers):
     # The rigid-body bounds production task objects carry.
     box = builder.add_body(
         xform=wp.transform(wp.vec3(0.0, 0.0, 0.0495), wp.quat_identity()),
@@ -2637,9 +2654,6 @@ def _build_gripper(device, *, requires_grad=True, round_fingers=False):
             )
         )
     builder.add_articulation(joints)
-    model = builder.finalize(device=device, requires_grad=requires_grad)
-    set_torsion_radius(model, 0.01)
-    return model
 
 
 def _production_solver(model, profile, differentiable=False):

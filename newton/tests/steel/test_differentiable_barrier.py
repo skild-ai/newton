@@ -48,10 +48,35 @@ class _Problem:
             self.lam[i, :m] = w["lam"]
             self.pair[i, :m] = w["pair"]
 
-    def solve(self, rhs, C, phi, lam_bar, *, energy, smooth_gap=1, dt=0.01, iterations=40, lanes=32):
-        """Barrier impulses and the VJP (rhs_bar, C_bar, phi_bar) for cotangent ``lam_bar``."""
+    def solve(
+        self,
+        rhs,
+        C,
+        phi,
+        lam_bar,
+        *,
+        energy,
+        smooth_gap=1,
+        dt=0.01,
+        iterations=40,
+        lanes=32,
+        diag=None,
+        row_w=None,
+        torsion_group=None,
+        torsion_radius=None,
+        lam=None,
+    ):
+        """Barrier impulses and the VJP (rhs_bar, C_bar, phi_bar, diag_bar) for cotangent ``lam_bar``."""
         device = self.device
         n = len(self.worlds)
+        shape = self.rhs.shape
+        regularize = int(row_w is not None)
+        torsion = int(torsion_group is not None)
+        diag = np.zeros(shape) if diag is None else diag
+        row_w = np.ones(shape) if row_w is None else row_w
+        torsion_group = np.full(shape, -1) if torsion_group is None else torsion_group
+        torsion_radius = np.zeros(shape) if torsion_radius is None else torsion_radius
+        lam = self.lam if lam is None else lam
 
         def array(x, dtype=wp.float32):
             return wp.array(np.ascontiguousarray(x), dtype=dtype, device=device)
@@ -60,6 +85,7 @@ class _Problem:
             "C_bar": wp.zeros((n, _ROWS, _ROWS), dtype=wp.float32, device=device),
             "rhs_bar": wp.zeros((n, _ROWS), dtype=wp.float32, device=device),
             "phi_bar": wp.zeros((n, _ROWS), dtype=wp.float32, device=device),
+            "diag_bar": wp.zeros((n, _ROWS), dtype=wp.float32, device=device),
             "impulse": wp.zeros((n, _ROWS), dtype=wp.float32, device=device),
             "handled": wp.zeros(n, dtype=wp.int32, device=device),
             "residual": wp.zeros(n, dtype=wp.float32, device=device),
@@ -80,10 +106,17 @@ class _Problem:
                 array(rhs),
                 array(rhs),
                 array(phi),
-                array(self.lam),
+                array(lam),
                 array(lam_bar),
                 array(self.pair, wp.int32),
                 array(np.zeros_like(self.pair), wp.int32),
+                array(diag),
+                array(row_w),
+                regularize,
+                torsion,
+                array(torsion_group, wp.int32),
+                array(torsion_radius),
+                1.0e-3,
                 energy,
                 0.2,
                 1.0,

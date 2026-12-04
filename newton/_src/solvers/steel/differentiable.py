@@ -224,6 +224,7 @@ class SmoothContactLaw:
 
 _NONFINITE_STATE = wp.constant(1)
 _NONFINITE_ADJOINT = wp.constant(2)
+_BARRIER_BAND_DROPPED = wp.constant(64)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -240,12 +241,11 @@ class DifferentiableOptions:
     ``"truncated"`` differentiates only the last :attr:`truncated_sweeps` sweeps and treats the impulses entering
     them as constant. ``"implicit"`` differentiates the complementarity conditions at the final impulses with one
     dense solve per world, so its cost does not grow with the iteration count; it assumes a converged solve, treats
-    friction coefficients as constant, and requires no contact regularization, friction patches
-    (``friction_anchor_beta=0``), PhysX drive rows, contact torsion or joint velocity limits. A world whose rows it
-    cannot linearize, or whose system is singular, gets NaN input adjoints. ``"barrier"`` keeps the hard forward and
-    differentiates a log-barrier problem on the same rows instead (see :attr:`barrier_energy`); it has the same
-    requirements as ``"implicit"``, and worlds with rows other than contacts, point friction and joint limits fall back
-    to the implicit adjoint."""
+    friction coefficients as constant, and requires no friction patches (``friction_anchor_beta=0``), PhysX drive rows
+    or joint velocity limits. A world whose rows it cannot linearize, or whose system is singular, gets NaN input
+    adjoints. ``"barrier"`` keeps the hard forward and differentiates a log-barrier problem on the same rows instead
+    (see :attr:`barrier_energy`); it has the same requirements as ``"implicit"``, and worlds with rows other than
+    contacts, point friction, spin rows and joint limits fall back to the implicit adjoint."""
     truncated_sweeps: int = 1
     """Sweeps differentiated by ``pgs_adjoint="truncated"``."""
     implicit_regularization: float = 1.0e-2
@@ -261,9 +261,17 @@ class DifferentiableOptions:
     barrier_damped_residual: float = 1.0e-4
     """Scaled residual above which a world's barrier derivative is row-damped and flagged
     :attr:`DifferentiableDiagnostics.BARRIER_DAMPED`."""
-    barrier_max_rows: int = 80
-    """Largest barrier system (contact rows plus active limit rows) per world; larger worlds take the implicit
-    adjoint and are flagged :attr:`DifferentiableDiagnostics.BARRIER_HARD_ROWS`."""
+    barrier_max_rows: int = 256
+    """Largest barrier system (contact rows, band rows, active limit and spin rows) per world; larger worlds take the
+    implicit adjoint, which ignores band rows, and are flagged :attr:`DifferentiableDiagnostics.BARRIER_HARD_ROWS`."""
+    backward_contact_band: float | None = None
+    """Largest gap [m] of a backward-only contact with ``pgs_adjoint="barrier"``. The forward solves the contacts
+    within the solver's ``contact_gap_gate``; contacts with a gap above the gate and at most this band get normal and
+    friction rows in the barrier backward only, with zero forward impulse. Collide with a shape gap that reaches the
+    band. ``None`` adds no band rows."""
+    barrier_band_rows: int = 192
+    """Rows per world reserved for backward-only band contacts (three per contact); band contacts past it are dropped
+    and flagged :attr:`DifferentiableDiagnostics.BARRIER_BAND_DROPPED`."""
     barrier_smooth_gap: bool = True
     """Replace the contact gap bias of ``pgs_adjoint="barrier"`` by a softplus of width ``dt sqrt(C_ii e)`` with a
     sigmoid-blended Baumgarte slope, in the backward only. The derivative includes the width's dependence on ``C_ii``."""
@@ -294,6 +302,13 @@ class DifferentiableOptions:
             raise ValueError(f"barrier_damped_residual must be finite and >= 0, got {self.barrier_damped_residual}")
         if self.barrier_max_rows < 0:
             raise ValueError(f"barrier_max_rows must be >= 0, got {self.barrier_max_rows}")
+        if self.backward_contact_band is not None:
+            if self.pgs_adjoint != "barrier":
+                raise ValueError("backward_contact_band requires pgs_adjoint='barrier'")
+            if not (math.isfinite(self.backward_contact_band) and self.backward_contact_band > 0.0):
+                raise ValueError(f"backward_contact_band must be finite and > 0, got {self.backward_contact_band}")
+        if self.barrier_band_rows < 0:
+            raise ValueError(f"barrier_band_rows must be >= 0, got {self.barrier_band_rows}")
         if self.zero_nonfinite_adjoints and not self.world_diagnostics:
             raise ValueError("zero_nonfinite_adjoints requires world_diagnostics=True")
 
@@ -316,6 +331,8 @@ class DifferentiableDiagnostics:
     """Flag bit: ``pgs_adjoint="barrier"`` used the row-damped derivative in this world."""
     BARRIER_HARD_ROWS = int(BARRIER_HARD_ROWS)
     """Flag bit: ``pgs_adjoint="barrier"`` fell back to the implicit hard-row derivative in this world."""
+    BARRIER_BAND_DROPPED = int(_BARRIER_BAND_DROPPED)
+    """Flag bit: backward-only band contacts of this world exceeded :attr:`DifferentiableOptions.barrier_band_rows`."""
 
     adjoint_out: wp.array[wp.float32]
     """Norm of the world's adjoints of the output state's joint and body coordinates and velocities when the
@@ -328,6 +345,11 @@ class DifferentiableDiagnostics:
     """Bitwise OR of the flag bits, int32."""
     barrier_residual: wp.array[wp.float32]
     """Scaled residual of the barrier solve the backward differentiated (``pgs_adjoint="barrier"``), else zero."""
+    band_rows: wp.array[wp.int32]
+    """Backward-only band rows of the world (``backward_contact_band``) in this step."""
+    band_dropped: wp.array[wp.int32]
+    """Backward-only band contacts of the world that found no row within
+    :attr:`DifferentiableOptions.barrier_band_rows`."""
 
 
 class DifferentiableStep:
@@ -439,9 +461,14 @@ class DifferentiableStep:
         self.barrier_damped_residual = options.barrier_damped_residual
         self.barrier_smooth_gap = options.barrier_smooth_gap
         self.barrier_tolerance = 1.0e-8
-        self.barrier_max_slots = min(options.barrier_max_rows, solver._articulation_constraint_max)
-        # Cumulative [barrier worlds, damped worlds, hard-row fallback worlds] seen by the barrier adjoint.
-        self.barrier_status = wp.zeros(3, dtype=wp.int32, device=device)
+        self.backward_contact_band = options.backward_contact_band
+        self.band_rows = options.barrier_band_rows if self.backward_contact_band is not None else 0
+        if self.backward_contact_band is not None and solver.contact_gap_gate is None:
+            raise ValueError("backward_contact_band requires contact_gap_gate, the forward's contact gap")
+        self.barrier_max_slots = min(options.barrier_max_rows, solver._articulation_constraint_max + self.band_rows)
+        # Cumulative [barrier worlds, damped worlds, hard-row fallback worlds, band contacts dropped, band rows]
+        # seen by the barrier adjoint.
+        self.barrier_status = wp.zeros(5, dtype=wp.int32, device=device)
         # Test switches: the serial factorization adjoint, and serial untaped sweeps on CUDA.
         self._parallel_cholesky_adjoint = True
         self._tiled_sweeps = True
@@ -1096,125 +1123,28 @@ class DifferentiableStep:
                 outputs=[c.phi],
                 device=device,
             )
-        # Rows: geometry recomputed from this step's FK poses; the contact normal is stop-gradient.
-        wp.launch(
-            self._ordered(_dense_contact_rows),
-            dim=c.capacity,
-            inputs=[
-                c.count,
-                c.point0,
-                c.point1,
-                c.normal,
-                c.shape0,
-                c.shape1,
-                c.margin0,
-                c.margin1,
-                c.world,
-                c.slot,
-                c.art_a,
-                c.art_b,
-                c.path,
-                c.slots_needed,
-                model.shape_body,
-                b.body_q,
-                b.body_v_s,
-                None if contacts is None else contacts.rigid_contact_surface_velocity,
-                solver._prescribed_articulation,
-                b.articulation_origin,
-                solver._shape_mu,
-                model.shape_material_friction_mode,
-                solver._shape_restitution,
-                solver._friction_combine_id,
-                solver._restitution_combine_id,
-                solver._rebound_velocity_threshold,
-                int(solver._contact_shared_anchor),
-                solver._rigid_body_max_depenetration_velocity,
-                solver._body_to_articulation,
-                solver._dummy_is_free_rigid if solver._is_free_rigid is None else solver._is_free_rigid,
-                free_rigid_friction_modes(solver),
-                solver._free_rigid_mu_torsional,
-                solver._free_rigid_mu_rolling,
-                int(solver._contact_friction_shared_anchor),
-                int(patches),
-                c.patch_view.point_a if patches else c.patch_local_a,
-                c.patch_view.phi if patches else c.patch_phi_unused,
-                c.patch_source if patches else c.slot,
-                c.patch_previous_q if patches else c.patch_q0,
-                c.patch_local_a,
-                c.patch_local_b,
-                c.patch_q0,
-            ],
-            outputs=[
-                c.row_type,
-                c.row_parent,
-                c.row_mu,
-                c.phi,
-                c.target_velocity,
-                c.row_rebound_velocity,
-                c.row_max_depenetration,
-            ],
-            device=device,
-        )
-        for size in solver._size_groups:
-            n_arts = solver._n_arts_by_size[size]
-            wp.launch(
-                self._ordered(_dense_contact_jacobian),
-                dim=(c.capacity, size),
-                inputs=[
-                    c.count,
-                    c.point0,
-                    c.point1,
-                    c.normal,
-                    c.shape0,
-                    c.shape1,
-                    c.margin0,
-                    c.margin1,
-                    c.slot,
-                    c.art_a,
-                    c.art_b,
-                    c.path,
-                    c.slots_needed,
-                    size,
-                    solver._articulation_response_dof_count,
-                    solver._art_group_idx,
-                    solver._articulation_dof_start,
-                    b.articulation_origin,
-                    self.body_dof_chain,
-                    b.joint_S_s,
-                    model.shape_body,
-                    b.body_q,
-                    int(solver._contact_shared_anchor),
-                    free_rigid_friction_modes(solver),
-                    solver._free_rigid_mu_torsional,
-                    solver._free_rigid_mu_rolling,
-                    int(solver._contact_friction_shared_anchor),
-                    int(patches),
-                    c.patch_view.point_a if patches else c.patch_local_a,
-                    c.patch_view.point_b if patches else c.patch_local_b,
-                    c.patch_local_a,
-                    c.patch_local_b,
-                    c.patch_q0,
-                ],
-                outputs=[c.J[size]],
-                device=device,
-            )
+        self._contact_rows(b, c, contacts, c.forward_route, patches)
         if patches:
             self._link_patch_rows(c, contacts)
         if solver._contact_torsion_enabled and has_contacts:
             self._append_torsion_rows(b, c, contacts)
+        all_rows = c.row_count
+        if self.backward_contact_band is not None and has_contacts:
+            all_rows = self._append_band_rows(b, c, contacts)
+        rows = c.rows
         for size in solver._size_groups:
             n_arts = solver._n_arts_by_size[size]
             wp.launch(
                 self._ordered(_hinv_jt_dense),
-                dim=n_arts * max_rows,
+                dim=n_arts * rows,
                 inputs=[
                     b.L[size],
                     c.J[size],
                     solver._group_to_art[size],
                     solver._art_to_world,
-                    c.row_count,
+                    all_rows,
                     size,
-                    max_rows,
+                    rows,
                     c.Y_tmp[size],
                 ],
                 outputs=[c.Y[size]],
@@ -1229,13 +1159,13 @@ class DifferentiableStep:
                 world_group_start, world_groups = self.world_groups_by_size[size]
                 wp.launch(
                     self._ordered(_delassus_dense_ordered),
-                    dim=(solver._world_count, max_rows, max_rows),
+                    dim=(solver._world_count, rows, rows),
                     inputs=[
                         c.J[size],
                         c.Y[size],
                         world_group_start,
                         world_groups,
-                        c.row_count,
+                        all_rows,
                         size,
                         c.C_chain[group - 1] if group > 0 else None,
                         c.diag_chain[group - 1] if group > 0 else None,
@@ -1249,15 +1179,15 @@ class DifferentiableStep:
                 continue
             wp.launch(
                 self._ordered(_delassus_dense),
-                dim=n_arts * max_rows * max_rows,
+                dim=n_arts * rows * rows,
                 inputs=[
                     c.J[size],
                     c.Y[size],
                     solver._group_to_art[size],
                     solver._art_to_world,
-                    c.row_count,
+                    all_rows,
                     size,
-                    max_rows,
+                    rows,
                     n_arts,
                 ],
                 outputs=[c.C, c.diag],
@@ -1266,7 +1196,7 @@ class DifferentiableStep:
         wp.launch(
             _taped_finalize_world_diag_cfm,
             dim=solver._world_count,
-            inputs=[c.row_count, c.row_type, solver._cfm],
+            inputs=[all_rows, c.row_type, solver._cfm],
             outputs=[c.diag],
             device=device,
         )
@@ -1292,7 +1222,7 @@ class DifferentiableStep:
             _taped_compute_world_contact_bias,
             dim=solver._world_count,
             inputs=[
-                c.row_count,
+                all_rows,
                 c.phi,
                 c.row_type,
                 c.target_velocity,
@@ -1309,7 +1239,7 @@ class DifferentiableStep:
             # The force-drive update reads J v from the residual; the drive target enters through drive_bias.
             wp.launch(
                 _clear_drive_row_bias,
-                dim=(solver._world_count, max_rows),
+                dim=(solver._world_count, rows),
                 inputs=[c.row_count, c.row_type],
                 outputs=[c.rhs_bias if solver._ordered_rows else c.rhs],
                 device=device,
@@ -1319,9 +1249,9 @@ class DifferentiableStep:
                 world_group_start, world_groups = self.world_groups_by_size[size]
                 wp.launch(
                     self._ordered(_rhs_accum_world_par_row),
-                    dim=solver._world_count * max_rows,
+                    dim=solver._world_count * rows,
                     inputs=[
-                        c.row_count,
+                        all_rows,
                         world_group_start,
                         world_groups,
                         solver._group_to_art[size],
@@ -1329,7 +1259,7 @@ class DifferentiableStep:
                         v_hat,
                         c.J[size],
                         size,
-                        max_rows,
+                        rows,
                         c.rhs_chain[group - 1] if group > 0 else c.rhs_bias,
                     ],
                     outputs=[c.rhs if group == last else c.rhs_chain[group]],
@@ -1340,7 +1270,7 @@ class DifferentiableStep:
                 self._ordered(_rhs_accum_world_par_art),
                 dim=solver._n_arts_by_size[size],
                 inputs=[
-                    c.row_count,
+                    all_rows,
                     solver._art_to_world,
                     solver._articulation_dof_start,
                     v_hat,
@@ -1360,9 +1290,9 @@ class DifferentiableStep:
             row_w = c.row_w
             wp.launch(
                 _smooth_contact_impulse,
-                dim=(solver._world_count, max_rows),
+                dim=(solver._world_count, rows),
                 inputs=[
-                    c.row_count,
+                    all_rows,
                     c.phi,
                     solver._baumgarte,
                     c.row_type,
@@ -1379,9 +1309,9 @@ class DifferentiableStep:
         else:
             wp.launch(
                 _dense_contact_restitution,
-                dim=(solver._world_count, max_rows),
+                dim=(solver._world_count, rows),
                 inputs=[
-                    c.row_count,
+                    all_rows,
                     c.phi,
                     solver._baumgarte,
                     c.row_type,
@@ -1488,10 +1418,20 @@ class DifferentiableStep:
                     device=device,
                     record_tape=record,
                 )
+        if all_rows is not c.row_count:
+            # Band rows carry no forward impulse.
+            wp.launch(
+                _zero_band_impulses,
+                dim=(solver._world_count, rows),
+                inputs=[c.row_count, all_rows],
+                outputs=[c.impulses[solver._iterations]],
+                device=device,
+                record_tape=False,
+            )
         if self.pgs_adjoint == "implicit":
-            self._record_implicit_adjoint(c, rhs, smooth is not None)
+            self._record_implicit_adjoint(c, all_rows, rhs, row_w, smooth is not None)
         elif self.pgs_adjoint == "barrier":
-            self._record_barrier_adjoint(b, c, rhs, dt)
+            self._record_barrier_adjoint(b, c, all_rows, rhs, row_w, dt)
         for size in solver._size_groups:
             n_arts = solver._n_arts_by_size[size]
             wp.launch(
@@ -1503,7 +1443,7 @@ class DifferentiableStep:
                     solver._articulation_dof_start,
                     size,
                     n_arts,
-                    c.row_count,
+                    all_rows,
                     c.Y[size],
                     c.impulses[solver._iterations],
                     v_hat,
@@ -1534,10 +1474,8 @@ class DifferentiableStep:
         """Raise for forward laws the implicit adjoint does not linearize; rows that only appear at runtime poison their world."""
         solver = self.solver
         checks = (
-            (solver._regularization_enabled, "contact_regularization=0"),
             (patches, "friction_anchor_beta=0 (no friction patches)"),
             (drives, "no PhysX drive rows"),
-            (solver._contact_torsion_enabled, "no contact torsion"),
             (solver._enable_joint_velocity_limits, "enable_joint_velocity_limits=False"),
             (self.pgs_adjoint == "barrier" and self.smooth_contact is not None, "smooth_contact=None"),
         )
@@ -1545,13 +1483,15 @@ class DifferentiableStep:
             if unsupported:
                 raise NotImplementedError(f"pgs_adjoint={self.pgs_adjoint!r} requires {requirement}")
 
-    def _record_implicit_adjoint(self, c: _ContactBuffers, rhs: wp.array, smooth: bool) -> None:
+    def _record_implicit_adjoint(
+        self, c: _ContactBuffers, all_rows: wp.array, rhs: wp.array, row_w: wp.array, smooth: bool
+    ) -> None:
         """Record the implicit PGS adjoint on the active tape; the sweeps themselves stay off the tape."""
         tape = wp._src.context.runtime.tape
         if tape is None:
             return
         solver = self.solver
-        worlds, rows = solver._world_count, solver._articulation_constraint_max
+        worlds, rows = solver._world_count, c.rows
         if self._implicit_scratch is None:
             device = solver.model.device
             self._implicit_scratch = (
@@ -1571,7 +1511,7 @@ class DifferentiableStep:
                 dim=(worlds, TILE_LANES) if tiled else worlds,
                 block_dim=TILE_LANES if tiled else 256,
                 inputs=[
-                    c.row_count,
+                    all_rows,
                     c.row_type,
                     c.row_parent,
                     c.row_mu,
@@ -1579,6 +1519,7 @@ class DifferentiableStep:
                     rhs,
                     lam,
                     lam.grad,
+                    *self._row_law_inputs(c, row_w),
                     int(smooth),
                     regularization,
                     tolerance,
@@ -1588,20 +1529,34 @@ class DifferentiableStep:
                     perm,
                     u,
                 ],
-                outputs=[c.C.grad, rhs.grad, c.smooth_impulse.grad, self.implicit_status],
+                outputs=[c.C.grad, rhs.grad, c.smooth_impulse.grad, c.diag.grad, self.implicit_status],
                 device=solver.model.device,
             )
 
-        tape.record_func(backward, [c.C, rhs, lam, c.smooth_impulse])
+        tape.record_func(backward, [c.C, rhs, lam, c.smooth_impulse, c.diag])
 
-    def _record_barrier_adjoint(self, b: _StepBuffers, c: _ContactBuffers, rhs: wp.array, dt: float) -> None:
+    def _row_law_inputs(self, c: _ContactBuffers, row_w: wp.array) -> list:
+        """diag, row_w, regularize, torsion, torsion_group, torsion_radius of the adjoint kernels."""
+        solver = self.solver
+        return [
+            c.diag,
+            row_w,
+            int(solver._regularization_enabled),
+            int(solver._contact_torsion_enabled),
+            c.torsion_group,
+            c.torsion_radius,
+        ]
+
+    def _record_barrier_adjoint(
+        self, b: _StepBuffers, c: _ContactBuffers, all_rows: wp.array, rhs: wp.array, row_w: wp.array, dt: float
+    ) -> None:
         """Record the barrier adjoint on the active tape; worlds it does not handle take the implicit adjoint."""
         tape = wp._src.context.runtime.tape
         if tape is None:
             return
         solver = self.solver
         device = solver.model.device
-        worlds, rows = solver._world_count, solver._articulation_constraint_max
+        worlds, rows = solver._world_count, c.rows
         if self._implicit_scratch is None:
             self._implicit_scratch = (
                 wp.zeros((worlds, rows, rows), dtype=wp.float32, device=device),
@@ -1610,9 +1565,11 @@ class DifferentiableStep:
                 wp.zeros((worlds, rows), dtype=wp.float32, device=device),
             )
         if self._barrier_scratch is None:
+            # The dense barrier matrices only hold systems up to barrier_max_slots.
+            slots = max(self.barrier_max_slots, 1)
             self._barrier_scratch = (
-                wp.zeros((worlds, rows, rows), dtype=wp.float64, device=device),
-                wp.zeros((worlds, rows, rows), dtype=wp.float64, device=device),
+                wp.zeros((worlds, slots, slots), dtype=wp.float64, device=device),
+                wp.zeros((worlds, slots, slots), dtype=wp.float64, device=device),
                 wp.zeros((worlds, VECTOR_ROWS, rows), dtype=wp.float64, device=device),
                 wp.zeros((worlds, rows), dtype=wp.int32, device=device),
                 wp.zeros((worlds, rows), dtype=wp.int32, device=device),
@@ -1631,16 +1588,23 @@ class DifferentiableStep:
             diagnostics = b.diagnostics()
             flags, residual = diagnostics.flags, diagnostics.barrier_residual
         self.barrier_impulse = impulse
+        law = self._row_law_inputs(c, row_w)
+        band = all_rows is not c.row_count
 
         def backward():
             wp.launch(clear_row_pairs, dim=(worlds, rows), outputs=[pair_a, pair_b], device=device)
-            wp.launch(
-                barrier_row_pairs,
-                dim=c.capacity,
-                inputs=[c.count, c.world, c.slot, c.path, c.shape0, c.shape1],
-                outputs=[pair_a, pair_b],
-                device=device,
-            )
+            routes = [(c.world, c.slot, c.path)]
+            if band:
+                routes.append((c.band_world, c.band_slot, c.band_path))
+                wp.launch(_flag_band_drops, dim=worlds, inputs=[c.band_dropped], outputs=[flags], device=device)
+            for world_of, slot_of, path_of in routes:
+                wp.launch(
+                    barrier_row_pairs,
+                    dim=c.capacity,
+                    inputs=[c.count, world_of, slot_of, path_of, c.shape0, c.shape1],
+                    outputs=[pair_a, pair_b],
+                    device=device,
+                )
             handled.zero_()
             for lanes, min_slots, max_slots in self._barrier_bands(device):
                 wp.launch(
@@ -1648,7 +1612,7 @@ class DifferentiableStep:
                     dim=(worlds, lanes),
                     block_dim=lanes,
                     inputs=[
-                        c.row_count,
+                        all_rows,
                         c.row_type,
                         c.row_parent,
                         c.row_mu,
@@ -1660,6 +1624,8 @@ class DifferentiableStep:
                         lam.grad,
                         pair_a,
                         pair_b,
+                        *law,
+                        self.implicit_slide_tolerance,
                         self.barrier_energy,
                         solver._baumgarte,
                         solver._contact_speculative_scale,
@@ -1679,14 +1645,24 @@ class DifferentiableStep:
                         kinds,
                         perm,
                     ],
-                    outputs=[c.C.grad, rhs.grad, c.phi.grad, impulse, handled, residual, flags, self.barrier_status],
+                    outputs=[
+                        c.C.grad,
+                        rhs.grad,
+                        c.phi.grad,
+                        c.diag.grad,
+                        impulse,
+                        handled,
+                        residual,
+                        flags,
+                        self.barrier_status,
+                    ],
                     device=device,
                 )
             wp.launch(
                 pgs_implicit_adjoint,
                 dim=worlds,
                 inputs=[
-                    c.row_count,
+                    all_rows,
                     c.row_type,
                     c.row_parent,
                     c.row_mu,
@@ -1694,6 +1670,7 @@ class DifferentiableStep:
                     rhs,
                     lam,
                     lam.grad,
+                    *law,
                     0,
                     self.implicit_regularization,
                     self.implicit_slide_tolerance,
@@ -1703,20 +1680,25 @@ class DifferentiableStep:
                     implicit_perm,
                     u,
                 ],
-                outputs=[c.C.grad, rhs.grad, c.smooth_impulse.grad, self.implicit_status],
+                outputs=[c.C.grad, rhs.grad, c.smooth_impulse.grad, c.diag.grad, self.implicit_status],
                 device=device,
             )
 
-        tape.record_func(backward, [c.C, rhs, c.phi, lam])
+        tape.record_func(backward, [c.C, rhs, c.phi, lam, c.diag])
 
     def _barrier_bands(self, device) -> list[tuple[int, int, int]]:
-        """(lanes, min_slots, max_slots) per barrier launch: one warp per small world, four per large one."""
+        """(lanes, min_slots, max_slots) per barrier launch: one warp per small world, four or eight per large one."""
         if not wp.get_device(device).is_cuda:
             return [(1, -1, self.barrier_max_slots)]
-        split = min(48, self.barrier_max_slots)
-        bands = [(TILE_LANES, -1, split)]
-        if self.barrier_max_slots > split:
-            bands.append((4 * TILE_LANES, split, self.barrier_max_slots))
+        top = self.barrier_max_slots
+        bands = []
+        low = -1
+        for lanes, limit in ((TILE_LANES, 48), (4 * TILE_LANES, 128), (8 * TILE_LANES, top)):
+            high = min(limit, top)
+            bands.append((lanes, low, high))
+            if high == top:
+                break
+            low = high
         return bands
 
     def _reserve_rows(self, launch, slot_counter: wp.array, world_index=None) -> None:
@@ -2356,6 +2338,178 @@ class DifferentiableStep:
             record_tape=False,
         )
 
+    def _contact_rows(
+        self, b: _StepBuffers, c: _ContactBuffers, contacts: Contacts | None, route: _ContactRoute, patches: bool
+    ) -> None:
+        """Row metadata and Jacobians of the contacts ``route`` assigns rows; the contact normal is stop-gradient."""
+        solver = self.solver
+        model = solver.model
+        device = model.device
+        wp.launch(
+            self._ordered(_dense_contact_rows),
+            dim=c.capacity,
+            inputs=[
+                c.count,
+                c.point0,
+                c.point1,
+                c.normal,
+                c.shape0,
+                c.shape1,
+                c.margin0,
+                c.margin1,
+                route.world,
+                route.slot,
+                route.art_a,
+                route.art_b,
+                route.path,
+                route.slots_needed,
+                model.shape_body,
+                b.body_q,
+                b.body_v_s,
+                None if contacts is None else contacts.rigid_contact_surface_velocity,
+                solver._prescribed_articulation,
+                b.articulation_origin,
+                solver._shape_mu,
+                model.shape_material_friction_mode,
+                solver._shape_restitution,
+                solver._friction_combine_id,
+                solver._restitution_combine_id,
+                solver._rebound_velocity_threshold,
+                int(solver._contact_shared_anchor),
+                solver._rigid_body_max_depenetration_velocity,
+                solver._body_to_articulation,
+                solver._dummy_is_free_rigid if solver._is_free_rigid is None else solver._is_free_rigid,
+                free_rigid_friction_modes(solver),
+                solver._free_rigid_mu_torsional,
+                solver._free_rigid_mu_rolling,
+                int(solver._contact_friction_shared_anchor),
+                int(patches),
+                c.patch_view.point_a if patches else c.patch_local_a,
+                c.patch_view.phi if patches else c.patch_phi_unused,
+                c.patch_source if patches else route.slot,
+                c.patch_previous_q if patches else c.patch_q0,
+                c.patch_local_a,
+                c.patch_local_b,
+                c.patch_q0,
+            ],
+            outputs=[
+                c.row_type,
+                c.row_parent,
+                c.row_mu,
+                c.phi,
+                c.target_velocity,
+                c.row_rebound_velocity,
+                c.row_max_depenetration,
+            ],
+            device=device,
+        )
+        for size in solver._size_groups:
+            wp.launch(
+                self._ordered(_dense_contact_jacobian),
+                dim=(c.capacity, size),
+                inputs=[
+                    c.count,
+                    c.point0,
+                    c.point1,
+                    c.normal,
+                    c.shape0,
+                    c.shape1,
+                    c.margin0,
+                    c.margin1,
+                    route.slot,
+                    route.art_a,
+                    route.art_b,
+                    route.path,
+                    route.slots_needed,
+                    size,
+                    solver._articulation_response_dof_count,
+                    solver._art_group_idx,
+                    solver._articulation_dof_start,
+                    b.articulation_origin,
+                    self.body_dof_chain,
+                    b.joint_S_s,
+                    model.shape_body,
+                    b.body_q,
+                    int(solver._contact_shared_anchor),
+                    free_rigid_friction_modes(solver),
+                    solver._free_rigid_mu_torsional,
+                    solver._free_rigid_mu_rolling,
+                    int(solver._contact_friction_shared_anchor),
+                    int(patches),
+                    c.patch_view.point_a if patches else c.patch_local_a,
+                    c.patch_view.point_b if patches else c.patch_local_b,
+                    c.patch_local_a,
+                    c.patch_local_b,
+                    c.patch_q0,
+                ],
+                outputs=[c.J[size]],
+                device=device,
+            )
+
+    def _append_band_rows(self, b: _StepBuffers, c: _ContactBuffers, contacts: Contacts) -> wp.array:
+        """Rows of backward-only contacts after every world's forward rows; returns the per-world total row count.
+
+        Band contacts are the ones the forward gated out with a gap of at most ``backward_contact_band``. Each takes a
+        normal and two friction rows that the PGS never sweeps, so their forward impulse stays zero.
+        """
+        solver = self.solver
+        model = solver.model
+        device = model.device
+        gate = solver.contact_gap_gate
+        if gate is None or not gate < self.backward_contact_band:
+            raise ValueError(
+                f"backward_contact_band={self.backward_contact_band} needs a smaller contact_gap_gate, got {gate}"
+            )
+        wp.launch(
+            _band_contact_candidates,
+            dim=c.capacity,
+            inputs=[
+                c.count,
+                c.point0,
+                c.point1,
+                c.normal,
+                c.shape0,
+                c.shape1,
+                c.margin0,
+                c.margin1,
+                c.path,
+                model.shape_body,
+                b.body_q,
+                solver._body_to_articulation,
+                solver._art_to_world,
+                solver._articulation_response_dof_count,
+                model.body_flags,
+                solver._body_has_response_dofs,
+                float(gate),
+                float(self.backward_contact_band),
+            ],
+            outputs=[c.band_world, c.band_slot, c.band_art_a, c.band_art_b, c.band_path, c.band_slots_needed],
+            device=device,
+            record_tape=False,
+        )
+        wp.launch(
+            _assign_band_rows,
+            dim=solver._world_count,
+            inputs=[c.count, c.capacity, c.band_world, c.row_count, self.band_rows],
+            outputs=[
+                c.band_slot,
+                c.band_path,
+                c.band_slots_needed,
+                c.total_row_count,
+                c.band_count,
+                c.band_dropped,
+                self.barrier_status,
+            ],
+            device=device,
+            record_tape=False,
+        )
+        if self.world_diagnostics:
+            diagnostics = b.diagnostics()
+            wp.copy(diagnostics.band_rows, c.band_count)
+            wp.copy(diagnostics.band_dropped, c.band_dropped)
+        self._contact_rows(b, c, contacts, c.band_route, False)
+        return c.total_row_count
+
     def _append_torsion_rows(self, b: _StepBuffers, c: _ContactBuffers, contacts: Contacts) -> None:
         """Append one spin row per touching contact group, as the default host torsion preparation does.
 
@@ -2514,6 +2668,8 @@ class _StepBuffers:
                 adjoint_in=wp.zeros(worlds, dtype=wp.float32, device=model.device),
                 flags=wp.zeros(worlds, dtype=wp.int32, device=model.device),
                 barrier_residual=wp.zeros(worlds, dtype=wp.float32, device=model.device),
+                band_rows=wp.zeros(worlds, dtype=wp.int32, device=model.device),
+                band_dropped=wp.zeros(worlds, dtype=wp.int32, device=model.device),
             )
         return self._diagnostics
 
@@ -2525,17 +2681,31 @@ class _StepBuffers:
     def contact_buffers(self, contacts: Contacts | None) -> _ContactBuffers:
         capacity = 1 if contacts is None else contacts.rigid_contact_max
         if self.contacts is None or self.contacts.capacity != capacity:
-            self.contacts = _ContactBuffers(self.owner.solver, capacity)
+            self.contacts = _ContactBuffers(self.owner.solver, capacity, self.owner.band_rows)
         return self.contacts
+
+
+@dataclass(frozen=True)
+class _ContactRoute:
+    """Per-contact solve world, first row, articulations, path and row count, as the row kernels read them."""
+
+    world: wp.array
+    slot: wp.array
+    art_a: wp.array
+    art_b: wp.array
+    path: wp.array
+    slots_needed: wp.array
 
 
 class _ContactBuffers:
     """One step's contact snapshot, frozen topology, dense rows and stored PGS iterates."""
 
-    def __init__(self, solver: SolverSteel, capacity: int):
+    def __init__(self, solver: SolverSteel, capacity: int, band_rows: int):
         device = solver.model.device
         self.capacity = capacity
-        worlds, rows = solver._world_count, solver._articulation_constraint_max
+        # Forward rows, then the backward-only band rows of each world.
+        worlds, rows = solver._world_count, solver._articulation_constraint_max + band_rows
+        self.rows = rows
 
         def zeros(shape, dtype=wp.float32, requires_grad=True):
             return wp.zeros(shape, dtype=dtype, device=device, requires_grad=requires_grad)
@@ -2550,6 +2720,22 @@ class _ContactBuffers:
         self.margin1 = zeros(capacity, wp.float32, False)
         for name in ("world", "slot", "art_a", "art_b", "path", "slots_needed"):
             setattr(self, name, zeros(capacity, wp.int32, False))
+        # Routes of backward-only band contacts: path 0 and a slot after the world's forward rows, else -1.
+        band_capacity = capacity if band_rows else 1
+        for name in ("world", "slot", "art_a", "art_b", "path", "slots_needed"):
+            setattr(self, f"band_{name}", zeros(band_capacity, wp.int32, False))
+        self.forward_route = _ContactRoute(self.world, self.slot, self.art_a, self.art_b, self.path, self.slots_needed)
+        self.band_route = _ContactRoute(
+            self.band_world,
+            self.band_slot,
+            self.band_art_a,
+            self.band_art_b,
+            self.band_path,
+            self.band_slots_needed,
+        )
+        self.total_row_count = zeros(worlds, wp.int32, False)
+        self.band_count = zeros(worlds, wp.int32, False)
+        self.band_dropped = zeros(worlds, wp.int32, False)
         self.slot_counter = zeros(worlds, wp.int32, False)
         self.mf_slot_counter = zeros(worlds, wp.int32, False)
         self.mf_first_rejected = zeros(worlds, wp.int32, False)
@@ -4955,6 +5141,137 @@ def _rigid_velocity_limit_rows(
                 row_mu[world, slot] = 0.0
                 row_phi[world, slot] = 0.0
                 row_target_velocity[world, slot] = -limit
+
+
+@wp.kernel(enable_backward=False)
+def _band_contact_candidates(
+    contact_count: wp.array[int],
+    point0: wp.array[wp.vec3],
+    point1: wp.array[wp.vec3],
+    contact_normal: wp.array[wp.vec3],
+    shape0: wp.array[int],
+    shape1: wp.array[int],
+    margin0: wp.array[float],
+    margin1: wp.array[float],
+    contact_path: wp.array[int],
+    shape_body: wp.array[int],
+    body_q: wp.array[wp.transform],
+    body_to_articulation: wp.array[int],
+    art_to_world: wp.array[int],
+    articulation_response_dof_count: wp.array[int],
+    body_flags: wp.array[wp.int32],
+    body_has_response_dofs: wp.array[int],
+    gate: float,
+    band: float,
+    # outputs
+    band_world: wp.array[int],
+    band_slot: wp.array[int],
+    band_art_a: wp.array[int],
+    band_art_b: wp.array[int],
+    band_path: wp.array[int],
+    band_slots_needed: wp.array[int],
+):
+    """Solve world of each contact with a gap in ``(gate, band]`` that the forward left without rows, else -1."""
+    c = wp.tid()
+    band_world[c] = -1
+    band_slot[c] = -1
+    band_path[c] = -1
+    band_slots_needed[c] = 0
+    if c >= wp.min(contact_count[0], point0.shape[0]) or contact_path[c] >= 0:
+        return
+    body_a = int(-1)
+    body_b = int(-1)
+    if shape0[c] >= 0:
+        body_a = shape_body[shape0[c]]
+    if shape1[c] >= 0:
+        body_b = shape_body[shape1[c]]
+    art_a = int(-1)
+    art_b = int(-1)
+    if body_a >= 0:
+        art_a = body_to_articulation[body_a]
+    if body_b >= 0:
+        art_b = body_to_articulation[body_b]
+    # The routing of _allocate_world_contact_slot: responding sides pick one solve world.
+    a_dofs = art_a >= 0 and articulation_response_dof_count[art_a] > 0
+    b_dofs = art_b >= 0 and articulation_response_dof_count[art_b] > 0
+    a_responds = a_dofs and body_has_response_dofs[body_a] != 0 and (body_flags[body_a] & BodyFlags.KINEMATIC) == 0
+    b_responds = b_dofs and body_has_response_dofs[body_b] != 0 and (body_flags[body_b] & BodyFlags.KINEMATIC) == 0
+    if not a_responds and not b_responds:
+        return
+    world = int(-1)
+    if a_responds:
+        world = art_to_world[art_a]
+    if b_responds:
+        if world >= 0 and art_to_world[art_b] != world:
+            return
+        world = art_to_world[art_b]
+    if world < 0:
+        return
+    if a_dofs and not a_responds and art_to_world[art_a] != world:
+        return
+    if b_dofs and not b_responds and art_to_world[art_b] != world:
+        return
+    normal = -contact_normal[c]
+    point_a, point_b = _contact_world_points(c, point0, point1, normal, body_a, body_b, margin0, margin1, body_q)
+    phi = wp.dot(normal, point_a - point_b)
+    if phi <= gate or phi > band:
+        return
+    band_world[c] = world
+    band_art_a[c] = art_a
+    band_art_b[c] = art_b
+
+
+@wp.kernel(enable_backward=False)
+def _assign_band_rows(
+    contact_count: wp.array[int],
+    capacity: int,
+    band_world: wp.array[int],
+    row_count: wp.array[int],
+    budget: int,
+    # outputs
+    band_slot: wp.array[int],
+    band_path: wp.array[int],
+    band_slots_needed: wp.array[int],
+    total_row_count: wp.array[int],
+    band_count: wp.array[int],
+    band_dropped: wp.array[int],
+    status: wp.array[int],
+):
+    """Band rows of one world in contact order after its forward rows, up to ``budget`` rows."""
+    world = wp.tid()
+    start = row_count[world]
+    used = int(0)
+    dropped = int(0)
+    for c in range(wp.min(contact_count[0], capacity)):
+        if band_world[c] == world:
+            if used + 3 <= budget:
+                band_slot[c] = start + used
+                band_path[c] = 0
+                band_slots_needed[c] = 3
+                used += 3
+            else:
+                dropped += 1
+    total_row_count[world] = start + used
+    band_count[world] = used
+    band_dropped[world] = dropped
+    if dropped > 0:
+        wp.atomic_add(status, 3, dropped)
+    if used > 0:
+        wp.atomic_add(status, 4, used)
+
+
+@wp.kernel(enable_backward=False)
+def _zero_band_impulses(row_count: wp.array[int], total_row_count: wp.array[int], impulses: wp.array2d[float]):
+    world, row = wp.tid()
+    if row >= row_count[world] and row < total_row_count[world]:
+        impulses[world, row] = 0.0
+
+
+@wp.kernel(enable_backward=False)
+def _flag_band_drops(band_dropped: wp.array[int], flags: wp.array[int]):
+    world = wp.tid()
+    if band_dropped[world] > 0:
+        flags[world] = flags[world] | _BARRIER_BAND_DROPPED
 
 
 @wp.kernel
