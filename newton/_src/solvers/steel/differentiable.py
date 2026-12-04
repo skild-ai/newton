@@ -1107,20 +1107,57 @@ class DifferentiableStep:
                 device=device,
             )
         # Rows: geometry recomputed from this step's FK poses; the contact normal is stop-gradient.
+        routes = [c.count, c.point0, c.point1, c.normal, c.shape0, c.shape1, c.margin0, c.margin1, c.world, c.slot]
+        wp.launch(
+            _dense_contact_row_kinds,
+            dim=c.capacity,
+            inputs=[
+                c.count,
+                c.normal,
+                c.shape0,
+                c.shape1,
+                c.world,
+                c.slot,
+                c.path,
+                c.slots_needed,
+                solver._shape_mu,
+                model.shape_material_friction_mode,
+                solver._friction_combine_id,
+                free_rigid_friction_modes(solver),
+                solver._free_rigid_mu_torsional,
+                solver._free_rigid_mu_rolling,
+            ],
+            outputs=[c.row_type, c.row_parent, c.row_mu],
+            device=device,
+            record_tape=False,
+        )
         wp.launch(
             self._ordered(_dense_contact_rows),
             dim=c.capacity,
             inputs=[
-                c.count,
-                c.point0,
-                c.point1,
-                c.normal,
-                c.shape0,
-                c.shape1,
-                c.margin0,
-                c.margin1,
-                c.world,
-                c.slot,
+                *routes,
+                c.art_a,
+                c.art_b,
+                c.path,
+                model.shape_body,
+                b.body_q,
+                b.body_v_s,
+                solver._prescribed_articulation,
+                b.articulation_origin,
+                solver._shape_restitution,
+                solver._restitution_combine_id,
+                solver._rebound_velocity_threshold,
+                int(solver._contact_shared_anchor),
+                solver._rigid_body_max_depenetration_velocity,
+            ],
+            outputs=[c.phi, c.target_velocity, c.row_rebound_velocity, c.row_max_depenetration],
+            device=device,
+        )
+        wp.launch(
+            self._ordered(_dense_contact_friction_rows),
+            dim=c.capacity,
+            inputs=[
+                *routes,
                 c.art_a,
                 c.art_b,
                 c.path,
@@ -1131,16 +1168,7 @@ class DifferentiableStep:
                 None if contacts is None else contacts.rigid_contact_surface_velocity,
                 solver._prescribed_articulation,
                 b.articulation_origin,
-                solver._shape_mu,
-                model.shape_material_friction_mode,
-                solver._shape_restitution,
-                solver._friction_combine_id,
-                solver._restitution_combine_id,
-                solver._rebound_velocity_threshold,
                 int(solver._contact_shared_anchor),
-                solver._rigid_body_max_depenetration_velocity,
-                solver._body_to_articulation,
-                solver._dummy_is_free_rigid if solver._is_free_rigid is None else solver._is_free_rigid,
                 free_rigid_friction_modes(solver),
                 solver._free_rigid_mu_torsional,
                 solver._free_rigid_mu_rolling,
@@ -1154,15 +1182,7 @@ class DifferentiableStep:
                 c.patch_local_b,
                 c.patch_q0,
             ],
-            outputs=[
-                c.row_type,
-                c.row_parent,
-                c.row_mu,
-                c.phi,
-                c.target_velocity,
-                c.row_rebound_velocity,
-                c.row_max_depenetration,
-            ],
+            outputs=[c.phi, c.target_velocity],
             device=device,
         )
         for size in solver._size_groups:
@@ -3254,7 +3274,150 @@ def _contact_world_points(
 
 
 @wp.kernel
+def _dense_contact_row_kinds(
+    contact_count: wp.array[int],
+    contact_normal: wp.array[wp.vec3],
+    shape0: wp.array[int],
+    shape1: wp.array[int],
+    contact_world: wp.array[int],
+    contact_slot: wp.array[int],
+    contact_path: wp.array[int],
+    slots_needed: wp.array[int],
+    shape_material_mu: wp.array[float],
+    contact_friction_mode: wp.array[wp.int32],
+    friction_combine: int,
+    shape_material_friction_mode: wp.array[wp.int32],
+    free_rigid_mu_torsional: wp.array[float],
+    free_rigid_mu_rolling: wp.array[float],
+    # outputs
+    row_type: wp.array2d[int],
+    row_parent: wp.array2d[int],
+    row_mu: wp.array2d[float],
+):
+    """Type, parent and friction coefficient of each contact row of _populate_world_J_for_size_contact."""
+    c = wp.tid()
+    if c >= wp.min(contact_count[0], contact_normal.shape[0]):
+        return
+    slot = contact_slot[c]
+    if contact_path[c] < 0 or contact_path[c] > 1 or slot < 0:
+        return
+    world = contact_world[c]
+    mu = _contact_mu(shape0[c], shape1[c], shape_material_mu, contact_friction_mode, friction_combine)
+    row_type[world, slot] = PGS_CONSTRAINT_TYPE_CONTACT
+    row_parent[world, slot] = -1
+    row_mu[world, slot] = mu
+    if slots_needed[c] < 3:
+        return
+    for k in range(2):
+        row_type[world, slot + 1 + k] = PGS_CONSTRAINT_TYPE_FRICTION
+        row_parent[world, slot + 1 + k] = slot
+        row_mu[world, slot + 1 + k] = mu
+    normal = -contact_normal[c]
+    t0, t1 = contact_tangent_basis(normal)
+    torsional, rolling = free_rigid_angular_friction_coefficients(
+        shape0[c], shape1[c], shape_material_friction_mode, free_rigid_mu_torsional, free_rigid_mu_rolling
+    )
+    for row_offset in range(3, slots_needed[c]):
+        angular_type, angular_mu, _axis = _free_rigid_angular_row(row_offset, torsional, rolling, t0, t1, normal)
+        row_type[world, slot + row_offset] = angular_type
+        row_parent[world, slot + row_offset] = slot
+        row_mu[world, slot + row_offset] = angular_mu
+
+
+# The taped row kernels stay apart: one kernel's adjoint would pass more than the 4 KB of launch parameters that a
+# CUDA graph capture takes on older drivers.
+@wp.kernel
 def _dense_contact_rows(
+    contact_count: wp.array[int],
+    point0: wp.array[wp.vec3],
+    point1: wp.array[wp.vec3],
+    contact_normal: wp.array[wp.vec3],
+    shape0: wp.array[int],
+    shape1: wp.array[int],
+    margin0: wp.array[float],
+    margin1: wp.array[float],
+    contact_world: wp.array[int],
+    contact_slot: wp.array[int],
+    contact_art_a: wp.array[int],
+    contact_art_b: wp.array[int],
+    contact_path: wp.array[int],
+    shape_body: wp.array[int],
+    body_q: wp.array[wp.transform],
+    body_v_s: wp.array[wp.spatial_vector],
+    prescribed_articulation: wp.array[int],
+    articulation_origin: wp.array[wp.vec3],
+    shape_material_restitution: wp.array[float],
+    restitution_combine: int,
+    restitution_velocity_threshold: float,
+    contact_shared_anchor: int,
+    max_depenetration_velocity: wp.array[float],
+    # outputs
+    row_phi: wp.array2d[float],
+    row_target_velocity: wp.array2d[float],
+    row_rebound_velocity: wp.array2d[float],
+    row_max_depenetration: wp.array2d[float],
+):
+    """Gap, target, rebound and depenetration bound of each contact's normal row, one thread per contact.
+
+    One thread per contact slot: Warp's reverse of an empty strided range replays one iteration.
+    """
+    c = wp.tid()
+    if c < wp.min(contact_count[0], point0.shape[0]):
+        slot = contact_slot[c]
+        if contact_path[c] >= 0 and contact_path[c] <= 1 and slot >= 0:
+            world = contact_world[c]
+            normal = -contact_normal[c]
+            body_a = int(-1)
+            body_b = int(-1)
+            if shape0[c] >= 0:
+                body_a = shape_body[shape0[c]]
+            if shape1[c] >= 0:
+                body_b = shape_body[shape1[c]]
+            point_a, point_b = _contact_world_points(
+                c, point0, point1, normal, body_a, body_b, margin0, margin1, body_q
+            )
+            target_a = point_a
+            target_b = point_b
+            if contact_shared_anchor != 0:
+                anchor = 0.5 * (point_a + point_b)
+                target_a = anchor
+                target_b = anchor
+            restitution = mixed_contact_restitution(
+                shape0[c], shape1[c], shape_material_restitution, restitution_combine
+            )
+            row_rebound_velocity[world, slot] = contact_rebound_velocity(
+                restitution,
+                body_a,
+                contact_art_a[c],
+                body_b,
+                contact_art_b[c],
+                target_a,
+                target_b,
+                normal,
+                articulation_origin,
+                body_v_s,
+                restitution_velocity_threshold,
+            )
+            row_max_depenetration[world, slot] = contact_max_depenetration_velocity(
+                body_a, body_b, max_depenetration_velocity
+            )
+            row_phi[world, slot] = wp.dot(normal, point_a - point_b)
+            row_target_velocity[world, slot] = prescribed_relative_contact_target(
+                body_a,
+                contact_art_a[c],
+                body_b,
+                contact_art_b[c],
+                target_a,
+                target_b,
+                normal,
+                prescribed_articulation,
+                articulation_origin,
+                body_v_s,
+            )
+
+
+@wp.kernel
+def _dense_contact_friction_rows(
     contact_count: wp.array[int],
     point0: wp.array[wp.vec3],
     point1: wp.array[wp.vec3],
@@ -3275,16 +3438,7 @@ def _dense_contact_rows(
     contact_surface_velocity: wp.array[wp.vec3],
     prescribed_articulation: wp.array[int],
     articulation_origin: wp.array[wp.vec3],
-    shape_material_mu: wp.array[float],
-    contact_friction_mode: wp.array[wp.int32],
-    shape_material_restitution: wp.array[float],
-    friction_combine: int,
-    restitution_combine: int,
-    restitution_velocity_threshold: float,
     contact_shared_anchor: int,
-    max_depenetration_velocity: wp.array[float],
-    body_to_articulation: wp.array[int],
-    is_free_rigid: wp.array[int],
     shape_material_friction_mode: wp.array[wp.int32],
     free_rigid_mu_torsional: wp.array[float],
     free_rigid_mu_rolling: wp.array[float],
@@ -3298,22 +3452,14 @@ def _dense_contact_rows(
     patch_local_b: wp.array[wp.vec3],
     patch_q0: wp.array[wp.transform],
     # outputs
-    row_type: wp.array2d[int],
-    row_parent: wp.array2d[int],
-    row_mu: wp.array2d[float],
     row_phi: wp.array2d[float],
     row_target_velocity: wp.array2d[float],
-    row_rebound_velocity: wp.array2d[float],
-    row_max_depenetration: wp.array2d[float],
 ):
-    """Row metadata of _populate_world_J_for_size_contact for point contacts, one thread per contact.
-
-    One thread per contact slot: Warp's reverse of an empty strided range replays one iteration.
-    """
+    """Anchor displacement and target of each contact's sliding pair and free-body angular rows."""
     c = wp.tid()
     if c < wp.min(contact_count[0], point0.shape[0]):
         slot = contact_slot[c]
-        if contact_path[c] >= 0 and contact_path[c] <= 1 and slot >= 0:
+        if contact_path[c] >= 0 and contact_path[c] <= 1 and slot >= 0 and slots_needed[c] >= 3:
             world = contact_world[c]
             normal = -contact_normal[c]
             body_a = int(-1)
@@ -3322,115 +3468,66 @@ def _dense_contact_rows(
                 body_a = shape_body[shape0[c]]
             if shape1[c] >= 0:
                 body_b = shape_body[shape1[c]]
-            mu = _contact_mu(shape0[c], shape1[c], shape_material_mu, contact_friction_mode, friction_combine)
             point_a, point_b = _contact_world_points(
                 c, point0, point1, normal, body_a, body_b, margin0, margin1, body_q
             )
-            phi = wp.dot(normal, point_a - point_b)
             anchor = 0.5 * (point_a + point_b)
-            target_a = point_a
-            target_b = point_b
-            if contact_shared_anchor != 0:
-                target_a = anchor
-                target_b = anchor
-            row_type[world, slot] = PGS_CONSTRAINT_TYPE_CONTACT
-            restitution = mixed_contact_restitution(
-                shape0[c], shape1[c], shape_material_restitution, restitution_combine
-            )
-            row_rebound_velocity[world, slot] = contact_rebound_velocity(
-                restitution,
-                body_a,
-                contact_art_a[c],
-                body_b,
-                contact_art_b[c],
-                target_a,
-                target_b,
-                normal,
-                articulation_origin,
-                body_v_s,
-                restitution_velocity_threshold,
-            )
-            row_max_depenetration[world, slot] = contact_max_depenetration_velocity(
-                body_a, body_b, max_depenetration_velocity
-            )
-            row_parent[world, slot] = -1
-            row_mu[world, slot] = mu
-            row_phi[world, slot] = phi
-            row_target_velocity[world, slot] = prescribed_relative_contact_target(
-                body_a,
-                contact_art_a[c],
-                body_b,
-                contact_art_b[c],
-                target_a,
-                target_b,
-                normal,
-                prescribed_articulation,
-                articulation_origin,
-                body_v_s,
-            )
-            if slots_needed[c] >= 3:
-                t0, t1 = contact_tangent_basis(normal)
-                friction_a = point_a
-                friction_b = point_b
-                if contact_shared_anchor != 0 or contact_friction_shared_anchor != 0:
-                    friction_a = anchor
-                    friction_b = anchor
-                spring = wp.vec2(0.0)
-                if patches != 0:
-                    friction_a = _patch_point(body_q, patch_q0, body_a, patch_point[c], patch_local_a[c])
-                    friction_b = _patch_point(body_q, patch_q0, body_b, patch_point[c], patch_local_b[c])
-                    spring = patch_phi[c]
-                    if patch_source[c] >= 0:
-                        # The carried displacement is history; this step's pose increment at the location is not.
-                        location = patch_point[c]
-                        motion = _pose_motion(body_q, patch_previous_q, body_a, location) - _pose_motion(
-                            body_q, patch_previous_q, body_b, location
-                        )
-                        motion -= _pose_motion(patch_q0, patch_previous_q, body_a, location) - _pose_motion(
-                            patch_q0, patch_previous_q, body_b, location
-                        )
-                        spring += wp.vec2(wp.dot(t0, motion), wp.dot(t1, motion))
-                for k in range(2):
-                    tangent = t0
-                    if k == 1:
-                        tangent = t1
-                    row = slot + 1 + k
-                    row_type[world, row] = PGS_CONSTRAINT_TYPE_FRICTION
-                    row_parent[world, row] = slot
-                    row_mu[world, row] = mu
-                    row_phi[world, row] = spring[k]
-                    row_target_velocity[world, row] = prescribed_relative_contact_target(
-                        body_a,
-                        contact_art_a[c],
-                        body_b,
-                        contact_art_b[c],
-                        friction_a,
-                        friction_b,
-                        tangent,
-                        prescribed_articulation,
-                        articulation_origin,
-                        body_v_s,
-                    ) + surface_contact_target(contact_surface_velocity, c, tangent)
-                # build_mf_angular_friction_rows: free-rigid rolling pair and spin rows after the sliding pair.
-                torsional, rolling = free_rigid_angular_friction_coefficients(
-                    shape0[c], shape1[c], shape_material_friction_mode, free_rigid_mu_torsional, free_rigid_mu_rolling
-                )
-                for row_offset in range(3, slots_needed[c]):
-                    angular_type, angular_mu, axis = _free_rigid_angular_row(
-                        row_offset, torsional, rolling, t0, t1, normal
+            t0, t1 = contact_tangent_basis(normal)
+            friction_a = point_a
+            friction_b = point_b
+            if contact_shared_anchor != 0 or contact_friction_shared_anchor != 0:
+                friction_a = anchor
+                friction_b = anchor
+            spring = wp.vec2(0.0)
+            if patches != 0:
+                friction_a = _patch_point(body_q, patch_q0, body_a, patch_point[c], patch_local_a[c])
+                friction_b = _patch_point(body_q, patch_q0, body_b, patch_point[c], patch_local_b[c])
+                spring = patch_phi[c]
+                if patch_source[c] >= 0:
+                    # The carried displacement is history; this step's pose increment at the location is not.
+                    location = patch_point[c]
+                    motion = _pose_motion(body_q, patch_previous_q, body_a, location) - _pose_motion(
+                        body_q, patch_previous_q, body_b, location
                     )
-                    row = slot + row_offset
-                    row_type[world, row] = angular_type
-                    row_parent[world, row] = slot
-                    row_mu[world, row] = angular_mu
-                    row_phi[world, row] = 0.0
-                    # A prescribed side's angular rate moves into the target, as in build_mf_angular_friction_rows.
-                    known = float(0.0)
-                    if body_a >= 0 and contact_art_a[c] >= 0 and prescribed_articulation[contact_art_a[c]] != 0:
-                        known += wp.dot(axis, wp.spatial_bottom(body_v_s[body_a]))
-                    if body_b >= 0 and contact_art_b[c] >= 0 and prescribed_articulation[contact_art_b[c]] != 0:
-                        known -= wp.dot(axis, wp.spatial_bottom(body_v_s[body_b]))
-                    row_target_velocity[world, row] = -known
+                    motion -= _pose_motion(patch_q0, patch_previous_q, body_a, location) - _pose_motion(
+                        patch_q0, patch_previous_q, body_b, location
+                    )
+                    spring += wp.vec2(wp.dot(t0, motion), wp.dot(t1, motion))
+            for k in range(2):
+                tangent = t0
+                if k == 1:
+                    tangent = t1
+                row = slot + 1 + k
+                row_phi[world, row] = spring[k]
+                row_target_velocity[world, row] = prescribed_relative_contact_target(
+                    body_a,
+                    contact_art_a[c],
+                    body_b,
+                    contact_art_b[c],
+                    friction_a,
+                    friction_b,
+                    tangent,
+                    prescribed_articulation,
+                    articulation_origin,
+                    body_v_s,
+                ) + surface_contact_target(contact_surface_velocity, c, tangent)
+            # build_mf_angular_friction_rows: free-rigid rolling pair and spin rows after the sliding pair.
+            torsional, rolling = free_rigid_angular_friction_coefficients(
+                shape0[c], shape1[c], shape_material_friction_mode, free_rigid_mu_torsional, free_rigid_mu_rolling
+            )
+            for row_offset in range(3, slots_needed[c]):
+                _angular_type, _angular_mu, axis = _free_rigid_angular_row(
+                    row_offset, torsional, rolling, t0, t1, normal
+                )
+                row = slot + row_offset
+                row_phi[world, row] = 0.0
+                # A prescribed side's angular rate moves into the target, as in build_mf_angular_friction_rows.
+                known = float(0.0)
+                if body_a >= 0 and contact_art_a[c] >= 0 and prescribed_articulation[contact_art_a[c]] != 0:
+                    known += wp.dot(axis, wp.spatial_bottom(body_v_s[body_a]))
+                if body_b >= 0 and contact_art_b[c] >= 0 and prescribed_articulation[contact_art_b[c]] != 0:
+                    known -= wp.dot(axis, wp.spatial_bottom(body_v_s[body_b]))
+                row_target_velocity[world, row] = -known
 
 
 @wp.func
@@ -5049,6 +5146,7 @@ def _ordered_kernel_set(solver: SolverSteel) -> dict[wp.Kernel, wp.Kernel]:
         _project_joint_tau: 0,
         _crba_dense: 0,
         _dense_contact_rows: 0,
+        _dense_contact_friction_rows: 0,
         _dense_contact_jacobian: 0,
         _torsion_jacobian: 0,
         _hinv_jt_dense: max_size * max_size,

@@ -1,0 +1,145 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""CUDA graph capture of the differentiable Steel step."""
+
+import unittest
+
+import numpy as np
+import warp as wp
+
+import newton
+from newton.solvers import steel
+from newton.tests.steel.test_differentiable import _DT, SolverSteel
+from newton.tests.unittest_utils import add_function_test, get_test_devices
+
+
+def _build_arm_on_boxes(device, worlds):
+    """A two-link arm pressing a free box on the ground, replicated over ``worlds``."""
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.5, restitution=0.0)
+    world = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    box = world.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.0995), wp.quat_identity()))
+    world.add_shape_box(box, hx=0.1, hy=0.1, hz=0.1, cfg=cfg)
+    inertia = wp.mat33(np.eye(3) * 0.01)
+    link0 = world.add_link(mass=1.0, inertia=inertia, xform=wp.transform(wp.vec3(-0.3, 0.0, 0.4), wp.quat_identity()))
+    link1 = world.add_link(mass=0.5, inertia=inertia, xform=wp.transform(wp.vec3(0.0, 0.0, 0.4), wp.quat_identity()))
+    world.add_shape_capsule(link1, radius=0.03, half_height=0.12, cfg=cfg)
+    joints = [
+        world.add_joint_revolute(
+            -1, link0, parent_xform=wp.transform(wp.vec3(-0.3, 0.0, 0.4), wp.quat_identity()), axis=(0.0, 1.0, 0.0)
+        ),
+        world.add_joint_revolute(
+            link0, link1, parent_xform=wp.transform(wp.vec3(0.3, 0.0, 0.0), wp.quat_identity()), axis=(0.0, 1.0, 0.0)
+        ),
+    ]
+    world.add_articulation(joints)
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    builder.replicate(world, worlds)
+    builder.add_ground_plane(cfg=cfg)
+    return builder.finalize(device=device, requires_grad=True)
+
+
+class _TapedContactStep:
+    """One taped contact step and its backward, launched eagerly or through a captured graph."""
+
+    def __init__(self, device, adjoint, worlds=8):
+        self.device = device
+        self.model = model = _build_arm_on_boxes(device, worlds)
+        self.solver = SolverSteel(
+            model,
+            differentiable=True,
+            differentiable_options=steel.DifferentiableOptions(pgs_adjoint=adjoint),
+            friction_anchor_beta=0.0,
+            iterations=16,
+            articulation_constraint_max=64,
+        )
+        self.pipeline = newton.CollisionPipeline(model, rigid_contact_max=32 * worlds)
+        self.contacts = self.pipeline.contacts()
+        self.states = [model.state(requires_grad=True) for _ in range(2)]
+        self.control = model.control(requires_grad=True)
+        coords, dofs = model.joint_coord_count, model.joint_dof_count
+        self.joint_q, self.joint_qd, self.joint_f = (
+            wp.zeros(n, dtype=float, device=device) for n in (coords, dofs, dofs)
+        )
+        self.seed_q, self.seed_qd = (
+            wp.zeros(coords, dtype=float, device=device),
+            wp.zeros(dofs, dtype=float, device=device),
+        )
+        self.grad_qd, self.grad_f = (
+            wp.zeros(dofs, dtype=float, device=device),
+            wp.zeros(dofs, dtype=float, device=device),
+        )
+        self.tape = wp.Tape()
+
+    def load(self, rng):
+        model = self.model
+        q = model.joint_q.numpy().copy()
+        joint_f = np.zeros(model.joint_dof_count, np.float32)
+        joint_f.reshape(model.world_count, -1)[:, -2:] = rng.normal(scale=4.0, size=(model.world_count, 2))
+        self.joint_q.assign(q)
+        self.joint_qd.assign((0.2 * rng.normal(size=model.joint_dof_count)).astype(np.float32))
+        self.joint_f.assign(joint_f)
+        self.seed_q.assign(rng.normal(size=model.joint_coord_count).astype(np.float32))
+        self.seed_qd.assign(rng.normal(size=model.joint_dof_count).astype(np.float32))
+
+    def run(self):
+        state_in, state_out = self.states
+        for array in (*(getattr(state, name) for state in self.states for name in ("joint_q", "joint_qd")),):
+            array.grad.zero_()
+        self.control.joint_f.grad.zero_()
+        wp.copy(state_in.joint_q, self.joint_q)
+        wp.copy(state_in.joint_qd, self.joint_qd)
+        wp.copy(self.control.joint_f, self.joint_f)
+        newton.eval_fk(self.model, state_in.joint_q, state_in.joint_qd, state_in)
+        self.pipeline.collide(state_in, self.contacts)
+        with self.tape:
+            self.solver.step(state_in, state_out, self.control, self.contacts, _DT)
+        self.tape.backward(grads={state_out.joint_q: self.seed_q, state_out.joint_qd: self.seed_qd})
+        wp.copy(self.grad_qd, state_in.joint_qd.grad)
+        wp.copy(self.grad_f, self.control.joint_f.grad)
+        self.tape.zero()
+
+    def gradients(self):
+        return np.concatenate([self.grad_qd.numpy(), self.grad_f.numpy()])
+
+
+def test_captured_backward_matches_eager(test, device):
+    """A captured taped step and backward, replayed on new data, gives the eager gradients."""
+    for adjoint in ("unrolled", "implicit", "barrier"):
+        step = _TapedContactStep(device, adjoint)
+        rng = np.random.default_rng(0)
+        step.load(rng)
+        step.run()
+        step.tape.reset()
+        with wp.ScopedCapture(device=device) as capture:
+            step.run()
+        step.tape.reset()
+        for trial in range(3):
+            step.load(np.random.default_rng(trial + 1))
+            wp.capture_launch(capture.graph)
+            captured = step.gradients()
+            step.run()
+            step.tape.reset()
+            eager = step.gradients()
+            with test.subTest(adjoint=adjoint, trial=trial):
+                test.assertGreater(int(step.contacts.rigid_contact_count.numpy()[0]), 0)
+                test.assertTrue(np.all(np.isfinite(captured)))
+                np.testing.assert_allclose(captured, eager, rtol=1.0e-4, atol=1.0e-5 * float(np.abs(eager).max()))
+
+
+class TestSteelDifferentiableCapacity(unittest.TestCase):
+    pass
+
+
+for _device in get_test_devices():
+    if _device.is_cuda:
+        add_function_test(
+            TestSteelDifferentiableCapacity,
+            "test_captured_backward_matches_eager",
+            test_captured_backward_matches_eager,
+            devices=[_device],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
