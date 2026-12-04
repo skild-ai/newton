@@ -245,11 +245,14 @@ class DifferentiableOptions:
     them as constant. ``"implicit"`` differentiates the complementarity conditions at the final impulses with one
     dense solve per world, so its cost does not grow with the iteration count; it assumes a converged solve, treats
     friction coefficients as constant, and requires no contact regularization, friction patches
-    (``friction_anchor_beta=0``), PhysX drive rows, contact torsion or joint velocity limits. A world whose rows it
-    cannot linearize, or whose system is singular, gets NaN input adjoints. ``"barrier"`` keeps the hard forward and
-    differentiates a log-barrier problem on the same rows instead (see :attr:`barrier_energy`); it has the same
-    requirements as ``"implicit"``, and worlds with rows other than contacts, point friction and joint limits fall back
-    to the implicit adjoint."""
+    (``friction_anchor_beta=0``), PhysX drive rows or contact torsion. Mimic rows are held as equalities, and joint
+    and rigid-body velocity-limit rows while their impulse is positive. A velocity-limit impulse only grows during
+    the solve, so on coupled DOFs it can stay positive with the row's velocity inside the limit; that value depends on
+    the sweep history. A world with such a row, or with rows it cannot otherwise linearize, or whose system is
+    singular, gets NaN input adjoints. ``"barrier"`` keeps the hard forward and differentiates a log-barrier problem
+    on the same rows instead (see :attr:`barrier_energy`); it has the same requirements as ``"implicit"``, and worlds
+    with rows other than contacts, point friction, joint and velocity limits and mimic rows fall back to the implicit
+    adjoint."""
     truncated_sweeps: int = 1
     """Sweeps differentiated by ``pgs_adjoint="truncated"``."""
     implicit_regularization: float = 1.0e-2

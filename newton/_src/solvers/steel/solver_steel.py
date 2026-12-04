@@ -3079,7 +3079,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 included, takes an ``articulation_constraint_max`` slot, so size that capacity for all of a
                 world's rows; overflow sets :attr:`constraint_overflow` for :meth:`check_constraint_capacity`,
                 and agreement with the default step excludes overflowing steps. Joint position and velocity
-                limits, rigid-body velocity limits, ``drive_mode="rows"`` and kinematic bodies are supported.
+                limits, rigid-body velocity limits, mimic joints, ``drive_mode="rows"`` and kinematic bodies are
+                supported.
                 Moving mesh surfaces (``Contacts.rigid_contact_surface_velocity``) set the friction-row targets
                 and are stop-gradient.
                 Both ``contact_torsion_device`` settings are accepted, but contact torsion groups contacts on
@@ -3091,11 +3092,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 the default step's memory per environment and step.
 
                 Construction raises ``ValueError`` unless the model has ``requires_grad=True`` and no
-                particles, mimic or loop-closing joints, and the solver uses ``solve_mode="serial"``, immediate
+                particles or loop-closing joints, and the solver uses ``solve_mode="serial"``, immediate
                 response, ``row_schedule="interleaved"``, ``friction_mode="fixed_normal"``,
                 ``update_mass_matrix_interval=1``, no joint friction, warm start, compliance, adhesion, velocity
-                iterations, fused drive velocity limits, ``nesterov_momentum=True`` or ``parallel_tree``; with
-                ``nesterov_momentum=None`` it runs plain sweeps on every device. Defaults to False.
+                iterations, fused drive velocity limits, bilateral pre-elimination, ``nesterov_momentum=True``
+                or ``parallel_tree``; with ``nesterov_momentum=None`` it runs plain sweeps on every device.
+                Defaults to False.
 
                 .. experimental::
 
