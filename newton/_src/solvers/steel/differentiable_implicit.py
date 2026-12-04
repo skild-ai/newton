@@ -138,6 +138,13 @@ def spin_slide_entry(
 
 
 @wp.func
+def _immobile_held(row_class: int, mobility: float) -> bool:
+    """A row the linearization holds at ``w = 0`` whose own mobility ``C_ii`` is zero."""
+    held = row_class == ROW_ACTIVE or row_class == ROW_STICK or row_class == ROW_SPIN_STICK
+    return held and mobility <= 0.0
+
+
+@wp.func
 def regularized_compliance(
     world: int, i: int, regularize: int, row_type: wp.array2d[int], row_w: wp.array2d[float]
 ) -> float:
@@ -345,6 +352,13 @@ def pgs_implicit_adjoint(
             M[world, i, i] = 1.0
             row_class[world, i] = ROW_UNSUPPORTED
             unsupported += 1
+    # A held row without mobility (no DOF moves its velocity) keeps its impulse: it adds no equation.
+    for i in range(m):
+        if _immobile_held(row_class[world, i], C[world, i, i]):
+            for j in range(m):
+                M[world, i, j] = 0.0
+            M[world, i, i] = 1.0
+            row_class[world, i] = ROW_FROZEN
 
     # In-place LU with partial pivoting: row k of the factors is original row perm[k].
     for i in range(m):
@@ -651,9 +665,17 @@ def pgs_implicit_adjoint_tiled(
             unsupported += 1
             if lane == 0:
                 row_class[world, i] = ROW_UNSUPPORTED
+    _barrier()
+    for i in range(m):
+        if _immobile_held(row_class[world, i], C[world, i, i]):
+            for j in range(lane, m, LANES):
+                M[world, i, j] = wp.where(i == j, 1.0, 0.0)
+    _barrier()
     if lane == 0:
         for i in range(m):
             perm[world, i] = i
+            if _immobile_held(row_class[world, i], C[world, i, i]):
+                row_class[world, i] = ROW_FROZEN
     _barrier()
 
     # LU with partial pivoting: lane i % LANES owns row i during elimination.
