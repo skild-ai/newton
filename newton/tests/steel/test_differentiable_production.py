@@ -309,6 +309,24 @@ def test_production_forward_rejects_unsupported_configs(test, device):
         _solver(model, {**_CONTACT_OPTIONS, "nesterov_momentum": False, "contact_regularization": 0.01}, _options())
 
 
+def test_implicit_rejects_free_rigid_angular_rows(test, device):
+    """Free-body rolling and spin rows have no implicit or barrier linearization: construction raises."""
+    model = _build_arm_on_box_stack(device)
+    for adjoint in ("implicit", "barrier"):
+        for rolling, torsional in ((0.001, None), (None, 0.002), (0.001, 0.0)):
+            with test.subTest(adjoint=adjoint, rolling=rolling, torsional=torsional):
+                with test.assertRaisesRegex(NotImplementedError, "free-rigid rolling or torsional"):
+                    _solver(
+                        model,
+                        {
+                            **_ARM_OPTIONS,
+                            "free_rigid_rolling_friction": rolling,
+                            "free_rigid_torsional_friction": torsional,
+                        },
+                        _options(adjoint),
+                    )
+
+
 def test_backward_keeps_barrier_flags(test, device):
     """The leaving pass rewrites only the adjoint bit; the barrier's fallback bit survives the backward."""
     model = _build_box_chain_on_plane(device)
@@ -337,6 +355,14 @@ for _device in get_test_devices():
         test_backward_keeps_barrier_flags,
     ):
         add_function_test(TestSteelDifferentiableProduction, _test.__name__, _test, devices=[_device])
+    if _device.is_cuda:
+        # Free-body angular rows are CUDA-only.
+        add_function_test(
+            TestSteelDifferentiableProduction,
+            test_implicit_rejects_free_rigid_angular_rows.__name__,
+            test_implicit_rejects_free_rigid_angular_rows,
+            devices=[_device],
+        )
 
 
 if __name__ == "__main__":

@@ -1637,6 +1637,10 @@ class DifferentiableStep:
             (drives, "no PhysX drive rows"),
             (solver._contact_torsion_enabled, "no contact torsion"),
             (solver._enable_joint_velocity_limits, "enable_joint_velocity_limits=False"),
+            (
+                solver._free_rigid_angular_rows,
+                "no free-rigid rolling or torsional friction rows (free_rigid_*_friction=None, sliding shape modes)",
+            ),
             (self.pgs_adjoint == "barrier" and self.smooth_contact is not None, "smooth_contact=None"),
         )
         for unsupported, requirement in checks:
