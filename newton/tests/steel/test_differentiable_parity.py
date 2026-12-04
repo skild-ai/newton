@@ -212,7 +212,7 @@ def test_barrier_laws_match_finite_differences(test, device):
                 np.testing.assert_allclose(predicted, fd, rtol=5.0e-3, atol=1.0e-3 * np.abs(fd).max())
 
 
-def _slider_worlds(device, heights, gap):
+def _slider_worlds(device, heights, gap, requires_grad=True):
     """One prismatic x/y/z sphere (radius 0.1) per world over a shared plane; ``heights`` are the sphere gaps."""
     robot = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
     cfg = newton.ModelBuilder.ShapeConfig(mu=0.5, restitution=0.0, gap=gap, density=0.0)
@@ -232,7 +232,7 @@ def _slider_worlds(device, heights, gap):
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
     builder.replicate(robot, len(heights), spacing=(1.0, 0.0, 0.0))
     builder.add_ground_plane(cfg=cfg)
-    model = builder.finalize(device=device, requires_grad=True)
+    model = builder.finalize(device=device, requires_grad=requires_grad)
     q = np.zeros((len(heights), 3), np.float32)
     q[:, 2] = heights
     return model, q.reshape(-1)
