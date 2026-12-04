@@ -23,6 +23,7 @@ from ...geometry.utils import scan_with_total
 from ...sim import Contacts, Control, Model, State
 from ...sim.articulation import eval_fk
 from ...sim.enums import BodyFlags, JointType
+from . import differentiable_rows_adjoint as rows_adjoint
 from .contact_angular_friction import free_rigid_friction_modes
 from .contact_torsion import _contact_groups, _flag_torsion_overflow, _group_budget, validate_torsion_step
 from .differentiable_barrier import (
@@ -33,7 +34,6 @@ from .differentiable_barrier import (
     clear_row_pairs,
     pgs_barrier_adjoint,
 )
-from . import differentiable_rows_adjoint as rows_adjoint
 from .differentiable_implicit import (
     cholesky_adjoint_left,
     cholesky_adjoint_phi,
@@ -1280,7 +1280,7 @@ class DifferentiableStep:
                 self._record_delassus_adjoint(c.J[size], c.Y[size], all_rows, size, C_in, diag_in, C_out, diag_out)
                 continue
             wp.launch(
-                self._ordered(_delassus_dense),
+                _delassus_dense,
                 dim=(n_arts, rows, rows),
                 inputs=[
                     c.J[size],
@@ -1373,7 +1373,7 @@ class DifferentiableStep:
                 self._record_rhs_adjoint(c.J[size], v_hat, all_rows, size, rhs_in, rhs_out)
                 continue
             wp.launch(
-                self._ordered(_rhs_accum_world_par_art),
+                _rhs_accum_world_par_art,
                 dim=solver._n_arts_by_size[size],
                 inputs=[
                     all_rows,
@@ -1548,7 +1548,7 @@ class DifferentiableStep:
             n_arts = solver._n_arts_by_size[size]
             ordered = solver._ordered_rows
             wp.launch(
-                _apply_impulses_world_par_dof if ordered else self._ordered(_apply_impulses_world_par_dof),
+                _apply_impulses_world_par_dof,
                 dim=n_arts * size,
                 inputs=[
                     solver._group_to_art[size],
@@ -5918,14 +5918,9 @@ _ORDERED_KERNELS: dict[tuple[str, int], wp.Kernel] = {}
 def _ordered_kernel_set(solver: SolverSteel) -> dict[wp.Kernel, wp.Kernel]:
     """Deterministic copies of the kernels whose threads share read elements, so their adjoints scatter atomically.
 
-    Warp's deterministic mode records every atomic and reduces the records in a fixed order. Each copy's record
-    bound covers its per-thread loop: rows for the impulse application, a world's DOFs for the right-hand side and
-    the Delassus matrix. The serial per-world sweeps and the per-articulation kernels need none.
+    Warp's deterministic mode records every atomic and reduces the records in a fixed order. The dense row kernels
+    (H^-1 J^T, Delassus, rhs, impulse application) record atomic-free adjoints instead.
     """
-    plan = solver._model_plan
-    max_size = max(solver._size_groups, default=1)
-    world_dofs = np.bincount(np.maximum(plan.articulation_world, 0), weights=plan.response_dof_count, minlength=1).max()
-    rows = solver._articulation_constraint_max
     bounds = {
         _project_joint_tau: 0,
         _crba_dense: 0,
@@ -5933,13 +5928,7 @@ def _ordered_kernel_set(solver: SolverSteel) -> dict[wp.Kernel, wp.Kernel]:
         _dense_contact_friction_rows: 0,
         _dense_contact_jacobian: 0,
         _torsion_jacobian: 0,
-        _hinv_jt_dense: max_size * max_size,
-        _delassus_dense: max_size,
-        _delassus_dense_ordered: int(world_dofs),
         _joint_limit_gap: 0,
-        _rhs_accum_world_par_row: int(world_dofs),
-        _rhs_accum_world_par_art: rows * max_size,
-        _apply_impulses_world_par_dof: rows,
         _taped_accumulate_contact_wrenches_from_impulses: 0,
         _taped_accumulate_torsion_wrenches_from_impulses: 0,
         _taped_accumulate_free_rigid_angular_wrenches_from_impulses: 0,
