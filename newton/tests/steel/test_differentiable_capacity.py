@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""CUDA graph capture of the differentiable Steel step."""
+"""Large row blocks and CUDA graph capture of the differentiable Steel step."""
 
 import unittest
 
@@ -12,6 +12,48 @@ import newton
 from newton.solvers import steel
 from newton.tests.steel.test_differentiable import _DT, SolverSteel
 from newton.tests.unittest_utils import add_function_test, get_test_devices
+
+
+def _build_pendulums(device, count, limited, *, requires_grad=True):
+    """``count`` one-hinge articulations in one world; the last ``limited`` start past their upper limit."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    inertia = wp.mat33(np.diag([0.02, 0.03, 0.015]))
+    for i in range(count):
+        body = builder.add_link(mass=1.0, inertia=inertia, com=wp.vec3(0.25, 0.0, 0.0))
+        joint = builder.add_joint_revolute(
+            -1,
+            body,
+            parent_xform=wp.transform(wp.vec3(0.0, float(i), 0.0), wp.quat_identity()),
+            axis=(0.0, 1.0, 0.0),
+            limit_lower=-1.0,
+            limit_upper=0.4 if i >= count - limited else 1.0,
+        )
+        builder.add_articulation([joint])
+    model = builder.finalize(device=device, requires_grad=requires_grad)
+    q = model.joint_q.numpy()
+    q[count - limited :] = 0.45
+    model.joint_q.assign(q)
+    return model
+
+
+def test_row_blocks_past_int32_launch_range(test, device):
+    """articulations x rows^2 > 2**31: the Delassus build indexes every articulation, as the default step does."""
+    count, limited, rows = 2100, 40, 1024
+    test.assertGreater(count * rows * rows, 2**31)
+    options = {"enable_joint_limits": True, "joint_limit_activation_gap": 0.05, "articulation_constraint_max": rows}
+    results = {}
+    for differentiable in (False, True):
+        model = _build_pendulums(device, count, limited, requires_grad=differentiable)
+        solver = SolverSteel(model, differentiable=differentiable, iterations=8, **options)
+        states = [model.state(requires_grad=differentiable) for _ in range(2)]
+        newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+        solver.step(states[0], states[1], None, None, _DT)
+        results[differentiable] = states[1].joint_qd.numpy()
+        if differentiable:
+            row_count = int(states[1]._steel_differentiable_buffers.contacts.row_count.numpy()[0])
+            test.assertEqual(row_count, limited)
+    test.assertGreater(float(np.abs(results[False][-limited:]).min()), 0.1)
+    np.testing.assert_allclose(results[True], results[False], rtol=0.0, atol=1.0e-5)
 
 
 def _build_arm_on_boxes(device, worlds):
@@ -133,12 +175,9 @@ class TestSteelDifferentiableCapacity(unittest.TestCase):
 
 for _device in get_test_devices():
     if _device.is_cuda:
-        add_function_test(
-            TestSteelDifferentiableCapacity,
-            "test_captured_backward_matches_eager",
-            test_captured_backward_matches_eager,
-            devices=[_device],
-        )
+        # A CPU launch of 2**31 Delassus threads takes minutes; graph capture is CUDA only.
+        for _test in (test_row_blocks_past_int32_launch_range, test_captured_backward_matches_eager):
+            add_function_test(TestSteelDifferentiableCapacity, _test.__name__, _test, devices=[_device])
 
 
 if __name__ == "__main__":

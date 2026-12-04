@@ -1236,7 +1236,7 @@ class DifferentiableStep:
             n_arts = solver._n_arts_by_size[size]
             wp.launch(
                 self._ordered(_hinv_jt_dense),
-                dim=n_arts * max_rows,
+                dim=(n_arts, max_rows),
                 inputs=[
                     b.L[size],
                     c.J[size],
@@ -1279,7 +1279,7 @@ class DifferentiableStep:
                 continue
             wp.launch(
                 self._ordered(_delassus_dense),
-                dim=n_arts * max_rows * max_rows,
+                dim=(n_arts, max_rows, max_rows),
                 inputs=[
                     c.J[size],
                     c.Y[size],
@@ -1349,7 +1349,7 @@ class DifferentiableStep:
                 world_group_start, world_groups = self.world_groups_by_size[size]
                 wp.launch(
                     self._ordered(_rhs_accum_world_par_row),
-                    dim=solver._world_count * max_rows,
+                    dim=(solver._world_count, max_rows),
                     inputs=[
                         c.row_count,
                         world_group_start,
@@ -3844,9 +3844,7 @@ def _rhs_accum_world_par_row(
     world_rhs: wp.array2d[float],
 ):
     """``rhs_in`` plus ``J v_hat`` of one size group, a world's articulations summed in a fixed order."""
-    tid = wp.tid()
-    world = tid // max_constraints
-    c = tid - world * max_constraints
+    world, c = wp.tid()
     if c >= world_constraint_count[world]:
         return
     jv = float(0.0)
@@ -3900,9 +3898,7 @@ def _hinv_jt_dense(
     Y: wp.array3d[float],
 ):
     """Y = H^-1 J^T per (articulation, row), as hinv_jt_par_row computes it."""
-    tid = wp.tid()
-    row = tid % max_rows
-    g = tid // max_rows
+    g, row = wp.tid()
     if row < row_count[art_to_world[group_to_art[g]]]:
         _cholesky_solve_row(L, g, row, n, J, tmp, Y)
 
@@ -4018,12 +4014,7 @@ def _delassus_dense(
     world_diag: wp.array2d[float],
 ):
     """delassus_par_row_col without its nonzero gate, which the reverse pass evaluates before the loop sum."""
-    tid = wp.tid()
-    j = tid % max_rows
-    i = (tid // max_rows) % max_rows
-    idx = tid // (max_rows * max_rows)
-    if idx >= n_arts:
-        return
+    idx, i, j = wp.tid()
     world = art_to_world[group_to_art[idx]]
     m = row_count[world]
     if i >= m or j >= m:
