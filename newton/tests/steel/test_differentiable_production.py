@@ -18,6 +18,13 @@ from newton.tests.steel.test_differentiable import (
     _build_slider_on_plane,
     _contact_inputs,
 )
+from newton.tests.steel.test_differentiable_implicit import (
+    _PATCH_DT,
+    _PATCH_OPTIONS,
+    _build_patch_boxes,
+    _held_grasps,
+    _sliding_boxes,
+)
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 _FRICTION_OPTIONS = {**_CONTACT_OPTIONS, "contact_friction_gap_max": None}
@@ -307,6 +314,86 @@ def test_production_forward_rejects_unsupported_configs(test, device):
             _solver(model, {**_CONTACT_OPTIONS, "nesterov_momentum": False, **kwargs}, _options())
 
 
+def _patch_rollout(device, options, *, differentiable, recompute_at=None, steps=24):
+    """Pushed boxes on patch friction; with ``recompute_at``, that step is solved twice around a history restore."""
+    worlds = 3
+    model = _build_patch_boxes(device, worlds, requires_grad=differentiable)
+    solver = _solver(model, options, _options() if differentiable else None)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64 * worlds, contact_matching="latest")
+    contacts = pipeline.contacts()
+    states = [model.state(requires_grad=differentiable) for _ in range(steps + 1)]
+    newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+    control = model.control()
+    joint_f = np.zeros((worlds, 6), np.float32)
+    joint_f[:, 0] = (6.0, 15.0, 30.0)
+    joint_f[:, 5] = 0.3
+    history = None
+    for k in range(steps):
+        control.joint_f.assign((joint_f if k >= 8 else 0.0 * joint_f).reshape(-1))
+        pipeline.collide(states[k], contacts)
+        if k == recompute_at:
+            history = solver.save_step_history()
+            solver.step(states[k], states[k + 1], control, contacts, _PATCH_DT)
+            first = states[k + 1].joint_qd.numpy().copy()
+            solver.restore_step_history(history)
+        tape = wp.Tape() if differentiable else None
+        if tape is not None:
+            tape.__enter__()
+        solver.step(states[k], states[k + 1], control, contacts, _PATCH_DT)
+        if tape is not None:
+            tape.__exit__(None, None, None)
+        if k == recompute_at:
+            np.testing.assert_array_equal(states[k + 1].joint_qd.numpy(), first)
+    return states, solver
+
+
+def _patch_option_sets(device):
+    sets = {"patches": {**_PATCH_OPTIONS, "iterations": 16, "nesterov_momentum": False}}
+    sets["patches_warmstart"] = {**sets["patches"], "contact_warmstart": True}
+    if wp.get_device(device).is_cuda:
+        sets["patches_nesterov"] = {**_PATCH_OPTIONS, "iterations": 16}
+        sets["patches_nesterov_warmstart"] = {**sets["patches_nesterov"], "contact_warmstart": True}
+    return sets
+
+
+def test_production_patch_forward_matches_default_bitwise(test, device):
+    """friction_anchor_beta=0.2: the production forward is the default step, and the gather reproduces it."""
+    for name, options in _patch_option_sets(device).items():
+        reference, _ = _patch_rollout(device, options, differentiable=False)
+        result, solver = _patch_rollout(device, options, differentiable=True)
+        with test.subTest(options=name):
+            for k in range(1, len(result)):
+                for attribute in ("joint_q", "joint_qd", "body_q", "body_qd"):
+                    np.testing.assert_array_equal(
+                        getattr(result[k], attribute).numpy(), getattr(reference[k], attribute).numpy()
+                    )
+                diagnostics = solver.differentiable_diagnostics(result[k])
+                test.assertLess(float(diagnostics.forward_mismatch.numpy().max()), 1.0e-4)
+                test.assertFalse(np.any(diagnostics.flags.numpy() & steel.DifferentiableDiagnostics.FORWARD_LAYOUT))
+
+
+def test_step_history_restore_repeats_a_step(test, device):
+    """save/restore_step_history around a repeated step: the repeat and the rest of the rollout are unchanged."""
+    for name, options in _patch_option_sets(device).items():
+        with test.subTest(options=name):
+            reference, _ = _patch_rollout(device, options, differentiable=False)
+            repeated, _ = _patch_rollout(device, options, differentiable=False, recompute_at=14)
+            np.testing.assert_array_equal(repeated[-1].joint_qd.numpy(), reference[-1].joint_qd.numpy())
+            # The production forward recomputed inside a tape, as a checkpointing trainer does.
+            taped, _ = _patch_rollout(device, options, differentiable=True, recompute_at=14)
+            np.testing.assert_array_equal(taped[-1].joint_qd.numpy(), reference[-1].joint_qd.numpy())
+
+
+def test_production_patch_gradient_matches_finite_difference(test, device):
+    """Patch friction with the production forward: implicit and barrier against central differences of it."""
+    for scene, floors in ((_sliding_boxes(), (0.999, 0.97)), (_held_grasps(), (0.999, 0.99))):
+        for adjoint, floor in zip(("implicit", "barrier"), floors, strict=True):
+            cosines, plan = scene.cosines(device, adjoint, forward="production")
+            with test.subTest(scene=scene.build.__name__, adjoint=adjoint):
+                test.assertEqual(plan.implicit_status.numpy().tolist(), [0, 0])
+                test.assertTrue(np.all(cosines > floor), cosines)
+
+
 def test_backward_keeps_barrier_flags(test, device):
     """The leaving pass rewrites only the adjoint bit; the barrier's fallback bit survives the backward."""
     model = _build_box_chain_on_plane(device)
@@ -333,6 +420,9 @@ for _device in get_test_devices():
         test_production_forward_without_tape_runs_default_step_only,
         test_production_forward_rejects_unsupported_configs,
         test_backward_keeps_barrier_flags,
+        test_production_patch_forward_matches_default_bitwise,
+        test_step_history_restore_repeats_a_step,
+        test_production_patch_gradient_matches_finite_difference,
     ):
         add_function_test(TestSteelDifferentiableProduction, _test.__name__, _test, devices=[_device])
 

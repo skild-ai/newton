@@ -1723,12 +1723,24 @@ class _FrictionPatchState:
     def reserve_history_snapshot(self):
         """Allocate the buffers :meth:`snapshot_history` writes; call outside graph capture."""
         if self.view.enabled and self._history_snapshot is None:
-            device = self.previous_q.device
-            frame = _PatchFrame()
-            for name in _PatchFrame.vars:
-                count = self.capacity if name in _CARRIED_HISTORY_FIELDS else 0
-                setattr(frame, name, wp.empty(count, dtype=getattr(self.previous, name).dtype, device=device))
-            self._history_snapshot = (frame, wp.empty_like(self.previous_q))
+            self._history_snapshot = self.history_buffers()
+
+    def history_buffers(self):
+        """New ``(frame, previous_q)`` buffers for a copy of the carried history (see :meth:`copy_history`)."""
+        device = self.previous_q.device
+        frame = _PatchFrame()
+        for name in _PatchFrame.vars:
+            count = self.capacity if name in _CARRIED_HISTORY_FIELDS else 0
+            setattr(frame, name, wp.empty(count, dtype=getattr(self.previous, name).dtype, device=device))
+        return frame, wp.empty_like(self.previous_q)
+
+    def copy_history(self, buffers, *, restore=False):
+        """Copy the carried history into ``buffers`` from :meth:`history_buffers`, or back with ``restore``."""
+        frame, q = buffers
+        if restore:
+            self._copy_history(frame, q, self.previous, self.previous_q)
+        else:
+            self._copy_history(self.previous, self.previous_q, frame, q)
 
     def snapshot_history(self):
         """Save the carried history so a repeated solve of the same step can restore it."""

@@ -521,6 +521,7 @@ class DifferentiableStep:
         self._implicit_scratch = None
         self._barrier_scratch = None
         self._guard_scratch = None
+        self._patch_history_kept = None
         # The step whose patches the solver's carried history holds, so the next step can chain to its buffers.
         self._patch_history_buffers = None
         self.barrier_energy = options.barrier_energy
@@ -589,8 +590,14 @@ class DifferentiableStep:
             control = model.control(clone_variables=False)
         if self.production_forward:
             if wp._src.context.runtime.tape is None:
+                # An untaped step breaks the anchor-history chain: the next taped step treats the history as constant.
+                self._patch_history_buffers = None
                 return solver._default_step(state_in, state_out, control, contacts, dt, observables)
             with _untaped():
+                if solver._friction_anchors_enabled:
+                    # The default step stores this step's patches as the history; the linearization needs the one
+                    # it built from.
+                    self._keep_patch_history()
                 solver._default_step(state_in, state_out, control, contacts, dt, None)
                 b = self.buffers(state_out)
                 b.keep_forward(state_out)
@@ -2245,24 +2252,26 @@ class DifferentiableStep:
             device=model.device,
             record_tape=False,
         )
-        solver._friction_patches.build(
-            model,
-            _PoseView(c.patch_q0),
-            contacts,
-            contact_gap_limit=solver._contact_gap_limit,
-            friction_gap_limit=solver._friction_gap,
-            shape_material_mu=solver._shape_mu,
-            angular_mu=(
-                solver._free_rigid_mu_torsional,
-                solver._free_rigid_mu_rolling,
-                solver._free_rigid_route_body,
-                free_rigid_friction_modes(solver),
+        if not self.production_forward:
+            # The production forward's default step built them already.
+            solver._friction_patches.build(
+                model,
+                _PoseView(c.patch_q0),
+                contacts,
+                contact_gap_limit=solver._contact_gap_limit,
+                friction_gap_limit=solver._friction_gap,
+                shape_material_mu=solver._shape_mu,
+                angular_mu=(
+                    solver._free_rigid_mu_torsional,
+                    solver._free_rigid_mu_rolling,
+                    solver._free_rigid_route_body,
+                    free_rigid_friction_modes(solver),
+                )
+                if solver._free_rigid_angular_rows
+                else None,
+                dt=dt,
+                record_tape=False,
             )
-            if solver._free_rigid_angular_rows
-            else None,
-            dt=dt,
-            record_tape=False,
-        )
         view = solver._friction_patches.view
         # Taped kernels read per-step copies: the next step's build rewrites the solver's patch arrays.
         for name in ("weight", "next_contact", "point_a", "point_b", "phi"):
@@ -2286,6 +2295,13 @@ class DifferentiableStep:
             record_tape=False,
         )
 
+    def _keep_patch_history(self) -> None:
+        """Copy the carried patch history before the production forward's default step replaces it."""
+        patches = self.solver._friction_patches
+        if self._patch_history_kept is None:
+            self._patch_history_kept = patches.history_buffers()
+        patches.copy_history(self._patch_history_kept)
+
     def _record_patch_history(self, b: _StepBuffers, c: _ContactBuffers, state_in: State, contacts: Contacts) -> None:
         """Record the carried displacement's derivative: frozen carry maps off the tape, then the taped delta.
 
@@ -2303,7 +2319,10 @@ class DifferentiableStep:
             and previous.contacts is not None
             and previous.contacts.patch_delta.shape == c.patch_delta.shape
         )
-        wp.copy(c.patch_history_previous_q, previous.body_q if linked else patches.previous_q)
+        previous_frame, carried_q = (
+            self._patch_history_kept if self.production_forward else (patches.previous, patches.previous_q)
+        )
+        wp.copy(c.patch_history_previous_q, previous.body_q if linked else carried_q)
         previous_q = previous.body_q if linked else c.patch_history_previous_q
         previous_delta = previous.contacts.patch_delta if linked else c.patch_history_zero
         n = c.patch_delta.shape[0]
@@ -2313,7 +2332,7 @@ class DifferentiableStep:
             inputs=[
                 contacts.rigid_contact_count,
                 patches.current,
-                patches.previous,
+                previous_frame,
                 patches.view.point_a,
                 c.patch_q0,
                 c.patch_history_previous_q,
@@ -2562,6 +2581,10 @@ class DifferentiableStep:
         """Cache the solved patch friction and the poses for the next step's history, as the default step does."""
         solver = self.solver
         if not solver._friction_anchors_enabled:
+            return
+        if self.production_forward:
+            # The default step finished and stored the patches.
+            self._patch_history_buffers = None if contacts is None else b
             return
         if contacts is None:
             solver._friction_patches.previous.valid.zero_()

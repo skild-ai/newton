@@ -304,7 +304,18 @@ class _PatchScene:
         self.joint_f, self.targets, self.keys = joint_f, targets, keys
         self.velocity = 0.0 if velocity is None else velocity
 
-    def losses(self, device, adjoint, offsets, *, tape=False, chain=True, iterations=64, solver_options=None):
+    def losses(
+        self,
+        device,
+        adjoint,
+        offsets,
+        *,
+        tape=False,
+        chain=True,
+        iterations=64,
+        solver_options=None,
+        forward="mirrored",
+    ):
         model = self.build(device, self.worlds)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", UserWarning)
@@ -312,7 +323,9 @@ class _PatchScene:
                 model,
                 differentiable=True,
                 iterations=iterations,
-                differentiable_options=steel.DifferentiableOptions(pgs_adjoint=adjoint, implicit_regularization=1.0e-6),
+                differentiable_options=steel.DifferentiableOptions(
+                    pgs_adjoint=adjoint, implicit_regularization=1.0e-6, forward=forward
+                ),
                 **(_PATCH_OPTIONS if solver_options is None else solver_options),
             )
         solver._differentiable_step._patch_history_chain = chain
