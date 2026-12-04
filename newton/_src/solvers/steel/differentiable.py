@@ -266,7 +266,7 @@ class DifferentiableOptions:
     adjoint and are flagged :attr:`DifferentiableDiagnostics.BARRIER_HARD_ROWS`."""
     barrier_smooth_gap: bool = True
     """Replace the contact gap bias of ``pgs_adjoint="barrier"`` by a softplus of width ``dt sqrt(C_ii e)`` with a
-    sigmoid-blended Baumgarte slope, in the backward only."""
+    sigmoid-blended Baumgarte slope, in the backward only. The derivative includes the width's dependence on ``C_ii``."""
     deterministic_adjoint: bool = True
     """With ``deterministic=RUN_TO_RUN``, also reduce the backward's atomic adds in a fixed order, so repeated backward
     passes are bitwise identical. Warp's ordered reductions keep a record per atomic add, which grows with the
@@ -290,6 +290,10 @@ class DifferentiableOptions:
             raise ValueError(f"barrier_energy must be finite and > 0, got {self.barrier_energy}")
         if self.barrier_iterations < 0:
             raise ValueError(f"barrier_iterations must be >= 0, got {self.barrier_iterations}")
+        if not (math.isfinite(self.barrier_damped_residual) and self.barrier_damped_residual >= 0.0):
+            raise ValueError(f"barrier_damped_residual must be finite and >= 0, got {self.barrier_damped_residual}")
+        if self.barrier_max_rows < 0:
+            raise ValueError(f"barrier_max_rows must be >= 0, got {self.barrier_max_rows}")
         if self.zero_nonfinite_adjoints and not self.world_diagnostics:
             raise ValueError("zero_nonfinite_adjoints requires world_diagnostics=True")
 

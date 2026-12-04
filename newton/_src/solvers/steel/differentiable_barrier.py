@@ -54,7 +54,9 @@ V_DETA = wp.constant(15)
 V_R0 = wp.constant(16)
 V_BEST_ETA = wp.constant(17)
 V_AFFINE_DETA = wp.constant(18)
-VECTOR_ROWS = 19
+# d bias / d C_ii through the smooth gap's width.
+V_WIDTH_SLOPE = wp.constant(19)
+VECTOR_ROWS = 20
 
 BARRIER_DAMPED = wp.constant(4)
 BARRIER_HARD_ROWS = wp.constant(8)
@@ -689,6 +691,7 @@ def pgs_barrier_adjoint(
     for i in range(lane, k, lanes):
         vec[world, V_B, i] = wp.float64(rhs[world, slot_row[world, i]])
         vec[world, V_SLOPE, i] = zero
+        vec[world, V_WIDTH_SLOPE, i] = zero
         vec[world, V_ENERGY, i] = zero
         vec[world, V_ETA, i] = zero
     _sync()
@@ -729,6 +732,15 @@ def pgs_barrier_adjoint(
                 hard_slope = beta / h
             vec[world, V_B, a] = vec[world, V_B, a] - hard_bias + (beta * gap + (spec - beta) * soft) / h
             vec[world, V_SLOPE, a] = (beta + (spec - beta) * sigma) / h - hard_slope
+            if Wm[world, a, a] > wp.float64(1.0e-9):
+                # d soft / d width = log(1 + exp(-|s|)) - log 2 + |s| exp(-|s|) / (1 + exp(-|s|)); d width / d C_ii = width / (2 C_ii).
+                tail = wp.exp(-wp.abs(s))
+                d_soft = (
+                    wp.log(wp.float64(1.0) + tail)
+                    - wp.log(wp.float64(2.0))
+                    + wp.abs(s) * tail / (wp.float64(1.0) + tail)
+                )
+                vec[world, V_WIDTH_SLOPE, a] = (spec - beta) / h * d_soft * width / (wp.float64(2.0) * w)
     total_energy = _sum(local_energy)
 
     # Warm start: hard impulses lifted into the cone interior; zero-load witnesses start at the scalar root.
@@ -914,9 +926,10 @@ def pgs_barrier_adjoint(
                 phi_bar[world, ri] = phi_bar[world, ri] + float(b * vec[world, V_SLOPE, i])
         if b != zero:
             for j in range(lane, k, lanes):
-                C_bar[world, ri, slot_row[world, j]] = C_bar[world, ri, slot_row[world, j]] + float(
-                    b * vec[world, V_P, j]
-                )
+                c_adjoint = b * vec[world, V_P, j]
+                if j == i:
+                    c_adjoint += b * vec[world, V_WIDTH_SLOPE, i]
+                C_bar[world, ri, slot_row[world, j]] = C_bar[world, ri, slot_row[world, j]] + float(c_adjoint)
     if lane == 0:
         handled[world] = 1
         residual[world] = float(best)

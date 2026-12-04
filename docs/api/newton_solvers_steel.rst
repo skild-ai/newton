@@ -24,4 +24,3 @@ Use :class:`~newton.solvers.SolverSteel` as the canonical public solver class.
 .. autoclass:: DifferentiableOptions
 
 .. autoclass:: SmoothContactLaw
-

@@ -175,9 +175,7 @@ def test_barrier_vjp_matches_finite_differences(test, device):
     for trial in range(3):
         drhs = rng.normal(size=problem.rhs.shape) * 1.0e-3
         dC = rng.normal(size=problem.C.shape) * 1.0e-3
-        # The softplus width reads the normal row's mobility as a constant.
         contact = problem.type == PGS_CONSTRAINT_TYPE_CONTACT
-        dC[:, np.arange(_ROWS), np.arange(_ROWS)] *= ~contact
         dphi = rng.normal(size=problem.phi.shape) * 1.0e-5 * contact
         zero_rhs, zero_C = np.zeros_like(drhs), np.zeros_like(dC)
         for name, (delta_rhs, delta_C, delta_phi), predicted in (
@@ -419,9 +417,43 @@ def test_barrier_forward_is_bitwise_hard(test, device):
                 np.testing.assert_array_equal(a, b)
 
 
+def test_barrier_smooth_gap_width_gradient(test, device):
+    """The softplus width dt sqrt(C_ii e) is differentiated in the normal row's mobility."""
+    world = {
+        "type": [PGS_CONSTRAINT_TYPE_CONTACT],
+        "parent": [-1],
+        "mu": [0.0],
+        "C": np.array([[0.7]]),
+        "rhs": np.array([0.05]),
+        "phi": np.array([5.0e-4]),
+        "lam": np.array([0.0]),
+        "pair": [0],
+    }
+    problem = _Problem(device, [world])
+    seed = np.ones_like(problem.rhs)
+    for smooth_gap in (0, 1):
+        adjoint = problem.solve(problem.rhs, problem.C, problem.phi, seed, energy=1.0e-3, smooth_gap=smooth_gap)
+        eps = 1.0e-4
+        plus, minus = (problem.C.copy() for _ in range(2))
+        plus[0, 0, 0] += eps
+        minus[0, 0, 0] -= eps
+        impulses = [
+            problem.solve(problem.rhs, C, problem.phi, seed, energy=1.0e-3, smooth_gap=smooth_gap)["impulse"][0, 0]
+            for C in (plus, minus)
+        ]
+        fd = (impulses[0] - impulses[1]) / (2.0 * eps)
+        with test.subTest(smooth_gap=smooth_gap):
+            test.assertAlmostEqual(float(adjoint["C_bar"][0, 0, 0]), float(fd), delta=1.0e-2 * abs(fd))
+
+
 def test_barrier_options(test, device):
     with test.assertRaisesRegex(ValueError, "barrier_energy"):
         steel.DifferentiableOptions(pgs_adjoint="barrier", barrier_energy=0.0)
+    with test.assertRaisesRegex(ValueError, "barrier_max_rows"):
+        steel.DifferentiableOptions(pgs_adjoint="barrier", barrier_max_rows=-1)
+    for residual in (float("nan"), float("inf"), -1.0):
+        with test.subTest(barrier_damped_residual=residual), test.assertRaisesRegex(ValueError, "barrier_damped"):
+            steel.DifferentiableOptions(pgs_adjoint="barrier", barrier_damped_residual=residual)
     model = _build_box_chain_on_plane(device)
     with test.assertRaisesRegex(NotImplementedError, "barrier"):
         SolverSteel(
@@ -440,6 +472,7 @@ devices = get_test_devices()
 for _test in (
     test_barrier_vjp_matches_finite_differences,
     test_barrier_scalar_root_and_slope,
+    test_barrier_smooth_gap_width_gradient,
     test_barrier_near_miss_gradient,
     test_barrier_stick_slip_is_smooth,
     test_barrier_redundant_supports_stay_finite,
