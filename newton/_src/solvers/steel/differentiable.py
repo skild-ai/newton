@@ -152,22 +152,30 @@ def _untaped():
         runtime.tape = tape
 
 
-def validate_differentiable_options(model: Model, options: dict) -> None:
-    """Raise for constructor options the differentiable step does not reproduce."""
+def validate_differentiable_options(model: Model, production_forward: bool, options: dict) -> None:
+    """Raise for constructor options the differentiable step does not reproduce.
+
+    The production forward runs the default step, so options that change only the iterates are accepted there.
+    """
+    mirrored = not production_forward
     checks = (
         (not model.requires_grad, "a model finalized with requires_grad=True"),
         (model.particle_count > 0, "no particles"),
-        (options["solve_mode"] != "serial", 'solve_mode="serial"'),
-        (options["contact_warmstart"], "contact_warmstart=False"),
+        (mirrored and options["solve_mode"] != "serial", 'solve_mode="serial"'),
+        (mirrored and options["contact_warmstart"], "contact_warmstart=False"),
         (options["contact_compliance"], "contact_compliance=False"),
-        (options["articulated_contact_response"] != "immediate", 'articulated_contact_response="immediate"'),
-        (options["update_mass_matrix_interval"] != 1, "update_mass_matrix_interval=1"),
+        (
+            mirrored and options["articulated_contact_response"] != "immediate",
+            'articulated_contact_response="immediate"',
+        ),
+        (mirrored and options["update_mass_matrix_interval"] != 1, "update_mass_matrix_interval=1"),
         (options["enable_joint_friction"], "enable_joint_friction=False"),
         (options["row_schedule"] != "interleaved", 'row_schedule="interleaved"'),
         (options["friction_mode"] != "fixed_normal", 'friction_mode="fixed_normal"'),
         (options["velocity_iterations"] != 0, "velocity_iterations=0"),
-        (options["parallel_tree"], "parallel_tree=False"),
-        (options["nesterov_momentum"], "nesterov_momentum=False"),
+        (mirrored and options["parallel_tree"], "parallel_tree=False"),
+        (mirrored and options["nesterov_momentum"], "nesterov_momentum=False"),
+        (production_forward and options["reuse_kinematics"], "reuse_kinematics=False"),
     )
     for unsupported, requirement in checks:
         if unsupported:
@@ -224,6 +232,8 @@ class SmoothContactLaw:
 
 _NONFINITE_STATE = wp.constant(1)
 _NONFINITE_ADJOINT = wp.constant(2)
+_FORWARD_UNCONVERGED = wp.constant(16)
+_FORWARD_LAYOUT = wp.constant(32)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -278,6 +288,23 @@ class DifferentiableOptions:
     zero_nonfinite_adjoints: bool = False
     """Zero a world's non-finite input-state and control adjoints when the backward leaves each step, so one
     diverged world cannot spread NaN to the batch. Requires :attr:`world_diagnostics`."""
+    forward: Literal["mirrored", "production"] = "mirrored"
+    """``"mirrored"`` runs the step's own fixed-selection forward. ``"production"`` runs the default Steel step as
+    the forward, so its output equals the default step's bitwise under every option the default step takes, and
+    records the implicit or barrier adjoint at the impulses that step returned. It requires
+    ``pgs_adjoint="implicit"`` or ``"barrier"`` and accepts Nesterov momentum, contact warm start, colored and
+    propagation solves, ``parallel_tree`` and ``update_mass_matrix_interval > 1`` (whose stale mass matrix the
+    adjoint treats as fresh). Without an active :class:`warp.Tape` only the default step runs."""
+    forward_residual_tolerance: float = 1.0e-3
+    """Largest per-row relative-velocity change [m/s or rad/s] one further plain sweep may make at the production
+    forward's impulses before the world is flagged :attr:`DifferentiableDiagnostics.FORWARD_UNCONVERGED`. Checked
+    only with :attr:`world_diagnostics`."""
+    forward_residual_policy: Literal["flag", "zero", "refine"] = "flag"
+    """What an unconverged production-forward world gets: ``"flag"`` keeps its adjoint, ``"zero"`` zeroes its input
+    adjoints when the backward leaves the step, ``"refine"`` linearizes at the impulses after
+    :attr:`forward_refine_sweeps` more plain sweeps (the forward is unchanged) and zeroes worlds still unconverged."""
+    forward_refine_sweeps: int = 16
+    """Plain sweeps of ``forward_residual_policy="refine"``."""
 
     def __post_init__(self):
         if self.pgs_adjoint not in ("unrolled", "truncated", "implicit", "barrier"):
@@ -296,6 +323,20 @@ class DifferentiableOptions:
             raise ValueError(f"barrier_max_rows must be >= 0, got {self.barrier_max_rows}")
         if self.zero_nonfinite_adjoints and not self.world_diagnostics:
             raise ValueError("zero_nonfinite_adjoints requires world_diagnostics=True")
+        if self.forward not in ("mirrored", "production"):
+            raise ValueError(f"unknown forward {self.forward!r}")
+        if self.forward == "production" and self.pgs_adjoint not in ("implicit", "barrier"):
+            raise ValueError('forward="production" requires pgs_adjoint="implicit" or "barrier"')
+        if not (math.isfinite(self.forward_residual_tolerance) and self.forward_residual_tolerance >= 0.0):
+            raise ValueError(
+                f"forward_residual_tolerance must be finite and >= 0, got {self.forward_residual_tolerance}"
+            )
+        if self.forward_residual_policy not in ("flag", "zero", "refine"):
+            raise ValueError(f"unknown forward_residual_policy {self.forward_residual_policy!r}")
+        if self.forward_residual_policy != "flag" and not self.world_diagnostics:
+            raise ValueError("forward_residual_policy other than 'flag' requires world_diagnostics=True")
+        if self.forward_refine_sweeps < 1:
+            raise ValueError(f"forward_refine_sweeps must be at least 1, got {self.forward_refine_sweeps}")
 
 
 @dataclass(frozen=True)
@@ -316,6 +357,12 @@ class DifferentiableDiagnostics:
     """Flag bit: ``pgs_adjoint="barrier"`` used the row-damped derivative in this world."""
     BARRIER_HARD_ROWS = int(BARRIER_HARD_ROWS)
     """Flag bit: ``pgs_adjoint="barrier"`` fell back to the implicit hard-row derivative in this world."""
+    FORWARD_UNCONVERGED = int(_FORWARD_UNCONVERGED)
+    """Flag bit: the production forward's impulses miss :attr:`DifferentiableOptions.forward_residual_tolerance`
+    (after refinement, with ``forward_residual_policy="refine"``)."""
+    FORWARD_LAYOUT = int(_FORWARD_LAYOUT)
+    """Flag bit: a production-forward row has no row of the same kind in the adjoint's layout, or that layout
+    dropped rows; the world's adjoint misses those rows."""
 
     adjoint_out: wp.array[wp.float32]
     """Norm of the world's adjoints of the output state's joint and body coordinates and velocities when the
@@ -328,6 +375,12 @@ class DifferentiableDiagnostics:
     """Bitwise OR of the flag bits, int32."""
     barrier_residual: wp.array[wp.float32]
     """Scaled residual of the barrier solve the backward differentiated (``pgs_adjoint="barrier"``), else zero."""
+    forward_residual: wp.array[wp.float32]
+    """Production forward: the largest relative-velocity change of one further plain sweep at the impulses the
+    adjoint linearizes at [m/s or rad/s], else zero."""
+    forward_mismatch: wp.array[wp.float32]
+    """Production forward: the largest difference between the default step's joint velocities and those the
+    adjoint's linearization reproduces from its impulses, else zero."""
 
 
 class DifferentiableStep:
@@ -434,6 +487,7 @@ class DifferentiableStep:
         self.implicit_slide_tolerance = 1.0e-3
         self._implicit_scratch = None
         self._barrier_scratch = None
+        self._guard_scratch = None
         self.barrier_energy = options.barrier_energy
         self.barrier_iterations = options.barrier_iterations
         self.barrier_damped_residual = options.barrier_damped_residual
@@ -449,6 +503,14 @@ class DifferentiableStep:
         self.implicit_status = wp.zeros(2, dtype=wp.int32, device=device)
         self.world_diagnostics = options.world_diagnostics
         self.zero_nonfinite_adjoints = options.zero_nonfinite_adjoints
+        self.production_forward = options.forward == "production"
+        self.forward_residual_tolerance = options.forward_residual_tolerance
+        self.forward_residual_policy = options.forward_residual_policy
+        self.forward_refine_sweeps = options.forward_refine_sweeps
+        self.zero_unconverged = self.production_forward and options.forward_residual_policy != "flag"
+        # Row-loss bookkeeping: the production forward reports the default step's own, so the adjoint's layout
+        # (which also budgets free-body rows as articulated) writes to its own arrays.
+        self.status = _RowStatus(solver, own=self.production_forward)
         if self.world_diagnostics:
             self._world_joints = _world_index(model.joint_world, model.joint_count, model.world_count, device)
             self._world_bodies = _world_index(model.body_world, model.body_count, model.world_count, device)
@@ -484,6 +546,19 @@ class DifferentiableStep:
             raise ValueError("differentiable=True requires distinct input and output states")
         if control is None:
             control = model.control(clone_variables=False)
+        if self.production_forward:
+            if wp._src.context.runtime.tape is None:
+                return solver._default_step(state_in, state_out, control, contacts, dt, observables)
+            with _untaped():
+                solver._default_step(state_in, state_out, control, contacts, dt, None)
+                b = self.buffers(state_out)
+                b.keep_forward(state_out)
+                if self.world_diagnostics:
+                    diagnostics = b.diagnostics()
+                    for array in (diagnostics.flags, diagnostics.forward_residual, diagnostics.forward_mismatch):
+                        array.zero_()
+                else:
+                    b.layout_flags().zero_()
         # Deferred: the solver module imports this one.
         from .solver_steel import _flag_disabled_tree_joints  # noqa: PLC0415
 
@@ -807,10 +882,15 @@ class DifferentiableStep:
                 solver._rigid_body_linear_damping,
                 solver._dynamics_joint_active,
             ],
-            outputs=[state_out.joint_q, state_out.joint_qd],
+            outputs=[b.shadow_q, b.shadow_qd] if self.production_forward else [state_out.joint_q, state_out.joint_qd],
             device=device,
         )
+        if self.production_forward:
+            self._adopt_forward(b, state_out)
         eval_fk(model, state_out.joint_q, state_out.joint_qd, state_out)
+        if self.production_forward:
+            wp.copy(state_out.body_q, b.forward_body_q)
+            wp.copy(state_out.body_qd, b.forward_body_qd)
         self._publish_observables(b, state_in, state_out, contacts, dt, observables, stage_qd)
         self.finish_friction_patches(b, state_out, contacts, dt)
         if self.world_diagnostics:
@@ -825,18 +905,20 @@ class DifferentiableStep:
                     model.joint_qd_start,
                     state_out.joint_q,
                     state_out.joint_qd,
+                    int(_FORWARD_UNCONVERGED | _FORWARD_LAYOUT) if self.production_forward else 0,
                 ],
                 outputs=[diagnostics.adjoint_out, diagnostics.adjoint_in, diagnostics.flags],
                 device=device,
                 record_tape=False,
             )
-            self._record_world_adjoint(b, state_out, None, leaving=False)
+            self._record_world_adjoint(b, state_out, control, leaving=False)
         return state_out
 
-    def _record_world_adjoint(self, b: _StepBuffers, state: State, control: Control | None, leaving: bool) -> None:
+    def _record_world_adjoint(self, b: _StepBuffers, state: State, control: Control, leaving: bool) -> None:
         """Record a callback that measures, flags and optionally zeroes the world adjoints of ``state``.
 
-        Recorded first, it runs after the step's adjoint (``leaving``); recorded last, before it.
+        Recorded first, it runs after the step's adjoint (``leaving``); recorded last, before it, where it also
+        snapshots the control adjoints that zeroing a flagged world restores.
         """
         tape = wp._src.context.runtime.tape
         if tape is None:
@@ -844,11 +926,18 @@ class DifferentiableStep:
         model = self.solver.model
         diagnostics = b.diagnostics()
         joints, bodies = self._world_joints, self._world_bodies
+        zero_flags = int(_FORWARD_UNCONVERGED) if self.zero_unconverged else 0
+        controls = (control.joint_f, control.joint_target_q, control.joint_target_qd)
+        snapshots = b.control_snapshots(controls) if zero_flags else (None, None, None)
 
         def grad(array):
             return None if array is None else array.grad
 
         def backward():
+            if not leaving:
+                for source, snapshot in zip(controls, snapshots, strict=True):
+                    if snapshot is not None and source.grad is not None:
+                        wp.copy(snapshot, source.grad)
             wp.launch(
                 _world_adjoint_norm,
                 dim=diagnostics.flags.shape[0],
@@ -865,11 +954,13 @@ class DifferentiableStep:
                     None if leaving else grad(state.body_q),
                     None if leaving else grad(state.body_qd),
                     grad(state.body_f) if leaving else None,
-                    None if control is None else grad(control.joint_f),
-                    None if control is None else grad(control.joint_target_q),
-                    None if control is None else grad(control.joint_target_qd),
+                    grad(controls[0]) if leaving else None,
+                    grad(controls[1]) if leaving else None,
+                    grad(controls[2]) if leaving else None,
                     int(leaving and self.zero_nonfinite_adjoints),
                     int(leaving),
+                    zero_flags if leaving else 0,
+                    *snapshots,
                 ],
                 outputs=[diagnostics.adjoint_in if leaving else diagnostics.adjoint_out, diagnostics.flags],
                 device=model.device,
@@ -924,17 +1015,17 @@ class DifferentiableStep:
         ):
             wp.copy(dst, src)
         threads = min(c.capacity, _CONTACT_BUILD_THREAD_CAP)
-        solver._cross_world_contacts.zero_()
+        self.status.cross_world_contacts.zero_()
 
         # Topology: integer bookkeeping, frozen for the derivative and kept off the tape.
         wp.launch(
             _clear_dense_row_state,
             dim=solver._world_count,
-            inputs=[c.slot_counter, c.dense_world_flag, solver._row_dropped_all],
+            inputs=[c.slot_counter, c.dense_world_flag, self.status.row_dropped_all],
             device=device,
             record_tape=False,
         )
-        solver._dense_first_rejected_slot.fill_(_ROW_SLOT_UNBOUNDED)
+        self.status.dense_first_rejected_slot.fill_(_ROW_SLOT_UNBOUNDED)
         # Free-body contacts reserve matrix-free slots first and take dense rows after the articulated ones,
         # the order in which the matrix-free kernel sweeps the two families.
         free_rows = int(solver._has_free_rigid_bodies)
@@ -1008,13 +1099,13 @@ class DifferentiableStep:
                 c.mf_slot_counter,
                 c.propagation_slot_counter,
                 c.dense_world_flag,
-                solver._row_dropped_dense,
-                solver._row_dropped_mf,
-                solver._row_dropped_propagation,
-                solver._dense_first_rejected_slot,
+                self.status.row_dropped_dense,
+                self.status.row_dropped_mf,
+                self.status.row_dropped_propagation,
+                self.status.dense_first_rejected_slot,
                 c.mf_first_rejected,
                 c.propagation_first_rejected,
-                solver._cross_world_contacts,
+                self.status.cross_world_contacts,
             ],
             device=device,
             record_tape=False,
@@ -1024,7 +1115,7 @@ class DifferentiableStep:
         wp.launch(
             finalize_world_constraint_counts,
             dim=solver._world_count,
-            inputs=[c.slot_counter, max_rows, 3, solver._dense_first_rejected_slot],
+            inputs=[c.slot_counter, max_rows, 3, self.status.dense_first_rejected_slot],
             outputs=[c.row_count],
             device=device,
             record_tape=False,
@@ -1043,7 +1134,7 @@ class DifferentiableStep:
                 _append_free_body_rows,
                 dim=c.capacity,
                 inputs=[c.count, c.world, c.row_count, max_rows, c.slots_needed],
-                outputs=[c.path, c.slot, solver._row_dropped_dense, c.appended_first_rejected],
+                outputs=[c.path, c.slot, self.status.row_dropped_dense, c.appended_first_rejected],
                 device=device,
                 record_tape=False,
             )
@@ -1057,15 +1148,16 @@ class DifferentiableStep:
             )
             if solver._has_rigid_body_velocity_limits:
                 self._reserve_rigid_velocity_limit_rows(c, v_hat)
+        # The production forward reports the default step's row losses; this layout's go to FORWARD_LAYOUT.
         wp.launch(
             _finalize_constraint_status,
-            dim=solver._world_count + 1,
+            dim=0 if self.production_forward else solver._world_count + 1,
             inputs=[
                 c.slot_counter,
                 c.mf_slot_counter,
                 c.propagation_slot_counter,
-                solver._row_dropped_all,
-                solver._cross_world_contacts,
+                self.status.row_dropped_all,
+                self.status.cross_world_contacts,
                 c.count,
                 contacts._reduction_overflow if has_contacts else solver._dummy_contact_count,
                 max_rows,
@@ -1405,7 +1497,13 @@ class DifferentiableStep:
         is_cuda = wp.get_device(device).is_cuda
         if self.pgs_adjoint in ("implicit", "barrier"):
             self._validate_implicit(patches, drives)
-        if self.pgs_adjoint == "unrolled":
+        if self.production_forward:
+            self._gather_forward_impulses(b, c, contacts)
+            if self.world_diagnostics:
+                self._check_forward_residual(b, c, rhs, row_w)
+            iterations = 0
+            first_taped = 0
+        elif self.pgs_adjoint == "unrolled":
             first_taped = 0
         elif self.pgs_adjoint == "truncated":
             first_taped = max(iterations - self.pgs_truncate, 0)
@@ -1708,6 +1806,146 @@ class DifferentiableStep:
             )
 
         tape.record_func(backward, [c.C, rhs, c.phi, lam])
+
+    def _gather_forward_impulses(self, b: _StepBuffers, c: _ContactBuffers, contacts: Contacts | None) -> None:
+        """Copy the default step's solved rows into this layout's final impulses; unmapped rows set FORWARD_LAYOUT."""
+        solver = self.solver
+        device = solver.model.device
+        worlds, rows = solver._world_count, solver._articulation_constraint_max
+        lam = c.impulses[solver._iterations]
+        flags = b.diagnostics().flags if self.world_diagnostics else b.layout_flags()
+        propagation_row_type = solver._propagation_row_type if solver._propagation_active else solver._row_type
+        wp.launch(
+            _gather_internal_rows,
+            dim=(worlds, rows),
+            inputs=[
+                c.row_count,
+                c.row_type,
+                solver._constraint_count,
+                solver._row_type,
+                solver._impulses,
+                self.status.row_dropped_dense,
+            ],
+            outputs=[lam, flags],
+            device=device,
+            record_tape=False,
+        )
+        if contacts is None:
+            return
+        wp.launch(
+            _gather_contact_rows,
+            dim=c.capacity,
+            inputs=[
+                c.count,
+                c.world,
+                c.slot,
+                c.slots_needed,
+                c.row_count,
+                c.row_type,
+                *solver._contact_row_impulse_inputs(),
+                solver._row_type,
+                solver._mf_row_type,
+                propagation_row_type,
+            ],
+            outputs=[lam, flags],
+            device=device,
+            record_tape=False,
+        )
+
+    def _check_forward_residual(self, b: _StepBuffers, c: _ContactBuffers, rhs: wp.array, row_w: wp.array) -> None:
+        """Measure one further plain sweep at the gathered impulses; flag, or refine, unconverged worlds."""
+        solver = self.solver
+        device = solver.model.device
+        worlds, rows = solver._world_count, solver._articulation_constraint_max
+        diagnostics = b.diagnostics()
+        lam = c.impulses[solver._iterations]
+        if self._guard_scratch is None:
+            self._guard_scratch = tuple(wp.zeros((worlds, rows), dtype=wp.float32, device=device) for _ in range(3))
+        first, second, residuals = self._guard_scratch
+
+        def sweep(source, target):
+            wp.launch(
+                _dense_pgs_sweep,
+                dim=worlds,
+                inputs=[
+                    c.row_count,
+                    c.diag,
+                    c.C,
+                    rhs,
+                    c.row_type,
+                    c.row_parent,
+                    c.row_mu,
+                    row_w,
+                    0,
+                    1.0,
+                    0,
+                    0,
+                    c.smooth_impulse,
+                    0,
+                    c.ring,
+                    c.drive_bias,
+                    c.drive_velocity_scale,
+                    c.drive_impulse_scale,
+                    c.drive_max_impulse,
+                    source,
+                ],
+                outputs=[residuals, c.pair_load_dummy, target],
+                device=device,
+                record_tape=False,
+            )
+
+        def measure():
+            sweep(lam, first)
+            wp.launch(
+                _forward_residual,
+                dim=worlds,
+                inputs=[c.row_count, c.diag, lam, first, self.forward_residual_tolerance],
+                outputs=[diagnostics.forward_residual, diagnostics.flags],
+                device=device,
+                record_tape=False,
+            )
+
+        measure()
+        if self.forward_residual_policy != "refine":
+            return
+        source, target = lam, first
+        for _ in range(self.forward_refine_sweeps):
+            sweep(source, target)
+            source, target = target, (second if target is first else first)
+        wp.launch(
+            _adopt_refined_impulses,
+            dim=(worlds, rows),
+            inputs=[c.row_count, diagnostics.flags, source],
+            outputs=[lam],
+            device=device,
+            record_tape=False,
+        )
+        measure()
+
+    def _adopt_forward(self, b: _StepBuffers, state_out: State) -> None:
+        """Publish the default step's coordinates with the linearization's adjoint (straight through)."""
+        model = self.solver.model
+        device = model.device
+        if self.world_diagnostics:
+            wp.launch(
+                _forward_mismatch,
+                dim=b.diagnostics().forward_mismatch.shape[0],
+                inputs=[
+                    self._world_joints[0],
+                    self._world_joints[1],
+                    model.joint_qd_start,
+                    b.shadow_qd,
+                    b.forward_joint_qd,
+                ],
+                outputs=[b.diagnostics().forward_mismatch],
+                device=device,
+                record_tape=False,
+            )
+        for shadow, forward, out in (
+            (b.shadow_q, b.forward_joint_q, state_out.joint_q),
+            (b.shadow_qd, b.forward_joint_qd, state_out.joint_qd),
+        ):
+            wp.launch(_straight_through_copy, dim=out.shape[0], inputs=[shadow, forward], outputs=[out], device=device)
 
     def _barrier_bands(self, device) -> list[tuple[int, int, int]]:
         """(lanes, min_slots, max_slots) per barrier launch: one warp per small world, four per large one."""
@@ -2274,7 +2512,7 @@ class DifferentiableStep:
             _clamp_row_count,
             dim=solver._world_count,
             inputs=[solver._articulation_constraint_max],
-            outputs=[c.row_count, solver._row_dropped_dense],
+            outputs=[c.row_count, self.status.row_dropped_dense],
             device=model.device,
             record_tape=False,
         )
@@ -2337,10 +2575,10 @@ class DifferentiableStep:
                 c.path,
                 c.slot,
                 c.dense_world_flag,
-                solver._row_dropped_dense,
-                solver._row_dropped_mf,
-                solver._row_dropped_propagation,
-                solver._dense_first_rejected_slot,
+                self.status.row_dropped_dense,
+                self.status.row_dropped_mf,
+                self.status.row_dropped_propagation,
+                self.status.dense_first_rejected_slot,
                 c.mf_first_rejected,
                 c.propagation_first_rejected,
             ],
@@ -2440,6 +2678,23 @@ class DifferentiableStep:
             )
 
 
+class _RowStatus:
+    """The row-loss arrays the step's slot allocation writes: the solver's, or copies of them."""
+
+    def __init__(self, solver: SolverSteel, own: bool):
+        if own:
+            self.row_dropped_all = wp.zeros_like(solver._row_dropped_all)
+            self.dense_first_rejected_slot = wp.zeros_like(solver._dense_first_rejected_slot)
+            self.cross_world_contacts = wp.zeros_like(solver._cross_world_contacts)
+        else:
+            self.row_dropped_all = solver._row_dropped_all
+            self.dense_first_rejected_slot = solver._dense_first_rejected_slot
+            self.cross_world_contacts = solver._cross_world_contacts
+        self.row_dropped_dense = self.row_dropped_all[0]
+        self.row_dropped_mf = self.row_dropped_all[1]
+        self.row_dropped_propagation = self.row_dropped_all[2]
+
+
 class _TorsionGroupingView:
     """The solver attributes the default torsion grouping reads, backed by one differentiable step's rows."""
 
@@ -2496,6 +2751,9 @@ class _StepBuffers:
         self.contacts = None
         self.observables = None
         self._diagnostics = None
+        self._control_snapshots = None
+        self._forward = None
+        self._layout_flags = None
         self.H = {}
         self.L = {}
         self.factor_tmp = {}
@@ -2514,8 +2772,70 @@ class _StepBuffers:
                 adjoint_in=wp.zeros(worlds, dtype=wp.float32, device=model.device),
                 flags=wp.zeros(worlds, dtype=wp.int32, device=model.device),
                 barrier_residual=wp.zeros(worlds, dtype=wp.float32, device=model.device),
+                forward_residual=wp.zeros(worlds, dtype=wp.float32, device=model.device),
+                forward_mismatch=wp.zeros(worlds, dtype=wp.float32, device=model.device),
             )
         return self._diagnostics
+
+    def keep_forward(self, state_out: State) -> None:
+        """Copy the production forward's output state, which the linearization graph then overwrites."""
+        if self._forward is None:
+
+            def like(array):
+                return wp.empty_like(array, requires_grad=False)
+
+            self._forward = (
+                like(state_out.joint_q),
+                like(state_out.joint_qd),
+                like(state_out.body_q),
+                like(state_out.body_qd),
+                wp.zeros_like(state_out.joint_q, requires_grad=True),
+                wp.zeros_like(state_out.joint_qd, requires_grad=True),
+            )
+        for target, source in zip(
+            self._forward[:4], (state_out.joint_q, state_out.joint_qd, state_out.body_q, state_out.body_qd), strict=True
+        ):
+            wp.copy(target, source)
+
+    @property
+    def forward_joint_q(self) -> wp.array:
+        return self._forward[0]
+
+    @property
+    def forward_joint_qd(self) -> wp.array:
+        return self._forward[1]
+
+    @property
+    def forward_body_q(self) -> wp.array:
+        return self._forward[2]
+
+    @property
+    def forward_body_qd(self) -> wp.array:
+        return self._forward[3]
+
+    @property
+    def shadow_q(self) -> wp.array:
+        return self._forward[4]
+
+    @property
+    def shadow_qd(self) -> wp.array:
+        return self._forward[5]
+
+    def layout_flags(self) -> wp.array:
+        """Per-world FORWARD_LAYOUT bits when world diagnostics are off."""
+        if self._layout_flags is None:
+            model = self.owner.solver.model
+            self._layout_flags = wp.zeros(max(model.world_count, 1), dtype=wp.int32, device=model.device)
+        return self._layout_flags
+
+    def control_snapshots(self, controls: tuple) -> tuple:
+        """Per-step copies of the control adjoints, taken before this step's backward."""
+        if self._control_snapshots is None:
+            self._control_snapshots = tuple(
+                None if array is None or array.grad is None else wp.empty_like(array.grad, requires_grad=False)
+                for array in controls
+            )
+        return self._control_snapshots
 
     def observable_buffers(self) -> _ObservableBuffers:
         if self.observables is None:
@@ -5074,11 +5394,15 @@ def _flag_nonfinite_worlds(
     joint_qd_start: wp.array[int],
     joint_q: wp.array[float],
     joint_qd: wp.array[float],
+    keep_bits: int,
     adjoint_out: wp.array[float],
     adjoint_in: wp.array[float],
     flags: wp.array[int],
 ):
-    """Set NONFINITE_STATE for worlds whose output state is not finite; clear the backward norms and bits."""
+    """Set NONFINITE_STATE for worlds whose output state is not finite; clear the backward norms and other bits.
+
+    ``keep_bits`` are the production forward's bits, set earlier in the same step.
+    """
     world = wp.tid()
     adjoint_out[world] = 0.0
     adjoint_in[world] = 0.0
@@ -5091,7 +5415,7 @@ def _flag_nonfinite_worlds(
         for i in range(joint_qd_start[joint], joint_qd_start[joint + 1]):
             if not wp.isfinite(joint_qd[i]):
                 bad = _NONFINITE_STATE
-    flags[world] = bad
+    flags[world] = (flags[world] & keep_bits) | bad
 
 
 @wp.func
@@ -5120,10 +5444,18 @@ def _world_adjoint_norm(
     control_target_qd: wp.array[float],
     zero_nonfinite: int,
     flag_nonfinite: int,
+    zero_flags: int,
+    snapshot_joint_f: wp.array[float],
+    snapshot_target_q: wp.array[float],
+    snapshot_target_qd: wp.array[float],
     norm: wp.array[float],
     flags: wp.array[int],
 ):
-    """One world: the norm of its adjoints, the NONFINITE_ADJOINT flag, and optionally zeroing them."""
+    """One world: the norm of its adjoints, the NONFINITE_ADJOINT flag, and optionally zeroing them.
+
+    A world carrying a ``zero_flags`` bit has its state adjoints zeroed and its control adjoints restored to the
+    snapshot taken before the step's backward, which drops this step's contribution.
+    """
     world = wp.tid()
     total = wp.float64(0.0)
     bad = int(0)
@@ -5167,8 +5499,10 @@ def _world_adjoint_norm(
     else:
         norm[world] = float(wp.sqrt(total))
     if flag_nonfinite != 0:
-        flags[world] = (flags[world] & _NONFINITE_STATE) | bad * _NONFINITE_ADJOINT
-    if zero_nonfinite == 0 or bad == 0:
+        # Keep the forward's and the barrier's bits; only the adjoint bit is this pass's.
+        flags[world] = (flags[world] - (flags[world] & _NONFINITE_ADJOINT)) | bad * _NONFINITE_ADJOINT
+    flagged = (flags[world] & zero_flags) != 0
+    if not flagged and (zero_nonfinite == 0 or bad == 0):
         return
     for k in range(world_joint_start[world], world_joint_start[world + 1]):
         joint = world_joints[k]
@@ -5179,15 +5513,199 @@ def _world_adjoint_norm(
             if joint_qd:
                 joint_qd[i] = 0.0
             if control_joint_f:
-                if not wp.isfinite(control_joint_f[i]):
+                if flagged and snapshot_joint_f:
+                    control_joint_f[i] = snapshot_joint_f[i]
+                elif not wp.isfinite(control_joint_f[i]):
                     control_joint_f[i] = 0.0
             if control_target_qd:
-                if not wp.isfinite(control_target_qd[i]):
+                if flagged and snapshot_target_qd:
+                    control_target_qd[i] = snapshot_target_qd[i]
+                elif not wp.isfinite(control_target_qd[i]):
                     control_target_qd[i] = 0.0
         if control_target_q:
             for i in range(joint_target_q_start[joint], joint_target_q_start[joint + 1]):
-                if not wp.isfinite(control_target_q[i]):
+                if flagged and snapshot_target_q:
+                    control_target_q[i] = snapshot_target_q[i]
+                elif not wp.isfinite(control_target_q[i]):
                     control_target_q[i] = 0.0
     for k in range(world_body_start[world], world_body_start[world + 1]):
         if body_f:
             body_f[world_bodies[k]] = wp.spatial_vector()
+
+
+@wp.func
+def _straight_through(shadow: float, forward: float):
+    return forward
+
+
+@wp.func_grad(_straight_through)
+def _adj_straight_through(shadow: float, forward: float, adj_ret: float):
+    wp.adjoint[shadow] += adj_ret
+
+
+@wp.kernel
+def _straight_through_copy(shadow: wp.array[float], forward: wp.array[float], out: wp.array[float]):
+    """``out = forward`` in value, with the adjoint of ``out`` passed to ``shadow``."""
+    i = wp.tid()
+    out[i] = _straight_through(shadow[i], forward[i])
+
+
+@wp.func
+def _is_contact_family_row(kind: int):
+    return (
+        kind == PGS_CONSTRAINT_TYPE_CONTACT
+        or kind == PGS_CONSTRAINT_TYPE_FRICTION
+        or kind == PGS_CONSTRAINT_TYPE_CONTACT_ROLLING
+        or kind == PGS_CONSTRAINT_TYPE_CONTACT_SPIN
+        or kind == PGS_CONSTRAINT_TYPE_TORSION
+    )
+
+
+@wp.kernel(enable_backward=False)
+def _gather_internal_rows(
+    row_count: wp.array[int],
+    row_type: wp.array2d[int],
+    forward_row_count: wp.array[int],
+    forward_row_type: wp.array2d[int],
+    forward_impulses: wp.array2d[float],
+    dropped_rows: wp.array[int],
+    impulses: wp.array2d[float],
+    flags: wp.array[int],
+):
+    """Joint rows sit at the same dense slots in both layouts: copy them, and flag type mismatches and drops."""
+    world, row = wp.tid()
+    if row == 0 and dropped_rows[world] > 0:
+        wp.atomic_or(flags, world, _FORWARD_LAYOUT)
+    if row >= row_count[world]:
+        impulses[world, row] = 0.0
+        return
+    kind = row_type[world, row]
+    if _is_contact_family_row(kind):
+        impulses[world, row] = 0.0
+        return
+    if row < forward_row_count[world] and forward_row_type[world, row] == kind:
+        impulses[world, row] = forward_impulses[world, row]
+    else:
+        impulses[world, row] = 0.0
+        wp.atomic_or(flags, world, _FORWARD_LAYOUT)
+
+
+@wp.kernel(enable_backward=False)
+def _gather_contact_rows(
+    contact_count: wp.array[int],
+    world_of_contact: wp.array[int],
+    slot: wp.array[int],
+    slots_needed: wp.array[int],
+    row_count: wp.array[int],
+    row_type: wp.array2d[int],
+    forward_world: wp.array[int],
+    forward_slot: wp.array[int],
+    forward_path: wp.array[int],
+    forward_slots_needed: wp.array[int],
+    dense_impulses: wp.array2d[float],
+    mf_impulses: wp.array2d[float],
+    propagation_impulses: wp.array2d[float],
+    dense_count: wp.array[int],
+    mf_count: wp.array[int],
+    propagation_count: wp.array[int],
+    dense_row_type: wp.array2d[int],
+    mf_row_type: wp.array2d[int],
+    propagation_row_type: wp.array2d[int],
+    impulses: wp.array2d[float],
+    flags: wp.array[int],
+):
+    """Copy each contact's solved rows from the default step's family and slot to this layout's slot.
+
+    A contact whose rows the default step dropped keeps zero impulses, as the forward applied none.
+    """
+    c = wp.tid()
+    if c >= contact_count[0]:
+        return
+    first = slot[c]
+    if first < 0:
+        return
+    world = world_of_contact[c]
+    source = forward_slot[c]
+    path = forward_path[c]
+    if source < 0 or path < 0:
+        return
+    if forward_world[c] != world or forward_slots_needed[c] != slots_needed[c]:
+        wp.atomic_or(flags, world, _FORWARD_LAYOUT)
+        return
+    count = dense_count[world]
+    if path == 1:
+        count = mf_count[world]
+    elif path == 2:
+        count = propagation_count[world]
+    for k in range(slots_needed[c]):
+        row = first + k
+        if row >= row_count[world] or source + k >= count:
+            continue
+        value = float(0.0)
+        kind = int(-1)
+        if path == 0:
+            value = dense_impulses[world, source + k]
+            kind = dense_row_type[world, source + k]
+        elif path == 1:
+            value = mf_impulses[world, source + k]
+            kind = mf_row_type[world, source + k]
+        else:
+            value = propagation_impulses[world, source + k]
+            kind = propagation_row_type[world, source + k]
+        if kind != row_type[world, row]:
+            wp.atomic_or(flags, world, _FORWARD_LAYOUT)
+        impulses[world, row] = value
+
+
+@wp.kernel(enable_backward=False)
+def _forward_residual(
+    row_count: wp.array[int],
+    diag: wp.array2d[float],
+    impulses: wp.array2d[float],
+    swept: wp.array2d[float],
+    tolerance: float,
+    residual: wp.array[float],
+    flags: wp.array[int],
+):
+    """Largest ``C_ii |lambda' - lambda|`` of one further sweep per world; sets or clears FORWARD_UNCONVERGED."""
+    world = wp.tid()
+    largest = float(0.0)
+    for i in range(row_count[world]):
+        change = diag[world, i] * wp.abs(swept[world, i] - impulses[world, i])
+        if not wp.isfinite(change):
+            change = wp.inf
+        largest = wp.max(largest, change)
+    residual[world] = largest
+    bits = flags[world] - (flags[world] & _FORWARD_UNCONVERGED)
+    if largest > tolerance:
+        bits = bits | _FORWARD_UNCONVERGED
+    flags[world] = bits
+
+
+@wp.kernel(enable_backward=False)
+def _adopt_refined_impulses(
+    row_count: wp.array[int], flags: wp.array[int], refined: wp.array2d[float], impulses: wp.array2d[float]
+):
+    """Unconverged worlds linearize at the refined impulses."""
+    world, row = wp.tid()
+    if row < row_count[world] and (flags[world] & _FORWARD_UNCONVERGED) != 0:
+        impulses[world, row] = refined[world, row]
+
+
+@wp.kernel(enable_backward=False)
+def _forward_mismatch(
+    world_joint_start: wp.array[int],
+    world_joints: wp.array[int],
+    joint_qd_start: wp.array[int],
+    shadow_qd: wp.array[float],
+    forward_qd: wp.array[float],
+    mismatch: wp.array[float],
+):
+    """Largest joint-velocity difference between the linearization and the default step, per world."""
+    world = wp.tid()
+    largest = float(0.0)
+    for k in range(world_joint_start[world], world_joint_start[world + 1]):
+        joint = world_joints[k]
+        for i in range(joint_qd_start[joint], joint_qd_start[joint + 1]):
+            largest = wp.max(largest, wp.abs(shadow_qd[i] - forward_qd[i]))
+    mismatch[world] = largest

@@ -1,0 +1,343 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+import unittest
+import warnings
+
+import numpy as np
+import warp as wp
+
+import newton
+from newton.solvers import SolverSteel, steel
+from newton.tests.steel.test_differentiable import (
+    _CONTACT_OPTIONS,
+    _DT,
+    _arm_on_box_inputs,
+    _build_arm_on_box_stack,
+    _build_box_chain_on_plane,
+    _build_slider_on_plane,
+    _contact_inputs,
+)
+from newton.tests.unittest_utils import add_function_test, get_test_devices
+
+_FRICTION_OPTIONS = {**_CONTACT_OPTIONS, "contact_friction_gap_max": None}
+_ARM_OPTIONS = {"friction_anchor_beta": 0.0, "enable_restitution": False, "articulation_constraint_max": 64}
+
+
+def _options(adjoint="implicit", **kwargs):
+    kwargs.setdefault("world_diagnostics", True)
+    return steel.DifferentiableOptions(pgs_adjoint=adjoint, forward="production", **kwargs)
+
+
+def _option_sets(device):
+    """Default-step options the production forward newly accepts, per device."""
+    sets = {
+        "plain": {"nesterov_momentum": False},
+        "warmstart": {"nesterov_momentum": False, "contact_warmstart": True},
+        "parallel_tree": {"nesterov_momentum": False, "parallel_tree": True},
+        "mass_interval": {"nesterov_momentum": False, "update_mass_matrix_interval": 2},
+        "colored": {"nesterov_momentum": False, "solve_mode": "colored", "articulated_contact_response": "propagation"},
+    }
+    if wp.get_device(device).is_cuda:
+        # Momentum is CUDA-only in Steel.
+        sets["nesterov"] = {"nesterov_momentum": True}
+        sets["nesterov_default"] = {}
+        sets["nesterov_warmstart"] = {"nesterov_momentum": True, "contact_warmstart": True}
+    return sets
+
+
+def _solver(model, options, differentiable_options=None):
+    with warnings.catch_warnings():
+        # The colored solve warns that CPU runs its serial sweep.
+        warnings.simplefilter("ignore", UserWarning)
+        if differentiable_options is None:
+            return SolverSteel(model, **options)
+        return SolverSteel(model, differentiable=True, differentiable_options=differentiable_options, **options)
+
+
+def _rollout(model, solver, inputs, steps, *, tape=None, loss_weights=None):
+    """Contact rollout, colliding every step outside the tape; returns states, control and contact counts."""
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, contact_matching="latest")
+    contacts = pipeline.contacts()
+    states = [model.state(requires_grad=model.requires_grad) for _ in range(steps + 1)]
+    states[0].joint_q.assign(inputs["joint_q"])
+    states[0].joint_qd.assign(inputs["joint_qd"])
+    newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+    control = model.control()
+    control.joint_f.assign(inputs["joint_f"])
+    counts = []
+    for k in range(steps):
+        pipeline.collide(states[k], contacts)
+        counts.append(int(contacts.rigid_contact_count.numpy()[0]))
+        if tape is not None:
+            tape.__enter__()
+        solver.step(states[k], states[k + 1], control, contacts, _DT)
+        if tape is not None:
+            tape.__exit__(None, None, None)
+    return states, control, counts
+
+
+_SCENES = {
+    "box_chain": (_build_box_chain_on_plane, _contact_inputs, {**_CONTACT_OPTIONS, "iterations": 16}),
+    "arm_on_box": (_build_arm_on_box_stack, _arm_on_box_inputs, {**_ARM_OPTIONS, "iterations": 16}),
+}
+
+
+def test_production_forward_matches_default_bitwise(test, device):
+    """The production forward is the default step: equal bitwise under every option it newly accepts."""
+    for scene, (build, make_inputs, base) in _SCENES.items():
+        for name, extra in _option_sets(device).items():
+            options = {**base, **extra}
+            inputs = make_inputs(build(device))
+            reference_model = build(device, requires_grad=False)
+            reference, _, reference_counts = _rollout(reference_model, _solver(reference_model, options), inputs, 12)
+            model = build(device)
+            solver = _solver(model, options, _options())
+            tape = wp.Tape()
+            result, _, counts = _rollout(model, solver, inputs, 12, tape=tape)
+            with test.subTest(scene=scene, options=name):
+                test.assertEqual(counts, reference_counts)
+                test.assertGreater(min(counts), 0)
+                for attribute in ("joint_q", "joint_qd", "body_q", "body_qd"):
+                    np.testing.assert_array_equal(
+                        getattr(result[-1], attribute).numpy(), getattr(reference[-1], attribute).numpy()
+                    )
+                diagnostics = solver.differentiable_diagnostics(result[-1])
+                test.assertEqual(int(diagnostics.flags.numpy()[0]) & steel.DifferentiableDiagnostics.FORWARD_LAYOUT, 0)
+                if name != "mass_interval":
+                    # The linearization reproduces the default step's velocity from the gathered impulses.
+                    test.assertLess(float(diagnostics.forward_mismatch.numpy().max()), 1.0e-4)
+
+
+def _loss_gradient(model, solver, inputs, steps, weights):
+    tape = wp.Tape()
+    states, control, counts = _rollout(model, solver, inputs, steps, tape=tape)
+    tape.backward(
+        grads={
+            states[-1].joint_q: wp.array(weights[0], dtype=float, device=model.device),
+            states[-1].joint_qd: wp.array(weights[1], dtype=float, device=model.device),
+        }
+    )
+    gradients = {
+        "joint_q": states[0].joint_q.grad.numpy().astype(np.float64),
+        "joint_qd": states[0].joint_qd.grad.numpy().astype(np.float64),
+        "joint_f": control.joint_f.grad.numpy().astype(np.float64),
+    }
+    return gradients, counts, solver.differentiable_diagnostics(states[-1])
+
+
+def _loss(model, options, inputs, steps, weights):
+    states, _, counts = _rollout(model, _solver(model, options), inputs, steps)
+    final = states[-1]
+    return float(weights[0] @ final.joint_q.numpy() + weights[1] @ final.joint_qd.numpy()), counts
+
+
+def test_production_gradient_matches_finite_difference(test, device):
+    """Implicit adjoint at the default step's impulses against central differences of the default step,
+    with warm start (and momentum on CUDA) on."""
+    extra = {"contact_warmstart": True, "nesterov_momentum": wp.get_device(device).is_cuda}
+    cases = {
+        "box_chain": (_build_box_chain_on_plane, _contact_inputs(_build_box_chain_on_plane(device)), _CONTACT_OPTIONS),
+        "stick": (
+            _build_slider_on_plane,
+            {
+                "joint_q": np.zeros(3, np.float32),
+                "joint_qd": np.array([0.02, -0.01, 0.0], np.float32),
+                "joint_f": np.array([2.0, 0.8, 0.0], np.float32),
+            },
+            _FRICTION_OPTIONS,
+        ),
+        "slide": (
+            _build_slider_on_plane,
+            {
+                "joint_q": np.zeros(3, np.float32),
+                "joint_qd": np.array([0.02, -0.01, 0.0], np.float32),
+                "joint_f": np.array([60.0, 24.0, 0.0], np.float32),
+            },
+            _FRICTION_OPTIONS,
+        ),
+    }
+    steps, eps = 4, 1.0e-3
+    rng = np.random.default_rng(4)
+    for name, (build, inputs, base) in cases.items():
+        options = {**base, **extra, "iterations": 64}
+        model = build(device)
+        weights = (
+            rng.normal(size=model.joint_coord_count).astype(np.float32),
+            rng.normal(size=model.joint_dof_count).astype(np.float32),
+        )
+        solver = _solver(model, options, _options(implicit_regularization=1.0e-6))
+        gradients, counts, diagnostics = _loss_gradient(model, solver, inputs, steps, weights)
+        reference = build(device, requires_grad=False)
+        for key, gradient in gradients.items():
+            direction = rng.normal(size=gradient.shape[0])
+            if key == "joint_q" and name == "box_chain":
+                direction[3:7] = 0.0
+            direction /= np.linalg.norm(direction)
+            plus, plus_counts = _loss(
+                reference, options, dict(inputs, **{key: inputs[key] + eps * direction}), steps, weights
+            )
+            minus, minus_counts = _loss(
+                reference, options, dict(inputs, **{key: inputs[key] - eps * direction}), steps, weights
+            )
+            fd = (plus - minus) / (2.0 * eps)
+            with test.subTest(case=name, input=key):
+                test.assertEqual(int(diagnostics.flags.numpy()[0]), 0)
+                test.assertEqual(plus_counts, counts)
+                test.assertEqual(minus_counts, counts)
+                test.assertAlmostEqual(float(gradient @ direction), fd, delta=3.0e-3 * max(1.0, abs(fd)))
+
+
+def test_production_gradient_matches_mirrored(test, device):
+    """At plain sweeps the production forward gathers the mirrored step's impulses: the adjoints agree."""
+    for adjoint in ("implicit", "barrier"):
+        for scene, (build, make_inputs, base) in _SCENES.items():
+            options = {**base, "nesterov_momentum": False, "iterations": 32}
+            model = build(device)
+            inputs = make_inputs(model)
+            rng = np.random.default_rng(9)
+            weights = (
+                rng.normal(size=model.joint_coord_count).astype(np.float32),
+                rng.normal(size=model.joint_dof_count).astype(np.float32),
+            )
+            mirrored_options = steel.DifferentiableOptions(pgs_adjoint=adjoint, world_diagnostics=True)
+            mirrored, _, _ = _loss_gradient(model, _solver(model, options, mirrored_options), inputs, 4, weights)
+            production, _, _ = _loss_gradient(model, _solver(model, options, _options(adjoint)), inputs, 4, weights)
+            scale = max(float(np.linalg.norm(np.concatenate(list(mirrored.values())))), 1.0e-6)
+            with test.subTest(adjoint=adjoint, scene=scene):
+                for key, value in mirrored.items():
+                    test.assertLess(float(np.linalg.norm(production[key] - value)) / scale, 1.0e-4)
+
+
+def _two_world_box_chain(device):
+    """World 0 rests on the plane; world 1 starts a meter up, so it has no rows in the first step."""
+    world = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.0, restitution=0.0)
+    base = world.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.098), wp.quat_identity()))
+    world.add_shape_box(base, hx=0.2, hy=0.1, hz=0.1, cfg=cfg)
+    link = world.add_link(xform=wp.transform(wp.vec3(0.4, 0.0, 0.098), wp.quat_identity()))
+    world.add_shape_box(link, hx=0.2, hy=0.1, hz=0.1, cfg=cfg)
+    joints = [
+        world.add_joint_free(parent=-1, child=base),
+        world.add_joint_revolute(
+            base,
+            link,
+            parent_xform=wp.transform(wp.vec3(0.2, 0.0, 0.0), wp.quat_identity()),
+            child_xform=wp.transform(wp.vec3(-0.2, 0.0, 0.0), wp.quat_identity()),
+            axis=(0.0, 1.0, 0.0),
+            armature=0.01,
+        ),
+    ]
+    world.add_articulation(joints)
+    world.add_ground_plane(cfg=cfg)
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    builder.replicate(world, 2)
+    model = builder.finalize(device=device, requires_grad=True)
+    q = model.joint_q.numpy()
+    q[model.joint_coord_count // 2 + 2] += 1.0
+    rng = np.random.default_rng(0)
+    inputs = {
+        "joint_q": q,
+        "joint_qd": (0.05 * rng.normal(size=model.joint_dof_count)).astype(np.float32),
+        "joint_f": (0.5 * rng.normal(size=model.joint_dof_count)).astype(np.float32),
+    }
+    return model, inputs
+
+
+def _guarded_step(device, policy, iterations, tolerance):
+    model, inputs = _two_world_box_chain(device)
+    options = {**_CONTACT_OPTIONS, "iterations": iterations, "nesterov_momentum": False}
+    solver = _solver(
+        model,
+        options,
+        _options(forward_residual_policy=policy, forward_residual_tolerance=tolerance, forward_refine_sweeps=64),
+    )
+    weights = (np.ones(model.joint_coord_count, np.float32), np.ones(model.joint_dof_count, np.float32))
+    gradients, _, diagnostics = _loss_gradient(model, solver, inputs, 1, weights)
+    return model, gradients, diagnostics
+
+
+def test_residual_guard_flags_zeroes_and_refines(test, device):
+    unconverged = steel.DifferentiableDiagnostics.FORWARD_UNCONVERGED
+    model, flagged, diagnostics = _guarded_step(device, "flag", 1, 1.0e-6)
+    flags, residual = diagnostics.flags.numpy(), diagnostics.forward_residual.numpy()
+    test.assertTrue(flags[0] & unconverged)
+    test.assertGreater(float(residual[0]), 1.0e-6)
+    test.assertFalse(flags[1] & unconverged)
+    test.assertEqual(float(residual[1]), 0.0)
+
+    _, zeroed, diagnostics = _guarded_step(device, "zero", 1, 1.0e-6)
+    half_q, half_qd = model.joint_coord_count // 2, model.joint_dof_count // 2
+    for key, half in (("joint_q", half_q), ("joint_qd", half_qd), ("joint_f", half_qd)):
+        with test.subTest(policy="zero", input=key):
+            test.assertTrue(np.all(zeroed[key][:half] == 0.0))
+            np.testing.assert_array_equal(zeroed[key][half:], flagged[key][half:])
+            test.assertGreater(float(np.abs(flagged[key][:half]).max()), 0.0)
+
+    _, refined, diagnostics = _guarded_step(device, "refine", 1, 1.0e-5)
+    test.assertFalse(diagnostics.flags.numpy()[0] & unconverged)
+    test.assertLess(float(diagnostics.forward_residual.numpy()[0]), 1.0e-5)
+    _, converged, _ = _guarded_step(device, "flag", 65, 1.0)
+    for key, value in converged.items():
+        with test.subTest(policy="refine", input=key):
+            np.testing.assert_allclose(refined[key], value, rtol=1.0e-3, atol=1.0e-4)
+
+
+def test_production_forward_without_tape_runs_default_step_only(test, device):
+    model = _build_box_chain_on_plane(device)
+    solver = _solver(model, {**_CONTACT_OPTIONS, "nesterov_momentum": False}, _options())
+    states, _, _ = _rollout(model, solver, _contact_inputs(model), 3)
+    test.assertFalse(any(hasattr(state, "_steel_differentiable_buffers") for state in states))
+
+
+def test_production_forward_rejects_unsupported_configs(test, device):
+    with test.assertRaisesRegex(ValueError, "pgs_adjoint"):
+        steel.DifferentiableOptions(forward="production")
+    with test.assertRaisesRegex(ValueError, "world_diagnostics"):
+        steel.DifferentiableOptions(pgs_adjoint="implicit", forward="production", forward_residual_policy="zero")
+    model = _build_box_chain_on_plane(device)
+    for kwargs in (
+        {"velocity_iterations": 2},
+        {"contact_compliance": True},
+        {"enable_joint_friction": True},
+        {"row_schedule": "phased"},
+        {"reuse_kinematics": True},
+    ):
+        with test.subTest(**kwargs), test.assertRaisesRegex(ValueError, "differentiable=True requires"):
+            _solver(model, {**_CONTACT_OPTIONS, "nesterov_momentum": False, **kwargs}, _options())
+    with test.assertRaises(NotImplementedError):
+        _solver(model, {**_CONTACT_OPTIONS, "nesterov_momentum": False, "contact_regularization": 0.01}, _options())
+
+
+def test_backward_keeps_barrier_flags(test, device):
+    """The leaving pass rewrites only the adjoint bit; the barrier's fallback bit survives the backward."""
+    model = _build_box_chain_on_plane(device)
+    solver = _solver(
+        model,
+        {**_CONTACT_OPTIONS, "nesterov_momentum": False},
+        steel.DifferentiableOptions(pgs_adjoint="barrier", barrier_max_rows=0, world_diagnostics=True),
+    )
+    weights = (np.ones(model.joint_coord_count, np.float32), np.ones(model.joint_dof_count, np.float32))
+    _, _, diagnostics = _loss_gradient(model, solver, _contact_inputs(model), 2, weights)
+    test.assertTrue(diagnostics.flags.numpy()[0] & steel.DifferentiableDiagnostics.BARRIER_HARD_ROWS)
+
+
+class TestSteelDifferentiableProduction(unittest.TestCase):
+    pass
+
+
+for _device in get_test_devices():
+    for _test in (
+        test_production_forward_matches_default_bitwise,
+        test_production_gradient_matches_finite_difference,
+        test_production_gradient_matches_mirrored,
+        test_residual_guard_flags_zeroes_and_refines,
+        test_production_forward_without_tape_runs_default_step_only,
+        test_production_forward_rejects_unsupported_configs,
+        test_backward_keeps_barrier_flags,
+    ):
+        add_function_test(TestSteelDifferentiableProduction, _test.__name__, _test, devices=[_device])
+
+
+if __name__ == "__main__":
+    unittest.main()
