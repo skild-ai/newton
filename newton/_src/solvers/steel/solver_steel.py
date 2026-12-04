@@ -5752,8 +5752,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             return
         joint_articulation = model.joint_articulation.numpy()
         joints = np.flatnonzero((model.joint_type.numpy() == int(JointType.DISTANCE)) & (joint_articulation >= 0))
-        # A descendant FREE or DISTANCE joint integrates its coordinates about the child COM but takes its
-        # dynamics about the articulation origin, so no anchor-distance row is consistent with both.
+        # The rows and the projection are written and tested only for a DISTANCE joint that roots its
+        # articulation; descendant DISTANCE joints are not covered yet.
         root = (joints == model.articulation_start.numpy()[joint_articulation[joints]]) & (
             model.joint_parent.numpy()[joints] < 0
         )

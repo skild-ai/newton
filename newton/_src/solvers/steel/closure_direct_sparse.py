@@ -343,6 +343,13 @@ class DirectSparseBuffers:
 
             self.sides = 2 if self_contacts_possible(solver, a0) else 1
             self.C = max(1, M_D - int(rows_np[:KL].sum()))
+        # Worlds per warp of the compact contact sweep (closure_direct_compact.py).
+        self.compact_g = 1
+        if self.compact:
+            from .closure_direct_compact import worlds_per_warp  # noqa: PLC0415
+
+            request = solver._kernel_overrides.get("closure_compact_worlds_per_warp", "auto")
+            self.compact_g = worlds_per_warp(D, self.C, W, device, request)
         self.KS = self.KZ * self.sides
         self.cJ = wp.zeros((W, self.C, self.KS) if self.compact else (1, 1, 1), dtype=wp.float32, device=device)
         self.cY = wp.zeros((W, self.C, D) if self.compact else (1, 1, 1), dtype=wp.float32, device=device)
@@ -412,6 +419,7 @@ class DirectSparseBuffers:
             "compact_sides": self.sides if self.compact else 0,
             "y_warps": self.yw,
             "y_rows_per_warp": self.yr,
+            "compact_worlds_per_warp": self.compact_g,
             "dense": self.dense,
         }
         if self.dense:  # the dense kernel's static plan, read on the host here rather than inside a graph capture

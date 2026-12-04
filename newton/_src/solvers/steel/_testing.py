@@ -64,6 +64,12 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     ``1e-4``; under the landing impact it reaches about 200 N on the non-root bodies, about half the serial sweep's
     parent force, while the in-plane part stays within the serial sweeps' own spread (about 0.1% of the closure
     force at ``1e-4`` with 64 sweeps).
+    ``closure_compact_worlds_per_warp`` packs that many worlds into each warp of those sweeps (1, 2, 4, 8,
+    16 or 32, each world on ``32 / G`` lanes; same results to float32 rounding, bitwise when ``32 / G`` lanes
+    cover the longest DOF path). The default ``"auto"`` keeps one world per warp until the warps no longer fit
+    on the device at once and caps G by the mechanism's size and contact-row capacity
+    (``closure_direct_compact.auto_worlds_per_warp``); a G whose shared memory does not fit raises
+    :class:`ValueError` at construction.
     The sparse direct solve is correct on either mass solve, but on large looped mechanisms the dense Cholesky
     mass solve dominates the step (the Hoberman flower at resolution 2, one world: 199 ms per frame against
     2.37 ms with ``mass_solve="articulated_body"``), so pair it with the articulated-body solve there. Past the
