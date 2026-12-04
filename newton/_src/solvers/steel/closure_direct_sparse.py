@@ -58,7 +58,22 @@ wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 
 SOLVE_THREADS = 512
 WHOLE_W = 16  # a level that is a single supernode at least this wide runs with the whole block
-ROWS_WPB = 4  # closures (warps) per block of the row builder
+ROWS_WPB = 4  # warps per block of the row builder
+
+
+def rows_lanes(KJ: int) -> int:
+    """Lanes per closure of the row builder: the next power of two of the support size ``KJ``, a whole warp above 16.
+
+    A warp packs ``32 // rows_lanes(KJ)`` closures; their shuffle reductions stay within each closure's lanes.
+    """
+    if KJ > 16:
+        return 32
+    w = 1
+    while w < KJ:
+        w *= 2
+    return w
+
+
 GEOM_FLOATS = 8  # per closure row: e (3), phi, target, angular, unused (2)
 CLOSURE_FLOATS = 8  # per closure: rel_a (3), rel_b (3), prescribed, valid
 # Static shared memory Warp reserves in every kernel; the solve's dynamic shared memory gets the rest of the device's
@@ -729,7 +744,9 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
     :func:`~newton._src.solvers.steel.kernels.rebasis_connect_rows_for_size`) and adds the relative row floor on the
     rows' responding (not kinematic) DOFs; 0 keeps the world-axis rows and their absolute floor only."""
     WPB = ROWS_WPB
-    SL = (KJ + 31) // 32
+    W = rows_lanes(KJ)
+    CPW = 32 // W
+    SL = (KJ + W - 1) // W
     eig_block = ""
     if EIG:
         eig_block = f"""
@@ -748,7 +765,7 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
             const float x2 = fr[sl] * (grp ? (sp - sc) * ang[sl][2] : sp * pa[sl][2] - sc * pb[sl][2]);
             g6[0] += x0 * x0; g6[1] += x1 * x1; g6[2] += x2 * x2; g6[3] += x0 * x1; g6[4] += x0 * x2; g6[5] += x1 * x2;
         }}
-        for (int q = 0; q < 6; q++) for (int o = 16; o > 0; o >>= 1) g6[q] += __shfl_xor_sync(0xFFFFFFFF, g6[q], o);
+        for (int q = 0; q < 6; q++) for (int o = {W // 2}; o > 0; o >>= 1) g6[q] += __shfl_xor_sync(gmask, g6[q], o);
         float Eg[3][3];
         SYM3_EIG(g6, Eg);
         float m11 = 0.f, m22 = 0.f, m12 = 0.f;
@@ -762,10 +779,10 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
             const float y2 = Eg[2][0] * x0 + Eg[2][1] * x1 + Eg[2][2] * x2;
             m11 += y1 * y1; m22 += y2 * y2; m12 += y1 * y2;
         }}
-        for (int o = 16; o > 0; o >>= 1) {{
-            m11 += __shfl_xor_sync(0xFFFFFFFF, m11, o);
-            m22 += __shfl_xor_sync(0xFFFFFFFF, m22, o);
-            m12 += __shfl_xor_sync(0xFFFFFFFF, m12, o);
+        for (int o = {W // 2}; o > 0; o >>= 1) {{
+            m11 += __shfl_xor_sync(gmask, m11, o);
+            m22 += __shfl_xor_sync(gmask, m22, o);
+            m12 += __shfl_xor_sync(gmask, m12, o);
         }}
         {{
             const float th2 = 0.5f * atan2f(2.0f * m12, m11 - m22);
@@ -805,10 +822,10 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
                 const float x3 = c1 * r3 + s1 * r4, x4 = -s1 * r3 + c1 * r4;
                 h00 += x3 * x3; h11 += x4 * x4; h01 += x3 * x4;
             }}
-            for (int o = 16; o > 0; o >>= 1) {{
-                h00 += __shfl_xor_sync(0xFFFFFFFF, h00, o);
-                h11 += __shfl_xor_sync(0xFFFFFFFF, h11, o);
-                h01 += __shfl_xor_sync(0xFFFFFFFF, h01, o);
+            for (int o = {W // 2}; o > 0; o >>= 1) {{
+                h00 += __shfl_xor_sync(gmask, h00, o);
+                h11 += __shfl_xor_sync(gmask, h11, o);
+                h01 += __shfl_xor_sync(gmask, h01, o);
             }}
             th += 0.5f * atan2f(2.0f * h01, h00 - h11);
         }}
@@ -844,8 +861,10 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
 
     snippet = f"""
 #if defined(__CUDA_ARCH__)
-    const int lane = threadIdx.x & 31;
-    const int k = blk * {WPB} + (threadIdx.x >> 5);
+    // {CPW} closures per warp, {W} lanes each (shuffles masked to the closure's lanes).
+    const int lane = (threadIdx.x & 31) & {W - 1};
+    const int k = (blk * {WPB} + (threadIdx.x >> 5)) * {CPW} + ((threadIdx.x & 31) / {W});
+    const unsigned gmask = {"0xFFFFFFFFu" if W == 32 else f"(0x{(1 << W) - 1:X}u << ((threadIdx.x & 31) & ~{W - 1}))"};
     if (k >= n_closures) return;
     if (geom_closure.data[k * {CLOSURE_FLOATS} + 7] == 0.0f) return;
     const int rows = connect_rows.data[k];
@@ -863,7 +882,7 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
     float fr[{SL}];  // 1 for a DOF that responds, 0 for a kinematic one
     #pragma unroll
     for (int sl = 0; sl < {SL}; sl++) {{
-        const int a = lane + 32 * sl;
+        const int a = lane + {W} * sl;
         side[sl] = 0;
         fr[sl] = 0.0f;
         float lin[3] = {{0.f, 0.f, 0.f}};
@@ -904,8 +923,8 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
             s += x * x;
             if ({EIG}) sf += fr[sl] * x * x;
         }}
-        for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xFFFFFFFF, s, o);
-        if ({EIG}) for (int o = 16; o > 0; o >>= 1) sf += __shfl_xor_sync(0xFFFFFFFF, sf, o);
+        for (int o = {W // 2}; o > 0; o >>= 1) s += __shfl_xor_sync(gmask, s, o);
+        if ({EIG}) for (int o = {W // 2}; o > 0; o >>= 1) sf += __shfl_xor_sync(gmask, sf, o);
         sq[r] = s;
         sqf[r] = sf;
     }}
@@ -928,7 +947,7 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
         }}
         #pragma unroll
         for (int sl = 0; sl < {SL}; sl++) {{
-            const int a = lane + 32 * sl;{row_value}
+            const int a = lane + {W} * sl;{row_value}
             if (a < {KJ}) Jrow[r * {KJ} + a] = {scaled("x")};
         }}
         if (live && lane == 0) {{
@@ -1085,9 +1104,10 @@ def launch_connect_rows(solver, state_in, state_aug) -> None:
         outputs=[buf.geom_row, buf.geom_closure, solver._connect_at_midpoint],
         device=model.device,
     )
+    rows_per_block = ROWS_WPB * (32 // rows_lanes(buf.KJ))
     wp.launch_tiled(
         get_ds_rows_kernel(buf.KJ, buf.MAXR, buf.M_D, eig),
-        dim=[(nk + ROWS_WPB - 1) // ROWS_WPB],
+        dim=[(nk + rows_per_block - 1) // rows_per_block],
         inputs=[
             nk,
             buf.KL,
