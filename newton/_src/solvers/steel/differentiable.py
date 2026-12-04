@@ -33,6 +33,7 @@ from .differentiable_barrier import (
     clear_row_pairs,
     pgs_barrier_adjoint,
 )
+from . import differentiable_rows_adjoint as rows_adjoint
 from .differentiable_implicit import (
     cholesky_adjoint_left,
     cholesky_adjoint_phi,
@@ -517,6 +518,7 @@ class DifferentiableStep:
         self.implicit_regularization = options.implicit_regularization
         self.implicit_slide_tolerance = 1.0e-3
         self._implicit_scratch = None
+        self._hinv_adjoint_scratch = {}
         self._barrier_scratch = None
         self._guard_scratch = None
         self.barrier_energy = options.barrier_energy
@@ -1239,7 +1241,7 @@ class DifferentiableStep:
         for size in solver._size_groups:
             n_arts = solver._n_arts_by_size[size]
             wp.launch(
-                self._ordered(_hinv_jt_dense),
+                _hinv_jt_dense,
                 dim=(n_arts, rows),
                 inputs=[
                     b.L[size],
@@ -1253,7 +1255,9 @@ class DifferentiableStep:
                 ],
                 outputs=[c.Y[size]],
                 device=device,
+                record_tape=False,
             )
+            self._record_hinv_jt_adjoint(b.L[size], c.J[size], c.Y[size], all_rows, size)
         last = len(solver._size_groups) - 1
         for group, size in enumerate(solver._size_groups):
             n_arts = solver._n_arts_by_size[size]
@@ -1261,25 +1265,19 @@ class DifferentiableStep:
                 # A world's articulations add in a fixed order, so repeated steps are bitwise identical. Each size
                 # group adds onto the previous group's sums in a new array, so no launch reads what it writes.
                 world_group_start, world_groups = self.world_groups_by_size[size]
+                C_in = c.C_chain[group - 1] if group > 0 else None
+                diag_in = c.diag_chain[group - 1] if group > 0 else None
+                C_out = c.C if group == last else c.C_chain[group]
+                diag_out = c.diag if group == last else c.diag_chain[group]
                 wp.launch(
-                    self._ordered(_delassus_dense_ordered),
+                    _delassus_dense_ordered,
                     dim=(solver._world_count, rows, rows),
-                    inputs=[
-                        c.J[size],
-                        c.Y[size],
-                        world_group_start,
-                        world_groups,
-                        all_rows,
-                        size,
-                        c.C_chain[group - 1] if group > 0 else None,
-                        c.diag_chain[group - 1] if group > 0 else None,
-                    ],
-                    outputs=[
-                        c.C if group == last else c.C_chain[group],
-                        c.diag if group == last else c.diag_chain[group],
-                    ],
+                    inputs=[c.J[size], c.Y[size], world_group_start, world_groups, all_rows, size, C_in, diag_in],
+                    outputs=[C_out, diag_out],
                     device=device,
+                    record_tape=False,
                 )
+                self._record_delassus_adjoint(c.J[size], c.Y[size], all_rows, size, C_in, diag_in, C_out, diag_out)
                 continue
             wp.launch(
                 self._ordered(_delassus_dense),
@@ -1351,8 +1349,10 @@ class DifferentiableStep:
         for group, size in enumerate(solver._size_groups):
             if solver._ordered_rows:
                 world_group_start, world_groups = self.world_groups_by_size[size]
+                rhs_in = c.rhs_chain[group - 1] if group > 0 else c.rhs_bias
+                rhs_out = c.rhs if group == last else c.rhs_chain[group]
                 wp.launch(
-                    self._ordered(_rhs_accum_world_par_row),
+                    _rhs_accum_world_par_row,
                     dim=(solver._world_count, rows),
                     inputs=[
                         all_rows,
@@ -1364,11 +1364,13 @@ class DifferentiableStep:
                         c.J[size],
                         size,
                         rows,
-                        c.rhs_chain[group - 1] if group > 0 else c.rhs_bias,
+                        rhs_in,
                     ],
-                    outputs=[c.rhs if group == last else c.rhs_chain[group]],
+                    outputs=[rhs_out],
                     device=device,
+                    record_tape=False,
                 )
+                self._record_rhs_adjoint(c.J[size], v_hat, all_rows, size, rhs_in, rhs_out)
                 continue
             wp.launch(
                 self._ordered(_rhs_accum_world_par_art),
@@ -1544,8 +1546,9 @@ class DifferentiableStep:
             self._record_barrier_adjoint(b, c, all_rows, rhs, row_w, dt)
         for size in solver._size_groups:
             n_arts = solver._n_arts_by_size[size]
+            ordered = solver._ordered_rows
             wp.launch(
-                self._ordered(_apply_impulses_world_par_dof),
+                _apply_impulses_world_par_dof if ordered else self._ordered(_apply_impulses_world_par_dof),
                 dim=n_arts * size,
                 inputs=[
                     solver._group_to_art[size],
@@ -1560,8 +1563,137 @@ class DifferentiableStep:
                 ],
                 outputs=[c.v_out],
                 device=device,
+                record_tape=not ordered,
             )
+            if ordered:
+                self._record_apply_impulses_adjoint(
+                    c.Y[size], c.impulses[solver._iterations], all_rows, size, v_hat, c.v_out
+                )
         return c.v_out
+
+    def _record_hinv_jt_adjoint(self, L: wp.array, J: wp.array, Y: wp.array, row_count: wp.array, size: int) -> None:
+        """Record the atomic-free adjoint of Y = H^-1 J^T into J and the Cholesky factor."""
+        tape = wp._src.context.runtime.tape
+        if tape is None:
+            return
+        solver = self.solver
+        device = solver.model.device
+        scratch = self._hinv_adjoint_scratch.get(size)
+        if scratch is None or scratch[0].shape != Y.shape:
+            scratch = tuple(wp.zeros(Y.shape, dtype=wp.float32, device=device) for _ in range(3))
+            self._hinv_adjoint_scratch[size] = scratch
+        U, Wt, Z = scratch
+        group_to_art, art_to_world = solver._group_to_art[size], solver._art_to_world
+
+        def backward():
+            wp.launch(
+                rows_adjoint.hinv_jt_adjoint_rows,
+                dim=(Y.shape[0], Y.shape[1]),
+                inputs=[L, Y, Y.grad, group_to_art, art_to_world, row_count, size],
+                outputs=[U, Wt, Z, J.grad],
+                device=device,
+            )
+            wp.launch(
+                rows_adjoint.hinv_jt_adjoint_factor,
+                dim=(Y.shape[0], size, size),
+                inputs=[Y, U, Wt, Z, group_to_art, art_to_world, row_count],
+                outputs=[L.grad],
+                device=device,
+            )
+
+        tape.record_func(backward, [L, J, Y])
+
+    def _record_delassus_adjoint(self, J, Y, row_count, size, C_in, diag_in, C_out, diag_out) -> None:
+        """Record the atomic-free adjoint of one size group's ordered Delassus sum."""
+        tape = wp._src.context.runtime.tape
+        if tape is None:
+            return
+        solver = self.solver
+        device = solver.model.device
+        group_to_art, art_to_world = solver._group_to_art[size], solver._art_to_world
+
+        def backward():
+            wp.launch(
+                rows_adjoint.delassus_adjoint_jy,
+                dim=J.shape,
+                inputs=[J, Y, group_to_art, art_to_world, row_count, size, C_out.grad, diag_out.grad],
+                outputs=[J.grad, Y.grad],
+                device=device,
+            )
+            if C_in is not None:
+                wp.launch(
+                    rows_adjoint.chain_adjoint,
+                    dim=C_out.shape,
+                    inputs=[row_count, C_out.grad, diag_out.grad],
+                    outputs=[C_in.grad, diag_in.grad],
+                    device=device,
+                )
+
+        tape.record_func(backward, [J, Y, C_out, diag_out])
+
+    def _record_rhs_adjoint(self, J, v_hat, row_count, size, rhs_in, rhs_out) -> None:
+        """Record the atomic-free adjoint of one size group's ordered rhs = rhs_in + J v_hat."""
+        tape = wp._src.context.runtime.tape
+        if tape is None:
+            return
+        solver = self.solver
+        device = solver.model.device
+        group_to_art, art_to_world = solver._group_to_art[size], solver._art_to_world
+        dof_start = solver._articulation_dof_start
+
+        def backward():
+            wp.launch(
+                rows_adjoint.rhs_adjoint_j,
+                dim=J.shape,
+                inputs=[group_to_art, art_to_world, dof_start, row_count, v_hat, size, rhs_out.grad],
+                outputs=[J.grad],
+                device=device,
+            )
+            wp.launch(
+                rows_adjoint.rhs_adjoint_v,
+                dim=(J.shape[0], size),
+                inputs=[group_to_art, art_to_world, dof_start, row_count, J, rhs_out.grad],
+                outputs=[v_hat.grad],
+                device=device,
+            )
+            wp.launch(
+                rows_adjoint.pass_through_adjoint,
+                dim=rhs_out.shape,
+                inputs=[row_count, rhs_out.grad],
+                outputs=[rhs_in.grad],
+                device=device,
+            )
+
+        tape.record_func(backward, [J, v_hat, rhs_in, rhs_out])
+
+    def _record_apply_impulses_adjoint(self, Y, impulses, row_count, size, v_hat, v_out) -> None:
+        """Record the atomic-free adjoint of one size group's v_out = v_hat + Y impulses."""
+        tape = wp._src.context.runtime.tape
+        if tape is None:
+            return
+        solver = self.solver
+        device = solver.model.device
+        group_to_art, art_to_world = solver._group_to_art[size], solver._art_to_world
+        dof_start = solver._articulation_dof_start
+        world_group_start, world_groups = self.world_groups_by_size[size]
+
+        def backward():
+            wp.launch(
+                rows_adjoint.apply_impulses_adjoint_dof,
+                dim=(Y.shape[0], size),
+                inputs=[group_to_art, art_to_world, dof_start, row_count, impulses, v_out.grad, size],
+                outputs=[Y.grad, v_hat.grad],
+                device=device,
+            )
+            wp.launch(
+                rows_adjoint.apply_impulses_adjoint_rows,
+                dim=impulses.shape,
+                inputs=[world_group_start, world_groups, group_to_art, dof_start, row_count, Y, v_out.grad, size],
+                outputs=[impulses.grad],
+                device=device,
+            )
+
+        tape.record_func(backward, [Y, impulses, v_hat, v_out])
 
     def _record_cholesky_adjoint(self, H: wp.array, L: wp.array, tmp: wp.array, n: int, n_arts: int) -> None:
         """Record the parallel Cholesky adjoint on the active tape."""
