@@ -295,14 +295,16 @@ class DifferentiableOptions:
     ``pgs_adjoint="implicit"`` or ``"barrier"`` and accepts Nesterov momentum, contact warm start, colored and
     propagation solves, ``parallel_tree`` and ``update_mass_matrix_interval > 1`` (whose stale mass matrix the
     adjoint treats as fresh). Without an active :class:`warp.Tape` only the default step runs."""
-    forward_residual_tolerance: float = 1.0e-3
-    """Largest per-row relative-velocity change [m/s or rad/s] one further plain sweep may make at the production
-    forward's impulses before the world is flagged :attr:`DifferentiableDiagnostics.FORWARD_UNCONVERGED`. Checked
+    forward_residual_tolerance: float = 1.0e-2
+    """Largest row relative-velocity change ``|C (lambda' - lambda)|`` [m/s or rad/s] one further plain sweep may
+    make at the production forward's impulses before the world is flagged :attr:`DifferentiableDiagnostics.FORWARD_UNCONVERGED`. Checked
     only with :attr:`world_diagnostics`."""
     forward_residual_policy: Literal["flag", "zero", "refine"] = "flag"
     """What an unconverged production-forward world gets: ``"flag"`` keeps its adjoint, ``"zero"`` zeroes its input
     adjoints when the backward leaves the step, ``"refine"`` linearizes at the impulses after
-    :attr:`forward_refine_sweeps` more plain sweeps (the forward is unchanged) and zeroes worlds still unconverged."""
+    :attr:`forward_refine_sweeps` more plain sweeps (the forward is unchanged) and zeroes worlds still unconverged.
+    Refining moves the linearization away from the impulses the forward applied, so it does not make the adjoint
+    match differences of the forward more closely."""
     forward_refine_sweeps: int = 16
     """Plain sweeps of ``forward_residual_policy="refine"``."""
 
@@ -1637,6 +1639,10 @@ class DifferentiableStep:
             (drives, "no PhysX drive rows"),
             (solver._contact_torsion_enabled, "no contact torsion"),
             (solver._enable_joint_velocity_limits, "enable_joint_velocity_limits=False"),
+            (
+                solver._free_rigid_angular_rows,
+                "no free-rigid rolling or torsional friction rows (free_rigid_*_friction=None, sliding shape modes)",
+            ),
             (self.pgs_adjoint == "barrier" and self.smooth_contact is not None, "smooth_contact=None"),
         )
         for unsupported, requirement in checks:
@@ -1863,10 +1869,13 @@ class DifferentiableStep:
             self._guard_scratch = tuple(wp.zeros((worlds, rows), dtype=wp.float32, device=device) for _ in range(3))
         first, second, residuals = self._guard_scratch
 
+        tiled = self._tiled_sweeps and wp.get_device(device).is_cuda
+
         def sweep(source, target):
             wp.launch(
-                _dense_pgs_sweep,
-                dim=worlds,
+                _dense_pgs_sweep_tiled if tiled else _dense_pgs_sweep,
+                dim=(worlds, TILE_LANES) if tiled else worlds,
+                block_dim=TILE_LANES if tiled else 256,
                 inputs=[
                     c.row_count,
                     c.diag,
@@ -1876,7 +1885,7 @@ class DifferentiableStep:
                     c.row_parent,
                     c.row_mu,
                     row_w,
-                    0,
+                    int(solver._regularization_enabled),
                     1.0,
                     0,
                     0,
@@ -1896,11 +1905,20 @@ class DifferentiableStep:
 
         def measure():
             sweep(lam, first)
+            diagnostics.forward_residual.zero_()
             wp.launch(
-                _forward_residual,
+                _forward_row_residual,
+                dim=(worlds, rows),
+                inputs=[c.row_count, c.C, lam, first],
+                outputs=[diagnostics.forward_residual],
+                device=device,
+                record_tape=False,
+            )
+            wp.launch(
+                _flag_unconverged_worlds,
                 dim=worlds,
-                inputs=[c.row_count, c.diag, lam, first, self.forward_residual_tolerance],
-                outputs=[diagnostics.forward_residual, diagnostics.flags],
+                inputs=[diagnostics.forward_residual, self.forward_residual_tolerance],
+                outputs=[diagnostics.flags],
                 device=device,
                 record_tape=False,
             )
@@ -5658,26 +5676,36 @@ def _gather_contact_rows(
 
 
 @wp.kernel(enable_backward=False)
-def _forward_residual(
+def _forward_row_residual(
     row_count: wp.array[int],
-    diag: wp.array2d[float],
+    C: wp.array3d[float],
     impulses: wp.array2d[float],
     swept: wp.array2d[float],
-    tolerance: float,
     residual: wp.array[float],
-    flags: wp.array[int],
 ):
-    """Largest ``C_ii |lambda' - lambda|`` of one further sweep per world; sets or clears FORWARD_UNCONVERGED."""
+    """Row i's relative-velocity change ``|C (lambda' - lambda)|_i`` of one further sweep, max-reduced per world.
+
+    Impulse shifts between redundant rows that leave the velocity unchanged do not count.
+    """
+    world, i = wp.tid()
+    m = row_count[world]
+    if i >= m:
+        return
+    change = float(0.0)
+    for j in range(m):
+        change += C[world, i, j] * (swept[world, j] - impulses[world, j])
+    change = wp.abs(change)
+    if not wp.isfinite(change):
+        change = wp.inf
+    wp.atomic_max(residual, world, change)
+
+
+@wp.kernel(enable_backward=False)
+def _flag_unconverged_worlds(residual: wp.array[float], tolerance: float, flags: wp.array[int]):
+    """Set or clear FORWARD_UNCONVERGED from the world's residual."""
     world = wp.tid()
-    largest = float(0.0)
-    for i in range(row_count[world]):
-        change = diag[world, i] * wp.abs(swept[world, i] - impulses[world, i])
-        if not wp.isfinite(change):
-            change = wp.inf
-        largest = wp.max(largest, change)
-    residual[world] = largest
     bits = flags[world] - (flags[world] & _FORWARD_UNCONVERGED)
-    if largest > tolerance:
+    if residual[world] > tolerance:
         bits = bits | _FORWARD_UNCONVERGED
     flags[world] = bits
 
