@@ -203,6 +203,21 @@ return r;
 def _warp_argmax_row(value: wp.float64, row: int, lane: int) -> int: ...
 
 
+@wp.func_native(
+    """
+#if defined(__CUDA_ARCH__)
+return __shfl_sync(0xffffffff, x, src);
+#else
+return x;
+#endif
+"""
+)
+def _warp_shfl(x: wp.float64, src: int) -> wp.float64: ...
+
+
+_Row32 = wp.types.vector(length=32, dtype=wp.float64)
+
+
 # One-warp worlds reduce with shuffles; wider blocks reduce through shared-memory tiles.
 @wp.func
 def _sum(x: wp.float64, lanes: int) -> wp.float64:
@@ -520,6 +535,9 @@ def _factor(
             total = _sum(part, lanes)
             if lane == 0:
                 Am[world, i, i] = Am[world, i, i] + damping * wp.max(total, wp.float64(1.0e-12))
+    if lanes == 32 and k <= 32:
+        _sync()
+        return _factor_warp(world, k, lane, Am, perm)
     for i in range(lane, k, lanes):
         perm[world, i] = i
     _sync()
@@ -560,6 +578,50 @@ def _factor(
         for i in range(c + 1 + lane, k, lanes):
             Am[world, i, c] = Am[world, i, c] * inv
         _sync()
+    return ok != 0
+
+
+@wp.func
+def _factor_warp(world: int, k: int, lane: int, Am: wp.array3d[wp.float64], perm: wp.array2d[int]) -> bool:
+    """_factor's pivoted LU for one warp and up to 32 slots, each lane holding one row in registers.
+
+    Pivoting picks a lane instead of swapping rows; the factors are written back in pivot order, so ``Am`` and
+    ``perm`` read as the block path leaves them.
+    """
+    row = _Row32()
+    if lane < k:
+        for j in range(k):
+            row[j] = Am[world, lane, j]
+    active = lane < k
+    position = int(-1)
+    ok = int(1)
+    for c in range(k):
+        value = wp.float64(-1.0)
+        if active:
+            value = wp.abs(row[c])
+            if not wp.isfinite(value):
+                value = wp.float64(1.0e300)
+        pivot = _warp_argmax_row(value, lane, lane)
+        magnitude = _warp_max(value)
+        if not (magnitude > wp.float64(1.0e-30)) or not (magnitude < wp.float64(1.0e300)):
+            ok = 0
+            break
+        if lane == pivot:
+            active = False
+            position = c
+        inv = wp.float64(1.0) / _warp_shfl(row[c], pivot)
+        factor = row[c] * inv
+        for j in range(c + 1, k):
+            pivot_value = _warp_shfl(row[j], pivot)
+            if active:
+                row[j] = row[j] - factor * pivot_value
+        if active:
+            row[c] = factor
+    if ok != 0 and position >= 0:
+        for j in range(k):
+            Am[world, position, j] = row[j]
+        perm[world, position] = lane
+    _sync()
     return ok != 0
 
 
