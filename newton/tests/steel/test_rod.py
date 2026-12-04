@@ -1231,6 +1231,78 @@ def test_closed_rod_dahl_under_propagation(test, device):
     test.assertGreater(float(np.abs(released - propagation).max()), 1.0e-3)
 
 
+def test_branched_rod_children_keep_inherited_split_response(test, device):
+    """A branched rod's child chains keep the split response they inherit from a loaded parent.
+
+    A Y-shaped rod rests on a block by its stem alone, so only the stem's joints are shared by several contact rows
+    while its two mirror arms overhang. The arms start from the junction's weighted split response: mirror links must
+    carry the same split response, larger than their exact one.
+    """
+    builder = newton.ModelBuilder()
+    builder.rigid_gap = 0.002
+    newton.solvers.SolverSteel.register_custom_attributes(builder)
+    height, length, radius = 0.3, 0.02, 0.005
+    points = [(0.0, 0.0, height)]
+    edges = []
+    for angle, segments in ((0.0, 16), (2.0 * np.pi / 3.0, 8), (-2.0 * np.pi / 3.0, 8)):
+        previous = 0
+        for s in range(1, segments + 1):
+            points.append((length * s * np.cos(angle), length * s * np.sin(angle), height))
+            edges.append((previous, len(points) - 1))
+            previous = len(points) - 1
+    bodies, _ = builder.add_rod(
+        rod=newton.Rod(np.asarray(points, dtype=np.float32), edges=edges, radius=radius),
+        stretch_stiffness=1.0e5,
+        bend_stiffness=1.0,
+        twist_stiffness=1.0,
+    )
+    # A static block under the stem only; the arms overhang it.
+    top = height - radius
+    builder.add_shape_box(
+        -1, xform=wp.transform(wp.vec3(0.17, 0.0, 0.5 * top), wp.quat_identity()), hx=0.16, hy=0.01, hz=0.5 * top
+    )
+    builder.add_ground_plane()
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverSteel(
+        model,
+        articulated_contact_response="propagation",
+        iterations=8,
+        contact_warmstart=True,
+        friction_anchor_beta=0.0,
+        propagation_constraint_max=2048,
+    )
+    test.assertTrue(solver._propagation_weighted_split)
+    pipeline = newton.CollisionPipeline(model, contact_matching="latest")
+    contacts = pipeline.contacts()
+    a, b, control = model.state(), model.state(), model.control()
+    start = a.body_q.numpy()[:, :3]
+    # Mirror pairs across the stem's axis (y -> -y), matched by initial position.
+    arms = [i for i in bodies if abs(start[i, 1]) > 1.0e-4]
+    mirror = np.array([1.0, -1.0, 1.0])
+    pairs = [
+        (i, min(arms, key=lambda k: np.linalg.norm(start[k] - start[i] * mirror))) for i in arms if start[i, 1] > 0.0
+    ]
+    test.assertEqual(len(pairs), 8)
+    for _ in range(60):
+        pipeline.collide(a, contacts)
+        solver.step(a, b, control, contacts, 1.0 / 240.0)
+        a, b = b, a
+    test.assertTrue(np.all(np.isfinite(a.body_q.numpy())))
+    split = np.linalg.norm(solver._propagation_body_response_split.numpy().reshape(model.body_count, -1), axis=1)
+    exact = np.linalg.norm(solver._propagation_body_response.numpy().reshape(model.body_count, -1), axis=1)
+    for i, j in pairs:
+        np.testing.assert_allclose(split[j], split[i], rtol=1.0e-4)
+        test.assertGreater(split[i], 2.0 * exact[i])
+
+
+add_function_test(
+    TestSteelRod,
+    "test_branched_rod_children_keep_inherited_split_response",
+    test_branched_rod_children_keep_inherited_split_response,
+    devices=get_cuda_test_devices(),
+)
+
+
 _CABLE_RESPONSES = {
     "immediate": {"articulated_contact_response": "immediate", "articulation_constraint_max": 512},
     "propagation": {

@@ -1412,7 +1412,8 @@ _CHAIN_RESPONSE = r"""
             Rs_att[e] = (pb >= 0) ? propagation_body_response_split.data[pb * 36 + e] : 0.0f;
         }
         // Without joints shared by several rows (every split weight 1) the split response is the exact one: skip it.
-        int local_split = 0;
+        // A child chain inherits its parent body's split response, which may be weighted, so it always takes the scan.
+        int local_split = pb >= 0 ? 1 : 0;
         for (int k = lo; k < hi; ++k)
             if (propagation_joint_split.data[meta[4 * (js + k) + 3] >> 8] > 1) local_split = 1;
         const bool split = __any_sync(FULL, local_split) != 0;
