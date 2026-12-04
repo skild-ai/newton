@@ -2564,7 +2564,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 and the estimate counts every pair of two such articulated bodies as an upper bound
                 (none when ``propagation_same_articulation_rows`` is set). A pair counts toward the
                 world that solves it, its articulation's world (world 0 for a global articulation),
-                whatever the worlds of its shapes. The result is
+                whatever the worlds of its shapes. With ``differentiable=True`` the free-body contacts
+                also count (three rows each, six with free-body angular rows), since the differentiable
+                step solves them in the same rows. The result is
                 at least 32 and at most 256 unless the joint rows alone need more; the attribute reads
                 the resolved capacity. An explicit value is used as given. On CUDA the matrix-free
                 sweep keeps these rows and the world's response DOFs (six per free body) in 48 KiB
@@ -3079,7 +3081,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 included, takes an ``articulation_constraint_max`` slot, so size that capacity for all of a
                 world's rows; overflow sets :attr:`constraint_overflow` for :meth:`check_constraint_capacity`,
                 and agreement with the default step excludes overflowing steps. Joint position and velocity
-                limits, rigid-body velocity limits, ``drive_mode="rows"`` and kinematic bodies are supported.
+                limits, rigid-body velocity limits, mimic joints, ``drive_mode="rows"`` and kinematic bodies are
+                supported.
                 Moving mesh surfaces (``Contacts.rigid_contact_surface_velocity``) set the friction-row targets
                 and are stop-gradient.
                 Both ``contact_torsion_device`` settings are accepted, but contact torsion groups contacts on
@@ -3091,11 +3094,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 the default step's memory per environment and step.
 
                 Construction raises ``ValueError`` unless the model has ``requires_grad=True`` and no
-                particles, mimic or loop-closing joints, and the solver uses ``solve_mode="serial"``, immediate
+                particles or loop-closing joints, and the solver uses ``solve_mode="serial"``, immediate
                 response, ``row_schedule="interleaved"``, ``friction_mode="fixed_normal"``,
                 ``update_mass_matrix_interval=1``, no joint friction, warm start, compliance, adhesion, velocity
-                iterations, fused drive velocity limits, ``nesterov_momentum=True`` or ``parallel_tree``; with
-                ``nesterov_momentum=None`` it runs plain sweeps on every device.
+                iterations, fused drive velocity limits, bilateral pre-elimination, ``nesterov_momentum=True``
+                or ``parallel_tree``; with ``nesterov_momentum=None`` it runs plain sweeps on every device.
                 ``DifferentiableOptions(forward="production")`` runs the default step as the forward instead and
                 accepts the options that change only the solve's iterates; see
                 :attr:`~newton.solvers.steel.DifferentiableOptions.forward`. Defaults to False.
@@ -5174,8 +5177,27 @@ class SolverSteel(SolverBase, CouplingInterface):
                     )
                 contacts = min(int(contact_max), int(np.max(world_contacts, initial=0)))
             contact_rows = contacts * (_DENSE_ROWS_PER_CONTACT + int(self._contact_torsion_enabled))
+        if self._differentiable and model.shape_count and np.any(plan.is_free_rigid):
+            contact_rows += self._estimate_differentiable_free_body_rows(model, dense)
         rows = min(joint_rows_max + contact_rows, max(_AUTO_ARTICULATION_CONSTRAINT_MAX, joint_rows_max))
         return min(max(rows, _AUTO_ARTICULATION_CONSTRAINT_MIN), self._dense_max_constraints_limit)
+
+    def _estimate_differentiable_free_body_rows(self, model, dense: np.ndarray) -> int:
+        """Rows of the busiest world's free-body contacts, which the differentiable step appends to the dense rows."""
+        # Shared with the collision pipeline's capacity estimate.
+        from ...sim.collide import _estimate_rigid_contacts_per_pair_world  # noqa: PLC0415
+
+        body_articulation = self._body_to_articulation.numpy()
+        shape_body = model.shape_body.numpy()
+        shape_articulation = np.where(shape_body >= 0, body_articulation[np.maximum(shape_body, 0)], -1)
+        dense_shape = (shape_articulation >= 0) & dense[np.maximum(shape_articulation, 0)]
+        # Global bodies solve in world 0, so the global pairs (slot zero) count as one more world.
+        world_contacts = _estimate_rigid_contacts_per_pair_world(model, ~dense_shape)
+        contact_max = model.rigid_contact_max
+        contacts = int(np.max(world_contacts, initial=0))
+        if contact_max is not None:
+            contacts = min(contacts, int(contact_max))
+        return contacts * (_DENSE_ROWS_PER_CONTACT + 3 * int(self._free_rigid_angular_rows))
 
     def _build_mimic_plan(self, model) -> None:
         """Build the static lookup tables of the mimic rows.

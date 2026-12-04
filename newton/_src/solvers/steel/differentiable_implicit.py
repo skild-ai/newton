@@ -7,8 +7,9 @@ At a converged PGS point each row satisfies its complementarity condition. Linea
 active set gives ``M dlambda = -B (drhs + dC lambda) + ds``, and the adjoint is one dense solve ``M^T u = lambda_bar``
 per world. Row equations:
 
-- inactive normal or limit row (``lambda = 0``), zero-radius friction, unsupported kinds: ``dlambda_i = 0``
-- active normal or limit row: ``dw_i + eps_i dlambda_i = 0``
+- inactive normal, limit or velocity-limit row (``lambda = 0``), zero-radius friction, unsupported kinds:
+  ``dlambda_i = 0``
+- active normal, limit or velocity-limit row, and every mimic row: ``dw_i + eps_i dlambda_i = 0``
 - smooth normal row: ``dlambda_i = ds_i``
 - sticking friction pair: ``dw_t + eps dlambda_t = 0`` on both rows
 - sliding friction pair, ``lambda_t = mu lambda_n d``: ``d^T dlambda_t = mu dlambda_n`` and
@@ -22,6 +23,9 @@ where ``w = rhs + C lambda`` and ``eps_i = regularization * C_ii`` damps the bac
 regularized by the forward (``row_w < 1``) solves ``w_i + D_i lambda_i = 0`` with ``D_i = diag_i (1 - row_w) / row_w``,
 so its active equation adds ``D_i`` and differentiates it in ``diag_i``. Friction coefficients are constant. Worlds
 with other row kinds or a zero pivot get NaN gradients.
+
+A velocity-limit impulse only grows during the solve, so it can stop at ``lambda > 0`` with ``w > 0`` (stuck). Its
+value then depends on the sweep history, which no fixed-point linearization sees, so such a world is unsupported too.
 """
 
 from __future__ import annotations
@@ -34,6 +38,8 @@ from .kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT_SPIN,
     PGS_CONSTRAINT_TYPE_FRICTION,
     PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
+    PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT,
+    PGS_CONSTRAINT_TYPE_MIMIC,
     PGS_CONSTRAINT_TYPE_TORSION,
     WARP_DETERMINISM_OFF,
 )
@@ -143,6 +149,41 @@ def regularized_compliance(
     return (1.0 - w) / w
 
 
+VELOCITY_LIMIT_HELD_TOLERANCE = wp.constant(1.0e-4)
+LIMIT_ROW_INACTIVE = wp.constant(0)
+LIMIT_ROW_HELD = wp.constant(1)
+LIMIT_ROW_STUCK = wp.constant(2)
+
+
+@wp.func
+def _is_equality_kind(kind: int) -> bool:
+    return (
+        kind == PGS_CONSTRAINT_TYPE_CONTACT
+        or kind == PGS_CONSTRAINT_TYPE_JOINT_LIMIT
+        or kind == PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT
+        or kind == PGS_CONSTRAINT_TYPE_MIMIC
+    )
+
+
+@wp.func
+def limit_row_state(
+    kind: int, world: int, i: int, m: int, C: wp.array3d[float], rhs: wp.array2d[float], lam: wp.array2d[float]
+) -> int:
+    """LIMIT_ROW_HELD at ``w_i = 0`` (mimic rows always, others while ``lambda_i > 0``), else inactive or stuck."""
+    if kind == PGS_CONSTRAINT_TYPE_MIMIC:
+        return LIMIT_ROW_HELD
+    if lam[world, i] <= 0.0:
+        return LIMIT_ROW_INACTIVE
+    if kind != PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT:
+        return LIMIT_ROW_HELD
+    w = rhs[world, i]
+    for j in range(m):
+        w += C[world, i, j] * lam[world, j]
+    if w <= VELOCITY_LIMIT_HELD_TOLERANCE * (wp.abs(rhs[world, i]) + C[world, i, i] * lam[world, i]):
+        return LIMIT_ROW_HELD
+    return LIMIT_ROW_STUCK
+
+
 @wp.kernel
 def pgs_implicit_adjoint(
     row_count: wp.array[int],
@@ -192,18 +233,23 @@ def pgs_implicit_adjoint(
         row_class[world, i] = ROW_FROZEN
     for i in range(m):
         kind = row_type[world, i]
-        if kind == PGS_CONSTRAINT_TYPE_CONTACT or kind == PGS_CONSTRAINT_TYPE_JOINT_LIMIT:
+        if _is_equality_kind(kind):
             if kind == PGS_CONSTRAINT_TYPE_CONTACT and smooth_normal != 0:
                 M[world, i, i] = 1.0
                 row_class[world, i] = ROW_SMOOTH
-            elif lam[world, i] > 0.0:
-                for j in range(m):
-                    M[world, i, j] = C[world, i, j]
-                compliance = regularized_compliance(world, i, regularize, row_type, row_w) * row_diag[world, i]
-                M[world, i, i] = M[world, i, i] + regularization * C[world, i, i] + compliance
-                row_class[world, i] = ROW_ACTIVE
             else:
-                M[world, i, i] = 1.0
+                state = limit_row_state(kind, world, i, m, C, rhs, lam)
+                if state == LIMIT_ROW_HELD:
+                    for j in range(m):
+                        M[world, i, j] = C[world, i, j]
+                    compliance = regularized_compliance(world, i, regularize, row_type, row_w) * row_diag[world, i]
+                    M[world, i, i] = M[world, i, i] + regularization * C[world, i, i] + compliance
+                    row_class[world, i] = ROW_ACTIVE
+                else:
+                    M[world, i, i] = 1.0
+                    if state == LIMIT_ROW_STUCK:
+                        row_class[world, i] = ROW_UNSUPPORTED
+                        unsupported += 1
         elif kind == PGS_CONSTRAINT_TYPE_FRICTION or kind == PGS_CONSTRAINT_TYPE_CONTACT_ROLLING:
             parent = row_parent[world, i]
             if i == pair_first_row(kind, parent) and i + 1 < m:
@@ -474,19 +520,25 @@ def pgs_implicit_adjoint_tiled(
     unsupported = int(0)
     for i in range(m):
         kind = row_type[world, i]
-        if kind == PGS_CONSTRAINT_TYPE_CONTACT or kind == PGS_CONSTRAINT_TYPE_JOINT_LIMIT:
+        if _is_equality_kind(kind):
             if kind == PGS_CONSTRAINT_TYPE_CONTACT and smooth_normal != 0:
                 if lane == 0:
                     row_class[world, i] = ROW_SMOOTH
-            elif lam[world, i] > 0.0:
-                reg = (
-                    regularization * C[world, i, i]
-                    + regularized_compliance(world, i, regularize, row_type, row_w) * row_diag[world, i]
-                )
-                for j in range(lane, m, LANES):
-                    M[world, i, j] = C[world, i, j] + wp.where(i == j, reg, 0.0)
-                if lane == 0:
-                    row_class[world, i] = ROW_ACTIVE
+            else:
+                state = limit_row_state(kind, world, i, m, C, rhs, lam)
+                if state == LIMIT_ROW_HELD:
+                    reg = (
+                        regularization * C[world, i, i]
+                        + regularized_compliance(world, i, regularize, row_type, row_w) * row_diag[world, i]
+                    )
+                    for j in range(lane, m, LANES):
+                        M[world, i, j] = C[world, i, j] + wp.where(i == j, reg, 0.0)
+                    if lane == 0:
+                        row_class[world, i] = ROW_ACTIVE
+                elif state == LIMIT_ROW_STUCK:
+                    unsupported += 1
+                    if lane == 0:
+                        row_class[world, i] = ROW_UNSUPPORTED
         elif kind == PGS_CONSTRAINT_TYPE_FRICTION or kind == PGS_CONSTRAINT_TYPE_CONTACT_ROLLING:
             parent = row_parent[world, i]
             if i == pair_first_row(kind, parent) and i + 1 < m:

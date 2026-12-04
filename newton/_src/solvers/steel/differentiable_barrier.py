@@ -9,26 +9,36 @@ on the same rows, ``v = b + C p`` with, per contact witness,
 - normal impulse and slack ``p_n v_n = e``;
 - friction on the Lorentz cone of radius ``r = mu p_n``: ``r eta + t . v_t = 2 e`` and ``r v_t + eta t = 0``,
 
-where ``e`` is the barrier energy of the witness. Active joint-limit rows and sticking spin rows are held as
-equalities ``v_i = 0`` and inactive ones as ``p_i = 0``; a sliding spin row keeps ``tau = s r (mu sum p_n - sum |t|)``
-over its group. Free-body rolling pairs and spin rows held at their bound keep ``|r| = mu_r p_n`` with ``r`` parallel
-to its velocity, and ``tau = s mu_s p_n``. Contact rows the forward regularizes add its compliance ``D_i`` to their
-mobility. A bounded Mehrotra predictor-corrector, warm-started from the hard impulses lifted into
-the cone interior, solves the equations; the implicit derivative at its lowest-residual iterate gives the VJP. This
-follows the serial Metal backward of skild-ai/steel-metal (``ContactBlocks.metal``, ``solve_contact_world``).
+where ``e`` is the barrier energy of the witness. Active joint-limit and velocity-limit rows, every mimic row and
+sticking spin rows are held as equalities ``v_i = 0``, inactive limit rows as ``p_i = 0``; a world with a stuck
+velocity-limit row (see ``differentiable_implicit``) is left to the implicit adjoint. A sliding spin row keeps
+``tau = s r (mu sum p_n - sum |t|)`` over its group. Free-body rolling pairs and spin rows held at their bound keep
+``|r| = mu_r p_n`` with ``r`` parallel to its velocity, and ``tau = s mu_s p_n``. Contact rows the forward regularizes
+add its compliance ``D_i`` to their mobility. A bounded Mehrotra predictor-corrector, warm-started from the hard
+impulses lifted into the cone interior, solves the equations; the implicit derivative at its lowest-residual iterate
+gives the VJP. This follows the serial Metal backward of skild-ai/steel-metal (``ContactBlocks.metal``,
+``solve_contact_world``).
 """
 
 from __future__ import annotations
 
 import warp as wp
 
-from .differentiable_implicit import regularized_compliance, spin_bound
+from .differentiable_implicit import (
+    LIMIT_ROW_HELD,
+    LIMIT_ROW_STUCK,
+    limit_row_state,
+    regularized_compliance,
+    spin_bound,
+)
 from .kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
     PGS_CONSTRAINT_TYPE_CONTACT_SPIN,
     PGS_CONSTRAINT_TYPE_FRICTION,
     PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
+    PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT,
+    PGS_CONSTRAINT_TYPE_MIMIC,
     PGS_CONSTRAINT_TYPE_TORSION,
     WARP_DETERMINISM_OFF,
 )
@@ -781,7 +791,7 @@ def pgs_barrier_adjoint(
     m = row_count[world]
     zero = wp.float64(0.0)
     first_band = min_slots < 0
-    # Compact the rows into slots: a cone block (normal + both friction rows), a lone normal, or an active limit.
+    # Compact the rows into slots: a cone block (normal + both friction rows), a lone normal, or a held limit/mimic row.
     # Every lane walks the rows; lane 0 writes.
     k = int(0)
     friction_rows = int(0)
@@ -820,12 +830,19 @@ def pgs_barrier_adjoint(
                 k += 1
         elif kind == PGS_CONSTRAINT_TYPE_FRICTION:
             friction_rows += 1
-        elif kind == PGS_CONSTRAINT_TYPE_JOINT_LIMIT:
-            if lam[world, i] > 0.0:
+        elif (
+            kind == PGS_CONSTRAINT_TYPE_JOINT_LIMIT
+            or kind == PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT
+            or kind == PGS_CONSTRAINT_TYPE_MIMIC
+        ):
+            state = limit_row_state(kind, world, i, m, C, rhs, lam)
+            if state == LIMIT_ROW_HELD:
                 if lane == 0:
                     slot_row[world, k] = i
                     kinds[world, k] = SLOT_LIMIT
                 k += 1
+            elif state == LIMIT_ROW_STUCK:
+                unsupported += 1
         elif kind == PGS_CONSTRAINT_TYPE_CONTACT_ROLLING or kind == PGS_CONSTRAINT_TYPE_CONTACT_SPIN:
             # Free-body angular rows follow their contact's normal: sticking ones hold v = 0, those at their bound
             # keep it, and a zero bound keeps them at zero.
