@@ -1876,7 +1876,7 @@ class DifferentiableStep:
                     c.row_parent,
                     c.row_mu,
                     row_w,
-                    0,
+                    int(solver._regularization_enabled),
                     1.0,
                     0,
                     0,
