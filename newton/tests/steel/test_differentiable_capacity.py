@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Large row blocks and CUDA graph capture of the differentiable Steel step."""
+"""Row capacity, large row blocks and CUDA graph capture of the differentiable Steel step."""
 
 import unittest
 
@@ -12,6 +12,43 @@ import newton
 from newton.solvers import steel
 from newton.tests.steel.test_differentiable import _DT, SolverSteel
 from newton.tests.unittest_utils import add_function_test, get_test_devices
+
+
+def _build_free_boxes(device, count, *, requires_grad=True):
+    """``count`` free boxes resting on the ground, apart from each other, in one world."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.5, restitution=0.0)
+    builder.add_ground_plane(cfg=cfg)
+    for i in range(count):
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.5 * i, 0.0, 0.0995), wp.quat_identity()))
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1, cfg=cfg)
+    return builder.finalize(device=device, requires_grad=requires_grad)
+
+
+def _contact_rollout(model, solver, steps):
+    pipeline = newton.CollisionPipeline(model)
+    states = [model.state(requires_grad=model.requires_grad) for _ in range(steps + 1)]
+    newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+    for k in range(steps):
+        contacts = pipeline.contacts()
+        pipeline.collide(states[k], contacts)
+        solver.step(states[k], states[k + 1], None, contacts, _DT)
+    return states[-1]
+
+
+def test_auto_capacity_counts_free_body_rows(test, device):
+    """The automatic articulation_constraint_max covers the free-body rows the differentiable step adds to it."""
+    reference_model = _build_free_boxes(device, 12, requires_grad=False)
+    reference = _contact_rollout(reference_model, SolverSteel(reference_model, friction_anchor_beta=0.0), 3)
+    model = _build_free_boxes(device, 12)
+    solver = SolverSteel(model, differentiable=True, friction_anchor_beta=0.0)
+    result = _contact_rollout(model, solver, 3)
+    solver.check_constraint_capacity()
+    for attribute in ("joint_q", "joint_qd"):
+        np.testing.assert_allclose(
+            getattr(result, attribute).numpy(), getattr(reference, attribute).numpy(), rtol=0.0, atol=1.0e-5
+        )
+    test.assertGreaterEqual(solver.articulation_constraint_max, 12 * 4 * 3)
 
 
 def _build_pendulums(device, count, limited, *, requires_grad=True):
@@ -174,6 +211,12 @@ class TestSteelDifferentiableCapacity(unittest.TestCase):
 
 
 for _device in get_test_devices():
+    add_function_test(
+        TestSteelDifferentiableCapacity,
+        "test_auto_capacity_counts_free_body_rows",
+        test_auto_capacity_counts_free_body_rows,
+        devices=[_device],
+    )
     if _device.is_cuda:
         # A CPU launch of 2**31 Delassus threads takes minutes; graph capture is CUDA only.
         for _test in (test_row_blocks_past_int32_launch_range, test_captured_backward_matches_eager):
