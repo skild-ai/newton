@@ -47,6 +47,7 @@ class _Problem:
             self.phi[i, :m] = w["phi"]
             self.lam[i, :m] = w["lam"]
             self.pair[i, :m] = w["pair"]
+        self.ring = None
 
     def solve(self, rhs, C, phi, lam_bar, *, energy, smooth_gap=1, dt=0.01, iterations=40, lanes=32):
         """Barrier impulses and the VJP (rhs_bar, C_bar, phi_bar) for cotangent ``lam_bar``."""
@@ -84,6 +85,8 @@ class _Problem:
                 array(lam_bar),
                 array(self.pair, wp.int32),
                 array(np.zeros_like(self.pair), wp.int32),
+                int(self.ring is not None),
+                array(np.zeros_like(self.pair) if self.ring is None else self.ring, wp.int32),
                 energy,
                 0.2,
                 1.0,
@@ -154,8 +157,20 @@ def _worlds(rng):
 
 def test_barrier_vjp_matches_finite_differences(test, device):
     """The VJP of the barrier solution against central differences of the barrier problem itself."""
+    _check_vjp_matches_finite_differences(test, device, pooled=False)
+
+
+def test_barrier_patch_ring_vjp_matches_finite_differences(test, device):
+    """Friction patches: both cones' radius is mu times the pooled load of the two normal rows."""
+    _check_vjp_matches_finite_differences(test, device, pooled=True)
+
+
+def _check_vjp_matches_finite_differences(test, device, pooled):
     rng = np.random.default_rng(11)
     problem = _Problem(device, _worlds(rng))
+    if pooled:
+        # Each normal row is labelled with the lowest normal row of its region; here one region per world.
+        problem.ring = np.zeros_like(problem.pair)
     lam_bar = rng.normal(size=problem.rhs.shape).astype(np.float32)
     energy = 1.0e-3
     base = problem.solve(problem.rhs, problem.C, problem.phi, lam_bar, energy=energy)
@@ -173,8 +188,10 @@ def test_barrier_vjp_matches_finite_differences(test, device):
     hard_slope = np.where(problem.phi <= 0.0, 0.2, 1.0) / 0.01
     hard_slope = np.where(problem.type == PGS_CONSTRAINT_TYPE_CONTACT, hard_slope, 0.0)
     for trial in range(3):
-        drhs = rng.normal(size=problem.rhs.shape) * 1.0e-3
-        dC = rng.normal(size=problem.C.shape) * 1.0e-3
+        # The pooled cones couple the shared world's limit row strongly; smaller steps keep it in the linear range.
+        step = 1.0e-4 if pooled else 1.0e-3
+        drhs = rng.normal(size=problem.rhs.shape) * step
+        dC = rng.normal(size=problem.C.shape) * step
         contact = problem.type == PGS_CONSTRAINT_TYPE_CONTACT
         dphi = rng.normal(size=problem.phi.shape) * 1.0e-5 * contact
         zero_rhs, zero_C = np.zeros_like(drhs), np.zeros_like(dC)
@@ -460,7 +477,7 @@ def test_barrier_options(test, device):
             model,
             differentiable=True,
             differentiable_options=steel.DifferentiableOptions(pgs_adjoint="barrier"),
-            friction_anchor_beta=0.2,
+            enable_joint_velocity_limits=True,
         )
 
 
@@ -471,6 +488,7 @@ class TestDifferentiableBarrier(unittest.TestCase):
 devices = get_test_devices()
 for _test in (
     test_barrier_vjp_matches_finite_differences,
+    test_barrier_patch_ring_vjp_matches_finite_differences,
     test_barrier_scalar_root_and_slope,
     test_barrier_smooth_gap_width_gradient,
     test_barrier_near_miss_gradient,

@@ -8,6 +8,7 @@ on the same rows, ``v = b + C p`` with, per contact witness,
 
 - normal impulse and slack ``p_n v_n = e``;
 - friction on the Lorentz cone of radius ``r = mu p_n``: ``r eta + t . v_t = 2 e`` and ``r v_t + eta t = 0``,
+  where with friction patches ``p_n`` is the pooled load of the witness's region (its ring of normal slots),
 
 where ``e`` is the barrier energy of the witness. Active joint-limit rows are held as equalities ``v_i = 0`` and
 inactive ones as ``p_i = 0``. A bounded Mehrotra predictor-corrector, warm-started from the hard impulses lifted into
@@ -56,7 +57,9 @@ V_BEST_ETA = wp.constant(17)
 V_AFFINE_DETA = wp.constant(18)
 # d bias / d C_ii through the smooth gap's width.
 V_WIDTH_SLOPE = wp.constant(19)
-VECTOR_ROWS = 20
+# Ring label of normal and cone slots: friction patches pool a region's normal impulses in its cones' radius.
+V_RING = wp.constant(20)
+VECTOR_ROWS = 21
 
 BARRIER_DAMPED = wp.constant(4)
 BARRIER_HARD_ROWS = wp.constant(8)
@@ -105,6 +108,22 @@ def _block(kind: int) -> int:
 @wp.func
 def _mobile(Wm: wp.array3d[wp.float64], world: int, a: int) -> bool:
     return Wm[world, a, a] >= _TINY_MOBILITY
+
+
+@wp.func
+def _in_ring(kinds: wp.array2d[int], vec: wp.array3d[wp.float64], world: int, a: int, j: int) -> bool:
+    kind = kinds[world, j]
+    return (kind == SLOT_NORMAL or kind == SLOT_CONE) and vec[world, V_RING, j] == vec[world, V_RING, a]
+
+
+@wp.func
+def _load(kinds: wp.array2d[int], vec: wp.array3d[wp.float64], world: int, k: int, row: int, a: int) -> wp.float64:
+    """Sum of ``vec[row]`` over the normal slots of slot ``a``'s ring; ``vec[row, a]`` without patches."""
+    total = wp.float64(0.0)
+    for j in range(k):
+        if _in_ring(kinds, vec, world, a, j):
+            total += vec[world, row, j]
+    return total
 
 
 @wp.func
@@ -182,7 +201,7 @@ def _error(
             z = wp.max(z, wp.abs(vec[world, V_MISMATCH, a]))
             if kind == SLOT_CONE:
                 mu = vec[world, V_MU, a]
-                r = mu * pn
+                r = mu * _load(kinds, vec, world, k, V_P, a)
                 eta = vec[world, V_ETA, a]
                 t1 = vec[world, V_P, a + 1]
                 t2 = vec[world, V_P, a + 2]
@@ -244,7 +263,7 @@ def _factor(
             v1 = vec[world, V_V, a + 1]
             v2 = vec[world, V_V, a + 2]
             eta = vec[world, V_ETA, a]
-            r = mu * pn
+            r = mu * _load(kinds, vec, world, k, V_P, a)
             h1 = zero
             h2 = zero
             if r > zero:
@@ -259,10 +278,11 @@ def _factor(
                 d = h1 * z1 + h2 * z2
                 c1 = r * (z1 - h1 * d)
                 c2 = r * (z2 - h2 * d)
-                if j == a:
-                    cn += vn
+                if _in_ring(kinds, vec, world, a, j):
                     c1 += mu * (v1 - eta * h1)
                     c2 += mu * (v2 - eta * h2)
+                if j == a:
+                    cn += vn
                 elif j == a + 1:
                     c1 += eta - h1 * v1
                     c2 -= h2 * v1
@@ -391,7 +411,7 @@ def _direction(
             vec[world, V_RHS, a] = e - pn * vn + pn * vec[world, V_MISMATCH, a] - cx
             if kind == SLOT_CONE:
                 mu = vec[world, V_MU, a]
-                r = mu * pn
+                r = mu * _load(kinds, vec, world, k, V_P, a)
                 eta = vec[world, V_ETA, a]
                 t1 = vec[world, V_P, a + 1]
                 t2 = vec[world, V_P, a + 2]
@@ -403,7 +423,7 @@ def _direction(
                 cz1 = zero
                 cz2 = zero
                 if correct != 0:
-                    dpn = vec[world, V_AFFINE_DP, a]
+                    dpn = _load(kinds, vec, world, k, V_AFFINE_DP, a)
                     dp1 = vec[world, V_AFFINE_DP, a + 1]
                     dp2 = vec[world, V_AFFINE_DP, a + 2]
                     dv1 = vec[world, V_AFFINE_DV, a + 1]
@@ -434,11 +454,11 @@ def _direction(
     for a in range(lane, k, lanes):
         value = zero
         if kinds[world, a] == SLOT_CONE:
-            r = vec[world, V_MU, a] * vec[world, V_P, a]
+            r = vec[world, V_MU, a] * _load(kinds, vec, world, k, V_P, a)
             if r > zero:
                 value = (
                     vec[world, V_R0, a]
-                    - vec[world, V_MU, a] * vec[world, V_ETA, a] * vec[world, V_DP, a]
+                    - vec[world, V_MU, a] * vec[world, V_ETA, a] * _load(kinds, vec, world, k, V_DP, a)
                     - vec[world, V_V, a + 1] * vec[world, V_DP, a + 1]
                     - vec[world, V_V, a + 2] * vec[world, V_DP, a + 2]
                     - vec[world, V_P, a + 1] * (vec[world, V_DV, a + 1] + vec[world, V_MISMATCH, a + 1])
@@ -505,10 +525,10 @@ def _step(
         mu = vec[world, V_MU, a]
         if kind == SLOT_CONE and mu > zero:
             cap = _cone_step(
-                mu * pn,
+                mu * _load(kinds, vec, world, k, V_P, a),
                 vec[world, V_P, a + 1],
                 vec[world, V_P, a + 2],
-                mu * dpn,
+                mu * _load(kinds, vec, world, k, V_DP, a),
                 vec[world, V_DP, a + 1],
                 vec[world, V_DP, a + 2],
                 cap,
@@ -551,7 +571,8 @@ def _gap(
             t2 = vec[world, V_P, a + 2] + step * vec[world, V_DP, a + 2]
             v1 = vec[world, V_V, a + 1] + step * vec[world, V_DV, a + 1]
             v2 = vec[world, V_V, a + 2] + step * vec[world, V_DV, a + 2]
-            g = (g + mu * pn * eta + t1 * v1 + t2 * v2) / wp.float64(3.0)
+            load = _load(kinds, vec, world, k, V_P, a) + step * _load(kinds, vec, world, k, V_DP, a)
+            g = (g + mu * load * eta + t1 * v1 + t2 * v2) / wp.float64(3.0)
         total += g
     return _sum(total)
 
@@ -577,6 +598,8 @@ def pgs_barrier_adjoint(
     lam_bar: wp.array2d[float],
     pair_a: wp.array2d[int],
     pair_b: wp.array2d[int],
+    patches: int,
+    ring: wp.array2d[int],
     energy: float,
     baumgarte: float,
     speculative_scale: float,
@@ -638,6 +661,7 @@ def pgs_barrier_adjoint(
                 if lane == 0:
                     slot_row[world, k] = i
                     kinds[world, k] = SLOT_CONE
+                    vec[world, V_RING, k] = wp.float64(wp.where(patches != 0, ring[world, i], i))
                     slot_row[world, k + 1] = i + 1
                     kinds[world, k + 1] = SLOT_TANGENT
                     slot_row[world, k + 2] = i + 2
@@ -650,6 +674,7 @@ def pgs_barrier_adjoint(
                     slot_row[world, k] = i
                     kinds[world, k] = SLOT_NORMAL
                     vec[world, V_MU, k] = zero
+                    vec[world, V_RING, k] = wp.float64(wp.where(patches != 0, ring[world, i], i))
                 k += 1
         elif kind == PGS_CONSTRAINT_TYPE_FRICTION:
             friction_rows += 1
@@ -765,20 +790,23 @@ def pgs_barrier_adjoint(
             if not _mobile(Wm, world, a):
                 pn = zero
             vec[world, V_P, a] = pn
-            if kind == SLOT_CONE:
-                t1 = wp.float64(lam[world, ia + 1])
-                t2 = wp.float64(lam[world, ia + 2])
-                scale = wp.min(
-                    wp.float64(1.0),
-                    wp.float64(0.99)
-                    * vec[world, V_MU, a]
-                    * pn
-                    / wp.max(wp.float64(1.0e-20), wp.sqrt(t1 * t1 + t2 * t2)),
-                )
-                if not _mobile(Wm, world, a):
-                    scale = zero
-                vec[world, V_P, a + 1] = t1 * scale
-                vec[world, V_P, a + 2] = t2 * scale
+    _sync()
+    for a in range(lane, k, lanes):
+        if kinds[world, a] == SLOT_CONE:
+            ia = slot_row[world, a]
+            t1 = wp.float64(lam[world, ia + 1])
+            t2 = wp.float64(lam[world, ia + 2])
+            scale = wp.min(
+                wp.float64(1.0),
+                wp.float64(0.99)
+                * vec[world, V_MU, a]
+                * _load(kinds, vec, world, k, V_P, a)
+                / wp.max(wp.float64(1.0e-20), wp.sqrt(t1 * t1 + t2 * t2)),
+            )
+            if not _mobile(Wm, world, a):
+                scale = zero
+            vec[world, V_P, a + 1] = t1 * scale
+            vec[world, V_P, a + 2] = t2 * scale
     _sync()
     for i in range(k):
         value = vec[world, V_B, i] + _row_dot(Wm, vec, world, i, V_P, 0, k, lane, lanes)
@@ -889,7 +917,7 @@ def pgs_barrier_adjoint(
             pn = vec[world, V_P, a]
             vec[world, V_DV, a] = -pn * vec[world, V_DP, a]
             if kind == SLOT_CONE:
-                r = vec[world, V_MU, a] * pn
+                r = vec[world, V_MU, a] * _load(kinds, vec, world, k, V_P, a)
                 q1 = zero
                 q2 = zero
                 if r > zero:

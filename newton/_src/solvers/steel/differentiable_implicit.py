@@ -14,7 +14,8 @@ per world. Row equations:
 - sliding friction pair, ``lambda_t = mu lambda_n d``: ``d^T dlambda_t = mu dlambda_n`` and
   ``(alpha + eps) p^T dlambda_t + p^T dw_t = 0`` with ``p`` perpendicular to ``d`` and ``w_t = -alpha lambda_t``
 
-where ``w = rhs + C lambda`` and ``eps_i = regularization * C_ii`` damps the backward system only (the forward solve
+where ``w = rhs + C lambda``, ``lambda_n`` is the pair's normal load (with friction patches, the sum over its region's
+ring of normal rows) and ``eps_i = regularization * C_ii`` damps the backward system only (the forward solve
 has no such compliance). Friction coefficients are constant. Worlds with other row kinds or a zero pivot get NaN gradients.
 """
 
@@ -40,6 +41,14 @@ ROW_SLIDE_TANGENT = wp.constant(5)
 ROW_UNSUPPORTED = wp.constant(6)
 
 
+@wp.func
+def _in_ring(row_type: wp.array2d[int], ring: wp.array2d[int], patches: int, world: int, parent: int, j: int):
+    """Whether row ``j`` is a normal row whose load bounds the friction pair of normal row ``parent``."""
+    if patches == 0:
+        return j == parent
+    return row_type[world, j] == PGS_CONSTRAINT_TYPE_CONTACT and ring[world, j] == ring[world, parent]
+
+
 @wp.kernel
 def pgs_implicit_adjoint(
     row_count: wp.array[int],
@@ -51,6 +60,8 @@ def pgs_implicit_adjoint(
     lam: wp.array2d[float],
     lam_bar: wp.array2d[float],
     smooth_normal: int,
+    patches: int,
+    ring: wp.array2d[int],
     regularization: float,
     slide_tolerance: float,
     skip_world: wp.array[int],
@@ -97,7 +108,10 @@ def pgs_implicit_adjoint(
             parent = row_parent[world, i]
             if i == parent + 1 and i + 1 < m:
                 sib = i + 1
-                load = lam[world, parent]
+                load = float(0.0)
+                for j in range(m):
+                    if _in_ring(row_type, ring, patches, world, parent, j):
+                        load += lam[world, j]
                 mu = row_mu[world, i]
                 radius = mu * load
                 t0 = lam[world, i]
@@ -128,7 +142,9 @@ def pgs_implicit_adjoint(
                     alpha += regularization * 0.5 * (C[world, i, i] + C[world, sib, sib])
                     M[world, i, i] = d0
                     M[world, i, sib] = d1
-                    M[world, i, parent] = M[world, i, parent] - mu
+                    for j in range(m):
+                        if _in_ring(row_type, ring, patches, world, parent, j):
+                            M[world, i, j] = M[world, i, j] - mu
                     for j in range(m):
                         M[world, sib, j] = p0 * C[world, i, j] + p1 * C[world, sib, j]
                     M[world, sib, i] = M[world, sib, i] + alpha * p0
@@ -290,6 +306,8 @@ def pgs_implicit_adjoint_tiled(
     lam: wp.array2d[float],
     lam_bar: wp.array2d[float],
     smooth_normal: int,
+    patches: int,
+    ring: wp.array2d[int],
     regularization: float,
     slide_tolerance: float,
     skip_world: wp.array[int],
@@ -335,6 +353,12 @@ def pgs_implicit_adjoint_tiled(
             if i == parent + 1 and i + 1 < m:
                 sib = i + 1
                 load = lam[world, parent]
+                if patches != 0:
+                    part_load = float(0.0)
+                    for j in range(lane, m, LANES):
+                        if _in_ring(row_type, ring, patches, world, parent, j):
+                            part_load += lam[world, j]
+                    load = wp.tile_extract(wp.tile_sum(wp.tile(part_load)), 0)
                 mu = row_mu[world, i]
                 radius = mu * load
                 t0 = lam[world, i]
@@ -366,7 +390,9 @@ def pgs_implicit_adjoint_tiled(
                         alpha += regularization * 0.5 * (C[world, i, i] + C[world, sib, sib])
                         for j in range(lane, m, LANES):
                             radial = wp.where(j == i, d0, 0.0) + wp.where(j == sib, d1, 0.0)
-                            M[world, i, j] = radial - wp.where(j == parent, mu, 0.0)
+                            M[world, i, j] = radial - wp.where(
+                                _in_ring(row_type, ring, patches, world, parent, j), mu, 0.0
+                            )
                             M[world, sib, j] = (
                                 p0 * C[world, i, j]
                                 + p1 * C[world, sib, j]
