@@ -713,7 +713,7 @@ class DifferentiableStep:
             device=device,
         )
         wp.launch(
-            _body_dynamics,
+            self._ordered(_body_dynamics),
             dim=model.body_count,
             inputs=[
                 solver._body_to_articulation,
@@ -6769,6 +6769,7 @@ def _ordered_kernel_set(solver: SolverSteel) -> dict[wp.Kernel, wp.Kernel]:
     """
     bounds = {
         _dense_contact_rows: 0,
+        _body_dynamics: 0,
         _dense_contact_friction_rows: 0,
         _dense_contact_jacobian: 0,
         _torsion_jacobian: 0,
