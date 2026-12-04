@@ -370,6 +370,8 @@ def test_production_patch_forward_matches_default_bitwise(test, device):
                 diagnostics = solver.differentiable_diagnostics(result[k])
                 test.assertLess(float(diagnostics.forward_mismatch.numpy().max()), 1.0e-4)
                 test.assertFalse(np.any(diagnostics.flags.numpy() & steel.DifferentiableDiagnostics.FORWARD_LAYOUT))
+                # The guard sweeps patch rows against their region's pooled load, as the solve does.
+                test.assertLess(float(diagnostics.forward_residual.numpy().max()), 1.0e-3)
 
 
 def test_step_history_restore_repeats_a_step(test, device):

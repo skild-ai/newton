@@ -1876,6 +1876,8 @@ class DifferentiableStep:
         worlds, rows = solver._world_count, solver._articulation_constraint_max
         diagnostics = b.diagnostics()
         lam = c.impulses[solver._iterations]
+        # Patch friction rows bound their pair by the region's pooled normal load, as the solve does.
+        patches = solver._friction_anchors_enabled and b.contacts is not None and len(c.pair_load) > 0
         if self._guard_scratch is None:
             self._guard_scratch = tuple(wp.zeros((worlds, rows), dtype=wp.float32, device=device) for _ in range(3))
         first, second, residuals = self._guard_scratch
@@ -1901,7 +1903,7 @@ class DifferentiableStep:
                     0,
                     0,
                     c.smooth_impulse,
-                    0,
+                    int(patches),
                     c.ring,
                     c.drive_bias,
                     c.drive_velocity_scale,
@@ -1909,7 +1911,7 @@ class DifferentiableStep:
                     c.drive_max_impulse,
                     source,
                 ],
-                outputs=[residuals, c.pair_load_dummy, target],
+                outputs=[residuals, c.pair_load[0] if patches else c.pair_load_dummy, target],
                 device=device,
                 record_tape=False,
             )
