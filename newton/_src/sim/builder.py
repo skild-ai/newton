@@ -9408,7 +9408,11 @@ class ModelBuilder:
             parent_rotation = wp.transform_get_rotation(parent_xform)
             linear_velocity = wp.quat_rotate_inv(parent_rotation, linear_velocity)
             angular_velocity = wp.quat_rotate_inv(parent_rotation, angular_velocity)
-            joint["qd"] = [*linear_velocity, *angular_velocity]
+            if joint["type"] == JointType.ROD and len(joint["qd"]) == 3:
+                # An inextensible rod joint keeps only its three relative angular velocities.
+                joint["qd"] = [*angular_velocity]
+            else:
+                joint["qd"] = [*linear_velocity, *angular_velocity]
 
         # repopulate the model
         # save original body groups before clearing
