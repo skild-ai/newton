@@ -3713,7 +3713,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Rod-tree groups whose factorization runs the six-lane walk.
         self._rod_tree_sizes: set[int] = set()
         self._rod_scan_any = False
-        self._rod_scan_only_sizes: set[int] = set()
         self._rod_tree_kernels = {
             name: bool(self._kernel_overrides.get(f"rod_tree_{name}", True))
             for name in ("factor", "response", "propagate")
@@ -4063,52 +4062,28 @@ class SolverSteel(SolverBase, CouplingInterface):
                     chain_pos[m4[start:end, 0]] = np.arange(start, end, dtype=np.int32)
             self._rod_chain_flag = wp.array(chain, dtype=wp.int32, device=model.device)
             self._rod_chain_flag_np = chain.copy()
-            self._rod_chain_any = bool(chain.any()) and bool(self._kernel_overrides.get("rod_chain_scan", True))
+            self._rod_chain_any = bool(chain.any())
             if not self._rod_chain_any:
                 self._rod_chain_flag.zero_()
                 self._rod_chain_flag_np[:] = 0
                 chain_pos[:] = -1
             self._rod_body_chain_pos = wp.array(chain_pos, dtype=wp.int32, device=model.device)
-            # Every rod tree is taken by the chain propagation pass as its chains (rod_tree._CHAIN_PROPAGATE): the walk
-            # positions where a chain starts (a joint not hanging off the previous one), per articulation, and the
-            # body accumulators that carry a chain's top wrench, twist change and twist to its children.
+            # Every rod tree is taken by the chain passes as its chains (rod_tree._CHAIN_PROPAGATE): the walk positions
+            # where a chain starts (a joint not hanging off the previous one), per articulation, and the body
+            # accumulators that carry a chain's top wrench, twist change and twist to its children.
             scan = np.zeros(max(model.articulation_count, 1), dtype=np.int32)
             off = np.zeros(max(model.articulation_count, 1) + 1, dtype=np.int32)
             starts_list = []
             per_art = {}
-            # Trees take the chain pass while they leave the GPU idle (fewer warps, shorter dependence); once the
-            # trees alone fill it, the walk's lower arithmetic wins and branching trees keep it.
-            n_trees = sum(1 for art, _start, _end in art_ranges if not chain[int(art)])
-            trees_scan = n_trees <= 2 * max(int(getattr(model.device, "sm_count", 0) or 1), 1)
             for art, start, end in art_ranges:
-                if not chain[int(art)] and not trees_scan:
-                    continue
-                cs = [k for k in range(start, end) if k == start or (m4[k, 3] & 16) == 0]
-                per_art[int(art)] = cs
+                per_art[int(art)] = [k for k in range(start, end) if k == start or (m4[k, 3] & 16) == 0]
                 scan[int(art)] = 1
             for art in range(model.articulation_count):
                 off[art] = len(starts_list)
                 starts_list.extend(per_art.get(art, []))
             off[model.articulation_count] = len(starts_list)
-            self._rod_scan_any = (
-                bool(scan.any())
-                and bool(self._kernel_overrides.get("rod_tree_scan", True))
-                and bool(self._kernel_overrides.get("rod_chain_scan", True))
-            )
-            if not self._rod_scan_any:
-                scan[:] = 0
+            self._rod_scan_any = bool(scan.any())
             self._rod_scan_flag = wp.array(scan, dtype=wp.int32, device=model.device)
-            self._rod_scan_only_sizes = {
-                int(size)
-                for size in self._rod_tree_sizes
-                if self._rod_scan_any and all(scan[int(a)] for a in self._propagation_tree_arts[size].numpy())
-            }
-            # The six-lane walk records (BR, FR) repeat the chain records CR in another layout; only the walk of a
-            # group that does not take the chain scan reads them, and only the factor without the prelude writes them.
-            walk_records = not self._rod_prelude or self._rod_scan_only_sizes != set(self._rod_tree_sizes)
-            jr = max(model.joint_count, 1) if walk_records else 1
-            self._propagation_tree_BR = wp.zeros((jr, 72), dtype=wp.float32, device=model.device)
-            self._propagation_tree_FR = wp.zeros((jr, 144), dtype=wp.float32, device=model.device)
             self._rod_tree_chain_off = wp.array(off, dtype=wp.int32, device=model.device)
             self._rod_tree_chain_start = wp.array(
                 np.asarray(starts_list or [0], dtype=np.int32), dtype=wp.int32, device=model.device
@@ -4116,7 +4091,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             # Rod trees of single chains (each joint hanging off the previous joint's child, from a root on the world)
             # hand no wrench, twist change or twist to another chain: the factor's branch accumulators and the chain
             # pass's body accumulators are then never indexed.
-            branching = self._rod_scan_only_sizes != set(self._rod_tree_sizes) or any(
+            branching = any(
                 len(per_art.get(int(art), (start,))) > 1
                 or int(m4[start, 1]) >= 0
                 or bool(np.any(m4[start:end, 3] & (32 | 64)))
@@ -7773,9 +7748,8 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         The articulated inertias, Cholesky scratch and response bases (Ia, D_chol, u_basis) belong to the generic
         factor and response, the spatial bias and accelerations (pA, qdd) also to the per-articulation refine and
-        the tree solve of stage 3, and the per-body deltas (body_delta) to branched joints (meta flag 64) and the
-        six-lane walk. Groups that are all rod trees on the rod kernels, refined along paths and taken by the chain
-        scan use none of them.
+        the tree solve of stage 3, and the per-body deltas (body_delta) to branched joints (meta flag 64). Groups
+        that are all rod trees on the rod kernels and refined along paths use none of them.
         """
         generic = any(size not in self._rod_tree_sizes for size in self._propagation_tree_sizes) or not all(
             self._rod_tree_kernels.values()
@@ -7796,7 +7770,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._propagation_tree_pA = wp.zeros((1, 6), dtype=wp.float32, device=device)
         self._propagation_tree_qdd = wp.zeros((1,), dtype=wp.float32, device=device)
         branched = bool(np.any(meta4[:, 3] & 64)) if meta4.size else False
-        if not branched and self._rod_scan_only_sizes == set(self._rod_tree_sizes):
+        if not branched:
             self._propagation_tree_body_delta = wp.zeros((1, 6), dtype=wp.float32, device=device)
 
     def _plan_row_free_sizes(self) -> frozenset:
@@ -15316,8 +15290,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._propagation_tree_U,
                         self._propagation_tree_D_inv,
                         state_aug._joint_qdd,
-                        self._propagation_tree_BR,
-                        self._propagation_tree_FR,
                         self._propagation_tree_CR,
                         int(self._rod_prelude),
                         self._rod_factor_IW,
@@ -15342,9 +15314,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                             self._propagation_body_com_rel,
                             self._propagation_tree_U,
                             self._propagation_tree_D_inv,
-                            int(size not in self._rod_scan_only_sizes),
                         ],
-                        outputs=[self._propagation_tree_BR, self._propagation_tree_FR, self._propagation_tree_CR],
+                        outputs=[self._propagation_tree_CR],
                         block_dim=_rod_tree.BLOCK_DIM,
                         device=model.device,
                     )
@@ -15481,33 +15452,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                             self._rod_scan_flag,
                             self._propagation_tree_activity,
                             self._propagation_joint_range,
-                            self._propagation_tree_BR,
-                            self._propagation_tree_FR,
                             self._propagation_tree_CR,
                             self._propagation_tree_D_inv,
                             self._rod_tree_chain_off,
                             self._rod_tree_chain_start,
-                            self._propagation_joint_split,
-                        ],
-                        outputs=[self._propagation_body_response, self._propagation_body_response_split],
-                        block_dim=_rod_tree.BLOCK_DIM,
-                        device=model.device,
-                    )
-                if size not in self._rod_scan_only_sizes:
-                    wp.launch(
-                        _rod_tree.response_kernel(),
-                        dim=_rod_tree.launch_dim(n_arts),
-                        inputs=[
-                            n_arts,
-                            self._rod_tree_meta,
-                            arts,
-                            self._rod_scan_flag,
-                            self._propagation_tree_activity,
-                            *factor_inputs,
-                            self._propagation_joint_S_flat,
-                            self._propagation_body_com_rel,
-                            self._propagation_tree_U,
-                            self._propagation_tree_D_inv,
                             self._propagation_joint_split,
                         ],
                         outputs=[self._propagation_body_response, self._propagation_body_response_split],
@@ -15808,30 +15756,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                                 self._rod_scan_flag,
                                 self._propagation_tree_activity,
                                 self._propagation_joint_range,
-                                self._propagation_tree_FR,
                                 self._propagation_tree_CR,
                                 self._rod_tree_chain_off,
                                 self._rod_tree_chain_start,
                                 self._rod_tree_body_o,
-                                self._v_out,
-                            ],
-                            outputs=[self._propagation_body_qd],
-                            block_dim=_rod_tree.BLOCK_DIM,
-                            device=model.device,
-                        )
-                    if size not in self._rod_scan_only_sizes:
-                        wp.launch(
-                            _rod_tree.refresh_kernel(),
-                            dim=_rod_tree.launch_dim(n_arts),
-                            inputs=[
-                                n_arts,
-                                self._rod_tree_meta,
-                                arts,
-                                self._rod_scan_flag,
-                                self._propagation_tree_activity,
-                                self._propagation_joint_range,
-                                self._propagation_joint_S_flat,
-                                self._propagation_body_com_rel,
                                 self._v_out,
                             ],
                             outputs=[self._propagation_body_qd],
@@ -15964,8 +15892,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                             self._art_to_world,
                             guard,
                             self._propagation_joint_range,
-                            self._propagation_tree_BR,
-                            self._propagation_tree_FR,
                             self._propagation_tree_CR,
                             self._rod_tree_chain_off,
                             self._rod_tree_chain_start,
@@ -15976,29 +15902,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                         ],
                         outputs=[self._propagation_body_impulses, self._propagation_body_qd, self._v_out],
                         block_dim=_rod_tree.CHAIN_BLOCK_DIM,
-                        device=model.device,
-                    )
-                if size not in self._rod_scan_only_sizes:
-                    wp.launch(
-                        _rod_tree.propagate_kernel(),
-                        dim=_rod_tree.launch_dim(n_arts),
-                        inputs=[
-                            n_arts,
-                            self._rod_tree_meta,
-                            arts,
-                            self._rod_scan_flag,
-                            self._propagation_tree_activity,
-                            self._art_to_world,
-                            guard,
-                            *tree_inputs,
-                            self._propagation_tree_BR,
-                            self._propagation_tree_FR,
-                            self._rod_tree_branch_p,
-                            self._propagation_tree_body_delta,
-                            self._propagation_tree_u,
-                        ],
-                        outputs=[self._propagation_body_impulses, self._propagation_body_qd, self._v_out],
-                        block_dim=_rod_tree.BLOCK_DIM,
                         device=model.device,
                     )
             elif self._propagation_native_tree[size]:
@@ -16773,7 +16676,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 or (
                     self._rod_scan_any
                     and self._rod_tree_kernels["propagate"]
-                    and self._rod_scan_only_sizes == set(self._rod_tree_sizes)
                     and set(self._rod_tree_sizes) <= set(self._propagation_tree_sizes)
                 )
             )
@@ -16873,8 +16775,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             extra.joint_meta = self._rod_tree_meta
             extra.chain_flag = self._rod_scan_flag
             extra.cache_world_flag = self._propagation_cache_world_flag if cached else self._propagation_cache_guard_off
-            extra.BR = self._propagation_tree_BR
-            extra.FR = self._propagation_tree_FR
             extra.CR = self._propagation_tree_CR
             extra.chain_off = self._rod_tree_chain_off
             extra.chain_start = self._rod_tree_chain_start

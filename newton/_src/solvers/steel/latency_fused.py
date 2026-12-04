@@ -305,8 +305,6 @@ class ExtraArgs:
     joint_meta: wp.array[int]
     chain_flag: wp.array[int]
     cache_world_flag: wp.array[int]
-    BR: wp.array2d[float]
-    FR: wp.array2d[float]
     CR: wp.array[float]
     chain_off: wp.array[int]
     chain_start: wp.array[int]
@@ -785,7 +783,7 @@ def get_fused_iteration_kernel(
                     for k in range(extra[0].rod_world_offsets[world], extra[0].rod_world_offsets[world + 1]):
                         wp.static(rod_refresh)(
                             extra[0].rod_world_groups[k], extra[0].joint_meta, extra[0].rod_group_to_art, extra[0].chain_flag,
-                            articulation_active, tree[0].articulation_joint_range, extra[0].FR, extra[0].CR,
+                            articulation_active, tree[0].articulation_joint_range, extra[0].CR,
                             extra[0].chain_off, extra[0].chain_start, extra[0].body_o, v_out, body_qd,
                         )  # fmt: skip
             if warp_id == wp.static(free_warp):
@@ -855,7 +853,7 @@ def get_fused_iteration_kernel(
                         wp.static(rod_propagate)(
                             extra[0].rod_world_groups[k], extra[0].joint_meta, extra[0].rod_group_to_art, extra[0].chain_flag,
                             articulation_active, tree[0].art_to_world, extra[0].cache_world_flag,
-                            tree[0].articulation_joint_range, extra[0].BR, extra[0].FR, extra[0].CR, extra[0].chain_off,
+                            tree[0].articulation_joint_range, extra[0].CR, extra[0].chain_off,
                             extra[0].chain_start, extra[0].body_extra, extra[0].body_d, extra[0].body_o, extra[0].u,
                             body_impulses, body_qd, v_out,
                         )  # fmt: skip

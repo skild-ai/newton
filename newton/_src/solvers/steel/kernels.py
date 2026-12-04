@@ -13361,7 +13361,7 @@ def refine_same_articulation_propagation_rows_paths(
 @wp.func
 def _chain_B_apply(CR: wp.array2d[float], pos: int, x: wp.spatial_vector, transpose: int) -> wp.spatial_vector:
     """``B x`` (or ``B^T x``) for the chain link at walk position ``pos``: row-major B leads its chain record (``CR``
-    per joint, ``rod_tree.CHAIN_REC`` wide; not the walk records ``BR``, whose layout interleaves lanes)."""
+    per joint, ``rod_tree.CHAIN_REC`` wide)."""
     y = wp.spatial_vector()
     for r in range(6):
         v = float(0.0)

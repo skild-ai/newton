@@ -267,8 +267,7 @@ _FACTOR = (
         // The propagation pass's records. B = T (I - U D^-1 S^T) carries a child's wrench to its parent (T moves
         // it to the parent's center of mass); its transpose (I - S D^-1 U^T) X carries the parent's twist change
         // to the child. W = -D^-1 S^T gives the joint's w = D^-1 u from the wrench and Q = -D^-1 U^T X its
-        // acceleration from the parent's twist change. Lane r's backward record is [B row r, W row r]; its
-        // forward record is [B column r, Q row r, S row r, e, 0]: contiguous, so the walk loads them as float4s.
+        // acceleration from the parent's twist change. The chain record CR stores B, W, S and Q row-major, then e.
         {
             float wv[6];
             #pragma unroll
@@ -314,25 +313,7 @@ _FACTOR = (
                 qrow[4] = -(g[4] + ez * g[0] - ex * g[2]);
                 qrow[5] = -(g[5] - ey * g[0] + ex * g[1]);
             }
-            #pragma unroll
-            for (int col = 0; col < 6; ++col) V[r * 6 + col] = brow[col];
-            __syncwarp(GMASK);
-            float rec[24];
-            #pragma unroll
-            for (int j = 0; j < 6; ++j) {
-                rec[j] = V[j * 6 + r];
-                rec[6 + j] = qrow[j];
-                rec[12 + j] = cur.s[j];
-            }
-            rec[18] = ex; rec[19] = ey; rec[20] = ez; rec[21] = 0.0f; rec[22] = 0.0f; rec[23] = 0.0f;
             if (lead) {
-            float4* fr = reinterpret_cast<float4*>(propagation_tree_FR.data + k * 144 + r * 24);
-            #pragma unroll
-            for (int q = 0; q < 6; ++q) fr[q] = make_float4(rec[4 * q], rec[4 * q + 1], rec[4 * q + 2], rec[4 * q + 3]);
-            float4* br = reinterpret_cast<float4*>(propagation_tree_BR.data + k * 72 + r * 12);
-            br[0] = make_float4(brow[0], brow[1], brow[2], brow[3]);
-            br[1] = make_float4(brow[4], brow[5], wrow[0], wrow[1]);
-            br[2] = make_float4(wrow[2], wrow[3], wrow[4], wrow[5]);
             // The chain passes' compact record (see CHAIN_REC): B, W, S and Q row-major, then e.
             float* cr = propagation_tree_CR.data + k * CHAIN_REC;
             float2* c2 = reinterpret_cast<float2*>(cr + r * 6);
@@ -684,8 +665,6 @@ def factor_kernel(packed: bool = False):
         propagation_tree_U: wp.array2d[float],
         propagation_tree_D_inv: wp.array3d[float],
         joint_qdd: wp.array[float],
-        propagation_tree_BR: wp.array2d[float],
-        propagation_tree_FR: wp.array2d[float],
         propagation_tree_CR: wp.array[float],
         use_prelude: int,
         IW: wp.array[float],
@@ -722,8 +701,6 @@ def factor_kernel(packed: bool = False):
         propagation_tree_U: wp.array2d[float],
         propagation_tree_D_inv: wp.array3d[float],
         joint_qdd: wp.array[float],
-        propagation_tree_BR: wp.array2d[float],
-        propagation_tree_FR: wp.array2d[float],
         propagation_tree_CR: wp.array[float],
         use_prelude: int,
         IW: wp.array[float],
@@ -760,8 +737,6 @@ def factor_kernel(packed: bool = False):
             propagation_tree_U,
             propagation_tree_D_inv,
             joint_qdd,
-            propagation_tree_BR,
-            propagation_tree_FR,
             propagation_tree_CR,
             use_prelude,
             IW,
@@ -779,478 +754,6 @@ def launch_dim(ntrees: int) -> int:
     warps = (ntrees + TREES_PER_WARP - 1) // TREES_PER_WARP
     threads = warps * 32
     return ((threads + BLOCK_DIM - 1) // BLOCK_DIM) * BLOCK_DIM
-
-
-_PROPAGATE = (
-    r"""
-#if defined(__CUDA_ARCH__)
-"""
-    + _PRELUDE_FULL
-    + r"""
-    if (grp >= TREES_PER_WARP || tree >= ntrees) return;
-    const int art = group_to_art.data[tree];
-    // Chains take the scan kernel.
-    if (chain_flag.data[art] != 0) return;
-    // Worlds whose response the cached GEMV already applied skip the tree walk.
-    const int guard_world = art_to_world.data[art];
-    if (guard_world >= 0 && cache_world_flag.data[guard_world] != 0) return;
-    if (articulation_active.data && articulation_active.data[art] == 0) return;
-    const int joint_start = articulation_joint_range.data[2 * art];
-    const int joint_end = articulation_joint_range.data[2 * art + 1];
-    if (joint_end <= joint_start) return;
-    const int* meta = joint_meta.data;
-    // The factor's per-lane records (see the factor): backward [B row r, W row r], forward [B column r, Q row r,
-    // S row r, e, 0], loaded as float4s.
-    const float4* BR = reinterpret_cast<const float4*>(propagation_tree_BR.data);
-    const float4* FR = reinterpret_cast<const float4*>(propagation_tree_FR.data);
-    // Leaf to root, with the factor's maps: the parent gains B p, and the joint keeps w = D^-1 u = W p
-    // (u = -S^T p). Only the wrench broadcast is on the chain's critical path.
-    // A joint's loads are issued one joint ahead of their use.
-    struct Back { int child, parent, gd, dc, flags; float4 m0, m1, m2; float imp; };
-    auto loadb = [&](int k, Back& o) {
-        o.child = meta[4 * k + 0];
-        o.parent = meta[4 * k + 1];
-        o.gd = meta[4 * k + 2];
-        o.flags = meta[4 * k + 3];
-        o.dc = o.flags & 7;
-        o.imp = propagation_body_impulses.data[o.child * 6 + r];
-        const float4* q = BR + k * 18 + r * 3;
-        o.m0 = q[0];
-        o.m1 = q[1];
-        o.m2 = q[2];
-    };
-    // Trees without deferred impulses are consistent since their last pass and skip the root-to-leaf pass.
-    int any = 0;
-    float carry = 0.0f;
-    auto stepb = [&](const Back& cur) {
-        if (cur.imp != 0.0f) any = 1;
-        float pa = -cur.imp + ((cur.flags & 8) ? carry : 0.0f);
-        if (cur.flags & 32) {
-            pa += branch_p.data[cur.child * 6 + r];
-            __syncwarp(GMASK);
-            if (lead) branch_p.data[cur.child * 6 + r] = 0.0f;
-        }
-        float p[6];
-        #pragma unroll
-        for (int j = 0; j < 6; ++j) p[j] = bcast(pa, j);
-        const float passed = cur.m0.x * p[0] + cur.m0.y * p[1] + cur.m0.z * p[2] + cur.m0.w * p[3] + cur.m1.x * p[4] + cur.m1.y * p[5];
-        if (cur.parent >= 0) {
-            if (cur.flags & 16) carry = passed;
-            else if (lead) branch_p.data[cur.parent * 6 + r] += passed;
-        }
-        const float w = cur.m1.z * p[0] + cur.m1.w * p[1] + cur.m2.x * p[2] + cur.m2.y * p[3] + cur.m2.z * p[4] + cur.m2.w * p[5];
-        if (r < cur.dc) propagation_tree_u.data[cur.gd + r] = w;
-    };
-    {
-        Back cur, nxt;
-        loadb(joint_end - 1, cur);
-        for (int k = joint_end - 1; k >= joint_start; --k) {
-            if (k - 1 >= joint_start) loadb(k - 1, nxt);
-            stepb(cur);
-            cur = nxt;
-        }
-    }
-    if (__any_sync(GMASK, any) == 0) return;
-    __syncwarp(GMASK);
-
-    // Root to leaf: the twist change delta = B^T delta_parent + S w and qdd = Q delta_parent + w; v_out gains
-    // qdd. The link's twist is its old twist (X old_parent + S v_old, carried alongside) plus delta, which
-    // replaces the row solve's estimate.
-    struct Fwd { int child, parent, gd, dc, flags; float4 m[6]; float w, v; };
-    auto loadf = [&](int k, Fwd& o) {
-        o.child = meta[4 * k + 0];
-        o.parent = meta[4 * k + 1];
-        o.gd = meta[4 * k + 2];
-        o.flags = meta[4 * k + 3];
-        o.dc = o.flags & 7;
-        const float4* q = FR + k * 36 + r * 6;
-        #pragma unroll
-        for (int t = 0; t < 6; ++t) o.m[t] = q[t];
-        o.w = (r < o.dc) ? propagation_tree_u.data[o.gd + r] : 0.0f;
-        o.v = (r < o.dc) ? v_out.data[o.gd + r] : 0.0f;
-    };
-    float carry_d = 0.0f;
-    float carry_o = 0.0f;
-    auto stepf = [&](const Fwd& cur) {
-        float at = 0.0f;
-        float old = 0.0f;
-        if (cur.parent >= 0) {
-            // The previous joint's child is this joint's parent along a chain (its flag 16 seen from below).
-            if (cur.flags & 16) {
-                at = carry_d;
-                old = carry_o;
-            } else {
-                at = body_delta.data[cur.parent * 6 + r];
-                old = propagation_body_qd.data[cur.parent * 6 + r] - at;
-            }
-        }
-        // Record floats: [0..5] B column r, [6..11] Q row r, [12..17] S row r, [18..20] e.
-        float f[24];
-        #pragma unroll
-        for (int t = 0; t < 6; ++t) { f[4 * t] = cur.m[t].x; f[4 * t + 1] = cur.m[t].y; f[4 * t + 2] = cur.m[t].z; f[4 * t + 3] = cur.m[t].w; }
-        float at_all[6];
-        #pragma unroll
-        for (int j = 0; j < 6; ++j) at_all[j] = bcast(at, j);
-        const float o0 = bcast(old, 3), o1 = bcast(old, 4), o2 = bcast(old, 5);
-        if (r == 0) old += o1 * f[20] - o2 * f[19];
-        if (r == 1) old += o2 * f[18] - o0 * f[20];
-        if (r == 2) old += o0 * f[19] - o1 * f[18];
-        float dlt = 0.0f;
-        float qdd = cur.w;
-        #pragma unroll
-        for (int j = 0; j < 6; ++j) {
-            dlt += f[j] * at_all[j];
-            qdd += f[6 + j] * at_all[j];
-        }
-        #pragma unroll
-        for (int a = 0; a < 6; ++a) {
-            dlt += f[12 + a] * bcast(cur.w, a);
-            old += f[12 + a] * bcast(cur.v, a);
-        }
-        if (r < cur.dc) v_out.data[cur.gd + r] = cur.v + qdd;
-        const float vel = old + dlt;
-        if (cur.flags & 64) body_delta.data[cur.child * 6 + r] = dlt;
-        propagation_body_qd.data[cur.child * 6 + r] = vel;
-        propagation_body_impulses.data[cur.child * 6 + r] = 0.0f;
-        carry_d = dlt;
-        carry_o = old;
-    };
-    {
-        Fwd cur, nxt;
-        loadf(joint_start, cur);
-        for (int k = joint_start; k < joint_end; ++k) {
-            if (k + 1 < joint_end) loadf(k + 1, nxt);
-            stepf(cur);
-            cur = nxt;
-        }
-    }
-#endif
-"""
-)
-
-
-@functools.cache
-def propagate_kernel():
-    """Kernel applying each rod tree's accumulated link impulses to its joint velocities and link twists."""
-
-    @wp.func_native(_PROPAGATE)
-    def rod_tree_propagate_native(
-        ntrees: int,
-        joint_meta: wp.array[int],
-        group_to_art: wp.array[int],
-        chain_flag: wp.array[int],
-        articulation_active: wp.array[int],
-        art_to_world: wp.array[int],
-        cache_world_flag: wp.array[int],
-        articulation_joint_range: wp.array[int],
-        joint_parent: wp.array[int],
-        joint_child: wp.array[int],
-        joint_qd_start: wp.array[int],
-        propagation_tree_BR: wp.array2d[float],
-        propagation_tree_FR: wp.array2d[float],
-        branch_p: wp.array2d[float],
-        body_delta: wp.array2d[float],
-        propagation_tree_u: wp.array[float],
-        propagation_body_impulses: wp.array2d[float],
-        propagation_body_qd: wp.array2d[float],
-        v_out: wp.array[float],
-    ): ...
-
-    def rod_tree_propagate(  # pragma: no cover - compiled by wp.kernel
-        ntrees: int,
-        joint_meta: wp.array[int],
-        group_to_art: wp.array[int],
-        chain_flag: wp.array[int],
-        articulation_active: wp.array[int],
-        art_to_world: wp.array[int],
-        cache_world_flag: wp.array[int],
-        articulation_joint_range: wp.array[int],
-        joint_parent: wp.array[int],
-        joint_child: wp.array[int],
-        joint_qd_start: wp.array[int],
-        propagation_tree_BR: wp.array2d[float],
-        propagation_tree_FR: wp.array2d[float],
-        branch_p: wp.array2d[float],
-        body_delta: wp.array2d[float],
-        propagation_tree_u: wp.array[float],
-        propagation_body_impulses: wp.array2d[float],
-        propagation_body_qd: wp.array2d[float],
-        v_out: wp.array[float],
-    ):
-        _tid = wp.tid()
-        rod_tree_propagate_native(
-            ntrees,
-            joint_meta,
-            group_to_art,
-            chain_flag,
-            articulation_active,
-            art_to_world,
-            cache_world_flag,
-            articulation_joint_range,
-            joint_parent,
-            joint_child,
-            joint_qd_start,
-            propagation_tree_BR,
-            propagation_tree_FR,
-            branch_p,
-            body_delta,
-            propagation_tree_u,
-            propagation_body_impulses,
-            propagation_body_qd,
-            v_out,
-        )
-
-    rod_tree_propagate.__name__ = "rod_tree_propagate"
-    rod_tree_propagate.__qualname__ = "rod_tree_propagate"
-    return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(rod_tree_propagate)
-
-
-_RESPONSE = (
-    r"""
-#if defined(__CUDA_ARCH__)
-"""
-    + _PRELUDE_FULL
-    + r"""
-    if (grp >= TREES_PER_WARP || tree >= ntrees) return;
-    float* A = shm[wib][grp][0];
-    float* B = shm[wib][grp][1];
-    float* C = shm[wib][grp][2];
-    float* E = shm[wib][grp][3];
-    const int art = group_to_art.data[tree];
-    // Chains take the scan kernel.
-    if (chain_flag.data[art] != 0) return;
-    if (articulation_active.data && articulation_active.data[art] == 0) return;
-    const int joint_start = articulation_joint_range.data[2 * art];
-    const int joint_end = articulation_joint_range.data[2 * art + 1];
-    const int* meta = joint_meta.data;
-    const float* SF = propagation_joint_S_flat.data;
-    const float* UF = propagation_tree_U.data;
-    const float* DI = propagation_tree_D_inv.data;
-    const float* CR = propagation_body_com_rel.data;
-    // A joint's inputs as lane r needs them, loaded one joint ahead of their use.
-    struct In { int child, parent, gd, dc, flags; float weight, s_row[6], u_col[6], dinv[6], u_row[6], s_col[6], e[3]; };
-    auto load = [&](int k, In& o) {
-        o.child = meta[4 * k + 0];
-        o.parent = meta[4 * k + 1];
-        o.gd = meta[4 * k + 2];
-        o.flags = meta[4 * k + 3];
-        o.dc = o.flags & 7;
-        o.weight = (float)max(propagation_joint_split.data[o.flags >> 8], 1);
-        #pragma unroll
-        for (int j = 0; j < 6; ++j) {
-            o.s_row[j] = (r < o.dc) ? SF[(o.gd + r) * 6 + j] : 0.0f;
-            o.u_col[j] = (j < o.dc) ? UF[(o.gd + j) * 6 + r] : 0.0f;
-            o.dinv[j] = (r < o.dc && j < o.dc) ? DI[(o.flags >> 8) * 36 + r * 6 + j] : 0.0f;
-            o.u_row[j] = (r < o.dc) ? UF[(o.gd + r) * 6 + j] : 0.0f;
-            o.s_col[j] = (j < o.dc) ? SF[(o.gd + j) * 6 + r] : 0.0f;
-        }
-        #pragma unroll
-        for (int c = 0; c < 3; ++c) o.e[c] = (o.parent >= 0) ? CR[o.child * 3 + c] - CR[o.parent * 3 + c] : 0.0f;
-    };
-    // Root to leaf. For a unit wrench at the child the joint passes P = I - U D^-1 S^T to the parent; the
-    // parent's response moves it back as PD = Tv R_parent Tv^T P, and the child's response is
-    // PD + S D^-1 (S^T - U^T PD). The split response weights the joint's own term by its row-bearing bodies.
-    // Along a chain the parent's response rows stay in registers (ce, cs).
-    float ce[6], cs[6];
-    #pragma unroll
-    for (int c = 0; c < 6; ++c) { ce[c] = 0.0f; cs[c] = 0.0f; }
-    In cur, nxt;
-    if (joint_end > joint_start) load(joint_start, cur);
-    for (int k = joint_start; k < joint_end; ++k) {
-        if (k + 1 < joint_end) load(k + 1, nxt);
-        const int child = cur.child;
-        const int parent = cur.parent;
-        const int dc = cur.dc;
-        #pragma unroll
-        for (int j = 0; j < 6; ++j) { A[r * 6 + j] = cur.s_row[j]; B[r * 6 + j] = cur.dinv[j]; }
-        __syncwarp(GMASK);
-        // M1 = U D^-1 (row r over DOFs b).
-        float m1[6];
-        #pragma unroll
-        for (int b = 0; b < 6; ++b) {
-            float v = 0.0f;
-            #pragma unroll
-            for (int a = 0; a < 6; ++a) v += cur.u_col[a] * B[a * 6 + b];
-            m1[b] = v;
-        }
-        float pd[6], ps[6];
-        if (parent >= 0) {
-            // P = I - M1 S^T (row r), then Pp = Tv^T P: rows 3..5 add E times rows 0..2.
-            float prow[6];
-            #pragma unroll
-            for (int c = 0; c < 6; ++c) {
-                float v = (c == r) ? 1.0f : 0.0f;
-                #pragma unroll
-                for (int b = 0; b < 6; ++b) v -= m1[b] * A[b * 6 + c];
-                prow[c] = v;
-            }
-            const float ex = cur.e[0], ey = cur.e[1], ez = cur.e[2];
-            #pragma unroll
-            for (int c = 0; c < 6; ++c) {
-                const float p0 = bcast(prow[c], 0), p1 = bcast(prow[c], 1), p2 = bcast(prow[c], 2);
-                if (r == 3) prow[c] += ey * p2 - ez * p1;
-                if (r == 4) prow[c] += ez * p0 - ex * p2;
-                if (r == 5) prow[c] += ex * p1 - ey * p0;
-            }
-            __syncwarp(GMASK);
-            #pragma unroll
-            for (int c = 0; c < 6; ++c) C[r * 6 + c] = prow[c];
-            __syncwarp(GMASK);
-            // R_parent Pp (exact and split), row r.
-            float fe[6], fs[6];
-            if (cur.flags & 16) {
-                #pragma unroll
-                for (int j = 0; j < 6; ++j) { fe[j] = ce[j]; fs[j] = cs[j]; }
-            } else {
-                #pragma unroll
-                for (int j = 0; j < 6; ++j) {
-                    fe[j] = propagation_body_response.data[parent * 36 + r * 6 + j];
-                    fs[j] = propagation_body_response_split.data[parent * 36 + r * 6 + j];
-                }
-            }
-            float re[6], rs[6];
-            #pragma unroll
-            for (int c = 0; c < 6; ++c) { re[c] = 0.0f; rs[c] = 0.0f; }
-            #pragma unroll
-            for (int j = 0; j < 6; ++j) {
-                #pragma unroll
-                for (int c = 0; c < 6; ++c) { re[c] += fe[j] * C[j * 6 + c]; rs[c] += fs[j] * C[j * 6 + c]; }
-            }
-            // PD = Tv (R Pp): rows 0..2 add omega x e from rows 3..5.
-            #pragma unroll
-            for (int c = 0; c < 6; ++c) {
-                const float e3 = bcast(re[c], 3), e4 = bcast(re[c], 4), e5 = bcast(re[c], 5);
-                const float s3 = bcast(rs[c], 3), s4 = bcast(rs[c], 4), s5 = bcast(rs[c], 5);
-                pd[c] = re[c]; ps[c] = rs[c];
-                if (r == 0) { pd[c] += e4 * ez - e5 * ey; ps[c] += s4 * ez - s5 * ey; }
-                if (r == 1) { pd[c] += e5 * ex - e3 * ez; ps[c] += s5 * ex - s3 * ez; }
-                if (r == 2) { pd[c] += e3 * ey - e4 * ex; ps[c] += s3 * ey - s4 * ex; }
-            }
-        } else {
-            #pragma unroll
-            for (int c = 0; c < 6; ++c) { pd[c] = 0.0f; ps[c] = 0.0f; }
-        }
-        // G = S^T - U^T PD (lane a = r), then H = D^-1 G, and the child's response PD + S H.
-        __syncwarp(GMASK);
-        #pragma unroll
-        for (int c = 0; c < 6; ++c) { A[r * 6 + c] = pd[c]; E[r * 6 + c] = ps[c]; }
-        __syncwarp(GMASK);
-        float ge[6], gs[6];
-        #pragma unroll
-        for (int c = 0; c < 6; ++c) {
-            float te = 0.0f, ts = 0.0f;
-            #pragma unroll
-            for (int j = 0; j < 6; ++j) {
-                te += cur.u_row[j] * A[j * 6 + c];
-                ts += cur.u_row[j] * E[j * 6 + c];
-            }
-            ge[c] = (r < dc) ? cur.s_row[c] - te : 0.0f;
-            gs[c] = (r < dc) ? cur.weight * cur.s_row[c] - ts : 0.0f;
-        }
-        __syncwarp(GMASK);
-        #pragma unroll
-        for (int c = 0; c < 6; ++c) { C[r * 6 + c] = ge[c]; B[r * 6 + c] = gs[c]; }
-        __syncwarp(GMASK);
-        float he[6], hs[6];
-        #pragma unroll
-        for (int c = 0; c < 6; ++c) {
-            float v = 0.0f, w = 0.0f;
-            #pragma unroll
-            for (int b = 0; b < 6; ++b) { v += cur.dinv[b] * C[b * 6 + c]; w += cur.dinv[b] * B[b * 6 + c]; }
-            he[c] = v;
-            hs[c] = w;
-        }
-        __syncwarp(GMASK);
-        #pragma unroll
-        for (int c = 0; c < 6; ++c) { A[r * 6 + c] = he[c]; E[r * 6 + c] = hs[c]; }
-        __syncwarp(GMASK);
-        // S column r of each DOF: S[a][r].
-        #pragma unroll
-        for (int c = 0; c < 6; ++c) {
-            float ve = pd[c], vs = ps[c];
-            #pragma unroll
-            for (int a = 0; a < 6; ++a) {
-                ve += cur.s_col[a] * A[a * 6 + c];
-                vs += cur.s_col[a] * E[a * 6 + c];
-            }
-            propagation_body_response.data[child * 36 + r * 6 + c] = ve;
-            propagation_body_response_split.data[child * 36 + r * 6 + c] = vs;
-            ce[c] = ve;
-            cs[c] = vs;
-        }
-        __syncwarp(GMASK);
-        cur = nxt;
-    }
-#endif
-"""
-)
-
-
-@functools.cache
-def response_kernel():
-    """Kernel writing every rod-tree link's 6x6 response and its split twin."""
-
-    @wp.func_native(_RESPONSE)
-    def rod_tree_response_native(
-        ntrees: int,
-        joint_meta: wp.array[int],
-        group_to_art: wp.array[int],
-        chain_flag: wp.array[int],
-        articulation_active: wp.array[int],
-        articulation_joint_range: wp.array[int],
-        joint_parent: wp.array[int],
-        joint_child: wp.array[int],
-        joint_qd_start: wp.array[int],
-        propagation_joint_S_flat: wp.array2d[float],
-        propagation_body_com_rel: wp.array2d[float],
-        propagation_tree_U: wp.array2d[float],
-        propagation_tree_D_inv: wp.array3d[float],
-        propagation_joint_split: wp.array[int],
-        propagation_body_response: wp.array3d[float],
-        propagation_body_response_split: wp.array3d[float],
-    ): ...
-
-    def rod_tree_response(  # pragma: no cover - compiled by wp.kernel
-        ntrees: int,
-        joint_meta: wp.array[int],
-        group_to_art: wp.array[int],
-        chain_flag: wp.array[int],
-        articulation_active: wp.array[int],
-        articulation_joint_range: wp.array[int],
-        joint_parent: wp.array[int],
-        joint_child: wp.array[int],
-        joint_qd_start: wp.array[int],
-        propagation_joint_S_flat: wp.array2d[float],
-        propagation_body_com_rel: wp.array2d[float],
-        propagation_tree_U: wp.array2d[float],
-        propagation_tree_D_inv: wp.array3d[float],
-        propagation_joint_split: wp.array[int],
-        propagation_body_response: wp.array3d[float],
-        propagation_body_response_split: wp.array3d[float],
-    ):
-        _tid = wp.tid()
-        rod_tree_response_native(
-            ntrees,
-            joint_meta,
-            group_to_art,
-            chain_flag,
-            articulation_active,
-            articulation_joint_range,
-            joint_parent,
-            joint_child,
-            joint_qd_start,
-            propagation_joint_S_flat,
-            propagation_body_com_rel,
-            propagation_tree_U,
-            propagation_tree_D_inv,
-            propagation_joint_split,
-            propagation_body_response,
-            propagation_body_response_split,
-        )
-
-    rod_tree_response.__name__ = "rod_tree_response"
-    rod_tree_response.__qualname__ = "rod_tree_response"
-    return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(rod_tree_response)
 
 
 def joint_meta(model, joint_ranges) -> np.ndarray:
@@ -1296,101 +799,6 @@ def joint_meta(model, joint_ranges) -> np.ndarray:
                 flags |= 32 | 64
             meta[start + pos] = (child, parent, int(qd_start[k]), flags | (k << 8))
     return meta.reshape(-1)
-
-
-_REFRESH = (
-    r"""
-#if defined(__CUDA_ARCH__)
-"""
-    + _PRELUDE_FULL
-    + r"""
-    if (grp >= TREES_PER_WARP || tree >= ntrees) return;
-    const int art = group_to_art.data[tree];
-    // Chains take the scan kernel.
-    if (chain_flag.data[art] != 0) return;
-    if (articulation_active.data && articulation_active.data[art] == 0) return;
-    const int joint_start = articulation_joint_range.data[2 * art];
-    const int joint_end = articulation_joint_range.data[2 * art + 1];
-    const int* meta = joint_meta.data;
-    const float* SF = propagation_joint_S_flat.data;
-    const float* CR = propagation_body_com_rel.data;
-    // Root to leaf: each link's twist is its parent's moved to its center of mass plus S v_out.
-    float carry = 0.0f;
-    for (int k = joint_start; k < joint_end; ++k) {
-        const int child = meta[4 * k + 0];
-        const int parent = meta[4 * k + 1];
-        const int gd = meta[4 * k + 2];
-        const int flags = meta[4 * k + 3];
-        const int dc = flags & 7;
-        float vt = 0.0f;
-        float ex = 0.0f, ey = 0.0f, ez = 0.0f;
-        if (parent >= 0) {
-            vt = (flags & 16) ? carry : propagation_body_qd.data[parent * 6 + r];
-            ex = CR[child * 3 + 0] - CR[parent * 3 + 0];
-            ey = CR[child * 3 + 1] - CR[parent * 3 + 1];
-            ez = CR[child * 3 + 2] - CR[parent * 3 + 2];
-        }
-        const float o0 = bcast(vt, 3), o1 = bcast(vt, 4), o2 = bcast(vt, 5);
-        if (r == 0) vt += o1 * ez - o2 * ey;
-        if (r == 1) vt += o2 * ex - o0 * ez;
-        if (r == 2) vt += o0 * ey - o1 * ex;
-        #pragma unroll
-        for (int a = 0; a < 6; ++a) if (a < dc) vt += SF[(gd + a) * 6 + r] * v_out.data[gd + a];
-        propagation_body_qd.data[child * 6 + r] = vt;
-        carry = vt;
-    }
-#endif
-"""
-)
-
-
-@functools.cache
-def refresh_kernel():
-    """Kernel recomputing every rod-tree link's twist from the joint velocities."""
-
-    @wp.func_native(_REFRESH)
-    def rod_tree_refresh_native(
-        ntrees: int,
-        joint_meta: wp.array[int],
-        group_to_art: wp.array[int],
-        chain_flag: wp.array[int],
-        articulation_active: wp.array[int],
-        articulation_joint_range: wp.array[int],
-        propagation_joint_S_flat: wp.array2d[float],
-        propagation_body_com_rel: wp.array2d[float],
-        v_out: wp.array[float],
-        propagation_body_qd: wp.array2d[float],
-    ): ...
-
-    def rod_tree_refresh(  # pragma: no cover - compiled by wp.kernel
-        ntrees: int,
-        joint_meta: wp.array[int],
-        group_to_art: wp.array[int],
-        chain_flag: wp.array[int],
-        articulation_active: wp.array[int],
-        articulation_joint_range: wp.array[int],
-        propagation_joint_S_flat: wp.array2d[float],
-        propagation_body_com_rel: wp.array2d[float],
-        v_out: wp.array[float],
-        propagation_body_qd: wp.array2d[float],
-    ):
-        _tid = wp.tid()
-        rod_tree_refresh_native(
-            ntrees,
-            joint_meta,
-            group_to_art,
-            chain_flag,
-            articulation_active,
-            articulation_joint_range,
-            propagation_joint_S_flat,
-            propagation_body_com_rel,
-            v_out,
-            propagation_body_qd,
-        )
-
-    rod_tree_refresh.__name__ = "rod_tree_refresh"
-    rod_tree_refresh.__qualname__ = "rod_tree_refresh"
-    return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(rod_tree_refresh)
 
 
 _CHAIN_PROPAGATE = (
@@ -1825,8 +1233,6 @@ def chain_propagate_kernel(staged: bool = True):
         art_to_world: wp.array[int],
         cache_world_flag: wp.array[int],
         articulation_joint_range: wp.array[int],
-        propagation_tree_BR: wp.array2d[float],
-        propagation_tree_FR: wp.array2d[float],
         propagation_tree_CR: wp.array[float],
         tree_chain_off: wp.array[int],
         tree_chain_start: wp.array[int],
@@ -1848,8 +1254,6 @@ def chain_propagate_kernel(staged: bool = True):
         art_to_world: wp.array[int],
         cache_world_flag: wp.array[int],
         articulation_joint_range: wp.array[int],
-        propagation_tree_BR: wp.array2d[float],
-        propagation_tree_FR: wp.array2d[float],
         propagation_tree_CR: wp.array[float],
         tree_chain_off: wp.array[int],
         tree_chain_start: wp.array[int],
@@ -1871,8 +1275,6 @@ def chain_propagate_kernel(staged: bool = True):
             art_to_world,
             cache_world_flag,
             articulation_joint_range,
-            propagation_tree_BR,
-            propagation_tree_FR,
             propagation_tree_CR,
             tree_chain_off,
             tree_chain_start,
@@ -2097,8 +1499,6 @@ def chain_response_kernel():
         chain_flag: wp.array[int],
         articulation_active: wp.array[int],
         articulation_joint_range: wp.array[int],
-        propagation_tree_BR: wp.array2d[float],
-        propagation_tree_FR: wp.array2d[float],
         propagation_tree_CR: wp.array[float],
         propagation_tree_D_inv: wp.array3d[float],
         tree_chain_off: wp.array[int],
@@ -2115,8 +1515,6 @@ def chain_response_kernel():
         chain_flag: wp.array[int],
         articulation_active: wp.array[int],
         articulation_joint_range: wp.array[int],
-        propagation_tree_BR: wp.array2d[float],
-        propagation_tree_FR: wp.array2d[float],
         propagation_tree_CR: wp.array[float],
         propagation_tree_D_inv: wp.array3d[float],
         tree_chain_off: wp.array[int],
@@ -2133,8 +1531,6 @@ def chain_response_kernel():
             chain_flag,
             articulation_active,
             articulation_joint_range,
-            propagation_tree_BR,
-            propagation_tree_FR,
             propagation_tree_CR,
             propagation_tree_D_inv,
             tree_chain_off,
@@ -2277,7 +1673,6 @@ def chain_refresh_kernel():
         chain_flag: wp.array[int],
         articulation_active: wp.array[int],
         articulation_joint_range: wp.array[int],
-        propagation_tree_FR: wp.array2d[float],
         propagation_tree_CR: wp.array[float],
         tree_chain_off: wp.array[int],
         tree_chain_start: wp.array[int],
@@ -2293,7 +1688,6 @@ def chain_refresh_kernel():
         chain_flag: wp.array[int],
         articulation_active: wp.array[int],
         articulation_joint_range: wp.array[int],
-        propagation_tree_FR: wp.array2d[float],
         propagation_tree_CR: wp.array[float],
         tree_chain_off: wp.array[int],
         tree_chain_start: wp.array[int],
@@ -2309,7 +1703,6 @@ def chain_refresh_kernel():
             chain_flag,
             articulation_active,
             articulation_joint_range,
-            propagation_tree_FR,
             propagation_tree_CR,
             tree_chain_off,
             tree_chain_start,
@@ -2344,8 +1737,6 @@ def chain_propagate_native():
         art_to_world: wp.array[int],
         cache_world_flag: wp.array[int],
         articulation_joint_range: wp.array[int],
-        propagation_tree_BR: wp.array2d[float],
-        propagation_tree_FR: wp.array2d[float],
         propagation_tree_CR: wp.array[float],
         tree_chain_off: wp.array[int],
         tree_chain_start: wp.array[int],
@@ -2374,7 +1765,6 @@ def chain_refresh_native():
         chain_flag: wp.array[int],
         articulation_active: wp.array[int],
         articulation_joint_range: wp.array[int],
-        propagation_tree_FR: wp.array2d[float],
         propagation_tree_CR: wp.array[float],
         tree_chain_off: wp.array[int],
         tree_chain_start: wp.array[int],
@@ -2507,7 +1897,7 @@ def chain_world_twists_kernel():
     )
 
 
-# Factor epilogue: the propagation records (BR, FR, CR) of every rod joint, six lanes per joint, from the U and D^-1
+# Factor epilogue: the chain record (CR) of every rod joint, six lanes per joint, from the U and D^-1
 # the factor stored; the factor itself then keeps only the recursion. Same arithmetic as the factor's own records.
 _FACTOR_EPILOGUE = (
     "\n#if defined(__CUDA_ARCH__)\n"
@@ -2521,11 +1911,10 @@ _FACTOR_EPILOGUE = (
     const int k = walk_slots.data[slot];
     const int art = slot_art.data[slot];
     if (articulation_active.data && articulation_active.data[art] == 0) return;
-    __shared__ float eshm[2][5][4][36];
+    __shared__ float eshm[2][5][3][36];
     float* X = eshm[wib][grp][0];
     float* Y = eshm[wib][grp][1];
     float* Z = eshm[wib][grp][2];
-    float* V = eshm[wib][grp][3];
     const int child = joint_meta.data[4 * k + 0];
     const int parent = joint_meta.data[4 * k + 1];
     const int gd = joint_meta.data[4 * k + 2];
@@ -2556,8 +1945,7 @@ _FACTOR_EPILOGUE = (
         // The propagation pass's records. B = T (I - U D^-1 S^T) carries a child's wrench to its parent (T moves
         // it to the parent's center of mass); its transpose (I - S D^-1 U^T) X carries the parent's twist change
         // to the child. W = -D^-1 S^T gives the joint's w = D^-1 u from the wrench and Q = -D^-1 U^T X its
-        // acceleration from the parent's twist change. Lane r's backward record is [B row r, W row r]; its
-        // forward record is [B column r, Q row r, S row r, e, 0]: contiguous, so the walk loads them as float4s.
+        // acceleration from the parent's twist change. The chain record CR stores B, W, S and Q row-major, then e.
         {
             float wv[6];
             #pragma unroll
@@ -2602,27 +1990,6 @@ _FACTOR_EPILOGUE = (
                 qrow[3] = -(g[3] - ez * g[1] + ey * g[2]);
                 qrow[4] = -(g[4] + ez * g[0] - ex * g[2]);
                 qrow[5] = -(g[5] - ey * g[0] + ex * g[1]);
-            }
-            #pragma unroll
-            for (int col = 0; col < 6; ++col) V[r * 6 + col] = brow[col];
-            __syncwarp(GMASK);
-            float rec[24];
-            #pragma unroll
-            for (int j = 0; j < 6; ++j) {
-                rec[j] = V[j * 6 + r];
-                rec[6 + j] = qrow[j];
-                rec[12 + j] = s_row[j];
-            }
-            rec[18] = ex; rec[19] = ey; rec[20] = ez; rec[21] = 0.0f; rec[22] = 0.0f; rec[23] = 0.0f;
-            // The walk kernels' records; chain-only groups read the compact record alone.
-            if (write_walk_records) {
-            float4* fr = reinterpret_cast<float4*>(propagation_tree_FR.data + k * 144 + r * 24);
-            #pragma unroll
-            for (int q = 0; q < 6; ++q) fr[q] = make_float4(rec[4 * q], rec[4 * q + 1], rec[4 * q + 2], rec[4 * q + 3]);
-            float4* br = reinterpret_cast<float4*>(propagation_tree_BR.data + k * 72 + r * 12);
-            br[0] = make_float4(brow[0], brow[1], brow[2], brow[3]);
-            br[1] = make_float4(brow[4], brow[5], wrow[0], wrow[1]);
-            br[2] = make_float4(wrow[2], wrow[3], wrow[4], wrow[5]);
             }
             // The chain passes' compact record (see CHAIN_REC): B, W, S and Q row-major, then e.
             float* cr = propagation_tree_CR.data + k * CHAIN_REC;
@@ -2872,9 +2239,6 @@ def factor_epilogue_kernel():
         propagation_body_com_rel: wp.array2d[float],
         propagation_tree_U: wp.array2d[float],
         propagation_tree_D_inv: wp.array3d[float],
-        write_walk_records: int,
-        propagation_tree_BR: wp.array2d[float],
-        propagation_tree_FR: wp.array2d[float],
         propagation_tree_CR: wp.array[float],
     ): ...
 
@@ -2888,9 +2252,6 @@ def factor_epilogue_kernel():
         propagation_body_com_rel: wp.array2d[float],
         propagation_tree_U: wp.array2d[float],
         propagation_tree_D_inv: wp.array3d[float],
-        write_walk_records: int,
-        propagation_tree_BR: wp.array2d[float],
-        propagation_tree_FR: wp.array2d[float],
         propagation_tree_CR: wp.array[float],
     ):
         _tid = wp.tid()
@@ -2904,9 +2265,6 @@ def factor_epilogue_kernel():
             propagation_body_com_rel,
             propagation_tree_U,
             propagation_tree_D_inv,
-            write_walk_records,
-            propagation_tree_BR,
-            propagation_tree_FR,
             propagation_tree_CR,
         )
 
