@@ -2222,11 +2222,17 @@ class DifferentiableStep:
             self._velocity_limit_scratch = (
                 wp.zeros(dofs, dtype=wp.float32, device=device),
                 wp.zeros((worlds, rows), dtype=wp.float32, device=device),
+                wp.zeros((worlds, rows), dtype=wp.int32, device=device),
             )
-        v_partial, w = self._velocity_limit_scratch
+        v_partial, w, limit_rows = self._velocity_limit_scratch
         kind = int(PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT)
         wp.launch(
-            _zero_rows_of_kind, dim=(worlds, rows), inputs=[c.row_count, c.row_type, kind], outputs=[lam], device=device
+            _zero_rows_of_kind,
+            dim=(worlds, rows),
+            inputs=[c.row_count, c.row_type, kind],
+            outputs=[lam],
+            device=device,
+            record_tape=False,
         )
         w.zero_()
         for size in solver._size_groups:
@@ -2251,6 +2257,28 @@ class DifferentiableStep:
             )
         for size in solver._size_groups:
             n_arts = solver._n_arts_by_size[size]
+            if solver._ordered_rows:
+                world_group_start, world_groups = self.world_groups_by_size[size]
+                wp.launch(
+                    _velocity_limit_row_change_ordered,
+                    dim=(worlds, rows),
+                    inputs=[
+                        world_group_start,
+                        world_groups,
+                        solver._group_to_art[size],
+                        solver._articulation_dof_start,
+                        size,
+                        c.row_count,
+                        c.row_type,
+                        c.J[size],
+                        b.forward_joint_qd,
+                        v_partial,
+                    ],
+                    outputs=[w],
+                    device=device,
+                    record_tape=False,
+                )
+                continue
             wp.launch(
                 _velocity_limit_row_change,
                 dim=(n_arts, rows),
@@ -2273,7 +2301,7 @@ class DifferentiableStep:
             _solve_velocity_limit_impulses,
             dim=worlds,
             inputs=[c.row_count, c.row_type, c.C, w],
-            outputs=[lam],
+            outputs=[limit_rows, lam],
             device=device,
             record_tape=False,
         )
@@ -7210,19 +7238,67 @@ def _solve_velocity_limit_impulses(
     row_type: wp.array2d[int],
     C: wp.array3d[float],
     change: wp.array2d[float],
+    limit_rows: wp.array2d[int],
     impulses: wp.array2d[float],
 ):
-    """Projected Gauss-Seidel on the velocity-limit block ``C_ll lambda_l = change``; the impulses only push."""
+    """Projected Gauss-Seidel on the velocity-limit block ``C_ll lambda_l = change``; the impulses only push.
+
+    Sweeps visit the world's velocity-limit rows only and stop once no impulse moves its row's velocity by more
+    than 1e-7 of the largest change, or after 256 sweeps.
+    """
     world = wp.tid()
     m = row_count[world]
+    n = int(0)
+    scale = float(0.0)
+    for i in range(m):
+        if row_type[world, i] == PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT and C[world, i, i] > 0.0:
+            limit_rows[world, n] = i
+            n += 1
+            scale = wp.max(scale, wp.abs(change[world, i]))
+    if n == 0:
+        return
+    tolerance = 1.0e-7 * scale
     for _sweep in range(256):
-        for i in range(m):
-            if row_type[world, i] == PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT and C[world, i, i] > 0.0:
-                value = change[world, i]
-                for j in range(m):
-                    if j != i and row_type[world, j] == PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT:
-                        value -= C[world, i, j] * impulses[world, j]
-                impulses[world, i] = wp.max(value / C[world, i, i], 0.0)
+        moved = float(0.0)
+        for a in range(n):
+            i = limit_rows[world, a]
+            value = change[world, i]
+            for e in range(n):
+                j = limit_rows[world, e]
+                if j != i:
+                    value -= C[world, i, j] * impulses[world, j]
+            updated = wp.max(value / C[world, i, i], 0.0)
+            moved = wp.max(moved, C[world, i, i] * wp.abs(updated - impulses[world, i]))
+            impulses[world, i] = updated
+        if moved <= tolerance:
+            break
+
+
+@wp.kernel(enable_backward=False)
+def _velocity_limit_row_change_ordered(
+    world_group_start: wp.array[int],
+    world_groups: wp.array[int],
+    group_to_art: wp.array[int],
+    art_dof_start: wp.array[int],
+    n_dofs: int,
+    row_count: wp.array[int],
+    row_type: wp.array2d[int],
+    J_group: wp.array3d[float],
+    forward_qd: wp.array[float],
+    partial_qd: wp.array[float],
+    change: wp.array2d[float],
+):
+    """_velocity_limit_row_change with each world's articulations of one size summed in their listed order."""
+    world, row = wp.tid()
+    if row >= row_count[world] or row_type[world, row] != PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT:
+        return
+    value = float(0.0)
+    for e in range(world_group_start[world], world_group_start[world + 1]):
+        idx = world_groups[e]
+        start = art_dof_start[group_to_art[idx]]
+        for d in range(n_dofs):
+            value += J_group[idx, row, d] * (forward_qd[start + d] - partial_qd[start + d])
+    change[world, row] = change[world, row] + value
 
 
 def _crba_gathers(body: np.ndarray, dofs: np.ndarray, art_dof_start: np.ndarray, body_count: int, device):
