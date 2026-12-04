@@ -905,6 +905,7 @@ class DifferentiableStep:
                     model.joint_qd_start,
                     state_out.joint_q,
                     state_out.joint_qd,
+                    int(_FORWARD_UNCONVERGED | _FORWARD_LAYOUT) if self.production_forward else 0,
                 ],
                 outputs=[diagnostics.adjoint_out, diagnostics.adjoint_in, diagnostics.flags],
                 device=device,
@@ -5393,13 +5394,14 @@ def _flag_nonfinite_worlds(
     joint_qd_start: wp.array[int],
     joint_q: wp.array[float],
     joint_qd: wp.array[float],
+    keep_bits: int,
     adjoint_out: wp.array[float],
     adjoint_in: wp.array[float],
     flags: wp.array[int],
 ):
-    """Set NONFINITE_STATE for worlds whose output state is not finite; clear the backward norms and bits.
+    """Set NONFINITE_STATE for worlds whose output state is not finite; clear the backward norms and other bits.
 
-    The production forward's bits, set earlier in the same step, are kept.
+    ``keep_bits`` are the production forward's bits, set earlier in the same step.
     """
     world = wp.tid()
     adjoint_out[world] = 0.0
@@ -5413,7 +5415,7 @@ def _flag_nonfinite_worlds(
         for i in range(joint_qd_start[joint], joint_qd_start[joint + 1]):
             if not wp.isfinite(joint_qd[i]):
                 bad = _NONFINITE_STATE
-    flags[world] = (flags[world] & (_FORWARD_UNCONVERGED | _FORWARD_LAYOUT)) | bad
+    flags[world] = (flags[world] & keep_bits) | bad
 
 
 @wp.func
