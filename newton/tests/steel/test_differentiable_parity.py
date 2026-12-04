@@ -12,6 +12,8 @@ import warp as wp
 import newton
 from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
+    PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
+    PGS_CONSTRAINT_TYPE_CONTACT_SPIN,
     PGS_CONSTRAINT_TYPE_FRICTION,
     PGS_CONSTRAINT_TYPE_TORSION,
 )
@@ -21,12 +23,14 @@ from newton.tests.steel.test_differentiable import (
     _CONTACT_OPTIONS,
     _PRODUCTION_PROFILE,
     _build_box_chain_on_plane,
+    _build_free_shape,
     _build_gripper,
     _build_slider_on_plane,
     _build_torsion_scene,
     _production_pipeline,
+    _rolling_inputs,
 )
-from newton.tests.steel.test_differentiable_barrier import _delassus, _Problem
+from newton.tests.steel.test_differentiable_barrier import _ROWS, _delassus, _Problem
 from newton.tests.steel.test_differentiable_implicit import (
     _FRICTION_OPTIONS,
     _assert_gradients_close,
@@ -528,6 +532,161 @@ def test_parity_gripper_gradients_match_finite_differences(test, device):
         test.assertEqual(int(plan.implicit_status.numpy()[0]), 0)
 
 
+def _angular_problem(device, rng):
+    """A free-body contact with a sliding pair, a rolling pair and a spin row, sticking in one world, at the
+    bounds in the other."""
+    contact, friction, rolling, spin = (
+        PGS_CONSTRAINT_TYPE_CONTACT,
+        PGS_CONSTRAINT_TYPE_FRICTION,
+        PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
+        PGS_CONSTRAINT_TYPE_CONTACT_SPIN,
+    )
+    types = [contact, friction, friction, rolling, rolling, spin]
+    worlds = []
+    lam = np.zeros((2, _ROWS), np.float32)
+    for world, regime in enumerate(("stick", "slide")):
+        C = _delassus(rng, 6, 9)
+        rhs = np.zeros(6)
+        rhs[0] = -0.5
+        rhs[1:3] = 0.05 * rng.normal(size=2)
+        drive = np.array([0.6, -0.8]) * (0.01 if regime == "stick" else 2.0)
+        rhs[3:5] = drive
+        rhs[5] = 0.01 if regime == "stick" else -1.5
+        worlds.append(
+            {
+                "type": types,
+                "parent": [-1, 0, 0, 0, 0, 0],
+                "mu": [0.0, 0.6, 0.6, 0.02, 0.02, 0.01],
+                "C": C,
+                "rhs": rhs,
+                "phi": np.array([-0.001, 0, 0, 0, 0, 0]),
+                "lam": np.zeros(6),
+                "pair": [0, 0, 0, 0, 0, 0],
+            }
+        )
+        lam[world, 0] = 1.2
+        lam[world, 1:3] = 0.05, -0.02
+        if regime == "stick":
+            lam[world, 3:5] = 0.002, -0.001
+            lam[world, 5] = 0.001
+        else:
+            # Opposing the free rolling and spin velocities, at the bounds 0.02 * 1.2 and 0.01 * 1.2.
+            lam[world, 3:5] = -0.024 * np.array([0.6, -0.8])
+            lam[world, 5] = 0.012
+    return _Problem(device, worlds), lam
+
+
+def test_barrier_free_rigid_angular_rows_match_finite_differences(test, device):
+    """Barrier VJP with free-body rolling pairs and spin rows, sticking and at their bounds."""
+    rng = np.random.default_rng(9)
+    problem, lam = _angular_problem(device, rng)
+    lam_bar = rng.normal(size=problem.rhs.shape).astype(np.float32)
+    energy = 1.0e-3
+    base = problem.solve(problem.rhs, problem.C, problem.phi, lam_bar, energy=energy, lam=lam)
+    np.testing.assert_array_equal(base["handled"], 1)
+    test.assertTrue(np.all(base["residual"] < 1.0e-6), base["residual"])
+    wide = problem.solve(problem.rhs, problem.C, problem.phi, lam_bar, energy=energy, lam=lam, lanes=128)
+    for key in ("impulse", "rhs_bar", "C_bar"):
+        np.testing.assert_allclose(wide[key], base[key], rtol=1.0e-5, atol=1.0e-7)
+    p = base["impulse"].astype(np.float64)
+    # At the bounds: the rolling pair on its disk, the spin row on its box, both loaded by the barrier normal.
+    test.assertAlmostEqual(float(np.hypot(p[1, 3], p[1, 4])), 0.02 * float(p[1, 0]), delta=1.0e-6)
+    test.assertAlmostEqual(float(p[1, 5]), 0.01 * float(p[1, 0]), delta=1.0e-6)
+    for trial in range(3):
+        drhs = rng.normal(size=problem.rhs.shape) * 1.0e-3
+        dC = rng.normal(size=problem.C.shape) * 1.0e-3
+        for name, delta_rhs, delta_C, predicted in (
+            ("rhs", drhs, 0.0 * dC, (base["rhs_bar"] * drhs).sum(1)),
+            ("C", 0.0 * drhs, dC, (base["C_bar"] * dC).sum((1, 2))),
+        ):
+            plus, minus = (
+                problem.solve(
+                    problem.rhs + sign * delta_rhs,
+                    problem.C + sign * delta_C,
+                    problem.phi,
+                    lam_bar,
+                    energy=energy,
+                    lam=lam,
+                )["impulse"]
+                for sign in (1.0, -1.0)
+            )
+            fd = ((plus - minus) * lam_bar).sum(1) / 2.0
+            with test.subTest(trial=trial, input=name):
+                np.testing.assert_allclose(predicted, fd, rtol=5.0e-3, atol=1.0e-3 * np.abs(fd).max())
+
+
+_ANGULAR_CASES = (("sphere", 0.001, 0.0), ("sphere", 0.001, 0.01), ("sphere", 0.02, 0.01), ("box", 0.001, 0.01))
+
+
+def test_implicit_free_rigid_angular_matches_converged_unrolled(test, device):
+    """Free-body rolling pairs and spin rows (production rolling 0.001): implicit against converged unrolled sweeps."""
+    for shape, rolling, torsional in _ANGULAR_CASES:
+        model = _build_free_shape(device, shape)
+        options = {
+            "friction_anchor_beta": 0.0,
+            "free_rigid_rolling_friction": rolling,
+            "free_rigid_torsional_friction": torsional,
+        }
+        inputs = _rolling_inputs(shape)
+        _, unrolled, _ = _contact_gradients(model, inputs, 3, iterations=128, adjoint="unrolled", options=options)
+        _, implicit, plan = _contact_gradients(model, inputs, 3, iterations=128, adjoint="implicit", options=options)
+        with test.subTest(shape=shape, rolling=rolling, torsional=torsional):
+            test.assertEqual(plan.implicit_status.numpy().tolist(), [0, 0])
+            test.assertTrue(all(np.all(np.isfinite(v)) for v in implicit.values()))
+            _assert_gradients_close(test, implicit, unrolled, 2.0e-2)
+
+
+def test_free_rigid_angular_gradients_match_finite_differences(test, device):
+    """Implicit and barrier gradients with rolling and spin rows against central differences of the forward."""
+    rng = np.random.default_rng(5)
+    for shape, rolling, torsional in _ANGULAR_CASES:
+        model = _build_free_shape(device, shape)
+        options = {
+            "friction_anchor_beta": 0.0,
+            "free_rigid_rolling_friction": rolling,
+            "free_rigid_torsional_friction": torsional,
+        }
+        inputs = _rolling_inputs(shape)
+        direction = rng.normal(size=6).astype(np.float32)
+        direction /= np.linalg.norm(direction)
+        for adjoint in ("implicit", "barrier"):
+            _, gradients, plan = _contact_gradients(model, inputs, 3, iterations=128, adjoint=adjoint, options=options)
+            fd = {}
+            for eps in (1.0e-3,):
+                plus, _, _ = _contact_gradients(
+                    model,
+                    inputs,
+                    3,
+                    iterations=128,
+                    adjoint=adjoint,
+                    options=options,
+                    perturb=("joint_qd", eps * direction),
+                )
+                minus, _, _ = _contact_gradients(
+                    model,
+                    inputs,
+                    3,
+                    iterations=128,
+                    adjoint=adjoint,
+                    options=options,
+                    perturb=("joint_qd", -eps * direction),
+                )
+                fd = (plus - minus) / (2.0 * eps)
+            predicted = float(gradients["joint_qd"] @ direction)
+            _report(
+                f"{device} free {shape} rolling {rolling} torsional {torsional} {adjoint}: "
+                f"directional {predicted:.6g} vs FD {fd:.6g}"
+            )
+            with test.subTest(shape=shape, rolling=rolling, torsional=torsional, adjoint=adjoint):
+                test.assertTrue(np.all(np.isfinite(gradients["joint_qd"])))
+                test.assertEqual(int(plan.implicit_status.numpy()[0]), 0)
+                if adjoint == "implicit":
+                    test.assertAlmostEqual(predicted, fd, delta=3.0e-3 * max(1.0, abs(fd)))
+                else:
+                    test.assertEqual(int(plan.barrier_status.numpy()[2]), 0)
+                    test.assertAlmostEqual(predicted, fd, delta=5.0e-2 * max(1.0, abs(fd)))
+
+
 class TestDifferentiableParity(unittest.TestCase):
     pass
 
@@ -537,6 +696,7 @@ for _device in get_test_devices():
         test_adjoints_accept_regularization_and_torsion,
         test_implicit_regularized_matches_converged_unrolled,
         test_barrier_laws_match_finite_differences,
+        test_barrier_free_rigid_angular_rows_match_finite_differences,
         test_band_near_miss_gradient_matches_finite_differences,
         test_band_rows_respect_their_budget,
         test_band_options,
@@ -545,13 +705,13 @@ for _device in get_test_devices():
     ):
         add_function_test(TestDifferentiableParity, _test.__name__, _test, devices=[_device])
     if _device.is_cuda:
-        # Contact torsion runs on CUDA only.
-        add_function_test(
-            TestDifferentiableParity,
-            test_implicit_torsion_matches_converged_unrolled.__name__,
+        # Contact torsion and free-body rolling and spin rows run on CUDA only.
+        for _test in (
             test_implicit_torsion_matches_converged_unrolled,
-            devices=[_device],
-        )
+            test_implicit_free_rigid_angular_matches_converged_unrolled,
+            test_free_rigid_angular_gradients_match_finite_differences,
+        ):
+            add_function_test(TestDifferentiableParity, _test.__name__, _test, devices=[_device])
 
 
 if __name__ == "__main__":

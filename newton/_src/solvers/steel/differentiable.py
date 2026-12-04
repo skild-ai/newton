@@ -245,7 +245,8 @@ class DifferentiableOptions:
     or joint velocity limits. A world whose rows it cannot linearize, or whose system is singular, gets NaN input
     adjoints. ``"barrier"`` keeps the hard forward and differentiates a log-barrier problem on the same rows instead
     (see :attr:`barrier_energy`); it has the same requirements as ``"implicit"``, and worlds with rows other than
-    contacts, point friction, spin rows and joint limits fall back to the implicit adjoint."""
+    contacts, point friction, free-body rolling and spin rows, contact torsion and joint limits fall back to the
+    implicit adjoint."""
     truncated_sweeps: int = 1
     """Sweeps differentiated by ``pgs_adjoint="truncated"``."""
     implicit_regularization: float = 1.0e-2

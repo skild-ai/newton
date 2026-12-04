@@ -11,7 +11,9 @@ on the same rows, ``v = b + C p`` with, per contact witness,
 
 where ``e`` is the barrier energy of the witness. Active joint-limit rows and sticking spin rows are held as
 equalities ``v_i = 0`` and inactive ones as ``p_i = 0``; a sliding spin row keeps ``tau = s r (mu sum p_n - sum |t|)``
-over its group. Contact rows the forward regularizes add its compliance ``D_i`` to their mobility. A bounded Mehrotra predictor-corrector, warm-started from the hard impulses lifted into
+over its group. Free-body rolling pairs and spin rows held at their bound keep ``|r| = mu_r p_n`` with ``r`` parallel
+to its velocity, and ``tau = s mu_s p_n``. Contact rows the forward regularizes add its compliance ``D_i`` to their
+mobility. A bounded Mehrotra predictor-corrector, warm-started from the hard impulses lifted into
 the cone interior, solves the equations; the implicit derivative at its lowest-residual iterate gives the VJP. This
 follows the serial Metal backward of skild-ai/steel-metal (``ContactBlocks.metal``, ``solve_contact_world``).
 """
@@ -23,6 +25,8 @@ import warp as wp
 from .differentiable_implicit import regularized_compliance, spin_bound
 from .kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
+    PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
+    PGS_CONSTRAINT_TYPE_CONTACT_SPIN,
     PGS_CONSTRAINT_TYPE_FRICTION,
     PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
     PGS_CONSTRAINT_TYPE_TORSION,
@@ -37,6 +41,11 @@ SLOT_CONE = wp.constant(1)
 SLOT_TANGENT = wp.constant(2)
 SLOT_LIMIT = wp.constant(3)
 SLOT_SPIN = wp.constant(4)
+# A sliding free-body rolling pair: |r| = mu p_n on its first slot, r parallel to v on its second.
+SLOT_ROLL_RADIAL = wp.constant(5)
+SLOT_ROLL_ALIGN = wp.constant(6)
+# A free-body spin row at its bound: tau = s mu p_n.
+SLOT_BOX = wp.constant(7)
 
 # Rows of the per-world vector scratch.
 V_P = wp.constant(0)
@@ -62,7 +71,9 @@ V_AFFINE_DETA = wp.constant(18)
 V_WIDTH_SLOPE = wp.constant(19)
 # s r of a sliding spin row.
 V_SPIN = wp.constant(20)
-VECTOR_ROWS = 21
+# Slot of the normal row a free-body rolling or spin slot loads.
+V_PARENT = wp.constant(21)
+VECTOR_ROWS = 22
 
 BARRIER_DAMPED = wp.constant(4)
 BARRIER_HARD_ROWS = wp.constant(8)
@@ -199,6 +210,25 @@ def _spin_residual(
 
 
 @wp.func
+def _angular_residual(world: int, a: int, kinds: wp.array2d[int], vec: wp.array3d[wp.float64]) -> wp.float64:
+    """Residual of a sliding rolling or bounded spin slot's equation."""
+    kind = kinds[world, a]
+    pn = vec[world, V_P, int(vec[world, V_PARENT, a])]
+    if kind == SLOT_ROLL_RADIAL:
+        r1 = vec[world, V_P, a]
+        r2 = vec[world, V_P, a + 1]
+        return wp.sqrt(r1 * r1 + r2 * r2) - vec[world, V_MU, a] * pn
+    if kind == SLOT_ROLL_ALIGN:
+        return vec[world, V_P, a - 1] * vec[world, V_V, a] - vec[world, V_P, a] * vec[world, V_V, a - 1]
+    return vec[world, V_P, a] - vec[world, V_SPIN, a] * vec[world, V_MU, a] * pn
+
+
+@wp.func
+def _is_angular(kind: int) -> bool:
+    return kind == SLOT_ROLL_RADIAL or kind == SLOT_ROLL_ALIGN or kind == SLOT_BOX
+
+
+@wp.func
 def _error(
     world: int,
     k: int,
@@ -229,6 +259,8 @@ def _error(
         elif kind == SLOT_SPIN:
             z = wp.abs(_spin_residual(world, a, k, kinds, slot_row, torsion_group, vec))
             z = wp.max(z, wp.abs(vec[world, V_MISMATCH, a]))
+        elif _is_angular(kind):
+            z = wp.max(wp.abs(_angular_residual(world, a, kinds, vec)), wp.abs(vec[world, V_MISMATCH, a]))
         elif _mobile(Wm, world, a):
             e = vec[world, V_ENERGY, a]
             pn = vec[world, V_P, a]
@@ -302,6 +334,42 @@ def _factor(
                             value = sr * vec[world, V_P, j] / norm
                 elif _spin_member(world, j, a, kinds, slot_row, torsion_group):
                     value = -sr * vec[world, V_MU, a]
+                Am[world, a, j] = value
+        elif kind == SLOT_ROLL_RADIAL:
+            parent = int(vec[world, V_PARENT, a])
+            r1 = vec[world, V_P, a]
+            r2 = vec[world, V_P, a + 1]
+            norm = wp.max(wp.sqrt(r1 * r1 + r2 * r2), wp.float64(1.0e-30))
+            for j in range(lane, k, lanes):
+                value = zero
+                if j == a:
+                    value = r1 / norm
+                elif j == a + 1:
+                    value = r2 / norm
+                if j == parent:
+                    value -= vec[world, V_MU, a]
+                Am[world, a, j] = value
+        elif kind == SLOT_ROLL_ALIGN:
+            # d/dp of r1 v2 - r2 v1 with v = b + W p: (v2, -v1) on (r1, r2), plus -r2 W[r1] + r1 W[r2].
+            r1 = vec[world, V_P, a - 1]
+            r2 = vec[world, V_P, a]
+            v1 = vec[world, V_V, a - 1]
+            v2 = vec[world, V_V, a]
+            for j in range(lane, k, lanes):
+                value = -r2 * Wm[world, a - 1, j] + r1 * Wm[world, a, j]
+                if j == a - 1:
+                    value += v2
+                elif j == a:
+                    value -= v1
+                Am[world, a, j] = value
+        elif kind == SLOT_BOX:
+            parent = int(vec[world, V_PARENT, a])
+            for j in range(lane, k, lanes):
+                value = zero
+                if j == a:
+                    value = wp.float64(1.0)
+                if j == parent:
+                    value -= vec[world, V_SPIN, a] * vec[world, V_MU, a]
                 Am[world, a, j] = value
         elif kind == SLOT_NORMAL:
             pn = vec[world, V_P, a]
@@ -461,6 +529,15 @@ def _direction(
             vec[world, V_RHS, a] = vec[world, V_MISMATCH, a] - vec[world, V_V, a]
         elif kind == SLOT_SPIN:
             vec[world, V_RHS, a] = -_spin_residual(world, a, k, kinds, slot_row, torsion_group, vec)
+        elif _is_angular(kind):
+            rhs_a = -_angular_residual(world, a, kinds, vec)
+            if kind == SLOT_ROLL_ALIGN:
+                # The velocity mismatch enters through d/dv: -r2 on v1, r1 on v2.
+                rhs_a += (
+                    -vec[world, V_P, a] * vec[world, V_MISMATCH, a - 1]
+                    + vec[world, V_P, a - 1] * vec[world, V_MISMATCH, a]
+                )
+            vec[world, V_RHS, a] = rhs_a
         elif kind == SLOT_NORMAL or kind == SLOT_CONE:
             e = target_scale * vec[world, V_ENERGY, a]
             pn = vec[world, V_P, a]
@@ -710,9 +787,11 @@ def pgs_barrier_adjoint(
     friction_rows = int(0)
     paired_rows = int(0)
     unsupported = int(0)
+    normal_slot = int(-1)
     for i in range(m):
         kind = row_type[world, i]
         if kind == PGS_CONSTRAINT_TYPE_CONTACT:
+            normal_slot = k
             paired = int(0)
             if i + 2 < m:
                 if (
@@ -747,6 +826,42 @@ def pgs_barrier_adjoint(
                     slot_row[world, k] = i
                     kinds[world, k] = SLOT_LIMIT
                 k += 1
+        elif kind == PGS_CONSTRAINT_TYPE_CONTACT_ROLLING or kind == PGS_CONSTRAINT_TYPE_CONTACT_SPIN:
+            # Free-body angular rows follow their contact's normal: sticking ones hold v = 0, those at their bound
+            # keep it, and a zero bound keeps them at zero.
+            parent = row_parent[world, i]
+            mu = wp.max(row_mu[world, i], 0.0)
+            bound = mu * wp.max(lam[world, parent], 0.0)
+            if kind == PGS_CONSTRAINT_TYPE_CONTACT_SPIN:
+                tau = lam[world, i]
+                if bound > 0.0:
+                    if lane == 0:
+                        slot_row[world, k] = i
+                        vec[world, V_PARENT, k] = wp.float64(normal_slot)
+                        vec[world, V_MU, k] = wp.float64(mu)
+                        vec[world, V_SPIN, k] = wp.float64(wp.sign(tau))
+                        kinds[world, k] = SLOT_LIMIT
+                        if wp.abs(tau) >= bound * (1.0 - slide_tolerance):
+                            kinds[world, k] = SLOT_BOX
+                    k += 1
+            elif i == parent + 3 and i + 1 < m and row_type[world, i + 1] == PGS_CONSTRAINT_TYPE_CONTACT_ROLLING:
+                r1 = lam[world, i]
+                r2 = lam[world, i + 1]
+                if bound > 0.0:
+                    if lane == 0:
+                        slot_row[world, k] = i
+                        slot_row[world, k + 1] = i + 1
+                        vec[world, V_PARENT, k] = wp.float64(normal_slot)
+                        vec[world, V_PARENT, k + 1] = wp.float64(normal_slot)
+                        vec[world, V_MU, k] = wp.float64(mu)
+                        kinds[world, k] = SLOT_LIMIT
+                        kinds[world, k + 1] = SLOT_LIMIT
+                        if wp.sqrt(r1 * r1 + r2 * r2) >= bound * (1.0 - slide_tolerance):
+                            kinds[world, k] = SLOT_ROLL_RADIAL
+                            kinds[world, k + 1] = SLOT_ROLL_ALIGN
+                    k += 2
+            elif i != parent + 4:
+                unsupported += 1
         elif kind == PGS_CONSTRAINT_TYPE_TORSION and torsion != 0:
             # Sticking spin rows hold v = 0 like active limits, sliding ones their bound; a zero bound keeps tau = 0.
             bound = spin_bound(world, i, m, row_type, row_parent, row_mu, torsion_group, torsion_radius, lam)
@@ -856,7 +971,7 @@ def pgs_barrier_adjoint(
     for a in range(lane, k, lanes):
         kind = kinds[world, a]
         ia = slot_row[world, a]
-        if kind == SLOT_LIMIT or kind == SLOT_SPIN:
+        if kind == SLOT_LIMIT or kind == SLOT_SPIN or _is_angular(kind):
             vec[world, V_P, a] = wp.float64(lam[world, ia])
         elif kind == SLOT_NORMAL or kind == SLOT_CONE:
             e = vec[world, V_ENERGY, a]
@@ -994,8 +1109,13 @@ def pgs_barrier_adjoint(
         kind = kinds[world, a]
         if kind == SLOT_LIMIT:
             vec[world, V_DV, a] = -vec[world, V_DP, a]
-        elif kind == SLOT_SPIN:
+        elif kind == SLOT_SPIN or kind == SLOT_BOX:
             vec[world, V_DV, a] = zero
+        elif kind == SLOT_ROLL_RADIAL:
+            # The partner's equation r1 v2 - r2 v1 has d/dv1 = -r2.
+            vec[world, V_DV, a] = vec[world, V_P, a + 1] * vec[world, V_DP, a + 1]
+        elif kind == SLOT_ROLL_ALIGN:
+            vec[world, V_DV, a] = -vec[world, V_P, a - 1] * vec[world, V_DP, a]
         elif kind == SLOT_NORMAL or kind == SLOT_CONE:
             pn = vec[world, V_P, a]
             vec[world, V_DV, a] = -pn * vec[world, V_DP, a]

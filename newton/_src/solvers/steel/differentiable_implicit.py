@@ -15,6 +15,8 @@ per world. Row equations:
   ``(alpha + eps) p^T dlambda_t + p^T dw_t = 0`` with ``p`` perpendicular to ``d`` and ``w_t = -alpha lambda_t``
 - sticking spin row (``|tau| < r (mu sum lambda_n - sum |lambda_t|)`` over its group): ``dw + eps dtau = 0``
 - sliding spin row: ``dtau = s r (mu sum dlambda_n - sum d|lambda_t|)`` with ``s = sign(tau)``
+- free-body rolling pairs as sliding pairs (radius ``mu_r lambda_n``); a free-body spin row as a sticking spin row, or
+  ``dtau = s mu_s dlambda_n`` at its bound
 
 where ``w = rhs + C lambda`` and ``eps_i = regularization * C_ii`` damps the backward system only. A contact row
 regularized by the forward (``row_w < 1``) solves ``w_i + D_i lambda_i = 0`` with ``D_i = diag_i (1 - row_w) / row_w``,
@@ -28,6 +30,8 @@ import warp as wp
 
 from .kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
+    PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
+    PGS_CONSTRAINT_TYPE_CONTACT_SPIN,
     PGS_CONSTRAINT_TYPE_FRICTION,
     PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
     PGS_CONSTRAINT_TYPE_TORSION,
@@ -45,6 +49,14 @@ ROW_SLIDE_TANGENT = wp.constant(5)
 ROW_UNSUPPORTED = wp.constant(6)
 ROW_SPIN_STICK = wp.constant(7)
 ROW_SPIN_SLIDE = wp.constant(8)
+
+
+@wp.func
+def pair_first_row(kind: int, parent: int) -> int:
+    """First row of a sliding pair (after its normal) or a free-body rolling pair (after the sliding pair)."""
+    if kind == PGS_CONSTRAINT_TYPE_CONTACT_ROLLING:
+        return parent + 3
+    return parent + 1
 
 
 @wp.func
@@ -192,9 +204,9 @@ def pgs_implicit_adjoint(
                 row_class[world, i] = ROW_ACTIVE
             else:
                 M[world, i, i] = 1.0
-        elif kind == PGS_CONSTRAINT_TYPE_FRICTION:
+        elif kind == PGS_CONSTRAINT_TYPE_FRICTION or kind == PGS_CONSTRAINT_TYPE_CONTACT_ROLLING:
             parent = row_parent[world, i]
-            if i == parent + 1 and i + 1 < m:
+            if i == pair_first_row(kind, parent) and i + 1 < m:
                 sib = i + 1
                 load = lam[world, parent]
                 mu = row_mu[world, i]
@@ -234,6 +246,21 @@ def pgs_implicit_adjoint(
                     M[world, sib, sib] = M[world, sib, sib] + alpha * p1
                     row_class[world, i] = ROW_SLIDE_RADIAL
                     row_class[world, sib] = ROW_SLIDE_TANGENT
+        elif kind == PGS_CONSTRAINT_TYPE_CONTACT_SPIN:
+            parent = row_parent[world, i]
+            bound = wp.max(row_mu[world, i] * lam[world, parent], 0.0)
+            tau = lam[world, i]
+            if bound <= 0.0:
+                M[world, i, i] = 1.0
+            elif wp.abs(tau) < bound * (1.0 - slide_tolerance):
+                for j in range(m):
+                    M[world, i, j] = C[world, i, j]
+                M[world, i, i] = M[world, i, i] + regularization * C[world, i, i]
+                row_class[world, i] = ROW_SPIN_STICK
+            else:
+                M[world, i, i] = 1.0
+                M[world, i, parent] = -wp.sign(tau) * wp.max(row_mu[world, i], 0.0)
+                row_class[world, i] = ROW_SPIN_SLIDE
         elif kind == PGS_CONSTRAINT_TYPE_TORSION and torsion != 0:
             bound = spin_bound(world, i, m, row_type, row_parent, row_mu, torsion_group, torsion_radius, lam)
             tau = lam[world, i]
@@ -460,9 +487,9 @@ def pgs_implicit_adjoint_tiled(
                     M[world, i, j] = C[world, i, j] + wp.where(i == j, reg, 0.0)
                 if lane == 0:
                     row_class[world, i] = ROW_ACTIVE
-        elif kind == PGS_CONSTRAINT_TYPE_FRICTION:
+        elif kind == PGS_CONSTRAINT_TYPE_FRICTION or kind == PGS_CONSTRAINT_TYPE_CONTACT_ROLLING:
             parent = row_parent[world, i]
-            if i == parent + 1 and i + 1 < m:
+            if i == pair_first_row(kind, parent) and i + 1 < m:
                 sib = i + 1
                 load = lam[world, parent]
                 mu = row_mu[world, i]
@@ -506,6 +533,23 @@ def pgs_implicit_adjoint_tiled(
                         if lane == 0:
                             row_class[world, i] = ROW_SLIDE_RADIAL
                             row_class[world, sib] = ROW_SLIDE_TANGENT
+        elif kind == PGS_CONSTRAINT_TYPE_CONTACT_SPIN:
+            parent = row_parent[world, i]
+            bound = wp.max(row_mu[world, i] * lam[world, parent], 0.0)
+            tau = lam[world, i]
+            if bound > 0.0:
+                if wp.abs(tau) < bound * (1.0 - slide_tolerance):
+                    reg = regularization * C[world, i, i]
+                    for j in range(lane, m, LANES):
+                        M[world, i, j] = C[world, i, j] + wp.where(i == j, reg, 0.0)
+                    if lane == 0:
+                        row_class[world, i] = ROW_SPIN_STICK
+                else:
+                    slope = -wp.sign(tau) * wp.max(row_mu[world, i], 0.0)
+                    for j in range(lane, m, LANES):
+                        M[world, i, j] = wp.where(j == i, 1.0, 0.0) + wp.where(j == parent, slope, 0.0)
+                    if lane == 0:
+                        row_class[world, i] = ROW_SPIN_SLIDE
         elif kind == PGS_CONSTRAINT_TYPE_TORSION and torsion != 0:
             bound = spin_bound(world, i, m, row_type, row_parent, row_mu, torsion_group, torsion_radius, lam)
             tau = lam[world, i]
