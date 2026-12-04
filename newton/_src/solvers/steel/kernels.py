@@ -4676,7 +4676,10 @@ def rebasis_connect_rows_for_size(
     art_to_world: wp.array[int],
     group_to_art: wp.array[int],
     art_group_idx: wp.array[int],
-    n_dofs: int,
+    connect_sup_off: wp.array[int],
+    connect_sup_len: wp.array[int],
+    connect_sup_dof: wp.array[int],
+    connect_at_midpoint: wp.array[int],
     kinematic_dof_mask: wp.array[int],
     connect_slot: wp.array[int],
     connect_art: wp.array[int],
@@ -4704,6 +4707,13 @@ def rebasis_connect_rows_for_size(
     responding part is at most ``rel_tol`` times the largest of its group. Rows are normalized by their full norm,
     as :func:`populate_connect_J_for_size` normalizes them. ``connect_row_dir`` keeps each row's direction for the
     force report.
+
+    The rows are read and written only on the closure's support: the sorted local DOFs of the two bodies' ancestor
+    walks, ``connect_sup_dof[connect_sup_off[k] :][: connect_sup_len[k]]``, each stored as ``2 * dof + shared`` with
+    ``shared`` 1 for a DOF on both walks. Every other entry is zero. So is a shared DOF's entry when both walks take
+    the anchors' midpoint (``connect_at_midpoint``), because the two walks' contributions cancel exactly; the sums
+    skip those entries and the last pass writes them as zeros. The sums therefore run over the same nonzero terms in
+    the same order as a pass over every DOF of the size group.
     """
     k = wp.tid()
     art = connect_art[k]
@@ -4718,6 +4728,9 @@ def rebasis_connect_rows_for_size(
     world = art_to_world[art]
     dof_start = articulation_dof_start[art]
     rows = connect_rows[k]
+    s_begin = connect_sup_off[k]
+    s_end = s_begin + connect_sup_len[k]
+    skip_shared = connect_at_midpoint[k] != 0
     n_groups = 1
     if rows == 6:
         n_groups = 2
@@ -4732,8 +4745,10 @@ def rebasis_connect_rows_for_size(
         # are summed from the final rows, not rotated from the sums: a kinematic column large next to a weak row would
         # cancel in the rotated sums and could drop the row under the absolute floor.
         G = wp.mat33(0.0)
-        for d in range(n_dofs):
-            if kinematic_dof_mask[dof_start + d] == 0:
+        for s in range(s_begin, s_end):
+            e = connect_sup_dof[s]
+            d = e >> 1
+            if (not skip_shared or (e & 1) == 0) and kinematic_dof_mask[dof_start + d] == 0:
                 x = wp.vec3(J_group[group_idx, s0, d], J_group[group_idx, s0 + 1, d], J_group[group_idx, s0 + 2, d])
                 G += wp.outer(x, x)
         E = _sym3_eig_rows(G)
@@ -4742,8 +4757,10 @@ def rebasis_connect_rows_for_size(
         e2 = wp.vec3(E[2, 0], E[2, 1], E[2, 2])
         # Sums of the two smaller turned rows over the responding DOFs: (row 1 squared, row 2 squared, rows 1 x 2).
         a_free = wp.vec3(0.0)
-        for d in range(n_dofs):
-            if kinematic_dof_mask[dof_start + d] == 0:
+        for s in range(s_begin, s_end):
+            e = connect_sup_dof[s]
+            d = e >> 1
+            if (not skip_shared or (e & 1) == 0) and kinematic_dof_mask[dof_start + d] == 0:
                 x = wp.vec3(J_group[group_idx, s0, d], J_group[group_idx, s0 + 1, d], J_group[group_idx, s0 + 2, d])
                 y1 = wp.dot(e1, x)
                 y2 = wp.dot(e2, x)
@@ -4754,7 +4771,11 @@ def rebasis_connect_rows_for_size(
         E = wp.matrix_from_rows(e0, c2 * e1 + s2 * e2, -s2 * e1 + c2 * e2)
         nsq = wp.vec3(0.0)
         nsq_free = wp.vec3(0.0)
-        for d in range(n_dofs):
+        for s in range(s_begin, s_end):
+            e = connect_sup_dof[s]
+            if skip_shared and (e & 1) != 0:
+                continue
+            d = e >> 1
             x = E * wp.vec3(J_group[group_idx, s0, d], J_group[group_idx, s0 + 1, d], J_group[group_idx, s0 + 2, d])
             sq = wp.cw_mul(x, x)
             nsq += sq
@@ -4770,11 +4791,14 @@ def rebasis_connect_rows_for_size(
             if nsq[i] > 1.0e-8 and nsq_free[i] > floor_free:
                 inv[i] = 1.0 / wp.sqrt(nsq[i])
         # An inert row is written as zeros (not scaled by zero), so a non-finite row stays inert.
-        for d in range(n_dofs):
+        for s in range(s_begin, s_end):
+            e = connect_sup_dof[s]
+            d = e >> 1
+            keep = not skip_shared or (e & 1) == 0
             x = E * wp.vec3(J_group[group_idx, s0, d], J_group[group_idx, s0 + 1, d], J_group[group_idx, s0 + 2, d])
             for i in range(3):
                 y = float(0.0)
-                if inv[i] > 0.0:
+                if inv[i] > 0.0 and keep:
                     y = x[i] * inv[i]
                 J_group[group_idx, s0 + i, d] = y
         for i in range(3):
@@ -4794,8 +4818,10 @@ def rebasis_connect_rows_for_size(
         g00 = float(0.0)
         g11 = float(0.0)
         g01 = float(0.0)
-        for d in range(n_dofs):
-            if kinematic_dof_mask[dof_start + d] == 0:
+        for s in range(s_begin, s_end):
+            e = connect_sup_dof[s]
+            d = e >> 1
+            if (not skip_shared or (e & 1) == 0) and kinematic_dof_mask[dof_start + d] == 0:
                 r3 = J_group[group_idx, s3, d]
                 r4 = J_group[group_idx, s3 + 1, d]
                 g00 += r3 * r3
@@ -4806,8 +4832,10 @@ def rebasis_connect_rows_for_size(
         s1 = wp.sin(th1)
         # Sums of the turned rows over the responding DOFs: (row 3 squared, row 4 squared, rows 3 x 4).
         h_free = wp.vec3(0.0)
-        for d in range(n_dofs):
-            if kinematic_dof_mask[dof_start + d] == 0:
+        for s in range(s_begin, s_end):
+            e = connect_sup_dof[s]
+            d = e >> 1
+            if (not skip_shared or (e & 1) == 0) and kinematic_dof_mask[dof_start + d] == 0:
                 r3 = J_group[group_idx, s3, d]
                 r4 = J_group[group_idx, s3 + 1, d]
                 x3 = c1 * r3 + s1 * r4
@@ -4820,7 +4848,11 @@ def rebasis_connect_rows_for_size(
         # The row norms, summed from the final rows (as the point rows').
         msq = wp.vec2(0.0)
         msq_free = wp.vec2(0.0)
-        for d in range(n_dofs):
+        for s in range(s_begin, s_end):
+            e = connect_sup_dof[s]
+            if skip_shared and (e & 1) != 0:
+                continue
+            d = e >> 1
             r3 = J_group[group_idx, s3, d]
             r4 = J_group[group_idx, s3 + 1, d]
             y3 = c * r3 + sn * r4
@@ -4840,14 +4872,17 @@ def rebasis_connect_rows_for_size(
         for i in range(2):
             if msq[i] > 1.0e-8 and msq_free[i] > floor_free:
                 hinv[i] = 1.0 / wp.sqrt(msq[i])
-        for d in range(n_dofs):
+        for s in range(s_begin, s_end):
+            e = connect_sup_dof[s]
+            d = e >> 1
+            hkeep = not skip_shared or (e & 1) == 0
             r3 = J_group[group_idx, s3, d]
             r4 = J_group[group_idx, s3 + 1, d]
             y3 = float(0.0)
             y4 = float(0.0)
-            if hinv[0] > 0.0:
+            if hinv[0] > 0.0 and hkeep:
                 y3 = (c * r3 + sn * r4) * hinv[0]
-            if hinv[1] > 0.0:
+            if hinv[1] > 0.0 and hkeep:
                 y4 = (-sn * r3 + c * r4) * hinv[1]
             J_group[group_idx, s3, d] = y3
             J_group[group_idx, s3 + 1, d] = y4

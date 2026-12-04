@@ -5666,6 +5666,57 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._connect_row_dir = wp.zeros((n, 6), dtype=wp.vec3, device=device)
         self._connect_at_midpoint = wp.zeros(n, dtype=wp.int32, device=device)
         self._connect_count = n
+        if self._connect_basis != CONNECT_BASIS_WORLD and not self._closure_ds_active:
+            self._build_connect_support(model, np.asarray(body_p, dtype=np.int32), np.asarray(body_c, dtype=np.int32))
+
+    def _build_connect_support(self, model, body_p: np.ndarray, body_c: np.ndarray) -> None:
+        """Tabulate the local DOFs each closure's rows can be nonzero on, for :func:`rebasis_connect_rows_for_size`.
+
+        A closure's support is the union of its child's and (unless prescribed) its parent's ancestor-walk DOFs,
+        sorted and stored as ``2 * dof + shared`` (``shared`` 1 for a DOF on both walks); closures with the same
+        support share one list (``_connect_sup_off``, ``_connect_sup_len`` into ``_connect_sup_dof``).
+        """
+        n = len(body_c)
+        device = model.device
+        body_to_joint = self._body_to_joint.numpy()
+        joint_ancestor = model.joint_ancestor.numpy()
+        joint_qd_start = model.joint_qd_start.numpy()
+        dof_start = np.asarray(self._model_plan.articulation_dof_start)[self._connect_art_np].astype(np.int64)
+        walk_parent = (self._connect_parent_prescribed_np == 0) & (body_p >= 0)
+        starts = (
+            np.where(walk_parent, body_to_joint[np.maximum(body_p, 0)], -1),
+            body_to_joint[body_c],
+        )
+        closure_ids, joint_ids = [], []
+        for start in starts:
+            curr = np.asarray(start, dtype=np.int64)
+            idx = np.arange(n)
+            while True:
+                live = curr >= 0
+                if not live.any():
+                    break
+                closure_ids.append(idx[live])
+                joint_ids.append(curr[live])
+                curr = np.where(live, joint_ancestor[np.maximum(curr, 0)], -1)
+        closures = np.concatenate(closure_ids) if closure_ids else np.zeros(0, dtype=np.int64)
+        joints = np.concatenate(joint_ids) if joint_ids else np.zeros(0, dtype=np.int64)
+        widths = (joint_qd_start[joints + 1] - joint_qd_start[joints]).astype(np.int64)
+        firsts = np.repeat(joint_qd_start[joints] - dof_start[closures], widths)
+        within = np.arange(int(widths.sum())) - np.repeat(np.cumsum(widths) - widths, widths)
+        local = firsts + within
+        span = int(local.max()) + 1 if local.size else 1
+        keys, walks = np.unique(np.repeat(closures, widths) * span + local, return_counts=True)
+        owner, local = keys // span, 2 * (keys % span) + (walks > 1)
+        counts = np.bincount(owner, minlength=n)
+        width = max(1, int(counts.max()) if n else 1)
+        table = np.full((n, width), -1, dtype=np.int64)
+        table[owner, np.arange(owner.size) - np.repeat(np.cumsum(counts) - counts, counts)] = local
+        unique, inverse = np.unique(table, axis=0, return_inverse=True)
+        lengths = (unique >= 0).sum(axis=1)
+        offsets = np.cumsum(lengths) - lengths
+        self._connect_sup_off = wp.array(offsets[inverse.reshape(-1)], dtype=wp.int32, device=device)
+        self._connect_sup_len = wp.array(lengths[inverse.reshape(-1)], dtype=wp.int32, device=device)
+        self._connect_sup_dof = wp.array(unique[unique >= 0], dtype=wp.int32, device=device)
 
     def _warn_ignored_revolute_loop_inputs(self, stacklevel: int) -> None:
         """Warn about the DOF inputs of loop-closing REVOLUTE joints that a closure ignores, and about a degenerate axis."""
@@ -5952,7 +6003,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                             self._art_to_world,
                             self._group_to_art[size],
                             self._art_group_idx,
-                            size,
+                            self._connect_sup_off,
+                            self._connect_sup_len,
+                            self._connect_sup_dof,
+                            self._connect_at_midpoint,
                             self._kinematic_dof_mask,
                             self._connect_slot,
                             self._connect_art,
