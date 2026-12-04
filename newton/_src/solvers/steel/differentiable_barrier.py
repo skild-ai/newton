@@ -876,7 +876,7 @@ def pgs_barrier_adjoint(
             bound = mu * wp.max(lam[world, parent], 0.0)
             if kind == PGS_CONSTRAINT_TYPE_CONTACT_SPIN:
                 tau = lam[world, i]
-                if bound > 0.0:
+                if bound > 0.0 and C[world, i, i] > 0.0:
                     if lane == 0:
                         slot_row[world, k] = i
                         vec[world, V_PARENT, k] = wp.float64(normal_slot)
@@ -908,7 +908,7 @@ def pgs_barrier_adjoint(
             # Sticking spin rows hold v = 0 like active limits, sliding ones their bound; a zero bound keeps tau = 0.
             bound = spin_bound(world, i, m, row_type, row_parent, row_mu, torsion_group, torsion_radius, lam)
             tau = lam[world, i]
-            if bound > 0.0:
+            if bound > 0.0 and C[world, i, i] > 0.0:
                 if lane == 0:
                     slot_row[world, k] = i
                     if wp.abs(tau) < bound * (1.0 - slide_tolerance):

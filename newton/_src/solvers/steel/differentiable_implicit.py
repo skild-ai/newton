@@ -312,7 +312,7 @@ def pgs_implicit_adjoint(
             parent = row_parent[world, i]
             bound = wp.max(row_mu[world, i] * lam[world, parent], 0.0)
             tau = lam[world, i]
-            if bound <= 0.0:
+            if bound <= 0.0 or C[world, i, i] <= 0.0:
                 M[world, i, i] = 1.0
             elif wp.abs(tau) < bound * (1.0 - slide_tolerance):
                 for j in range(m):
@@ -326,7 +326,8 @@ def pgs_implicit_adjoint(
         elif kind == PGS_CONSTRAINT_TYPE_TORSION and torsion != 0:
             bound = spin_bound(world, i, m, row_type, row_parent, row_mu, torsion_group, torsion_radius, lam)
             tau = lam[world, i]
-            if bound <= 0.0:
+            # A spin row without mobility (e.g. between two bodies whose relative spin no DOF moves) stays at zero.
+            if bound <= 0.0 or C[world, i, i] <= 0.0:
                 M[world, i, i] = 1.0
             elif wp.abs(tau) < bound * (1.0 - slide_tolerance):
                 for j in range(m):
@@ -615,7 +616,7 @@ def pgs_implicit_adjoint_tiled(
             parent = row_parent[world, i]
             bound = wp.max(row_mu[world, i] * lam[world, parent], 0.0)
             tau = lam[world, i]
-            if bound > 0.0:
+            if bound > 0.0 and C[world, i, i] > 0.0:
                 if wp.abs(tau) < bound * (1.0 - slide_tolerance):
                     reg = regularization * C[world, i, i]
                     for j in range(lane, m, LANES):
@@ -631,7 +632,7 @@ def pgs_implicit_adjoint_tiled(
         elif kind == PGS_CONSTRAINT_TYPE_TORSION and torsion != 0:
             bound = spin_bound(world, i, m, row_type, row_parent, row_mu, torsion_group, torsion_radius, lam)
             tau = lam[world, i]
-            if bound > 0.0:
+            if bound > 0.0 and C[world, i, i] > 0.0:
                 if wp.abs(tau) < bound * (1.0 - slide_tolerance):
                     reg = regularization * C[world, i, i]
                     for j in range(lane, m, LANES):

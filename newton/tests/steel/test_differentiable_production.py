@@ -8,7 +8,9 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_TORSION
 from newton.solvers import SolverSteel, steel
+from newton.tests.steel._fixtures import set_torsion_radius
 from newton.tests.steel.test_differentiable import (
     _CONTACT_OPTIONS,
     _DT,
@@ -396,6 +398,64 @@ def test_production_patch_gradient_matches_finite_difference(test, device):
                 test.assertTrue(np.all(cosines > floor), cosines)
 
 
+def _build_closed_jaws(device):
+    """Two prismatic pads of one articulation pressed together: their contact's spin row has no mobility."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    newton.solvers.SolverSteel.register_custom_attributes(builder)
+    cfg = newton.ModelBuilder.ShapeConfig(mu=1.0, restitution=0.0)
+    base = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01))
+    joints = [builder.add_joint_revolute(-1, base, axis=(0.0, 0.0, 1.0), armature=0.01)]
+    for side in (-1.0, 1.0):
+        pad = builder.add_link(
+            mass=0.2,
+            inertia=wp.mat33(np.eye(3) * 2.0e-4),
+            xform=wp.transform(wp.vec3(0.0149 * side, 0.0, 0.0), wp.quat_identity()),
+        )
+        builder.add_shape_box(pad, hx=0.015, hy=0.03, hz=0.03, cfg=cfg)
+        joints.append(
+            builder.add_joint_prismatic(
+                base,
+                pad,
+                parent_xform=wp.transform(wp.vec3(0.0149 * side, 0.0, 0.0), wp.quat_identity()),
+                axis=(-side, 0.0, 0.0),
+                target_ke=300.0,
+                target_kd=20.0,
+                armature=0.01,
+            )
+        )
+    builder.add_articulation(joints)
+    model = builder.finalize(device=device, requires_grad=True)
+    set_torsion_radius(model, 0.01)
+    return model
+
+
+def test_immobile_spin_row_keeps_gradients_finite(test, device):
+    """A torsion group whose spin row no DOF moves is held at zero, instead of a singular adjoint system."""
+    for adjoint in ("implicit", "barrier"):
+        model = _build_closed_jaws(device)
+        solver = _solver(model, {"friction_anchor_beta": 0.0, "nesterov_momentum": False}, _options(adjoint))
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=64)
+        contacts = pipeline.contacts()
+        states = [model.state(requires_grad=True) for _ in range(2)]
+        newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+        control = model.control(requires_grad=True)
+        control.joint_target_q.assign(np.array([0.0, 0.01, 0.01], np.float32))
+        control.joint_f.assign(np.array([0.5, 0.0, 0.0], np.float32))
+        pipeline.collide(states[0], contacts)
+        test.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
+        tape = wp.Tape()
+        with tape:
+            solver.step(states[0], states[1], control, contacts, _DT)
+        rows = states[1]._steel_differentiable_buffers.contacts
+        spin = rows.row_type.numpy()[0, : rows.row_count.numpy()[0]] == PGS_CONSTRAINT_TYPE_TORSION
+        test.assertTrue(np.any(spin))
+        tape.backward(grads={states[1].joint_qd: wp.ones_like(states[1].joint_qd)})
+        with test.subTest(adjoint=adjoint):
+            test.assertTrue(np.all(np.isfinite(states[0].joint_qd.grad.numpy())))
+            test.assertTrue(np.all(np.isfinite(control.joint_target_q.grad.numpy())))
+            test.assertEqual(solver._differentiable_step.implicit_status.numpy().tolist(), [0, 0])
+
+
 def test_backward_keeps_barrier_flags(test, device):
     """The leaving pass rewrites only the adjoint bit; the barrier's fallback bit survives the backward."""
     model = _build_box_chain_on_plane(device)
@@ -427,6 +487,14 @@ for _device in get_test_devices():
         test_production_patch_gradient_matches_finite_difference,
     ):
         add_function_test(TestSteelDifferentiableProduction, _test.__name__, _test, devices=[_device])
+    if _device.is_cuda:
+        # Contact torsion is CUDA-only.
+        add_function_test(
+            TestSteelDifferentiableProduction,
+            test_immobile_spin_row_keeps_gradients_finite.__name__,
+            test_immobile_spin_row_keeps_gradients_finite,
+            devices=[_device],
+        )
 
 
 if __name__ == "__main__":
