@@ -2198,6 +2198,8 @@ class SolverSteel(SolverBase, CouplingInterface):
     restitution_combine = _ConstructionOption()
     free_rigid_torsional_friction = _ConstructionOption()
     free_rigid_rolling_friction = _ConstructionOption()
+    articulated_rolling_friction = _ConstructionOption()
+    pinch_blocks = _ConstructionOption()
     deterministic = _ConstructionOption()
     nesterov_momentum = _ConstructionOption()
     drive_stiffness_theta = _ConstructionOption()
@@ -2475,6 +2477,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         sleep_skip_constraints: bool = True,
         articulated_contact_response: Literal["immediate", "propagation"] = "immediate",
         propagation_same_articulation_rows: bool | None = None,
+        pinch_blocks: bool | None = None,
         propagation_cached_response: bool = True,
         propagation_cached_response_body_max: int = 8,
         propagation_color_order: Literal["contact", "longest_first", "rotating"] = "contact",
@@ -3051,6 +3054,14 @@ class SolverSteel(SolverBase, CouplingInterface):
                 .. deprecated:: 1.8
                     ``"propagation_colored"`` maps to ``solve_mode="colored"`` with
                     ``"propagation"`` and emits a :class:`~newton.NewtonDeprecationWarning`.
+            pinch_blocks: Solve the contacts of a grasp (a light body squeezed between moving bodies of other
+                articulations, such as a cable link or an object between gripper fingers) as one block on their
+                exact coupling matrix inside every sweep, under either contact response, instead of one contact at
+                a time. ``None`` (default) turns them on for models with rod joints (cables), where a sweep alone
+                converges a grasp at the jaws' mass ratio, and off otherwise; ``True`` turns them on wherever the
+                solve route supports them (CUDA, and under the immediate response its dense fixed-normal rows), and
+                ``False`` off. Only worlds holding two articulations, at least one of them not a free body, search
+                for grasps, and a step without a candidate contact skips the search on the device.
             propagation_same_articulation_rows: Solve contacts between two links of the same
                 articulation as propagation rows, with the exact cross response of the two
                 links, instead of dense rows. Requires
@@ -3425,6 +3436,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._nesterov_momentum = bool(nesterov_momentum)
         # The propagation rows of rod models take their own momentum step unless momentum is off (_setup_propagation).
         self._propagation_momentum_option = nesterov_momentum
+        self._pinch_blocks = (
+            bool(getattr(model, "_has_rod_joints", False)) if pinch_blocks is None else bool(pinch_blocks)
+        )
         for name, value in (("friction_combine", friction_combine), ("restitution_combine", restitution_combine)):
             if value not in _MATERIAL_COMBINE_MODES:
                 raise ValueError(f"{name} must be one of {tuple(_MATERIAL_COMBINE_MODES)}, got {value!r}")
@@ -3433,6 +3447,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._friction_combine_id = _MATERIAL_COMBINE_MODES[friction_combine]
         self._restitution_combine_id = _MATERIAL_COMBINE_MODES[restitution_combine]
         validate_free_rigid_angular_overrides(self, free_rigid_torsional_friction, free_rigid_rolling_friction)
+        self._articulated_rolling_friction = bool(articulated_rolling_friction)
         self._articulated_rolling = articulated_rolling_shapes(self, model, articulated_rolling_friction)
         if self._articulated_rolling:
             # The dense sweep packs each row's type beside its parent; a rolling row's type needs a fourth bit.
@@ -3741,11 +3756,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._warn_unsolvable_global_contacts(model)
         self._build_mimic_plan(model)
         self._build_connect_plan(model)
-        if self._connect_count and self._articulated_contact_response != "immediate":
-            # Loop closures are propagation rows on top of the contacts the capacity was sized for.
-            closure_rows = np.zeros(self._world_count, dtype=np.int64)
-            np.add.at(closure_rows, self._connect_world.numpy(), self._connect_rows_np)
-            self._propagation_max_constraints += int(closure_rows.max())
         # Root-relative body positions for the loop-closure geometry (see _launch_body_relative_poses).
         self._body_rel_t = None
         self._articulation_ref_t = None
@@ -3769,6 +3779,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 f"propagation_color_order='rotating' supports fewer than {_ROTATING_WALK_PRIMES[0]} propagation "
                 f"rows per world, got {self._propagation_max_constraints}"
             )
+        if self._connect_count and self._articulated_contact_response != "immediate":
+            # Loop closures are propagation rows on top of the contacts the capacity was sized for.
+            closure_rows = np.zeros(self._world_count, dtype=np.int64)
+            np.add.at(closure_rows, self._connect_world.numpy(), self._connect_rows_np)
+            self._propagation_max_constraints += int(closure_rows.max())
         self._build_preelimination_plan(model)
         self._setup_passive_joint_forces(model)
         self._compute_world_response_dof_mapping(model)
@@ -3851,6 +3866,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._adhesion_enabled
             and not self._contact_torsion_enabled
             and not self._articulated_rolling
+            and not self._closure_ds_active
             and self._friction_mode == "fixed_normal"
             and bool(np.all(np.isin(model.joint_type.numpy(), (int(JointType.FREE), int(JointType.ROD)))))
             # The packed kernels hold six DOFs per joint; an inextensible rod joint has three.
@@ -4740,7 +4756,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
         if rows_supported and rolling_other and not self._articulated_rolling:
             limits.append(
-                "applies rolling friction to articulated contacts only when constructed with "
+                "does not support rolling friction on articulated contacts unless constructed with "
                 "articulated_rolling_friction=True"
             )
         if rows_supported and torsional_routed:
@@ -8270,8 +8286,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 and not self._closure_ds_active
                 and self._articulated_contact_response == "immediate"
                 and model.device.is_cuda
+                and self._pinch_blocks
                 and self._worlds_can_pinch(model)
-                and bool(self._kernel_overrides.get("coupled_block", True))
             )
             mfgs_metadata = {
                 "shared_metadata": shared_metadata,
@@ -8359,15 +8375,17 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._setup_latency_fused(model)
         # Pinch blocks of the propagation response (see propagation_block): built wherever a world can hold a contact
         # between two articulations, at least one of them not a free body; allocated here, outside any graph capture.
-        if self._propagation_active and model.device.is_cuda and self._worlds_can_pinch(model):
-            ko = self._kernel_overrides  # test hooks (_testing.kernel_overrides)
-            if ko.get("propagation_block", True):
-                self._propagation_block = PropagationBlock(self)
-                self._propagation_block.tau = float(ko.get("propagation_block_tau", self._propagation_block.tau))
+        if self._pinch_blocks and self._propagation_active and model.device.is_cuda and self._worlds_can_pinch(model):
+            self._propagation_block = PropagationBlock(self)
+            # test hook (_testing.kernel_overrides)
+            self._propagation_block.tau = float(
+                self._kernel_overrides.get("propagation_block_tau", self._propagation_block.tau)
+            )
         # Pinch blocks of the immediate response (see immediate_block), on its dense rows, wherever those rows are the
         # sweep's J and Y and their contacts are three-row fixed-normal contacts the block's contact model covers.
         if (
-            self._articulated_contact_response == "immediate"
+            self._pinch_blocks
+            and self._articulated_contact_response == "immediate"
             and model.device.is_cuda
             and self._worlds_can_pinch(model)
             and self._max_world_dofs > 0
@@ -8383,7 +8401,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._adhesion_enabled
             and not self._contact_torsion_enabled
             and not self._articulated_rolling
-            and bool(self._kernel_overrides.get("coupled_block", True))  # test hook (_testing.kernel_overrides)
         ):
             self._immediate_block = ImmediateBlock(self)
 

@@ -1430,20 +1430,6 @@ def compute_link_kinematics(
         joint_X_p,
         joint_S_s,
     )
-    if free_like and parent >= 0:
-        # The rotation columns pivot about the child COM, which moves through the parent frame
-        # with the relative linear velocity: their apparent derivative is (v_rel x w_rel, 0), as
-        # for a D6 joint with linear axes before angular ones. A world-parented FREE joint leaves
-        # this term to the transport that jcalc_integrate and the free-root kernels apply instead.
-        rotation = wp.transform_get_rotation(X_wpj_local)
-        v_rel = wp.quat_rotate(
-            rotation, wp.vec3(joint_qd[qd_start + 0], joint_qd[qd_start + 1], joint_qd[qd_start + 2])
-        )
-        w_rel = wp.quat_rotate(
-            rotation, wp.vec3(joint_qd[qd_start + 3], joint_qd[qd_start + 4], joint_qd[qd_start + 5])
-        )
-        c_app_s = wp.spatial_vector(wp.cross(v_rel, w_rel), wp.vec3())
-
     # body velocity, acceleration
     v_s = parent_v_s + v_j_s
     a_s = parent_a_s + spatial_cross(v_s, v_j_s) + c_app_s
@@ -6077,11 +6063,7 @@ def _allocate_world_contact_slot(
                 free_rigid_mu_rolling,
             )
             slots_needed = free_rigid_angular_slots(torsional, rolling)
-        elif (
-            free_rigid_angular != 0
-            and not free_body_pair
-            and (friction_patches.enabled == 0 or _first_patch_anchor(friction_patches, c))
-        ):
+        elif not free_body_pair and (friction_patches.enabled == 0 or _first_patch_anchor(friction_patches, c)):
             # An articulated contact (a cable link's), dense or propagation, takes the rolling pair of its shapes'
             # friction modes and material, never the free-body override (articulated_mu_rolling stays zero unless
             # the solver enabled articulated rolling); its spin is contact torsion's, whose propagation spare follows

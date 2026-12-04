@@ -1,1 +1,0 @@
-Let `SolverSteel` sleeping and contact torsion run with `contact_warmstart`: torsion rows start each step cold, and a woken island's contacts start cold. A ROD joint's target gains are its material, not a drive, so cables can sleep.

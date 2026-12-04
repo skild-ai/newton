@@ -307,8 +307,9 @@ class Example:
             material.dahl_eps_max.fill_(float(eps_max))
             material.dahl_tau.fill_(float(tau))
 
-        # Contacts per world: the task's peak, 4,958 contacts, under Steel and VBD, with a quarter on top.
-        self.contacts_per_world = cable_solver.contact_budget(self.model, 22)
+        # Contacts per world: the task's peak over its 284 bodies, 6,450 contacts in VBD's first frames on CPU (4,966 on
+        # CUDA, under Steel and VBD), with a quarter on top.
+        self.contacts_per_world = cable_solver.contact_budget(self.model, 29)
         self.collision_pipeline = newton.CollisionPipeline(
             self.model,
             rigid_contact_max=self.contacts_per_world * self.model.world_count,

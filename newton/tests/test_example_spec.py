@@ -34,6 +34,21 @@ def _declared_options(source_path):
     return options
 
 
+def _imported_example_helpers(source_path, examples_directory):
+    """Paths of the ``newton.examples`` helper modules an example imports (``from newton.examples.cable import solver``),
+    whose parsers may declare its options."""
+    paths = []
+    for node in ast.walk(ast.parse(source_path.read_text(encoding="utf-8"))):
+        if not isinstance(node, ast.ImportFrom) or not (node.module or "").startswith("newton.examples."):
+            continue
+        package = examples_directory.joinpath(*node.module.removeprefix("newton.examples.").split("."))
+        for alias in node.names:
+            for candidate in (package / f"{alias.name}.py", package.with_suffix(".py")):
+                if candidate.is_file():
+                    paths.append(candidate)
+    return paths
+
+
 def _documented_runs(description, example_name):
     """Read command arguments from the QA prose."""
     runs = set()
@@ -70,6 +85,8 @@ class TestExampleSpec(unittest.TestCase):
             if not runs:
                 errors.append(f"{example_name}: no documented commands")
             options = shared_options | _declared_options(path)
+            for helper in _imported_example_helpers(path, examples_directory):
+                options |= _declared_options(helper)
             for args in runs:
                 for argument in args:
                     option = argument.partition("=")[0]

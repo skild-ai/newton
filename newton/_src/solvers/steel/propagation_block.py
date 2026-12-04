@@ -165,7 +165,7 @@ def _entry(
     J_b: wp.array3d[float],
     row_contact: wp.array2d[int],
     cu: wp.array[float],
-    T: wp.array(dtype=float, ndim=4),
+    T: wp.array4d[float],
     world: int,
     ra: int,
     rb: int,
@@ -209,7 +209,7 @@ def pblock_couple(
     J_b: wp.array3d[float],
     row_contact: wp.array2d[int],
     cu: wp.array[float],
-    T: wp.array(dtype=float, ndim=4),
+    T: wp.array4d[float],
     # outputs
     gnn: wp.array3d[float],
 ):
@@ -241,7 +241,7 @@ def pblock_build(
     J_b: wp.array3d[float],
     row_contact: wp.array2d[int],
     cu: wp.array[float],
-    T: wp.array(dtype=float, ndim=4),
+    T: wp.array4d[float],
     cfm: float,
     row_mu: wp.array2d[float],
     row_w: wp.array2d[float],
@@ -325,8 +325,9 @@ def pblock_fast_T(
     CR: wp.array2d[float],
     body_response: wp.array3d[float],
     is_free: wp.array[int],
+    has_free: int,
     # outputs
-    T: wp.array(dtype=float, ndim=4),
+    T: wp.array4d[float],
     no_form: wp.array2d[int],
 ):
     """T[world, j * 6 + c, jb, k] in closed form: the arm's cached pair blocks, the chain's backward records.
@@ -347,7 +348,7 @@ def pblock_fast_T(
             for k in range(6):
                 T[world, j * 6 + c, jb, k] = 0.0
         return
-    if src == dst and is_free.shape[0] > 1 and is_free[art] != 0:
+    if src == dst and has_free != 0 and is_free[art] != 0:
         # A free body's response to a wrench on itself: its own exact response.
         for c in range(6):
             e = wp.spatial_vector()
@@ -440,7 +441,7 @@ _APPLY = f"""
             const int jb = e / 6, k = e - jb * 6;
             const int body = blk_body.data[world * {NBODY} + jb];
             const int art = body_to_art.data[body];
-            if (is_free.shape[0] <= 1 || is_free.data[art] == 0) continue;
+            if (has_free == 0 || is_free.data[art] == 0) continue;
             float dv = 0.0f;
             for (int c = 0; c < 6; ++c) dv += Tw[((jb * 6 + c) * {NBODY} + jb) * 6 + k] * s_dp[jb * 6 + c];
             body_qd.data[(size_t)body * 6 + k] += dv;
@@ -477,9 +478,10 @@ def pblock_warp_solve_kernel():
         blk_nb: wp.array[int],
         rowf: wp.array3d[float],
         rowi: wp.array3d[int],
-        T: wp.array(dtype=float, ndim=4),
+        T: wp.array4d[float],
         body_to_art: wp.array[int],
         is_free: wp.array[int],
+        has_free: int,
         friction: int,
         body_qd: wp.array2d[float],
         impulses: wp.array2d[float],
@@ -502,9 +504,10 @@ def pblock_warp_solve_kernel():
         blk_nb: wp.array[int],
         rowf: wp.array3d[float],
         rowi: wp.array3d[int],
-        T: wp.array(dtype=float, ndim=4),
+        T: wp.array4d[float],
         body_to_art: wp.array[int],
         is_free: wp.array[int],
+        has_free: int,
         friction: int,
         body_qd: wp.array2d[float],
         impulses: wp.array2d[float],
@@ -513,7 +516,7 @@ def pblock_warp_solve_kernel():
         tile, _t = wp.tid()
         pblock_warp_native(
             tile, world_count, blk_gs, blk_goff, blk_ng, G, blk_rowid, blk_next, blk_creg, blk_mu, blk_L, row_parent,
-            blk_body, blk_nb, rowf, rowi, T, body_to_art, is_free, friction, body_qd, impulses, body_impulses,
+            blk_body, blk_nb, rowf, rowi, T, body_to_art, is_free, has_free, friction, body_qd, impulses, body_impulses,
         )  # fmt: skip
 
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(pblock_warp_solve)
@@ -527,6 +530,7 @@ def pblock_activity(
     body_b: wp.array2d[int],
     body_to_art: wp.array[int],
     sleep_active: wp.array[int],
+    has_sleep: int,
     art_active: wp.array[int],
 ):
     """The articulations the second tree pass walks: those a block touched (and awake). Worlds without a block
@@ -541,7 +545,7 @@ def pblock_activity(
             if b < 0:
                 continue
             art = body_to_art[b]
-            if art >= 0 and (sleep_active.shape[0] <= 1 or sleep_active[art] != 0):
+            if art >= 0 and (has_sleep == 0 or sleep_active[art] != 0):
                 art_active[art] = 1
 
 
@@ -568,6 +572,7 @@ class PropagationBlock:
         self.art_active = wp.zeros((arts,), dtype=wp.int32, device=dev)
         free = getattr(solver, "_is_free_rigid", None)
         self.is_free = free if free is not None else wp.zeros((1,), dtype=wp.int32, device=dev)
+        self.has_free = int(free is not None)
         self._ones = wp.zeros((1,), dtype=wp.int32, device=dev)
         self.T = wp.zeros((w, NBODY * 6, NBODY, 6), dtype=wp.float32, device=dev)
         self.G = sr.G
@@ -652,7 +657,8 @@ class PropagationBlock:
         )
         self.search.form_blocks(s._propagation_body_a, s._propagation_body_b)
         wp.launch(pblock_activity, dim=w, inputs=[self.blk_row, self.blk_n, s._propagation_body_a,
-                  s._propagation_body_b, s._body_to_articulation, self.sleep_active()], outputs=[self.art_active],
+                  s._propagation_body_b, s._body_to_articulation, self.sleep_active(),
+                  int(s._propagation_tree_activity is not None)], outputs=[self.art_active],
                   device=dev)  # fmt: skip
         sr = self.search
         wp.launch(
@@ -708,6 +714,7 @@ class PropagationBlock:
                 CR,
                 s._propagation_body_response,
                 self.is_free,
+                self.has_free,
             ],
             outputs=[T, self.no_form],
             device=dev,
@@ -721,7 +728,7 @@ class PropagationBlock:
             pblock_warp_solve_kernel(),
             dim=[(s._world_count + WARP_WORLDS - 1) // WARP_WORLDS],
             inputs=[s._world_count, *sr.table(), sr.blk_L, s._propagation_row_parent, self.blk_body, self.blk_nb,
-                    self.rowf, self.rowi, self.T, s._body_to_articulation, self.is_free, int(friction)],
+                    self.rowf, self.rowi, self.T, s._body_to_articulation, self.is_free, self.has_free, int(friction)],
             outputs=[s._propagation_body_qd, s._propagation_impulses, s._propagation_body_impulses],
             block_dim=32 * WARP_WORLDS,
             device=s.model.device,

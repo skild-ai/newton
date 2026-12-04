@@ -29,7 +29,7 @@ def _probe_read(
     c: int,
     body_qd: wp.array2d[float],
     body_qd0: wp.array2d[float],
-    T: wp.array(dtype=float, ndim=4),
+    T: wp.array4d[float],
 ):
     # T[world, j * 6 + c, jb, k]: twist component k of block body jb from a unit wrench component c on block body j
     world, jb = wp.tid()
@@ -47,8 +47,8 @@ def _compare(
     blk_body: wp.array2d[int],
     body_to_art: wp.array[int],
     is_free: wp.array[int],
-    T_fast: wp.array(dtype=float, ndim=4),
-    T_probe: wp.array(dtype=float, ndim=4),
+    T_fast: wp.array4d[float],
+    T_probe: wp.array4d[float],
     error: wp.array[float],
 ):
     world, row = wp.tid()

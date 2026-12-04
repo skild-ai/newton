@@ -25,6 +25,7 @@ from ...sim.shape_contact_pairs import (
     _shape_contact_pair_topology,
 )
 from .contact_torsion import _SUPPORTED_TYPES
+from .friction_patches import WARP_DETERMINISM_OFF
 from .kernels import (
     MF_META_ROW_TYPE_BITS,
     PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
@@ -150,7 +151,7 @@ def unsupplied_angular_friction(solver, modes: np.ndarray, torsion_radius: np.nd
     return tuple(unsupplied)
 
 
-@wp.kernel(enable_backward=False)
+@wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
 def articulated_rolling_coefficients(
     modes: wp.array[wp.int32],
     mu_rolling: wp.array[float],

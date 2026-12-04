@@ -303,9 +303,13 @@ def test_contact_unit_sweep(test, device):
     results = {}
     for enabled in (True, False):
         # The rods' crossing contacts couple two articulations; without pinch blocks both sweeps solve the same rows.
-        with kernel_overrides({"contact_unit_sweep": enabled, "coupled_block": False}):
+        with kernel_overrides({"contact_unit_sweep": enabled}):
             solver = newton.solvers.SolverSteel(
-                model, articulation_constraint_max=640, iterations=64, deterministic=wp.DeterministicMode.RUN_TO_RUN
+                model,
+                articulation_constraint_max=640,
+                iterations=64,
+                deterministic=wp.DeterministicMode.RUN_TO_RUN,
+                pinch_blocks=False,
             )
         test.assertEqual(solver._contact_unit_sweep is not None, enabled)
         a, b, control, step_contacts = model.state(), model.state(), model.control(), pipeline.contacts()
@@ -324,13 +328,10 @@ add_function_test(TestSteelRod, "test_contact_unit_sweep", test_contact_unit_swe
 def test_pinch_block_converges_the_coupled_contacts(test, device):
     """The immediate sweep with its pinch search settles crossing rods where the sweep without it does (equal rods pinch
     nothing, so the search finds no block and only its cost is in the step)."""
-    from newton._src.solvers.steel._testing import kernel_overrides  # noqa: PLC0415
-
     model = _crossing_rods(device)
     positions = {}
     for block in (False, True):
-        with kernel_overrides({"coupled_block": block}):
-            solver, state, _ = _settle(model, 20, iterations=200)
+        solver, state, _ = _settle(model, 20, iterations=200, pinch_blocks=block)
         test.assertEqual(solver._immediate_block is not None, block)
         positions[block] = state.body_q.numpy()[:, :3]
         test.assertTrue(np.all(np.isfinite(positions[block])))
@@ -702,19 +703,17 @@ def _pushed_cable_penetration(device, momentum, iterations=8, steps=60, dt=1.0 /
     pipeline = newton.CollisionPipeline(model)
     contacts = pipeline.contacts()
     model.rigid_contact_max = contacts.rigid_contact_max
-    from newton._src.solvers.steel._testing import kernel_overrides  # noqa: PLC0415
-
     # The pusher presses links down onto the ground as it sweeps them, which pinch blocks solve whole; this measures
     # what momentum alone recovers, so the blocks stay off.
-    with kernel_overrides({"propagation_block": False}):
-        solver = newton.solvers.SolverSteel(
-            model,
-            iterations=iterations,
-            articulation_constraint_max=64,
-            propagation_constraint_max=512,
-            nesterov_momentum=None if momentum else False,
-            **_PROPAGATION,
-        )
+    solver = newton.solvers.SolverSteel(
+        model,
+        pinch_blocks=False,
+        iterations=iterations,
+        articulation_constraint_max=64,
+        propagation_constraint_max=512,
+        nesterov_momentum=None if momentum else False,
+        **_PROPAGATION,
+    )
     a, b, control = model.state(), model.state(), model.control()
     joint = int(np.flatnonzero(model.joint_child.numpy() == pusher)[0])
     q0, v0 = int(model.joint_q_start.numpy()[joint]), int(model.joint_qd_start.numpy()[joint])
@@ -1225,10 +1224,15 @@ def _ground_cable(device, *, mu=0.6, links=12, length=0.6, radius=0.02, upright=
     builder.add_rod(rod=rod, cfg=cfg, bend_stiffness=5.0e1, bend_damping=1.0, stretch_stiffness=1.0e5)
     builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(mu=mu))
     model = builder.finalize(device=device)
+    mode = newton.ShapeFrictionMode
     if torsion_radius:
         model.steel.min_torsional_patch_radius.fill_(torsion_radius)
+        model.shape_material_friction_mode.fill_(
+            int(mode.SLIDING_TORSIONAL_ROLLING if rolling else mode.SLIDING_TORSIONAL)
+        )
+    elif rolling:
+        model.shape_material_friction_mode.fill_(int(mode.SLIDING_ROLLING))
     if rolling:
-        model.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING_ROLLING))
         model.shape_material_mu_rolling.fill_(rolling)
     model.rigid_contact_max = max(model.rigid_contact_max or 0, 1024)
     return model

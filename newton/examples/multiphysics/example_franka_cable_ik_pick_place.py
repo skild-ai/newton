@@ -601,10 +601,6 @@ class Example:
         newton.examples.log_coupled_view(self, self.contacts)
         self.viewer.end_frame()
 
-    def test_post_step(self):
-        if self.native_cable:
-            franka_cable.check_carry(self, CABLE_LENGTH, lift_key=3, placement_key=6)
-
     def test_final(self):
         cable_solver.check_capacity(self.solver)
         if self.use_graph:
@@ -650,6 +646,9 @@ class Example:
             )
 
     def test_post_step(self):
+        if self.native_cable:
+            franka_cable.check_carry(self, CABLE_LENGTH, lift_key=3, placement_key=6)
+            return
         # Just before the gripper opens, the carried cable midpoint sits at the place target.
         if self._release_checked or self.sim_time < self.release_time:
             return

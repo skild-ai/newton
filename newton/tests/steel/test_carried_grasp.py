@@ -110,31 +110,29 @@ def _twist_deg(
     color_order: str = "contact",
     seconds: float = 2.5,
     worlds: int = 4,
-    pinch_blocks: bool = True,
+    pinch_blocks: bool | None = None,
 ) -> tuple[np.ndarray, float | None]:
     """Per-world rotation of the box in the hand frame over ``seconds``, and the share of finger contacts matched.
 
     The rotation is measured from the start for a held pinch and from the end of the 0.5 s squeeze for a lift.
 
-    With ``lift_speed`` the hand rises and returns on a cosine profile whose peak speed is ``lift_speed``. Without
-    ``pinch_blocks`` the propagation response runs the plain sweep alone (the test hook in ``_testing``).
+    With ``lift_speed`` the hand rises and returns on a cosine profile whose peak speed is ``lift_speed``.
+    ``pinch_blocks`` is the solver's option (off by default here: the model has no rods).
     """
-    from newton._src.solvers.steel._testing import kernel_overrides  # noqa: PLC0415
-
     lift = lift_speed > 0.0
     model, bodies, coords, box = _build_pinch(device, worlds, lift)
-    with kernel_overrides({"propagation_block": pinch_blocks}):
-        solver = newton.solvers.SolverSteel(
-            model,
-            solve_mode="colored",
-            articulated_contact_response="propagation",
-            iterations=8,
-            enable_joint_limits=True,
-            contact_warmstart=warmstart,
-            friction_anchor_beta=0.0,
-            propagation_constraint_max=4096,
-            propagation_color_order=color_order,
-        )
+    solver = newton.solvers.SolverSteel(
+        model,
+        solve_mode="colored",
+        articulated_contact_response="propagation",
+        iterations=8,
+        enable_joint_limits=True,
+        contact_warmstart=warmstart,
+        friction_anchor_beta=0.0,
+        propagation_constraint_max=4096,
+        propagation_color_order=color_order,
+        pinch_blocks=pinch_blocks,
+    )
     matching = "latest" if warmstart else "disabled"
     pipeline = newton.CollisionPipeline(
         model, contact_matching=matching, contact_matching_body_frame=warmstart, deterministic=deterministic

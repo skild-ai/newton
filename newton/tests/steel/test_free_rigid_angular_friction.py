@@ -1447,7 +1447,7 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
             with self.subTest(rolling_shape=rolling_shape, free_sphere=free_sphere):
                 with self.assertWarnsRegex(
                     NewtonWarning,
-                    "applies rolling friction to articulated contacts only when constructed with articulated_rolling_friction",
+                    "does not support rolling friction on articulated contacts",
                 ):
                     solver = SolverSteel(model)
                 self.assertEqual(solver._free_rigid_angular_rows, free_sphere)
@@ -1755,14 +1755,14 @@ class TestFreeRigidAngularFrictionOverrides(unittest.TestCase):
         model.shape_material_mu_rolling.assign(values)
         with self.assertWarnsRegex(
             NewtonWarning,
-            "applies rolling friction to articulated contacts only when constructed with articulated_rolling_friction",
+            "does not support rolling friction on articulated contacts",
         ):
             solver = SolverSteel(model, contact_friction_scale=4.0)
         self.assertTrue(solver._free_rigid_angular_rows)
         model.shape_material_mu_rolling.fill_(4.0e-3)
         with self.assertWarnsRegex(
             NewtonWarning,
-            "applies rolling friction to articulated contacts only when constructed with articulated_rolling_friction",
+            "does not support rolling friction on articulated contacts",
         ):
             solver = SolverSteel(model, contact_friction_scale=4.0)
         with wp.ScopedCapture(model.device) as capture:
@@ -1838,14 +1838,14 @@ class TestFreeRigidAngularFrictionOverrides(unittest.TestCase):
         model.shape_material_mu_rolling.assign(values)
         with self.assertWarnsRegex(
             NewtonWarning,
-            "applies rolling friction to articulated contacts only when constructed with articulated_rolling_friction",
+            "does not support rolling friction on articulated contacts",
         ):
             solver = SolverSteel(model, contact_friction_scale=4.0)
         self.assertTrue(solver._free_rigid_angular_rows)
         model.shape_material_mu_rolling.fill_(4.0e-3)
         with self.assertWarnsRegex(
             NewtonWarning,
-            "applies rolling friction to articulated contacts only when constructed with articulated_rolling_friction",
+            "does not support rolling friction on articulated contacts",
         ):
             solver = SolverSteel(model, contact_friction_scale=4.0)
         with wp.ScopedCapture(model.device) as capture:

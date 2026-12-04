@@ -3,6 +3,7 @@
 
 """Friction patches, anchors, directions and friction modes of SolverSteel."""
 
+import functools
 import itertools
 import math
 import unittest
@@ -244,11 +245,7 @@ class TestSteelFrictionAnchors(unittest.TestCase):
                 self._check_anchor_drift(momentum)
 
     def _check_anchor_drift(self, momentum):
-        def squeeze(*args, **kwargs):
-            # The pinch block converges this squeeze on its own (no drift to stop): the anchors are measured on the
-            # plain sweep.
-            with kernel_overrides({"coupled_block": False}):
-                return _run_squeeze(*args, nesterov_momentum=momentum, **kwargs)
+        squeeze = functools.partial(_run_squeeze, nesterov_momentum=momentum)
 
         steps = int(3.0 / 0.005)
         drift_off, _, _ = squeeze(5.0, steps, friction_anchor_beta=0.0)

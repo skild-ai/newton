@@ -19,9 +19,11 @@ def _angular_measure(q: wp.quat):
 
     The curvature is ``2 (z x t) / (1 + t_z)`` (``2 tan`` of half the bend angle along the bend direction), capped at
     magnitude 20 from about 168.6 degrees on. In the capped regime it is ``20 u`` with ``u`` the unit bend direction
-    and its Jacobian is evaluated from ``z x t`` directly, so the bend plane stays continuous up to the fold and the
-    in-plane stiffness stays positive there (its ``1 / |z x t|`` gain is floored); only an exactly antiparallel
-    tangent falls back to the parent material X as the half-turn axis, as in the authored rod model.
+    and its Jacobian, ``(I - u u^T)`` applied to the derivative of ``z x t``, is evaluated directly, so the bend plane
+    stays continuous up to the fold. That Jacobian gives stiffness orthogonal to ``u``, resisting a turn of the bend
+    plane, and stays positive there (its ``1 / |z x t|`` gain is floored); along ``u`` the capped magnitude has no
+    derivative and the full restoring torque ``20 k`` acts. Only an exactly antiparallel tangent falls back to the
+    parent material X as the half-turn axis, as in the authored rod model.
     """
     z = wp.vec3(0.0, 0.0, 1.0)
     t = wp.quat_rotate(q, z)

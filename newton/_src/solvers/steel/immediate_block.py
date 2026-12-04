@@ -369,30 +369,37 @@ class ImmediateBlock:
                   outputs=[solver._local_solve_owner], device=self.device)  # fmt: skip
 
     def prepare(self, solver, contacts, regularize: bool) -> None:
-        """This step's blocks, their matrices and step sizes: the rows are fixed for the step."""
+        """This step's blocks, their matrices and step sizes: the rows are fixed for the step. A step without a candidate
+        contact in any world skips everything past the candidate search on the device."""
         sr = self.search
         self._search(solver, contacts, 0)
-        wp.launch(
-            _couple,
-            dim=(self.worlds, KMAX, KMAX),
-            inputs=[sr.cand_row, sr.cand_n, solver._J_world, solver._Y_world],
-            outputs=[sr.gnn],
-            device=self.device,
-        )
-        sr.form_blocks(self.body_a, self.body_b)
-        wp.launch(
-            _build,
-            dim=(self.worlds, 3 * KMAX),
-            inputs=[sr.blk_row, sr.blk_gs, sr.blk_goff, sr.blk_ng, solver._J_world, solver._Y_world, solver._diag,
-                    solver._row_w, solver._row_mu, solver._row_parent, int(regularize)],
-            outputs=[sr.G, sr.blk_rowid, sr.blk_next, sr.blk_creg, sr.blk_mu],
-            device=self.device,
-        )  # fmt: skip
-        sr.step_sizes(solver._row_parent, solver._impulses)
-        if solver._immediate_colors is None and solver._contact_unit_sweep is None:
-            # Only the general sweep reads the owner masks (SolverSteel._launch_pgs_solve).
-            wp.launch(_owners, dim=self.worlds, inputs=[solver._local_solve_owner, sr.blk_ng],
-                  outputs=[self.plain_owner, self.block_owner], device=self.device)  # fmt: skip
+        # No block until form_blocks finds one; a skipped stage leaves no stale block behind.
+        sr.blk_ng.zero_()
+
+        def blocks():
+            wp.launch(
+                _couple,
+                dim=(self.worlds, KMAX, KMAX),
+                inputs=[sr.cand_row, sr.cand_n, solver._J_world, solver._Y_world],
+                outputs=[sr.gnn],
+                device=self.device,
+            )
+            sr.form_blocks(self.body_a, self.body_b)
+            wp.launch(
+                _build,
+                dim=(self.worlds, 3 * KMAX),
+                inputs=[sr.blk_row, sr.blk_gs, sr.blk_goff, sr.blk_ng, solver._J_world, solver._Y_world, solver._diag,
+                        solver._row_w, solver._row_mu, solver._row_parent, int(regularize)],
+                outputs=[sr.G, sr.blk_rowid, sr.blk_next, sr.blk_creg, sr.blk_mu],
+                device=self.device,
+            )  # fmt: skip
+            sr.step_sizes(solver._row_parent, solver._impulses)
+            if solver._immediate_colors is None and solver._contact_unit_sweep is None:
+                # Only the general sweep reads the owner masks (SolverSteel._launch_pgs_solve).
+                wp.launch(_owners, dim=self.worlds, inputs=[solver._local_solve_owner, sr.blk_ng],
+                          outputs=[self.plain_owner, self.block_owner], device=self.device)  # fmt: skip
+
+        solver._propagation_branch(sr.any_candidate, blocks, lambda: None)
 
     def solve(self, solver, rhs, *, friction: bool) -> None:
         """Solve every block against the current world velocity and move it by the impulse change."""

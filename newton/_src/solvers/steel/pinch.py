@@ -46,10 +46,12 @@ block's impulse change reaches the velocities (``propagation_block``, ``contact_
 
 from __future__ import annotations
 
+import warnings
 from functools import cache
 
 import warp as wp
 
+from ...exceptions import NewtonWarning
 from .friction_patches import WARP_DETERMINISM_OFF
 
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
@@ -585,9 +587,9 @@ def solve_snippet(inner_max: int) -> str:
                 for (int o = 16; o > 0; o >>= 1) rdot += __shfl_xor_sync(0xFFFFFFFFu, rdot, o);
                 __syncwarp();
                 // s_g holds the new iterate; momentum, restarted when the step points uphill
-                float thn = 0.5f * (-pinch_theta * pinch_theta + pinch_theta * sqrtf(pinch_theta * pinch_theta + 4.0f));
-                float beta = pinch_theta * (1.0f - pinch_theta) / (pinch_theta * pinch_theta + thn);
-                if (rdot > 0.0f) {{ beta = 0.0f; thn = 1.0f; }}
+                float theta_next = 0.5f * (-pinch_theta * pinch_theta + pinch_theta * sqrtf(pinch_theta * pinch_theta + 4.0f));
+                float beta = pinch_theta * (1.0f - pinch_theta) / (pinch_theta * pinch_theta + theta_next);
+                if (rdot > 0.0f) {{ beta = 0.0f; theta_next = 1.0f; }}
                 float moved = 0.0f;
                 for (int a = lane; a < n; a += 32) {{
                     const float xn = s_g[a];
@@ -596,7 +598,7 @@ def solve_snippet(inner_max: int) -> str:
                     s_x[a] = xn;
                 }}
                 for (int o = 16; o > 0; o >>= 1) moved = fmaxf(moved, __shfl_xor_sync(0xFFFFFFFFu, moved, o));
-                pinch_theta = thn;
+                pinch_theta = theta_next;
                 __syncwarp();
                 if (moved * pinch_L < {TOL}f) break;
             }}
@@ -703,8 +705,14 @@ _BLOCK_LOOP = """
                     row = -2 - nx;
                     if (row == self_row) break;
                     ld += lam[row];
+                    // The walk may come back into this block past a partner outside it: read that partner live.
                     const int p2 = parent[row];
-                    nx = (p2 >= 0 && p2 != row) ? -2 - p2 : -1;
+                    nx = -1;
+                    if (p2 >= 0 && p2 != row) {{
+                        nx = -2 - p2;
+                        for (int c = 0; 3 * c < n; ++c)
+                            if (rowid[base + 3 * c] == p2) {{ nx = base + 3 * c; break; }}
+                    }}
                 }}
             }}
             return ld;
@@ -942,12 +950,10 @@ class PinchSearch:
         several blocks (stats[2]) and full candidate searches (stats[6]) are counted but not warned about."""
         no_form = int(self.stats.numpy()[4])
         if no_form != self._warned and no_form:
-            import warnings  # noqa: PLC0415
-
             warnings.warn(
                 f"SolverSteel pinch blocks: {no_form} world solves had a pinch with a body pair without a closed-form "
                 "response; those contacts kept the plain sweep.",
-                RuntimeWarning,
+                NewtonWarning,
                 stacklevel=3,
             )
             self._warned = no_form

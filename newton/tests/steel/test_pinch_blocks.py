@@ -271,8 +271,6 @@ def _build(device, scene):
 
 
 def _settle(model, steps, iterations, response="propagation", block=True, check=False, mode="colored"):
-    from newton._src.solvers.steel._testing import kernel_overrides  # noqa: PLC0415
-
     pipeline = newton.CollisionPipeline(model)
     options = {
         "articulated_contact_response": response,
@@ -282,8 +280,7 @@ def _settle(model, steps, iterations, response="propagation", block=True, check=
     }
     if response == "propagation":
         options.update(propagation_same_articulation_rows=True, propagation_constraint_max=1024)
-    with kernel_overrides({"propagation_block": block, "coupled_block": block}):
-        solver = newton.solvers.SolverSteel(model, iterations=iterations, **options)
+    solver = newton.solvers.SolverSteel(model, iterations=iterations, pinch_blocks=block, **options)
     if check and solver._propagation_block is not None:
         from newton.tests.steel._pinch_probe import attach  # noqa: PLC0415
 
