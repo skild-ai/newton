@@ -3095,7 +3095,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 response, ``row_schedule="interleaved"``, ``friction_mode="fixed_normal"``,
                 ``update_mass_matrix_interval=1``, no joint friction, warm start, compliance, adhesion, velocity
                 iterations, fused drive velocity limits, ``nesterov_momentum=True`` or ``parallel_tree``; with
-                ``nesterov_momentum=None`` it runs plain sweeps on every device. Defaults to False.
+                ``nesterov_momentum=None`` it runs plain sweeps on every device.
+                ``DifferentiableOptions(forward="production")`` runs the default step as the forward instead and
+                accepts the options that change only the solve's iterates; see
+                :attr:`~newton.solvers.steel.DifferentiableOptions.forward`. Defaults to False.
 
                 .. experimental::
 
@@ -3136,9 +3139,11 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise ValueError("differentiable_options requires differentiable=True")
         if smooth_contact is not None and (not differentiable or enable_restitution):
             raise ValueError("smooth_contact requires differentiable=True and enable_restitution=False")
+        production_forward = differentiable_options is not None and differentiable_options.forward == "production"
         if differentiable:
             validate_differentiable_options(
                 model,
+                production_forward,
                 {
                     "solve_mode": solve_mode,
                     "contact_warmstart": contact_warmstart,
@@ -3151,6 +3156,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     "velocity_iterations": velocity_iterations,
                     "parallel_tree": parallel_tree,
                     "nesterov_momentum": nesterov_momentum,
+                    "reuse_kinematics": reuse_kinematics,
                 },
             )
         if solve_mode == "colored" and not model.device.is_cuda:
@@ -3382,9 +3388,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._articulated_contact_response = articulated_contact_response
         if nesterov_momentum is None:
             # The sparse direct solve's compact contact rows run their own plain sweep, so its default is off;
-            # requesting momentum explicitly is rejected at construction. The differentiable step runs plain sweeps.
+            # requesting momentum explicitly is rejected at construction. The mirrored differentiable forward runs
+            # plain sweeps; the production forward is the default step.
             elim = self._kernel_overrides.get("closure_direct_contacts", "off") == "elim"
-            nesterov_momentum = model.device.is_cuda and not elim and not differentiable
+            nesterov_momentum = model.device.is_cuda and not elim and (not differentiable or production_forward)
         self._nesterov_momentum = bool(nesterov_momentum)
         for name, value in (("friction_combine", friction_combine), ("restitution_combine", restitution_combine)):
             if value not in _MATERIAL_COMBINE_MODES:
@@ -8497,6 +8504,18 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
         if self._differentiable_step is not None:
             return self._differentiable_step.step(state_in, state_out, control, contacts, dt, observables)
+        return self._default_step(state_in, state_out, control, contacts, dt, observables)
+
+    def _default_step(
+        self,
+        state_in: State,
+        state_out: State,
+        control: Control | None,
+        contacts: Contacts | None,
+        dt: float,
+        observables: SolverBase.Observables | None,
+    ) -> State:
+        """The non-differentiable step after :meth:`step`'s shared input checks."""
         if self._contact_warmstart and contacts is not None and contacts.rigid_contact_match_index is None:
             raise ValueError(
                 "contact_warmstart=True matches contacts across steps and requires a Contacts buffer created "
