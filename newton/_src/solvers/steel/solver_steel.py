@@ -8695,7 +8695,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._mf_gs_owner = block.block_owner
             for it in range(iteration_offset, iteration_offset + iterations):
                 sweep(1, iteration_offset=it, local=False)
-                block.solve(self, rhs, friction=it >= friction_start_iteration)
+                block.solve(self, rhs, friction=it >= friction_start_iteration, regularize=regularize)
             self._mf_gs_owner = None
 
         self._propagation_branch(

@@ -681,19 +681,23 @@ _BLOCK_LOOP = """
     const float* mus = blk_mu.data + world * {SLOTS};
     float* lam = impulses.data + (size_t)world * impulses.shape[1];
     const int* parent = row_parent.data + (size_t)world * row_parent.shape[1];
+    // A setup may drop the rows' regularization (a block table prepared for the position solve, reused for velocity).
+    float creg_scale = 1.0f;
 {setup}
     for (int g = 0; g < ng; ++g) {{
         const int base = 3 * gs[g];
         const int n = 3 * (gs[g + 1] - gs[g]);
         const float* Gg = G.data + (size_t)world * {GCAP} + blk_goff.data[world * ({KMAX} + 1) + g];
-        auto creg_of = [&](int a) -> float {{ return creg[base + a]; }};
+        auto creg_of = [&](int a) -> float {{ return creg_scale * creg[base + a]; }};
         auto mu_of = [&](int a) -> float {{ return mus[base + a]; }};
         // The patch's other normal loads: partners in this block from the iterate x, the others from their impulses.
         auto patch_load = [&](int a, const float* x) -> float {{
             float ld = 0.0f;
             const int self_row = rowid[base + a];
             int nx = next[base + a];
-            for (int guard = 0; nx != -1 && guard < 64; ++guard) {{
+            // A patch cycle visits each of the world's rows at most once: the row capacity bounds the walk.
+            const int row_capacity = row_parent.shape[1];
+            for (int guard = 0; nx != -1 && guard < row_capacity; ++guard) {{
                 int row;
                 if (nx >= 0) {{
                     row = rowid[nx];

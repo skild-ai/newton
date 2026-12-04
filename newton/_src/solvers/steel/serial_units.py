@@ -205,7 +205,9 @@ _SOURCE = (
             const float c_12 = sums[5];
             float new_n = cur.imp[0];
             if (cur.eff[0] > 0.0f) {
-                new_n = cur.imp[0] + omega * (-(s_n + cur.rhs[0]) * cur.eff[0] * cur.w - (1.0f - cur.w) * cur.imp[0]);
+                // Velocity iterations solve the rigid law: the regularization weight applies to the position solve only.
+                const float wn = regularize ? cur.w : 1.0f;
+                new_n = cur.imp[0] + omega * (-(s_n + cur.rhs[0]) * cur.eff[0] * wn - (1.0f - wn) * cur.imp[0]);
                 if (new_n < 0.0f) new_n = 0.0f;
             }
             d0 = new_n - cur.imp[0];

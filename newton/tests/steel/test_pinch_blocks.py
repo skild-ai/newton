@@ -270,7 +270,7 @@ def _build(device, scene):
     return b.finalize(device=device), expected
 
 
-def _settle(model, steps, iterations, response="propagation", block=True, check=False, mode="colored"):
+def _settle(model, steps, iterations, response="propagation", block=True, check=False, mode="colored", **extra):
     pipeline = newton.CollisionPipeline(model)
     options = {
         "articulated_contact_response": response,
@@ -280,6 +280,7 @@ def _settle(model, steps, iterations, response="propagation", block=True, check=
     }
     if response == "propagation":
         options.update(propagation_same_articulation_rows=True, propagation_constraint_max=1024)
+    options.update(extra)
     solver = newton.solvers.SolverSteel(model, iterations=iterations, pinch_blocks=block, **options)
     if check and solver._propagation_block is not None:
         from newton.tests.steel._pinch_probe import attach  # noqa: PLC0415
@@ -343,8 +344,68 @@ def _check_scene(test, device, scene, response="propagation", mode="colored"):
     np.testing.assert_allclose(q, ref.body_q.numpy()[:, :3], atol=5.0e-4, err_msg=scene)
 
 
+def _velocity_iterations_solve_rigid(test, device, mode):
+    """Velocity iterations leave the position solve's regularization out of the blocks: a held box does not sink.
+
+    The immediate response prepares its block table once per step, with the rows' regularization, and solves the same
+    blocks during the velocity iterations, which follow the rigid law.
+    """
+    model, _expected = _build(device, "free_box")
+    box = int(np.flatnonzero(np.isclose(model.body_mass.numpy(), 0.004))[0])
+    solver, state = _settle(
+        model,
+        30,
+        8,
+        "immediate",
+        mode=mode,
+        contact_regularization=1.0,
+        velocity_iterations=4,
+        friction_anchor_beta=0.0,
+    )
+    test.assertGreater(len(_blocks(solver, "immediate")), 0)
+    test.assertLess(abs(float(state.body_qd.numpy()[box, 2])), 1.0e-3)
+
+
+def _resting_sphere_velocity_iterations(test, device):
+    """A resting sphere under the propagation response's serial sweep keeps the rigid law in its velocity iterations."""
+    b = newton.ModelBuilder()
+    sphere = b.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.05), wp.quat_identity()), mass=0.0175)
+    b.add_shape_sphere(sphere, radius=0.05)
+    b.add_ground_plane()
+    model = b.finalize(device=device)
+    solver = newton.solvers.SolverSteel(
+        model,
+        articulated_contact_response="propagation",
+        contact_regularization=1.0,
+        velocity_iterations=4,
+        friction_anchor_beta=0.0,
+    )
+    pipeline = newton.CollisionPipeline(model)
+    a, b2, control, contacts = model.state(), model.state(), model.control(), pipeline.contacts()
+    for _ in range(60):
+        pipeline.collide(a, contacts)
+        solver.step(a, b2, control, contacts, 1.0 / 240.0)
+        a, b2 = b2, a
+    test.assertLess(abs(float(a.body_qd.numpy()[sphere, 2])), 1.0e-3)
+
+
 class TestSteelPinchBlocks(unittest.TestCase):
     pass
+
+
+for _mode in ("serial", "colored"):
+    add_function_test(
+        TestSteelPinchBlocks,
+        f"test_velocity_iterations_solve_rigid_immediate_{_mode}",
+        lambda test, device, mode=_mode: _velocity_iterations_solve_rigid(test, device, mode),
+        devices=get_cuda_test_devices(),
+    )
+add_function_test(
+    TestSteelPinchBlocks,
+    "test_resting_sphere_velocity_iterations",
+    _resting_sphere_velocity_iterations,
+    devices=get_cuda_test_devices(),
+)
 
 
 for _name in SCENES:

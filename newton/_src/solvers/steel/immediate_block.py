@@ -239,6 +239,8 @@ _SETUP = """
     const int D = J.shape[2];
     const size_t jy = (size_t)world * J.shape[1] * D;
     const int* dofs = world_dof_indices.data + (size_t)world * world_dof_indices.shape[1];
+    // The table is prepared once per step for the position solve; velocity iterations solve the rigid law.
+    if (!regularize) creg_scale = 0.0f;
 """
 
 
@@ -263,6 +265,7 @@ def _solve_kernel():
         rhs: wp.array2d[float],
         world_dof_indices: wp.array2d[int],
         friction: int,
+        regularize: int,
         impulses: wp.array2d[float],
         v_out: wp.array[float],
     ): ...
@@ -284,13 +287,14 @@ def _solve_kernel():
         rhs: wp.array2d[float],
         world_dof_indices: wp.array2d[int],
         friction: int,
+        regularize: int,
         impulses: wp.array2d[float],
         v_out: wp.array[float],
     ):
         tile, _t = wp.tid()
         solve_native(
             tile, world_count, blk_gs, blk_goff, blk_ng, G, blk_rowid, blk_next, blk_creg, blk_mu, blk_L, row_parent,
-            J, Y, rhs, world_dof_indices, friction, impulses, v_out,
+            J, Y, rhs, world_dof_indices, friction, regularize, impulses, v_out,
         )  # fmt: skip
 
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(immediate_block_solve)
@@ -401,14 +405,18 @@ class ImmediateBlock:
 
         solver._propagation_branch(sr.any_candidate, blocks, lambda: None)
 
-    def solve(self, solver, rhs, *, friction: bool) -> None:
-        """Solve every block against the current world velocity and move it by the impulse change."""
+    def solve(self, solver, rhs, *, friction: bool, regularize: bool) -> None:
+        """Solve every block against the current world velocity and move it by the impulse change.
+
+        ``regularize`` is the sweep's phase flag: the table carries the position solve's regularization, which the
+        velocity iterations leave out.
+        """
         sr = self.search
         wp.launch_tiled(
             _solve_kernel(),
             dim=[(self.worlds + WARP_WORLDS - 1) // WARP_WORLDS],
             inputs=[self.worlds, *sr.table(), sr.blk_L, solver._row_parent, solver._J_world, solver._Y_world, rhs,
-                    solver._world_dof_indices, int(friction)],
+                    solver._world_dof_indices, int(friction), int(regularize)],
             outputs=[solver._impulses, solver._v_out],
             block_dim=32 * WARP_WORLDS,
             device=self.device,
