@@ -497,7 +497,7 @@ class _SleepState:
         """Report the last force of contacts whose rows sleeping skipped, then record this step's forces.
 
         A force carries only between consecutive solver steps that both request ``CONTACT_F``, on one buffer,
-        through contact matching or an unchanged contact set.
+        through an unchanged contact set or matches to the preceding step's recorded one.
         """
         device = self.model.device
         match_index = contacts.rigid_contact_match_index
@@ -1468,9 +1468,12 @@ def _pinned_articulations(model, body_art):
         followers = np.flatnonzero(model.joint_mimic_joint.numpy() >= 0)
         pin_joints(followers)
         pin_joints(model.joint_mimic_joint.numpy()[followers])
-    if model.constraint_mimic_count:
-        pin_joints(model.constraint_mimic_joint0.numpy())
-        pin_joints(model.constraint_mimic_joint1.numpy())
+    from .solver_steel import _joint_equality_rows  # noqa: PLC0415
+
+    rows = _joint_equality_rows(model)
+    if rows.size:
+        pin_joints(model.mujoco.equality_constraint_joint1.numpy()[rows])
+        pin_joints(model.mujoco.equality_constraint_joint2.numpy()[rows])
     return pinned
 
 

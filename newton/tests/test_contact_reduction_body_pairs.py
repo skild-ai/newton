@@ -27,10 +27,7 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.geometry.contact_reduction_body_pairs import (
-    BodyPairReduction,
-    build_reduction_group_pair_bound,
-)
+from newton._src.geometry.contact_reduction_body_pairs import build_reduction_group_pair_bound
 from newton._src.geometry.contact_reduction_global import (
     GROUP_CELL_COORD_MAX,
     _group_pos_key,
@@ -529,7 +526,7 @@ class TestBodyPairReductionCounts(unittest.TestCase):
 
     def test_stats_doc_tracks_packed_cell_range(self):
         """Keep the public clamp telemetry contract aligned with its bit layout."""
-        self.assertIn(f"+/-{GROUP_CELL_COORD_MAX} range", BodyPairReduction.stats.__doc__)
+        self.assertIn(f"+/-{GROUP_CELL_COORD_MAX} range", newton.CollisionPipeline.body_pair_reduction_stats.__doc__)
 
     def _grid_on_plane(self, reduce_body_pairs):
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
@@ -1573,6 +1570,33 @@ class TestBodyPairReductionGrouping(unittest.TestCase):
             )
         merged = _collide_once(model, state, True, body_pair_cell_size=10.0, body_pair_material_attributes=())
         self.assertEqual(self._pad_contact_count(merged, inner), 0, "the scene does not exercise the split")
+
+    def test_string_attribute_keeps_groups(self):
+        """Merge shapes that differ only in a string attribute, such as a name, unless it is named."""
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+        builder.add_custom_attribute(
+            newton.ModelBuilder.CustomAttribute(
+                name="shape_label",
+                frequency=newton.Model.AttributeFrequency.SHAPE,
+                assignment=newton.Model.AttributeAssignment.MODEL,
+                dtype=str,
+                default="",
+                namespace="test",
+            )
+        )
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.0195), wp.quat_identity()), mass=1.0)
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.02, custom_attributes={"test:shape_label": "outer"})
+        inner = builder.add_shape_box(body, hx=0.02, hy=0.02, hz=0.02, custom_attributes={"test:shape_label": "inner"})
+        builder.add_ground_plane()
+        model = builder.finalize(device=wp.get_device())
+        state = model.state()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+        merged = _collide_once(model, state, True, body_pair_cell_size=10.0)
+        self.assertEqual(self._pad_contact_count(merged, inner), 0, "a string attribute split the group")
+        named = _collide_once(
+            model, state, True, body_pair_cell_size=10.0, body_pair_material_attributes=("test:shape_label",)
+        )
+        self.assertGreater(self._pad_contact_count(named, inner), 0, "the scene does not exercise the split")
 
     def test_swapped_endpoints_share_one_group(self):
         """Merge one physical patch whose contacts arrive with both endpoint orders.

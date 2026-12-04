@@ -17,4 +17,5 @@ newton.sensors
    SensorContact
    SensorFrameTransform
    SensorIMU
+   SensorTactile
    SensorTiledCamera

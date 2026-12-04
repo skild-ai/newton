@@ -66,13 +66,28 @@ def _run(model, solver, steps, dt, initial_qd, edit=None):
     return twists
 
 
-def _slide_box(device, *, scene, response, friction_combine, box_mu=0.8, ground_mu=0.4, edit_box_mu=None):
-    """Slide a box across the ground and return its x speed after every step."""
+def _slide_box(
+    device,
+    *,
+    scene,
+    response,
+    friction_combine,
+    box_mu=0.8,
+    ground_mu=0.4,
+    edit_box_mu=None,
+    friction_mode=newton.ShapeFrictionMode.SLIDING,
+    on_solver=None,
+):
+    """Slide a box across the ground and return its x speed after every step; ``on_solver`` sees the solver last."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
-    builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(mu=ground_mu, restitution=0.0, gap=0.01))
+    builder.add_ground_plane(
+        cfg=newton.ModelBuilder.ShapeConfig(mu=ground_mu, restitution=0.0, gap=0.01, friction_mode=friction_mode)
+    )
     xform = wp.transform(wp.vec3(0.0, 0.0, SLIDE_HALF), wp.quat_identity())
     body = _body(builder, scene, xform, _inertia(2.0 / 3.0 * SLIDE_HALF * SLIDE_HALF))
-    box_cfg = newton.ModelBuilder.ShapeConfig(density=0.0, mu=box_mu, restitution=0.0, gap=0.01)
+    box_cfg = newton.ModelBuilder.ShapeConfig(
+        density=0.0, mu=box_mu, restitution=0.0, gap=0.01, friction_mode=friction_mode
+    )
     box = builder.add_shape_box(body, hx=SLIDE_HALF, hy=SLIDE_HALF, hz=SLIDE_HALF, cfg=box_cfg)
     model = builder.finalize(device=device)
     solver = SolverSteel(model, iterations=32, **steel_mode_options(response), friction_combine=friction_combine)
@@ -85,6 +100,8 @@ def _slide_box(device, *, scene, response, friction_combine, box_mu=0.8, ground_
             solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
 
     twists = _run(model, solver, SLIDE_STEPS, SLIDE_DT, [SLIDE_SPEED], edit)
+    if on_solver is not None:
+        on_solver(solver)
     return np.array([twist[body][0] for twist in twists])
 
 
@@ -162,6 +179,27 @@ class TestSteelMaterialCombine(unittest.TestCase):
                         np.testing.assert_array_equal(mixed.numpy()[i], expected_mu, err_msg=f"pair {a},{b}")
                     np.testing.assert_array_equal(restitution.numpy()[i], expected_e, err_msg=f"pair {a},{b}")
 
+    def test_multiply_saturates_at_the_float32_range(self):
+        """Keep the product of two finite coefficients finite, and keep in-range products exact."""
+        values = np.array([1.0e20, 1.0e20, 0.5, -1.0e20], dtype=np.float32)
+        pairs = [(0, 1), (0, 2), (2, 2), (0, 3)]
+        expected = np.array([np.finfo(np.float32).max, 5.0e19, 0.25, -np.finfo(np.float32).max], dtype=np.float32)
+        mixed = wp.zeros(len(pairs), dtype=wp.float32, device="cpu")
+        restitution = wp.zeros(len(pairs), dtype=wp.float32, device="cpu")
+        wp.launch(
+            _combine_probe,
+            dim=len(pairs),
+            inputs=[
+                wp.array([a for a, _ in pairs], dtype=wp.int32, device="cpu"),
+                wp.array([b for _, b in pairs], dtype=wp.int32, device="cpu"),
+                wp.array(values, dtype=wp.float32, device="cpu"),
+                _MATERIAL_COMBINE_MODES["multiply"],
+            ],
+            outputs=[mixed, restitution],
+            device="cpu",
+        )
+        np.testing.assert_array_equal(mixed.numpy(), expected)
+
     def test_rejects_unknown_combine_mode_and_stays_read_only(self):
         """Reject an unknown mode at construction and keep both options construction-only."""
         model = newton.ModelBuilder().finalize(device="cpu")
@@ -187,6 +225,59 @@ class TestSteelMaterialCombineRoutes(unittest.TestCase):
                     with self.subTest(case=label):
                         speeds = _slide_box("cuda:0", scene=scene, response=response, friction_combine=mode)
                         _assert_deceleration(self, speeds, mu, label)
+
+    def test_frictionless_pairs_ignore_friction_combine(self):
+        """Keep a box on frictionless shapes sliding at its launch speed under every combine mode."""
+        for mode in COMBINE_MODES:
+            for scene, response in (
+                ("free", "immediate"),
+                ("articulated", "immediate"),
+                ("articulated", "propagation"),
+            ):
+                label = f"{mode}/{scene}/{response}"
+                with self.subTest(case=label):
+                    speeds = _slide_box(
+                        "cuda:0",
+                        scene=scene,
+                        response=response,
+                        friction_combine=mode,
+                        friction_mode=newton.ShapeFrictionMode.NONE,
+                    )
+                    np.testing.assert_allclose(speeds, SLIDE_SPEED, atol=1.0e-2, err_msg=label)
+
+    def test_multiply_keeps_large_finite_coefficients_finite(self):
+        """Slide a box on two shapes of mu 1e20 under multiply as on two float32-max shapes under average."""
+        for scene in ("free", "articulated"):
+            for response in RESPONSE_MODES if scene == "articulated" else ("immediate",):
+                label = f"{scene}/{response}"
+                seen = {}
+
+                def on_solver(solver, seen=seen):
+                    arrays = [getattr(solver, name, None) for name in ("_row_mu", "_mf_row_mu", "_propagation_row_mu")]
+                    seen["row_mu"] = [array.numpy() for array in arrays if array is not None]
+                    solver.check_constraint_capacity()
+
+                with self.subTest(case=label):
+                    speeds = _slide_box(
+                        "cuda:0",
+                        scene=scene,
+                        response=response,
+                        friction_combine="multiply",
+                        box_mu=1.0e20,
+                        ground_mu=1.0e20,
+                        on_solver=on_solver,
+                    )
+                    self.assertTrue(all(np.isfinite(row_mu).all() for row_mu in seen["row_mu"]), label)
+                    self.assertTrue(any(row_mu.max() > 1.0e38 for row_mu in seen["row_mu"]), label)
+                    saturated = _slide_box(
+                        "cuda:0",
+                        scene=scene,
+                        response=response,
+                        friction_combine="average",
+                        box_mu=float(np.finfo(np.float32).max),
+                        ground_mu=float(np.finfo(np.float32).max),
+                    )
+                    np.testing.assert_array_equal(speeds, saturated, err_msg=label)
 
     def test_friction_combine_reads_notified_coefficient_edits(self):
         """Combine an in-place, notified shape friction edit under a non-average mode."""
