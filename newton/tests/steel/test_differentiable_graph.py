@@ -27,9 +27,9 @@ _DT = 1.0 / 240.0
 
 
 class _Window:
-    """A squeezing gripper's taped window from a stored state, its backward, and the carried contact history."""
+    """A squeezing gripper's taped window from a stored state, its backward, and the carried history."""
 
-    def __init__(self, device, adjoint):
+    def __init__(self, device, adjoint, anchor_beta=0.0):
         self.device = device
         self.model = model = _parity_gripper(device, _PRODUCTION_GAP, worlds=_WORLDS)
         self.solver = SolverSteel(
@@ -38,7 +38,7 @@ class _Window:
             differentiable_options=steel.DifferentiableOptions(
                 pgs_adjoint=adjoint, forward="production", world_diagnostics=True
             ),
-            **_PROFILE,
+            **{**_PROFILE, "friction_anchor_beta": anchor_beta},
         )
         self.pipeline = _production_pipeline(model)
         self.contacts = self.pipeline.contacts()
@@ -57,6 +57,7 @@ class _Window:
         self.weights_q = wp.array(rng.normal(size=model.joint_coord_count).astype(np.float32), device=device)
         self.weights_qd = wp.array(rng.normal(size=model.joint_dof_count).astype(np.float32), device=device)
         self.history = {key: wp.clone(array) for key, array in self._history_arrays()}
+        self.steel_history = self.solver.save_step_history()
 
     def _history_arrays(self):
         owners = [self.contacts]
@@ -70,8 +71,10 @@ class _Window:
         ]
 
     def restore_history(self):
+        """The window-start history: the collision pipeline's contact matching and the solver's step history."""
         for key, array in self._history_arrays():
             wp.copy(array, self.history[key])
+        self.solver.restore_step_history(self.steel_history)
 
     def forward(self, tape):
         for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
@@ -132,9 +135,10 @@ def test_production_torsion_gather_matches_host_grouping(test, device):
 
 
 def test_captured_window_matches_eager(test, device):
-    """A captured taped window with torsion and its backward replay bitwise as the eager window, repeatedly."""
-    for adjoint in ("implicit", "barrier"):
-        window = _Window(device, adjoint)
+    """A captured taped window with torsion, with and without friction patches, and its backward replay bitwise as
+    the eager window, repeatedly, from the same window-start history."""
+    for adjoint, anchor_beta in (("implicit", 0.0), ("barrier", 0.0), ("implicit", 0.2), ("barrier", 0.2)):
+        window = _Window(device, adjoint, anchor_beta)
         reference = window.eager()
         window.eager()
         tape = wp.Tape()
@@ -149,7 +153,7 @@ def test_captured_window_matches_eager(test, device):
             wp.capture_launch(backward_capture.graph)
             got = window.results()
             tape.zero()
-            with test.subTest(adjoint=adjoint, trial=trial):
+            with test.subTest(adjoint=adjoint, anchor_beta=anchor_beta, trial=trial):
                 for key, value in reference.items():
                     np.testing.assert_array_equal(got[key], value)
         test.assertGreater(window.spin_rows(), 0)
