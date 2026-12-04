@@ -203,21 +203,6 @@ return r;
 def _warp_argmax_row(value: wp.float64, row: int, lane: int) -> int: ...
 
 
-@wp.func_native(
-    """
-#if defined(__CUDA_ARCH__)
-return __shfl_sync(0xffffffff, x, src);
-#else
-return x;
-#endif
-"""
-)
-def _warp_shfl(x: wp.float64, src: int) -> wp.float64: ...
-
-
-_Row32 = wp.types.vector(length=32, dtype=wp.float64)
-
-
 # One-warp worlds reduce with shuffles; wider blocks reduce through shared-memory tiles.
 @wp.func
 def _sum(x: wp.float64, lanes: int) -> wp.float64:
@@ -581,46 +566,89 @@ def _factor(
     return ok != 0
 
 
+@wp.func_native(
+    """
+#if defined(__CUDA_ARCH__)
+const unsigned full = 0xffffffffu;
+double r[32];
+#pragma unroll
+for (int j = 0; j < 32; ++j) {
+    r[j] = (lane < k && j < k) ? wp::index(Am, world, lane, j) : 0.0;
+}
+bool active = lane < k;
+int position = -1;
+int ok = 1;
+#pragma unroll
+for (int c = 0; c < 32; ++c) {
+    if (c >= k) {
+        break;
+    }
+    double v = -1.0;
+    if (active) {
+        v = fabs(r[c]);
+        if (!isfinite(v)) {
+            v = 1.0e300;
+        }
+    }
+    double best = v;
+    int best_lane = lane;
+    for (int o = 16; o > 0; o >>= 1) {
+        double other = __shfl_xor_sync(full, best, o);
+        int other_lane = __shfl_xor_sync(full, best_lane, o);
+        if (other > best || (other == best && other_lane < best_lane)) {
+            best = other;
+            best_lane = other_lane;
+        }
+    }
+    if (!(best > 1.0e-30) || !(best < 1.0e300)) {
+        ok = 0;
+        break;
+    }
+    if (lane == best_lane) {
+        active = false;
+        position = c;
+    }
+    double inv = 1.0 / __shfl_sync(full, r[c], best_lane);
+    double factor = r[c] * inv;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        if (j > c && j < k) {
+            double pivot_value = __shfl_sync(full, r[j], best_lane);
+            if (active) {
+                r[j] = r[j] - factor * pivot_value;
+            }
+        }
+    }
+    if (active) {
+        r[c] = factor;
+    }
+}
+if (ok != 0 && position >= 0) {
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        if (j < k) {
+            wp::index(Am, world, position, j) = r[j];
+        }
+    }
+    wp::index(perm, world, position) = lane;
+}
+return ok;
+#else
+return 0;
+#endif
+"""
+)
+def _factor_warp_native(world: int, k: int, lane: int, Am: wp.array3d[wp.float64], perm: wp.array2d[int]) -> int: ...
+
+
 @wp.func
 def _factor_warp(world: int, k: int, lane: int, Am: wp.array3d[wp.float64], perm: wp.array2d[int]) -> bool:
     """_factor's pivoted LU for one warp and up to 32 slots, each lane holding one row in registers.
 
     Pivoting picks a lane instead of swapping rows; the factors are written back in pivot order, so ``Am`` and
-    ``perm`` read as the block path leaves them.
+    ``perm`` read as the block path leaves them. Ties pick the lowest original row.
     """
-    row = _Row32()
-    if lane < k:
-        for j in range(k):
-            row[j] = Am[world, lane, j]
-    active = lane < k
-    position = int(-1)
-    ok = int(1)
-    for c in range(k):
-        value = wp.float64(-1.0)
-        if active:
-            value = wp.abs(row[c])
-            if not wp.isfinite(value):
-                value = wp.float64(1.0e300)
-        pivot = _warp_argmax_row(value, lane, lane)
-        magnitude = _warp_max(value)
-        if not (magnitude > wp.float64(1.0e-30)) or not (magnitude < wp.float64(1.0e300)):
-            ok = 0
-            break
-        if lane == pivot:
-            active = False
-            position = c
-        inv = wp.float64(1.0) / _warp_shfl(row[c], pivot)
-        factor = row[c] * inv
-        for j in range(c + 1, k):
-            pivot_value = _warp_shfl(row[j], pivot)
-            if active:
-                row[j] = row[j] - factor * pivot_value
-        if active:
-            row[c] = factor
-    if ok != 0 and position >= 0:
-        for j in range(k):
-            Am[world, position, j] = row[j]
-        perm[world, position] = lane
+    ok = _factor_warp_native(world, k, lane, Am, perm)
     _sync()
     return ok != 0
 
@@ -765,12 +793,42 @@ def _cone_step(
     dy2: wp.float64,
     cap: wp.float64,
 ) -> wp.float64:
-    """Largest step in [0, cap] keeping (x, y) inside the Lorentz cone; the test is monotone along the segment."""
+    """Largest step in [0, cap] keeping (x, y) inside the Lorentz cone; the test is monotone along the segment.
+
+    Closed form, with bisection kept for the rare iterate whose root does not confirm."""
     ex = x + cap * dx
     e1 = y1 + cap * dy1
     e2 = y2 + cap * dy2
     if ex > wp.sqrt(e1 * e1 + e2 * e2):
         return cap
+    # The boundary crossing is the smallest root in (0, cap] of (x + a dx)^2 = |y + a dy|^2 with x + a dx >= 0.
+    zero = wp.float64(0.0)
+    qa = dx * dx - dy1 * dy1 - dy2 * dy2
+    qb = x * dx - y1 * dy1 - y2 * dy2
+    qc = x * x - y1 * y1 - y2 * y2
+    disc = qb * qb - qa * qc
+    if disc >= zero:
+        sq = wp.sqrt(disc)
+        q = -(qb + wp.where(qb >= zero, sq, -sq))
+        best = cap
+        found = int(0)
+        for r in range(2):
+            root = cap
+            if r == 0 and qa != zero:
+                root = q / qa
+            elif r == 1 and q != zero:
+                root = qc / q
+            if root > zero and root < best and x + root * dx >= zero:
+                best = root
+                found = 1
+        if found != 0:
+            # Step back off the boundary as far as the bisection's final bracket would, then confirm the interior.
+            step = best * (wp.float64(1.0) - wp.float64(1.0e-9))
+            mx = x + step * dx
+            m1 = y1 + step * dy1
+            m2 = y2 + step * dy2
+            if mx > wp.sqrt(m1 * m1 + m2 * m2):
+                return step
     lo = wp.float64(0.0)
     hi = cap
     for _ in range(30):
