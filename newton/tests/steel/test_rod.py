@@ -1179,22 +1179,56 @@ def test_carried_rod_state_follows_resets_and_velocity_edits(test, device):
     test.assertEqual(int(solver._rod_material.carried_valid.numpy()[art]), 0)
 
 
-def test_closed_rod_dahl_under_propagation_raises(test, device):
-    """A closed rod with Dahl friction under the propagation response is refused: its closing joint has no history."""
-    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
-    newton.solvers.SolverSteel.register_custom_attributes(builder)
-    angles = np.linspace(0.0, 2.0 * np.pi, 13)
-    points = [wp.vec3(0.2 * np.cos(t), 0.2 * np.sin(t), 0.3) for t in angles]
-    points[-1] = points[0]
-    builder.add_rod(rod=newton.Rod(points, radius=0.01, closed=True), stretch_stiffness=1.0e5, bend_stiffness=2.0)
-    model = builder.finalize(device=device)
-    # Registered but inactive Dahl attributes (both zero) do not refuse the ring.
-    newton.solvers.SolverSteel(model, **_PROPAGATION)
-    model.steel.dahl_eps_max.fill_(0.05)
-    model.steel.dahl_tau.fill_(0.1)
-    with test.assertRaisesRegex(NotImplementedError, "Dahl hysteresis"):
-        newton.solvers.SolverSteel(model, **_PROPAGATION)
-    newton.solvers.SolverSteel(model)  # the immediate response carries the closing joint's history
+def test_closed_rod_dahl_under_propagation(test, device):
+    """A closed rod's closing joint carries Dahl hysteresis under the propagation response as under the immediate one.
+
+    The ring sags under gravity from one kinematic link. The propagation response enforces the closing joint as rows,
+    the immediate one through the mass matrix; both commit the same seam stress and reach the same shape, and dropping
+    the seam's hysteresis alone changes that shape.
+    """
+
+    def build(seam_dahl):
+        builder = newton.ModelBuilder()
+        newton.solvers.SolverSteel.register_custom_attributes(builder)
+        angles = np.linspace(0.0, 2.0 * np.pi, 13)
+        points = [wp.vec3(0.2 * np.cos(t), 0.2 * np.sin(t), 0.3) for t in angles]
+        points[-1] = points[0]
+        bodies, _ = builder.add_rod(
+            rod=newton.Rod(points, radius=0.01, closed=True),
+            stretch_stiffness=1.0e5,
+            bend_stiffness=0.05,
+            twist_stiffness=0.05,
+        )
+        builder.body_flags[int(bodies[0])] = int(newton.BodyFlags.KINEMATIC)
+        model = builder.finalize(device=device)
+        joint_art = model.joint_articulation.numpy()
+        seam = np.flatnonzero((joint_art < 0) & (model.joint_type.numpy() == int(newton.JointType.ROD)))
+        test.assertEqual(len(seam), 1)
+        eps_max = np.full(model.joint_count, 0.05, dtype=np.float32)
+        if not seam_dahl:
+            eps_max[seam] = 0.0
+        model.steel.dahl_eps_max.assign(eps_max)
+        model.steel.dahl_tau.fill_(0.1)
+        return model, seam
+
+    def run(seam_dahl, **options):
+        model, seam = build(seam_dahl)
+        solver = newton.solvers.SolverSteel(model, **options)
+        a, b, control = model.state(), model.state(), model.control()
+        for _ in range(240):
+            solver.step(a, b, control, None, 1.0 / 240.0)
+            a, b = b, a
+        return a.body_q.numpy()[:, :3], solver._rod_material.history.stress.numpy()[seam]
+
+    immediate, immediate_stress = run(True)
+    propagation, propagation_stress = run(True, **_PROPAGATION)
+    released, released_stress = run(False, **_PROPAGATION)
+    test.assertTrue(np.all(np.isfinite(propagation)))
+    test.assertGreater(float(np.abs(immediate_stress).max()), 1.0e-4)
+    np.testing.assert_allclose(propagation_stress, immediate_stress, rtol=1.0e-2, atol=1.0e-6)
+    np.testing.assert_allclose(propagation, immediate, atol=1.0e-4)
+    test.assertEqual(float(np.abs(released_stress).max()), 0.0)
+    test.assertGreater(float(np.abs(released - propagation).max()), 1.0e-3)
 
 
 _CABLE_RESPONSES = {
@@ -1388,7 +1422,7 @@ for _name, _fn in (
         "test_carried_rod_state_follows_resets_and_velocity_edits",
         test_carried_rod_state_follows_resets_and_velocity_edits,
     ),
-    ("test_closed_rod_dahl_under_propagation_raises", test_closed_rod_dahl_under_propagation_raises),
+    ("test_closed_rod_dahl_under_propagation", test_closed_rod_dahl_under_propagation),
     ("test_cable_friction_modes_stop_a_slide", test_cable_friction_modes_stop_a_slide),
     ("test_cable_torsion_stops_a_spin_with_warm_start", test_cable_torsion_stops_a_spin_with_warm_start),
     ("test_cable_sleeps_and_wakes_with_warm_start", test_cable_sleeps_and_wakes_with_warm_start),

@@ -15049,6 +15049,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         model.joint_target_ke,
                         model.joint_target_kd,
                         model.joint_enabled,
+                        self._rod_material.history,
                         state_in.body_q,
                         state_in.body_qd,
                         model.body_com,

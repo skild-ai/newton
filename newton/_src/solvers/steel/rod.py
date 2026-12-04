@@ -96,6 +96,36 @@ def _advance_stress(previous: float, increment: float, envelope: float, decay: f
     return previous + (direction * envelope - previous) * fraction
 
 
+@wp.func
+def _dahl_delta(history: DahlHistory, joint: int, strain: wp.vec3):
+    """The joint's strain change since its last committed step; zero before its first."""
+    delta = wp.vec3()
+    if history.initialized:
+        if history.initialized[joint]:
+            delta = _angle_delta(strain, history.strain[joint])
+    return delta
+
+
+@wp.func
+def _dahl_terms(history: DahlHistory, joint: int, axis: int, delta: float, k: float, rate: float):
+    """Dahl stress of one angular axis after ``delta`` and its implicit tangent at the step's starting ``rate``.
+
+    Zero for a joint without active hysteresis. The tangent is the loading branch's ``d sigma / d kappa``; a joint at
+    rest takes the softer of the two branches, so the response does not depend on the sign of a zero rate.
+    """
+    out = wp.vec2()
+    if history.initialized:
+        bound = history.limit[joint] * k
+        decay = history.decay[joint]
+        if bound > 0.0 and decay > 0.0:
+            stress = _advance_stress(history.stress[joint][axis], delta, bound, decay)
+            loaded = wp.abs(stress)
+            if rate != 0.0:
+                loaded = wp.sign(rate) * stress
+            out = wp.vec2(stress, wp.max(0.0, (bound - loaded) / decay))
+    return out
+
+
 @wp.kernel
 def _commit_history(
     rods: wp.array[int],
@@ -175,26 +205,15 @@ def _linearize(
     if lin == 0:
         # Inextensible: bend and twist only. The block's top-left 3x3 is the joint's own three DOFs.
         _rotation0, a0, Jw0 = _strain(q, rest, iq - 3)
-        if history.initialized and not history.initialized[joint]:
-            history.strain[joint] = a0
-            history.initialized[joint] = True
+        delta0 = _dahl_delta(history, joint, a0)
         w = wp.vec3(qd[iv], qd[iv + 1], qd[iv + 2])
         rate0 = Jw0 * w
         force0 = wp.vec3()
         for i in range(3):
             k = ke[iv + i]
-            d = kd[iv + i] + h * k
-            force0[i] = -(k * a0[i] + d * rate0[i])
-            if history.initialized:
-                bound = history.limit[joint] * k
-                decay = history.decay[joint]
-                if bound > 0.0 and decay > 0.0:
-                    delta = _angle_delta(a0, history.strain[joint])
-                    stress = _advance_stress(history.stress[joint][i], delta[i], bound, decay)
-                    direction = wp.sign(rate0[i])
-                    tangent = wp.max(0.0, (bound - direction * stress) / decay)
-                    force0[i] -= stress + h * tangent * rate0[i]
-                    d += h * tangent
+            dahl = _dahl_terms(history, joint, i, delta0[i], k, rate0[i])
+            d = kd[iv + i] + h * (k + dahl[1])
+            force0[i] = -(k * a0[i] + dahl[0] + d * rate0[i])
             for j in range(3):
                 for l in range(3):
                     block[j, l] += Jw0[i, j] * (h * d) * Jw0[i, l]
@@ -207,9 +226,7 @@ def _linearize(
             joint_blocks[joint] = block
         return
     rotation, a, Jw = _strain(q, rest, iq)
-    if history.initialized and not history.initialized[joint]:
-        history.strain[joint] = a
-        history.initialized[joint] = True
+    delta = _dahl_delta(history, joint, a)
     error = wp.spatial_vector(wp.vec3(q[iq], q[iq + 1], q[iq + 2]), a)
     # Newton stores relative linear velocity at the child COM; material
     # strain is measured at the child anchor in the rotating parent frame.
@@ -228,19 +245,11 @@ def _linearize(
     force = wp.spatial_vector()
     for i in range(6):
         k = ke[iv + i]
-        d = kd[iv + i] + h * k
-        force[i] = -(k * error[i] + d * rate[i])
-        if i >= 3 and history.initialized:
-            bound = history.limit[joint] * k
-            decay = history.decay[joint]
-            if bound > 0.0 and decay > 0.0:
-                axis = i - 3
-                delta = _angle_delta(a, history.strain[joint])
-                stress = _advance_stress(history.stress[joint][axis], delta[axis], bound, decay)
-                direction = wp.sign(rate[i])
-                tangent = wp.max(0.0, (bound - direction * stress) / decay)
-                force[i] -= stress + h * tangent * rate[i]
-                d += h * tangent
+        dahl = wp.vec2()
+        if i >= 3:
+            dahl = _dahl_terms(history, joint, i - 3, delta[i - 3], k, rate[i])
+        d = kd[iv + i] + h * (k + dahl[1])
+        force[i] = -(k * error[i] + dahl[0] + d * rate[i])
         for j in range(6):
             for l in range(6):
                 block[j, l] += J[i, j] * (h * d) * J[i, l]
@@ -649,6 +658,7 @@ def build_propagation_rod_loop_rows(
     joint_target_ke: wp.array[float],
     joint_target_kd: wp.array[float],
     joint_enabled: wp.array[bool],
+    history: DahlHistory,
     body_q: wp.array[wp.transform],
     body_qd: wp.array[wp.spatial_vector],
     body_com: wp.array[wp.vec3],
@@ -676,7 +686,8 @@ def build_propagation_rod_loop_rows(
     ``G_p v_p + G_c v_c`` for the bodies' COM twists. With ``d = kd + h ke`` a row is ``G v + b + gamma m = 0``,
     ``gamma = 1 / (h d)`` and ``b = ke e / d``: eliminating the impulse gives the tree rods' implicit spring.
     ``gamma`` rides in ``propagation_row_mu`` (a closure has no friction) and ``b`` in ``propagation_phi``. A side
-    that does not respond (kinematic) moves its rate into the bias.
+    that does not respond (kinematic) moves its rate into the bias. Dahl hysteresis enters the angular rows as it
+    enters a tree rod's linearization: its stress joins ``ke e`` in ``b`` and its implicit tangent joins ``d``.
     """
     k = wp.tid()
     slot0 = contact_slot[virtual_base + k]
@@ -702,7 +713,9 @@ def build_propagation_rod_loop_rows(
     reference = wp.quat(joint_rest_q[iq + 3], joint_rest_q[iq + 4], joint_rest_q[iq + 5], joint_rest_q[iq + 6])
     angular, Jw = _angular_measure(rel_rot)
     intrinsic, _unused = _angular_measure(reference)
-    error = wp.spatial_vector(RpT * (o_c - o_p), _angle_delta(angular, intrinsic))
+    strain = _angle_delta(angular, intrinsic)
+    error = wp.spatial_vector(RpT * (o_c - o_p), strain)
+    delta = _dahl_delta(history, j, strain)
 
     lever_p = wp.vec3()
     if p >= 0:
@@ -732,10 +745,15 @@ def build_propagation_rod_loop_rows(
     a_on = p >= 0 and body_responds[p] != 0
     b_on = c >= 0 and body_responds[c] != 0
     prescribed = wp.spatial_vector()
-    if p >= 0 and not a_on:
-        prescribed += Ga * body_qd[p]
-    if c >= 0 and not b_on:
-        prescribed += Gb * body_qd[c]
+    rate = wp.spatial_vector()
+    if p >= 0:
+        rate += Ga * body_qd[p]
+        if not a_on:
+            prescribed += Ga * body_qd[p]
+    if c >= 0:
+        rate += Gb * body_qd[c]
+        if not b_on:
+            prescribed += Gb * body_qd[c]
     body_a = int(-1)
     body_b = int(-1)
     if a_on:
@@ -744,7 +762,10 @@ def build_propagation_rod_loop_rows(
         body_b = c
     for i in range(6):
         ke = joint_target_ke[iv + i]
-        d = joint_target_kd[iv + i] + h * ke
+        dahl = wp.vec2()
+        if i >= 3 and joint_enabled[j]:
+            dahl = _dahl_terms(history, j, i - 3, delta[i - 3], ke, rate[i])
+        d = joint_target_kd[iv + i] + h * (ke + dahl[1])
         live = joint_enabled[j] and d > 0.0 and (a_on or b_on)
         slot = slot0 + i
         propagation_body_a[world, slot] = body_a
@@ -764,7 +785,7 @@ def build_propagation_rod_loop_rows(
         propagation_row_rebound_velocity[world, slot] = 0.0
         if live:
             propagation_row_mu[world, slot] = 1.0 / (h * d)
-            propagation_phi[world, slot] = ke * error[i] / d + prescribed[i]
+            propagation_phi[world, slot] = (ke * error[i] + dahl[0]) / d + prescribed[i]
             seed = float(0.0)
             if seed_impulses != 0:
                 seed = connect_impulse[k, i]
@@ -806,19 +827,13 @@ class RodMaterial:
         loops = rods[joint_art[rods] < 0]
         if np.any(model.joint_dof_dim.numpy()[loops, 0] == 0):
             raise NotImplementedError("Steel does not yet support a loop-closing inextensible rod joint.")
+        # Loop-closing rods the solver enforces as rows (build_propagation_rod_loop_rows): their rows read the Dahl
+        # history, and each step's commit measures their coordinates from the bodies first.
+        self.row_loops = None
         if loops_as_rows:
-            if (
-                self.has_history
-                and len(loops)
-                and bool(np.any((attrs.dahl_eps_max.numpy()[loops] > 0.0) & (attrs.dahl_tau.numpy()[loops] > 0.0)))
-            ):
-                # The closure rows (build_propagation_rod_loop_rows) carry no Dahl history: the seam would answer
-                # elastically while the tree joints hysteretically.
-                raise NotImplementedError(
-                    "Steel does not yet apply Dahl hysteresis to a closed rod's closing joint under the propagation "
-                    "response; use articulated_contact_response='immediate' for a closed rod with Dahl friction."
-                )
-            # The solver enforces loop-closing rods as rows; the mass matrix keeps only the tree rods.
+            if self.has_history and len(loops):
+                self.row_loops = wp.array(loops, dtype=int, device=model.device)
+            # The mass matrix keeps only the tree rods.
             loops = loops[:0]
         # In a full-spatial rod tree the six generalized velocities per link
         # also span its world COM twist. Integrate articulated free flight in
@@ -1232,6 +1247,8 @@ class RodMaterial:
     def commit(self, model, state):
         if self.loops is not None:
             self.write_loop_state(model, state, state.joint_q, state.joint_qd)
+        elif self.row_loops is not None:
+            self.write_loop_state(model, state, state.joint_q, state.joint_qd, joints=self.row_loops)
         if self.has_history:
             wp.launch(
                 _commit_history,
