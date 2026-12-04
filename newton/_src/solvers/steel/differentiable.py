@@ -722,27 +722,30 @@ class DifferentiableStep:
             outputs=[b.body_ft_s, b.body_fnet_s],
             device=device,
         )
+        tau_inputs = [
+            self.dof_joint,
+            model.joint_type,
+            model.joint_child,
+            model.joint_q_start,
+            model.joint_qd_start,
+            control.joint_f,
+            state_in.joint_q,
+            stage_qd,
+            solver._passive_spring_stiffness,
+            solver._passive_spring_rest_q,
+            solver._passive_joint_damping,
+            b.joint_S_s,
+            b.body_fnet_s,
+        ]
         wp.launch(
-            self._ordered(_project_joint_tau),
+            _project_joint_tau,
             dim=model.joint_dof_count,
-            inputs=[
-                self.dof_joint,
-                model.joint_type,
-                model.joint_child,
-                model.joint_q_start,
-                model.joint_qd_start,
-                control.joint_f,
-                state_in.joint_q,
-                stage_qd,
-                solver._passive_spring_stiffness,
-                solver._passive_spring_rest_q,
-                solver._passive_joint_damping,
-                b.joint_S_s,
-                b.body_fnet_s,
-            ],
+            inputs=tau_inputs,
             outputs=[b.tau_rigid],
             device=device,
+            record_tape=False,
         )
+        self._record_project_tau_adjoint(tau_inputs, b.tau_rigid)
         wp.launch(
             _augmented_drives_by_dof,
             dim=model.joint_dof_count,
@@ -785,7 +788,7 @@ class DifferentiableStep:
         for size in solver._size_groups:
             n_arts = solver._n_arts_by_size[size]
             wp.launch(
-                self._ordered(_crba_dense),
+                _crba_dense,
                 dim=(n_arts, size, size),
                 inputs=[
                     solver._group_to_art[size],
@@ -798,7 +801,9 @@ class DifferentiableStep:
                 ],
                 outputs=[b.H[size]],
                 device=device,
+                record_tape=False,
             )
+            self._record_crba_adjoint(b, size, n_arts)
             wp.launch(
                 _factor_dense,
                 dim=n_arts,
@@ -1570,6 +1575,117 @@ class DifferentiableStep:
                     c.Y[size], c.impulses[solver._iterations], all_rows, size, v_hat, c.v_out
                 )
         return c.v_out
+
+    def _record_project_tau_adjoint(self, inputs: list, tau: wp.array) -> None:
+        """Record the atomic-free adjoint of the per-DOF joint torque projection."""
+        tape = wp._src.context.runtime.tape
+        if tape is None:
+            return
+        (
+            dof_joint,
+            joint_type,
+            joint_child,
+            q_start,
+            qd_start,
+            joint_f,
+            joint_q,
+            joint_qd,
+            stiffness,
+            rest_q,
+            damping,
+            joint_S_s,
+            body_fnet_s,
+        ) = inputs
+        model = self.solver.model
+        device = model.device
+
+        def grad(array):
+            return None if array is None else array.grad
+
+        def backward():
+            wp.launch(
+                rows_adjoint.project_tau_adjoint_dof,
+                dim=model.joint_dof_count,
+                inputs=[
+                    dof_joint,
+                    joint_type,
+                    joint_child,
+                    q_start,
+                    qd_start,
+                    joint_q,
+                    joint_qd,
+                    stiffness,
+                    rest_q,
+                    damping,
+                    body_fnet_s,
+                    tau.grad,
+                ],
+                outputs=[
+                    grad(joint_f),
+                    grad(joint_q),
+                    grad(joint_qd),
+                    grad(stiffness),
+                    grad(rest_q),
+                    grad(damping),
+                    joint_S_s.grad,
+                ],
+                device=device,
+            )
+            wp.launch(
+                rows_adjoint.project_tau_adjoint_joint,
+                dim=model.joint_count,
+                inputs=[joint_child, qd_start, joint_S_s, tau.grad],
+                outputs=[body_fnet_s.grad],
+                device=device,
+            )
+
+        tape.record_func(backward, [a for a in (*inputs, tau) if isinstance(a, wp.array) and a.grad is not None])
+
+    def _record_crba_adjoint(self, b: _StepBuffers, size: int, n_arts: int) -> None:
+        """Record the atomic-free adjoint of one size group's generalized mass matrix."""
+        tape = wp._src.context.runtime.tape
+        if tape is None:
+            return
+        solver = self.solver
+        device = solver.model.device
+        H, crba_body, crba_dofs = b.H[size], self.crba_body[size], self.crba_dofs[size]
+
+        def backward():
+            wp.launch(
+                rows_adjoint.crba_adjoint_dof,
+                dim=(n_arts, size),
+                inputs=[
+                    solver._group_to_art[size],
+                    solver._articulation_dof_start,
+                    crba_body,
+                    crba_dofs,
+                    b.joint_S_s,
+                    b.body_I_c,
+                    b.drive_K,
+                    size,
+                    H.grad,
+                ],
+                outputs=[b.joint_S_s.grad, b.drive_K.grad],
+                device=device,
+            )
+            wp.launch(
+                rows_adjoint.crba_adjoint_body,
+                dim=solver.model.body_count,
+                inputs=[
+                    solver._body_to_articulation,
+                    solver._articulation_response_dof_count,
+                    solver._art_group_idx,
+                    crba_body,
+                    crba_dofs,
+                    b.joint_S_s,
+                    size,
+                    H.grad,
+                ],
+                outputs=[b.body_I_c.grad],
+                device=device,
+            )
+
+        tape.record_func(backward, [b.joint_S_s, b.body_I_c, H])
 
     def _record_hinv_jt_adjoint(self, L: wp.array, J: wp.array, Y: wp.array, row_count: wp.array, size: int) -> None:
         """Record the atomic-free adjoint of Y = H^-1 J^T into J and the Cholesky factor."""
@@ -5922,8 +6038,6 @@ def _ordered_kernel_set(solver: SolverSteel) -> dict[wp.Kernel, wp.Kernel]:
     (H^-1 J^T, Delassus, rhs, impulse application) record atomic-free adjoints instead.
     """
     bounds = {
-        _project_joint_tau: 0,
-        _crba_dense: 0,
         _dense_contact_rows: 0,
         _dense_contact_friction_rows: 0,
         _dense_contact_jacobian: 0,

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Atomic-free adjoints of the differentiable step's dense row kernels.
+"""Atomic-free adjoints of the differentiable step's articulated and dense row kernels.
 
 Each adjoint element is written by one thread that sums its terms in a fixed order, so the backward is
 deterministic without Warp's recorded reductions, whose CUDA graph capture sizes its scratch for every thread's
@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import warp as wp
 
+from ...sim.enums import JointType
 from .kernels import WARP_DETERMINISM_OFF
 
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
@@ -236,3 +237,149 @@ def hinv_jt_adjoint_factor(
     for r in range(m):
         total += U[g, r, a] * Z[g, r, b] + Y[g, r, a] * Wt[g, r, b]
     L_bar[g, a, b] = L_bar[g, a, b] - total
+
+
+@wp.kernel
+def project_tau_adjoint_dof(
+    dof_joint: wp.array[int],
+    joint_type: wp.array[int],
+    joint_child: wp.array[int],
+    joint_q_start: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_q: wp.array[float],
+    joint_qd: wp.array[float],
+    joint_spring_stiffness: wp.array[float],
+    joint_rest_q: wp.array[float],
+    joint_damping: wp.array[float],
+    body_fnet_s: wp.array[wp.spatial_vector],
+    tau_bar: wp.array[float],
+    # outputs, accumulated
+    joint_f_bar: wp.array[float],
+    joint_q_bar: wp.array[float],
+    joint_qd_bar: wp.array[float],
+    stiffness_bar: wp.array[float],
+    rest_q_bar: wp.array[float],
+    damping_bar: wp.array[float],
+    joint_S_s_bar: wp.array[wp.spatial_vector],
+):
+    """tau = -S . f_net(child) + joint_f + passive terms: the adjoint into everything one DOF owns."""
+    dof = wp.tid()
+    t = tau_bar[dof]
+    joint = dof_joint[dof]
+    kind = joint_type[joint]
+    joint_S_s_bar[dof] = joint_S_s_bar[dof] - t * body_fnet_s[joint_child[joint]]
+    if joint_f_bar:
+        joint_f_bar[dof] = joint_f_bar[dof] + t
+    if kind == JointType.BALL:
+        if joint_qd_bar:
+            joint_qd_bar[dof] = joint_qd_bar[dof] - t * joint_damping[dof]
+        if damping_bar:
+            damping_bar[dof] = damping_bar[dof] - t * joint_qd[dof]
+    elif kind == JointType.PRISMATIC or kind == JointType.REVOLUTE or kind == JointType.D6:
+        coord = joint_q_start[joint] + dof - joint_qd_start[joint]
+        k = joint_spring_stiffness[dof]
+        if joint_q_bar:
+            joint_q_bar[coord] = joint_q_bar[coord] - t * k
+        if rest_q_bar:
+            rest_q_bar[coord] = rest_q_bar[coord] + t * k
+        if stiffness_bar:
+            stiffness_bar[dof] = stiffness_bar[dof] + t * (joint_rest_q[coord] - joint_q[coord])
+        if damping_bar:
+            damping_bar[dof] = damping_bar[dof] - t * joint_qd[dof]
+        if joint_qd_bar:
+            joint_qd_bar[dof] = joint_qd_bar[dof] - t * joint_damping[dof]
+
+
+@wp.kernel
+def project_tau_adjoint_joint(
+    joint_child: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_S_s: wp.array[wp.spatial_vector],
+    tau_bar: wp.array[float],
+    # outputs, accumulated
+    body_fnet_s_bar: wp.array[wp.spatial_vector],
+):
+    """The child's net wrench collects every DOF of its joint, in DOF order."""
+    joint = wp.tid()
+    start = joint_qd_start[joint]
+    end = joint_qd_start[joint + 1]
+    if end == start:
+        return
+    total = wp.spatial_vector()
+    for dof in range(start, end):
+        total -= tau_bar[dof] * joint_S_s[dof]
+    child = joint_child[joint]
+    body_fnet_s_bar[child] = body_fnet_s_bar[child] + total
+
+
+@wp.kernel
+def crba_adjoint_dof(
+    group_to_art: wp.array[int],
+    articulation_dof_start: wp.array[int],
+    crba_body: wp.array3d[int],
+    crba_dofs: wp.array3d[int],
+    joint_S_s: wp.array[wp.spatial_vector],
+    body_I_c: wp.array[wp.spatial_matrix],
+    drive_K: wp.array[float],
+    size: int,
+    H_bar: wp.array3d[float],
+    # outputs, accumulated
+    joint_S_s_bar: wp.array[wp.spatial_vector],
+    drive_K_bar: wp.array[float],
+):
+    """H_rc = S_a . I_c S_d (+ K on the diagonal): the adjoint into one DOF's motion subspace and drive stiffness."""
+    group, local = wp.tid()
+    dof = articulation_dof_start[group_to_art[group]] + local
+    total = wp.spatial_vector()
+    for row in range(size):
+        for col in range(size):
+            body = crba_body[group, row, col]
+            h = H_bar[group, row, col]
+            if body < 0 or h == 0.0:
+                continue
+            a = crba_dofs[group, row, 2 * col]
+            d = crba_dofs[group, row, 2 * col + 1]
+            inertia = body_I_c[body]
+            if a == dof:
+                total += h * (inertia * joint_S_s[d])
+            if d == dof:
+                total += h * (wp.transpose(inertia) * joint_S_s[a])
+    joint_S_s_bar[dof] = joint_S_s_bar[dof] + total
+    if drive_K_bar and drive_K[dof] > 0.0:
+        drive_K_bar[dof] = drive_K_bar[dof] + H_bar[group, local, local]
+
+
+@wp.kernel
+def crba_adjoint_body(
+    body_to_articulation: wp.array[int],
+    articulation_response_dof_count: wp.array[int],
+    art_group_idx: wp.array[int],
+    crba_body: wp.array3d[int],
+    crba_dofs: wp.array3d[int],
+    joint_S_s: wp.array[wp.spatial_vector],
+    size: int,
+    H_bar: wp.array3d[float],
+    # outputs, accumulated
+    body_I_c_bar: wp.array[wp.spatial_matrix],
+):
+    """H_rc = S_a . I_c S_d: the adjoint into one body's composite inertia, over its group's entries in order."""
+    body = wp.tid()
+    art = body_to_articulation[body]
+    if art < 0 or articulation_response_dof_count[art] != size:
+        return
+    group = art_group_idx[art]
+    total = wp.spatial_matrix()
+    found = int(0)
+    for row in range(size):
+        for col in range(size):
+            if crba_body[group, row, col] != body:
+                continue
+            h = H_bar[group, row, col]
+            if h == 0.0:
+                continue
+            total += h * wp.outer(
+                joint_S_s[crba_dofs[group, row, 2 * col]], joint_S_s[crba_dofs[group, row, 2 * col + 1]]
+            )
+            found = 1
+    if found != 0:
+        body_I_c_bar[body] = body_I_c_bar[body] + total
