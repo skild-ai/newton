@@ -1,0 +1,1 @@
+Eliminated dense `(worlds, rows, rows)` Delassus (`C`, `C.grad`, `C_chain`) and implicit adjoint (`M`) allocations from `SolverSteel`'s differentiable implicit PGS adjoint via active-set compaction, compact direct LU for `m_act <= 64`, matrix-free 2x2-block-Jacobi right-preconditioned GMRES for `m_act > 64`, and rank-1 `C_bar` scatter directly into `J.grad` and `Y.grad`.

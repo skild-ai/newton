@@ -1,0 +1,782 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""Unit tests for the matrix-free, active-set-compacted Steel implicit adjoint (compact LU + GMRES)."""
+
+from __future__ import annotations
+
+import unittest
+
+import newton
+import numpy as np
+import warp as wp
+from newton._src.solvers.steel.differentiable import DifferentiableOptions
+from newton.solvers import SolverSteel
+from newton.tests.unittest_utils import add_function_test, get_test_devices
+
+
+def _cosine(a: np.ndarray, b: np.ndarray) -> float:
+    af = a.astype(np.float64).ravel()
+    bf = b.astype(np.float64).ravel()
+    na, nb = np.linalg.norm(af), np.linalg.norm(bf)
+    if na == 0.0 and nb == 0.0:
+        return 1.0
+    return float(np.dot(af, bf) / max(na * nb, 1e-30))
+
+
+def test_matrix_free_implicit_gmres_large_active_set(test, device):
+    """m_act > 64 (240 active rows) exercises matrix-free preconditioned GMRES and converges to < 1e-5 residual."""
+    world = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    world.add_ground_plane()
+    for k in range(30):
+        ox, oy = (k % 6) * 0.5, (k // 6) * 0.5
+        b0 = world.add_body(xform=wp.transform((ox, oy, 0.062), wp.quat_identity()), mass=1.0)
+        world.add_shape_box(b0, hx=0.06, hy=0.06, hz=0.06, cfg=newton.ModelBuilder.ShapeConfig(mu=0.6))
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.replicate(world, 2)
+    model = builder.finalize(device=device, requires_grad=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=8192)
+    solver = SolverSteel(
+        model,
+        iterations=40,
+        articulation_constraint_max=512,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        differentiable=True,
+        differentiable_options=DifferentiableOptions(
+            pgs_adjoint="implicit",
+            forward="production",
+            world_diagnostics=True,
+            implicit_regularization=1e-4,
+        ),
+    )
+    s0 = model.state(requires_grad=True)
+    s1 = model.state(requires_grad=True)
+    ctrl = model.control(requires_grad=True)
+    rng = np.random.default_rng(7)
+    qd = np.zeros(model.joint_dof_count, np.float32)
+    for k in range(2 * 30):
+        qd[k * 6 + 0] = rng.uniform(-1.0, 1.0)
+        qd[k * 6 + 1] = rng.uniform(-0.5, 0.5)
+        qd[k * 6 + 2] = -0.3
+    s0.joint_qd.assign(qd)
+    newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+    contacts = pipeline.contacts()
+    for _ in range(3):
+        pipeline.collide(s0, contacts)
+        solver.step(s0, s1, ctrl, contacts, 1.0 / 120.0)
+        s0, s1 = s1, s0
+
+    s2 = model.state(requires_grad=True)
+    tape = wp.Tape()
+    with tape:
+        pipeline.collide(s0, contacts)
+        solver.step(s0, s2, ctrl, contacts, 1.0 / 120.0)
+    seed = np.arange(1, model.joint_dof_count + 1, dtype=np.float32) / model.joint_dof_count
+    s2.joint_qd.grad.assign(seed)
+    tape.backward()
+    wp.synchronize_device(device)
+
+    sc = solver._differentiable_step._mf_implicit_scratch
+    m_act = sc["active_count"].numpy()
+    test.assertTrue(np.all(m_act > 64), f"Expected m_act > 64 to exercise GMRES, got {m_act}")
+    res_ratio = sc["beta_buf"].numpy() / np.maximum(sc["b_norm_buf"].numpy(), 1e-30)
+    test.assertTrue(np.all(res_ratio < 1e-5), f"GMRES residual ratio too high: {res_ratio}")
+    grad_qd = s0.joint_qd.grad.numpy()
+    test.assertTrue(np.all(np.isfinite(grad_qd)))
+    test.assertGreater(float(np.linalg.norm(grad_qd)), 0.1)
+    # Confirm zero dense C allocation on the step buffer.
+    cb = solver._differentiable_step.buffers(s2).contacts
+    test.assertEqual(cb.C.shape, (1, 1, 1))
+    test.assertEqual(len(cb.C_chain), 0)
+
+
+def test_matrix_free_implicit_cuda_graph_capture(test, device):
+    """Matrix-free implicit adjoint (both compact LU and GMRES paths) captures cleanly into CUDA graphs."""
+    if not wp.get_device(device).is_cuda:
+        test.skipTest("CUDA graph capture requires CUDA")
+    world = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    world.add_ground_plane()
+    b0 = world.add_body(xform=wp.transform((0.0, 0.0, 0.062), wp.quat_identity()), mass=1.0)
+    world.add_shape_box(b0, hx=0.06, hy=0.06, hz=0.06, cfg=newton.ModelBuilder.ShapeConfig(mu=0.6))
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.replicate(world, 4)
+    model = builder.finalize(device=device, requires_grad=True)
+    pipeline = newton.CollisionPipeline(model)
+    solver = SolverSteel(
+        model,
+        iterations=16,
+        articulation_constraint_max=128,
+        differentiable=True,
+        differentiable_options=DifferentiableOptions(
+            pgs_adjoint="implicit",
+            forward="production",
+            world_diagnostics=True,
+            implicit_regularization=1e-4,
+        ),
+    )
+    s0 = model.state(requires_grad=True)
+    s1 = model.state(requires_grad=True)
+    ctrl = model.control(requires_grad=True)
+    contacts = pipeline.contacts()
+    seed = np.ones(model.joint_dof_count, dtype=np.float32)
+
+    tape = wp.Tape()
+    with tape:
+        pipeline.collide(s0, contacts)
+        solver.step(s0, s1, ctrl, contacts, 1.0 / 60.0)
+    s1.joint_qd.grad.assign(seed)
+    tape.backward()
+    eager_grad = s0.joint_qd.grad.numpy().copy()
+
+    tape.zero()
+    with wp.ScopedCapture(device=device) as cap_f:
+        pipeline.collide(s0, contacts)
+        solver.step(s0, s1, ctrl, contacts, 1.0 / 60.0)
+    with wp.ScopedCapture(device=device) as cap_b:
+        tape.backward()
+
+    tape.zero()
+    wp.capture_launch(cap_f.graph)
+    s1.joint_qd.grad.assign(seed)
+    wp.capture_launch(cap_b.graph)
+    wp.synchronize_device(device)
+    graph_grad = s0.joint_qd.grad.numpy().copy()
+    test.assertGreater(_cosine(eager_grad, graph_grad), 0.999999)
+
+
+def test_matrix_free_gmres_unconverged_poisons_gradients(test, device):
+    """Coupled ill-conditioned >64-row system that fails GMRES convergence must poison rhs.grad, error, and status."""
+    from types import SimpleNamespace
+
+    from newton._src.solvers.steel.differentiable import DifferentiableStep
+    from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_MIMIC
+
+    rows = 80
+    rng = np.random.default_rng(0)
+    Q, _ = np.linalg.qr(rng.standard_normal((rows, rows)))
+    eigs = np.geomspace(1.0, 1.0e8, rows)
+    L = (Q * np.sqrt(eigs)).astype(np.float32)
+
+    J = wp.array(L[None, :, :], dtype=wp.float32, device=device, requires_grad=True)
+    Y = wp.array(L[None, :, :], dtype=wp.float32, device=device, requires_grad=True)
+    rhs = wp.zeros((1, rows), dtype=wp.float32, device=device, requires_grad=True)
+    lam = wp.zeros((1, rows), dtype=wp.float32, device=device, requires_grad=True)
+    diag = wp.array(np.sum(L * L, axis=1, keepdims=False)[None, :], dtype=wp.float32, device=device, requires_grad=True)
+    diag_raw = wp.array(np.sum(L * L, axis=1, keepdims=False)[None, :], dtype=wp.float32, device=device)
+    row_w = wp.ones((1, rows), dtype=wp.float32, device=device)
+    all_rows = wp.array([rows], dtype=wp.int32, device=device)
+    row_type = wp.full((1, rows), int(PGS_CONSTRAINT_TYPE_MIMIC), dtype=wp.int32, device=device)
+    zeros_i = wp.zeros((1, rows), dtype=wp.int32, device=device)
+    zeros_f = wp.zeros((1, rows), dtype=wp.float32, device=device)
+    error = wp.zeros(1, dtype=wp.float32, device=device)
+
+    solver_stub = SimpleNamespace(
+        model=SimpleNamespace(device=device),
+        _world_count=1,
+        _size_groups=[rows],
+        _n_arts_by_size={rows: 1},
+        _group_to_art={rows: wp.array([0], dtype=wp.int32, device=device)},
+        _art_to_world=wp.array([0], dtype=wp.int32, device=device),
+        _iterations=0,
+        _regularization_enabled=False,
+        _contact_torsion_enabled=False,
+        _friction_anchors_enabled=False,
+    )
+    diff = object.__new__(DifferentiableStep)
+    diff.solver = solver_stub
+    diff._mf_implicit_scratch = None
+    diff._tiled_sweeps = wp.get_device(device).is_cuda
+    diff.implicit_regularization = 0.0
+    diff.implicit_slide_tolerance = 1.0e-3
+    diff.implicit_refinement = 0
+    diff.production_forward = True
+    diff.world_diagnostics = True
+    diff.implicit_status = wp.zeros(2, dtype=wp.int32, device=device)
+    diff.world_groups_by_size = {
+        rows: (wp.array([0, 1], dtype=wp.int32, device=device), wp.array([0], dtype=wp.int32, device=device))
+    }
+
+    c_stub = SimpleNamespace(
+        rows=rows,
+        J={rows: J},
+        Y={rows: Y},
+        impulses=[lam],
+        row_type=row_type,
+        row_parent=zeros_i,
+        row_mu=zeros_f,
+        diag=diag,
+        diag_raw=diag_raw,
+        torsion_group=zeros_i,
+        torsion_radius=zeros_f,
+        ring=zeros_i,
+    )
+    b_stub = SimpleNamespace(diagnostics=lambda: SimpleNamespace(implicit_error=error))
+
+    tape = wp.Tape()
+    with tape:
+        diff._record_implicit_adjoint(b_stub, c_stub, all_rows, rhs, row_w)
+    lam.grad.assign(rng.standard_normal((1, rows)).astype(np.float32))
+    tape.backward()
+    wp.synchronize_device(device)
+
+    status = diff.implicit_status.numpy()
+    test.assertGreater(int(status[1]), 0, f"Expected singular/non-converged status > 0, got {status}")
+    test.assertTrue(np.all(np.isnan(rhs.grad.numpy())), "Expected NaN rhs.grad on unconverged GMRES solve")
+    test.assertTrue(np.isnan(float(error.numpy()[0])), "Expected NaN implicit_error on unconverged GMRES solve")
+
+
+def test_matrix_free_three_size_groups_production(test, device):
+    """Three distinct articulation size groups with world_diagnostics=True must not read a dummy C."""
+    world = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    world.add_ground_plane()
+    # Group 1: 6-DOF free rigid box
+    b0 = world.add_body(xform=wp.transform((0.0, 0.0, 0.062), wp.quat_identity()), mass=1.0)
+    world.add_shape_box(b0, hx=0.05, hy=0.05, hz=0.05, cfg=newton.ModelBuilder.ShapeConfig(mu=0.6))
+    # Group 2: 7-DOF 2-link articulation
+    l1a = world.add_link(mass=1.0)
+    world.add_shape_box(l1a, hx=0.05, hy=0.05, hz=0.05)
+    l1b = world.add_link(mass=0.8)
+    world.add_shape_box(l1b, hx=0.04, hy=0.04, hz=0.04)
+    j1a = world.add_joint_free(l1a, parent_xform=wp.transform((0.4, 0.0, 0.12), wp.quat_identity()))
+    j1b = world.add_joint_revolute(
+        parent=l1a,
+        child=l1b,
+        axis=(0.0, 1.0, 0.0),
+        parent_xform=wp.transform((0.0, 0.0, -0.05), wp.quat_identity()),
+        child_xform=wp.transform((0.0, 0.0, 0.05), wp.quat_identity()),
+    )
+    world.add_articulation([j1a, j1b])
+    # Group 3: 8-DOF 3-link articulation
+    l2a = world.add_link(mass=1.0)
+    world.add_shape_box(l2a, hx=0.05, hy=0.05, hz=0.05)
+    l2b = world.add_link(mass=0.8)
+    world.add_shape_box(l2b, hx=0.04, hy=0.04, hz=0.04)
+    l2c = world.add_link(mass=0.6)
+    world.add_shape_box(l2c, hx=0.04, hy=0.04, hz=0.04)
+    j2a = world.add_joint_free(l2a, parent_xform=wp.transform((0.8, 0.0, 0.18), wp.quat_identity()))
+    j2b = world.add_joint_revolute(
+        parent=l2a,
+        child=l2b,
+        axis=(0.0, 1.0, 0.0),
+        parent_xform=wp.transform((0.0, 0.0, -0.05), wp.quat_identity()),
+        child_xform=wp.transform((0.0, 0.0, 0.05), wp.quat_identity()),
+    )
+    j2c = world.add_joint_revolute(
+        parent=l2b,
+        child=l2c,
+        axis=(0.0, 1.0, 0.0),
+        parent_xform=wp.transform((0.0, 0.0, -0.05), wp.quat_identity()),
+        child_xform=wp.transform((0.0, 0.0, 0.05), wp.quat_identity()),
+    )
+    world.add_articulation([j2a, j2b, j2c])
+
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.replicate(world, 2)
+    model = builder.finalize(device=device, requires_grad=True)
+    pipeline = newton.CollisionPipeline(model)
+    solver = SolverSteel(
+        model,
+        iterations=16,
+        differentiable=True,
+        differentiable_options=DifferentiableOptions(
+            pgs_adjoint="implicit",
+            forward="production",
+            world_diagnostics=True,
+            implicit_regularization=1e-4,
+        ),
+    )
+    test.assertGreaterEqual(len(solver._size_groups), 3)
+    test.assertFalse(solver._differentiable_step._skip_dense_C)
+
+    s0 = model.state(requires_grad=True)
+    s1 = model.state(requires_grad=True)
+    ctrl = model.control(requires_grad=True)
+    newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+    contacts = pipeline.contacts()
+    tape = wp.Tape()
+    with tape:
+        pipeline.collide(s0, contacts)
+        solver.step(s0, s1, ctrl, contacts, 1.0 / 60.0)
+    s1.joint_qd.grad.fill_(1.0)
+    tape.backward()
+    wp.synchronize_device(device)
+    test.assertTrue(np.all(np.isfinite(s0.joint_qd.grad.numpy())))
+
+
+def test_matrix_free_vlim_65_rows_no_truncation(test, device):
+    """65 mobile velocity-limit rows must all be collected and reconstructed (never truncated at 64)."""
+    from newton._src.solvers.steel import differentiable_implicit_mf as imf
+    from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT
+
+    n = 65
+    row_count = wp.array([n], dtype=wp.int32, device=device)
+    row_type = wp.full((1, n), int(PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT), dtype=wp.int32, device=device)
+    diag_raw = wp.full((1, n), 2.0, dtype=wp.float32, device=device)
+    active_rows = wp.zeros((1, n), dtype=wp.int32, device=device)
+    active_count = wp.zeros(1, dtype=wp.int32, device=device)
+    unsupported = wp.zeros(1, dtype=wp.int32, device=device)
+
+    wp.launch(
+        imf.mf_collect_vlim_rows,
+        dim=1,
+        inputs=[row_count, row_type, diag_raw],
+        outputs=[active_rows, active_count, unsupported],
+        device=device,
+    )
+    test.assertEqual(int(active_count.numpy()[0]), n)
+
+    # Diagonal system C_ll = 2 I, change = 4.0 -> exact impulses = 2.0 on all 65 rows.
+    J = wp.zeros((n, n, 1), dtype=wp.float32, device=device)
+    Y = wp.zeros((n, n, 1), dtype=wp.float32, device=device)
+    j_np = np.zeros((n, n, 1), dtype=np.float32)
+    y_np = np.zeros((n, n, 1), dtype=np.float32)
+    for i in range(n):
+        j_np[i, i, 0] = 1.0
+        y_np[i, i, 0] = 2.0
+    J.assign(j_np)
+    Y.assign(y_np)
+    wg_start = wp.array([0, n], dtype=wp.int32, device=device)
+    wg_groups = wp.array(np.arange(n, dtype=np.int32), dtype=wp.int32, device=device)
+    dv = wp.zeros((n, 1), dtype=wp.float32, device=device)
+    change = wp.full((1, n), 4.0, dtype=wp.float32, device=device)
+    impulses = wp.zeros((1, n), dtype=wp.float32, device=device)
+
+    wp.launch(
+        imf.mf_solve_vlim_large,
+        dim=1,
+        inputs=[active_count, active_rows, diag_raw, change, J, Y, wg_start, wg_groups, 1, dv, J, Y, wg_start, wg_groups, 0, dv],
+        outputs=[impulses],
+        device=device,
+    )
+    np.testing.assert_allclose(impulses.numpy()[0], np.full(n, 2.0, dtype=np.float32), atol=1e-5)
+
+
+def test_matrix_free_gmres_refinement_and_error(test, device):
+    """m_act > 64 with implicit_refinement=1 and world_diagnostics=True computes finite positive implicit_error."""
+    world = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    world.add_ground_plane()
+    for k in range(30):
+        ox, oy = (k % 6) * 0.5, (k // 6) * 0.5
+        b0 = world.add_body(xform=wp.transform((ox, oy, 0.062), wp.quat_identity()), mass=1.0)
+        world.add_shape_box(b0, hx=0.06, hy=0.06, hz=0.06, cfg=newton.ModelBuilder.ShapeConfig(mu=0.6))
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.replicate(world, 1)
+    model = builder.finalize(device=device, requires_grad=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=4096, deterministic=True)
+    solver = SolverSteel(
+        model,
+        iterations=40,
+        articulation_constraint_max=512,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        differentiable=True,
+        differentiable_options=DifferentiableOptions(
+            pgs_adjoint="implicit",
+            forward="production",
+            world_diagnostics=True,
+            implicit_regularization=1e-2,
+            implicit_refinement=1,
+        ),
+    )
+    s0 = model.state(requires_grad=True)
+    s1 = model.state(requires_grad=True)
+    ctrl = model.control(requires_grad=True)
+    rng = np.random.default_rng(7)
+    qd = np.zeros(model.joint_dof_count, np.float32)
+    for k in range(30):
+        qd[k * 6 + 0] = rng.uniform(-1.0, 1.0)
+        qd[k * 6 + 1] = rng.uniform(-0.5, 0.5)
+        qd[k * 6 + 2] = -0.3
+    s0.joint_qd.assign(qd)
+    newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+    contacts = pipeline.contacts()
+    for _ in range(3):
+        pipeline.collide(s0, contacts)
+        solver.step(s0, s1, ctrl, contacts, 1.0 / 120.0)
+        s0, s1 = s1, s0
+
+    s2 = model.state(requires_grad=True)
+    tape = wp.Tape()
+    with tape:
+        pipeline.collide(s0, contacts)
+        solver.step(s0, s2, ctrl, contacts, 1.0 / 120.0)
+    s2.joint_qd.grad.assign(np.arange(1, model.joint_dof_count + 1, dtype=np.float32) / model.joint_dof_count)
+    tape.backward()
+    wp.synchronize_device(device)
+
+    err = float(solver.differentiable_diagnostics(s2).implicit_error.numpy()[0])
+    test.assertTrue(np.isfinite(err) and err > 0.0, f"Expected finite positive implicit_error, got {err}")
+    test.assertTrue(np.all(np.isfinite(s0.joint_qd.grad.numpy())))
+
+
+def test_matrix_free_gmres_unconverged_correction_poisons_gradients(test, device):
+    """Non-converged GMRES correction solve flags the world unconverged and poisons gradients and error."""
+    from types import SimpleNamespace
+
+    from newton._src.solvers.steel.differentiable import DifferentiableStep
+    from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_MIMIC
+
+    n = 80
+    eps = 1e-6
+    rng = np.random.default_rng(7)
+    q_mat, _ = np.linalg.qr(rng.normal(size=(n, n)))
+    L = (q_mat @ np.diag(np.sqrt(np.geomspace(1e-6, 1.0, n)))).astype(np.float32)
+    C = L @ L.T
+
+    def _arr(x, dtype=wp.float32, grad=False):
+        return wp.array(np.asarray(x), dtype=dtype, device=device, requires_grad=grad)
+
+    def _zeros(shape, dtype=wp.float32, grad=False):
+        return wp.zeros(shape, dtype=dtype, device=device, requires_grad=grad)
+
+    step = DifferentiableStep.__new__(DifferentiableStep)
+    step.solver = SimpleNamespace(
+        model=SimpleNamespace(device=device),
+        _world_count=1,
+        _size_groups=[n],
+        _n_arts_by_size={n: 1},
+        _group_to_art={n: _arr([0], wp.int32)},
+        _art_to_world=_arr([0], wp.int32),
+        _iterations=1,
+        _regularization_enabled=False,
+        _contact_torsion_enabled=False,
+        _friction_anchors_enabled=False,
+    )
+    step.world_groups_by_size = {n: (_arr([0, 1], wp.int32), _arr([0], wp.int32))}
+    step._mf_implicit_scratch = None
+    step.implicit_regularization = eps
+    step.implicit_slide_tolerance = 1e-3
+    step.implicit_refinement = 0
+    step.world_diagnostics = True
+    step.production_forward = True
+    step._tiled_sweeps = False
+    step.implicit_status = _zeros(2, wp.int32)
+
+    lam = _arr(np.ones((1, n), dtype=np.float32), grad=True)
+    c = SimpleNamespace(
+        rows=n,
+        J={n: _arr(L[None], grad=True)},
+        Y={n: _arr(L[None], grad=True)},
+        diag=_arr(np.diag(C)[None], grad=True),
+        diag_raw=_arr(np.diag(C)[None]),
+        impulses=[None, lam],
+        row_type=_arr(np.full((1, n), PGS_CONSTRAINT_TYPE_MIMIC, dtype=np.int32), wp.int32),
+        row_parent=_zeros((1, n), wp.int32),
+        row_mu=_zeros((1, n)),
+        torsion_group=_zeros((1, n), wp.int32),
+        torsion_radius=_zeros((1, n)),
+        ring=_zeros((1, n), wp.int32),
+    )
+    rhs = _arr(-(C @ np.ones(n, dtype=np.float32))[None], grad=True)
+    count = _arr([n], wp.int32)
+    row_w = _zeros((1, n))
+    error = _zeros(1)
+    buf = SimpleNamespace(diagnostics=lambda: SimpleNamespace(implicit_error=error))
+
+    tape = wp.Tape()
+    with tape:
+        step._record_implicit_adjoint(buf, c, count, rhs, row_w)
+    seed = ((C + eps * np.diag(np.diag(C))) @ rng.normal(size=n)).astype(np.float32)
+    lam.grad.assign(seed[None])
+    tape.backward()
+    wp.synchronize_device(device)
+
+    status = step.implicit_status.numpy()
+    test.assertEqual(int(status[0]), 0)
+    test.assertGreater(int(status[1]), 0, f"Expected unconverged correction status > 0, got {status}")
+    test.assertTrue(np.isnan(error.numpy()[0]), f"Expected NaN implicit_error, got {error.numpy()[0]}")
+    test.assertTrue(np.all(np.isnan(rhs.grad.numpy())), "Expected NaN-poisoned rhs.grad on unconverged correction")
+
+
+def test_matrix_free_non_contact_rows_sized_and_skipped(test, device):
+    """Free-space steps skip _solve_dense_rows when no non-contact rows exist, and size by non-contact bound when limits are on."""
+    world = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    l0 = world.add_link(mass=1.0)
+    l1 = world.add_link(mass=0.8)
+    j0 = world.add_joint_free(l0, parent_xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()))
+    j1 = world.add_joint_revolute(
+        parent=l0,
+        child=l1,
+        axis=(0.0, 1.0, 0.0),
+        parent_xform=wp.transform((0.0, 0.0, -0.1), wp.quat_identity()),
+        child_xform=wp.transform((0.0, 0.0, 0.1), wp.quat_identity()),
+        limit_lower=-0.5,
+        limit_upper=0.5,
+    )
+    world.add_articulation([j0, j1])
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.replicate(world, 2)
+    model = builder.finalize(device=device, requires_grad=True)
+
+    # limits=False, contacts=None: no non-contact rows possible -> _solve_dense_rows skipped.
+    solver_free = SolverSteel(
+        model,
+        iterations=8,
+        articulation_constraint_max=384,
+        enable_joint_limits=False,
+        differentiable=True,
+        differentiable_options=DifferentiableOptions(pgs_adjoint="implicit", forward="production"),
+    )
+    s0, s1 = model.state(requires_grad=True), model.state(requires_grad=True)
+    ctrl = model.control(requires_grad=True)
+    newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+    tape = wp.Tape()
+    with tape:
+        solver_free.step(s0, s1, ctrl, None, 1.0 / 60.0)
+    test.assertIsNone(s1._steel_differentiable_buffers.contacts)
+    s1.joint_qd.grad.fill_(1.0)
+    tape.backward()
+    wp.synchronize_device(device)
+    test.assertTrue(np.all(np.isfinite(s0.joint_qd.grad.numpy())))
+
+    # limits=True, contacts=None: row buffers sized to finite limit rows (2), not 384.
+    solver_lim = SolverSteel(
+        model,
+        iterations=8,
+        articulation_constraint_max=384,
+        enable_joint_limits=True,
+        differentiable=True,
+        differentiable_options=DifferentiableOptions(pgs_adjoint="implicit", forward="production"),
+    )
+    s0, s1 = model.state(requires_grad=True), model.state(requires_grad=True)
+    ctrl = model.control(requires_grad=True)
+    newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+    tape = wp.Tape()
+    with tape:
+        solver_lim.step(s0, s1, ctrl, None, 1.0 / 60.0)
+    c = s1._steel_differentiable_buffers.contacts
+    test.assertIsNotNone(c)
+    test.assertEqual(c.rows, 2)
+    s1.joint_qd.grad.fill_(1.0)
+    tape.backward()
+    wp.synchronize_device(device)
+    test.assertTrue(np.all(np.isfinite(s0.joint_qd.grad.numpy())))
+
+
+def test_matrix_free_shared_row_grad_pool_multistep_replay(test, device):
+    """Multi-step contact rollout shares row-grad pool and Y across steps and replays identically."""
+    world = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    world.add_ground_plane()
+    b0 = world.add_body(xform=wp.transform((0.0, 0.0, 0.08), wp.quat_identity()), mass=1.0)
+    world.add_shape_box(b0, hx=0.05, hy=0.05, hz=0.05, cfg=newton.ModelBuilder.ShapeConfig(mu=0.6))
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.replicate(world, 2)
+    model = builder.finalize(device=device, requires_grad=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=256, deterministic=True)
+
+    solver_prod = SolverSteel(
+        model,
+        iterations=24,
+        articulation_constraint_max=64,
+        nesterov_momentum=False,
+        contact_warmstart=False,
+        friction_anchor_beta=0.0,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        differentiable=True,
+        differentiable_options=DifferentiableOptions(
+            pgs_adjoint="implicit", forward="production", implicit_regularization=1e-2
+        ),
+    )
+    solver_ref = SolverSteel(
+        model,
+        iterations=24,
+        articulation_constraint_max=64,
+        nesterov_momentum=False,
+        contact_warmstart=False,
+        friction_anchor_beta=0.0,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        differentiable=True,
+        differentiable_options=DifferentiableOptions(
+            pgs_adjoint="implicit", forward="mirrored", implicit_regularization=1e-2
+        ),
+    )
+
+    def _run_rollout(solver):
+        states = [model.state(requires_grad=True) for _ in range(4)]
+        ctrl = model.control(requires_grad=True)
+        qd0 = np.array([0.4, -0.2, -1.5, 0.1, 0.0, 0.0, -0.3, 0.5, -1.2, 0.0, 0.2, 0.0], dtype=np.float32)
+        grads = []
+        for _replay in range(2):
+            for st in states:
+                st.joint_q.grad.zero_()
+                st.joint_qd.grad.zero_()
+            states[0].joint_q.assign(model.joint_q)
+            states[0].joint_qd.assign(qd0)
+            newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+            contacts = pipeline.contacts()
+            tape = wp.Tape()
+            with tape:
+                for k in range(3):
+                    pipeline.collide(states[k], contacts)
+                    solver.step(states[k], states[k + 1], ctrl, contacts, 1.0 / 60.0)
+            states[-1].joint_qd.grad.assign(np.arange(1, 13, dtype=np.float32) / 12.0)
+            tape.backward()
+            wp.synchronize_device(device)
+            grads.append(states[0].joint_qd.grad.numpy().copy())
+        return states, grads
+
+    states_prod, grads_prod = _run_rollout(solver_prod)
+    _, grads_ref = _run_rollout(solver_ref)
+
+    # All 3 steps share the same row-grad pool and Y dict.
+    c1 = states_prod[1]._steel_differentiable_buffers.contacts
+    c2 = states_prod[2]._steel_differentiable_buffers.contacts
+    c3 = states_prod[3]._steel_differentiable_buffers.contacts
+    test.assertIsNotNone(c1.shared_row_grad_pool)
+    test.assertIs(c1.shared_row_grad_pool, c2.shared_row_grad_pool)
+    test.assertIs(c2.shared_row_grad_pool, c3.shared_row_grad_pool)
+    test.assertIs(c1.Y[6], c2.Y[6])
+    test.assertIs(c2.Y[6], c3.Y[6])
+
+    # Replay 1 and replay 2 are identical, and match mirrored implicit reference in both direction and norm.
+    np.testing.assert_allclose(grads_prod[0], grads_prod[1], rtol=0.0, atol=1.0e-6)
+    cos = float(np.dot(grads_prod[0], grads_ref[0]) / (np.linalg.norm(grads_prod[0]) * np.linalg.norm(grads_ref[0])))
+    test.assertGreater(cos, 0.9999)
+    np.testing.assert_allclose(grads_prod[0], grads_ref[0], rtol=1.0e-3, atol=1.0e-4)
+
+
+def test_matrix_free_runtime_joint_limit_edits(test, device):
+    """In-place joint-limit edits (unlimited->finite, added sides, and CUDA graph replay) match fresh solver grads."""
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    l0 = builder.add_link(mass=1.0)
+    l1 = builder.add_link(mass=1.0)
+    j0 = builder.add_joint_prismatic(
+        parent=-1, child=l0, axis=(1.0, 0.0, 0.0), limit_lower=-1.0e20, limit_upper=1.0e20
+    )
+    j1 = builder.add_joint_prismatic(
+        parent=l0, child=l1, axis=(0.0, 1.0, 0.0), limit_lower=-0.1, limit_upper=1.0e20
+    )
+    builder.add_articulation([j0, j1])
+    model = builder.finalize(device=device, requires_grad=True)
+
+    opts = DifferentiableOptions(pgs_adjoint="implicit", forward="production", world_diagnostics=True)
+    solver_before = SolverSteel(model, iterations=16, enable_joint_limits=True, differentiable=True, differentiable_options=opts)
+
+    # 1. Unlimited -> finite and 1-sided -> 2-sided without recreating solver (with and without notify).
+    model.joint_limit_lower.assign(np.array([-0.1, -0.1], dtype=np.float32))
+    model.joint_limit_upper.assign(np.array([0.1, 0.1], dtype=np.float32))
+
+    solver_after = SolverSteel(model, iterations=16, enable_joint_limits=True, differentiable=True, differentiable_options=opts)
+
+    def _run_step(solver):
+        s0, s1 = model.state(requires_grad=True), model.state(requires_grad=True)
+        ctrl = model.control(requires_grad=True)
+        s0.joint_q.assign(np.array([0.2, 0.2], dtype=np.float32))
+        s0.joint_qd.assign(np.array([1.0, 1.0], dtype=np.float32))
+        newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+        tape = wp.Tape()
+        with tape:
+            solver.step(s0, s1, ctrl, None, 0.01)
+        s1.joint_qd.grad.fill_(1.0)
+        tape.backward()
+        wp.synchronize_device(device)
+        return s1.joint_qd.numpy().copy(), s0.joint_qd.grad.numpy().copy(), solver.differentiable_diagnostics(s1).flags.numpy().copy()
+
+    qd_b, g_b, f_b = _run_step(solver_before)
+    qd_a, g_a, f_a = _run_step(solver_after)
+    np.testing.assert_allclose(qd_b, qd_a, rtol=0.0, atol=1.0e-6)
+    np.testing.assert_allclose(g_b, g_a, rtol=1.0e-5, atol=1.0e-5)
+    np.testing.assert_array_equal(f_b, f_a)
+    test.assertLess(float(g_b[0]), 0.1)
+
+    # 2. CUDA graph replay after in-place limit edit (unlimited -> finite inside replayed graph).
+    if wp.get_device(device).is_cuda:
+        model.joint_limit_lower.assign(np.array([-1.0e20, -1.0e20], dtype=np.float32))
+        model.joint_limit_upper.assign(np.array([1.0e20, 1.0e20], dtype=np.float32))
+        solver_g = SolverSteel(model, iterations=16, enable_joint_limits=True, differentiable=True, differentiable_options=opts)
+        s0, s1 = model.state(requires_grad=True), model.state(requires_grad=True)
+        ctrl = model.control(requires_grad=True)
+        s0.joint_q.assign(np.array([0.2, 0.2], dtype=np.float32))
+        s0.joint_qd.assign(np.array([1.0, 1.0], dtype=np.float32))
+        newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+        tape = wp.Tape()
+        # Warmup + capture while limits are unlimited.
+        with tape:
+            solver_g.step(s0, s1, ctrl, None, 0.01)
+        s1.joint_qd.grad.fill_(1.0)
+        tape.backward()
+        tape.reset()
+        s0.joint_qd.grad.zero_()
+        with wp.ScopedCapture(device=device) as cap_fwd:
+            with tape:
+                solver_g.step(s0, s1, ctrl, None, 0.01)
+        with wp.ScopedCapture(device=device) as cap_bwd:
+            s0.joint_qd.grad.zero_()
+            s1.joint_qd.grad.fill_(1.0)
+            tape.backward()
+        # Edit limits in place and replay captured graphs.
+        model.joint_limit_lower.assign(np.array([-0.1, -0.1], dtype=np.float32))
+        model.joint_limit_upper.assign(np.array([0.1, 0.1], dtype=np.float32))
+        wp.capture_launch(cap_fwd.graph)
+        wp.capture_launch(cap_bwd.graph)
+        wp.synchronize_device(device)
+        np.testing.assert_allclose(s0.joint_qd.grad.numpy(), g_a, rtol=1.0e-5, atol=1.0e-5)
+
+
+class TestSteelDifferentiableImplicitMF(unittest.TestCase):
+    pass
+
+
+devices = get_test_devices()
+add_function_test(
+    TestSteelDifferentiableImplicitMF,
+    "test_matrix_free_implicit_gmres_large_active_set",
+    test_matrix_free_implicit_gmres_large_active_set,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableImplicitMF,
+    "test_matrix_free_implicit_cuda_graph_capture",
+    test_matrix_free_implicit_cuda_graph_capture,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableImplicitMF,
+    "test_matrix_free_gmres_unconverged_poisons_gradients",
+    test_matrix_free_gmres_unconverged_poisons_gradients,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableImplicitMF,
+    "test_matrix_free_three_size_groups_production",
+    test_matrix_free_three_size_groups_production,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableImplicitMF,
+    "test_matrix_free_vlim_65_rows_no_truncation",
+    test_matrix_free_vlim_65_rows_no_truncation,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableImplicitMF,
+    "test_matrix_free_gmres_refinement_and_error",
+    test_matrix_free_gmres_refinement_and_error,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableImplicitMF,
+    "test_matrix_free_gmres_unconverged_correction_poisons_gradients",
+    test_matrix_free_gmres_unconverged_correction_poisons_gradients,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableImplicitMF,
+    "test_matrix_free_non_contact_rows_sized_and_skipped",
+    test_matrix_free_non_contact_rows_sized_and_skipped,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableImplicitMF,
+    "test_matrix_free_shared_row_grad_pool_multistep_replay",
+    test_matrix_free_shared_row_grad_pool_multistep_replay,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableImplicitMF,
+    "test_matrix_free_runtime_joint_limit_edits",
+    test_matrix_free_runtime_joint_limit_edits,
+    devices=devices,
+)
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
