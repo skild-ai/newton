@@ -8063,6 +8063,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._mf_rhs_unbiased = wp.zeros(
             (worlds, rows) if self._velocity_iterations else (1, 1), dtype=wp.float32, device=device
         )
+        self._block_mf_rhs = self._mf_rhs
         if self._contact_warmstart:
             self._ws_prev_mf_impulses = wp.zeros((worlds, rows), dtype=wp.float32, device=device)
             self._ws_prev_mf_row_type = wp.full((worlds, rows), -1, dtype=wp.int32, device=device)
@@ -8589,6 +8590,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
 
     def _pack_mf_meta(self, mf_rhs: wp.array) -> None:
+        # The immediate pinch block's free-body rows read this phase's right-hand side.
+        self._block_mf_rhs = mf_rhs
         if self._immediate_colors is not None:
             self._immediate_mf_rhs = mf_rhs
         if self._pack_mf_meta_kernel is None:

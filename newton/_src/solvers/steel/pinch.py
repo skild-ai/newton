@@ -19,6 +19,11 @@ What the two responses share (this module):
   (worlds missing the target at 256 and 1,024 worlds) and cost the cross-slide table 15% at 256 worlds, and no task
   gained. Contacts within one articulation keep their own
   rows.
+- Members on static geometry (immediate response): once a free body is pinched, its contacts with static geometry join
+  its block, though they are no candidates. Left on the sweep, a box held by fingers that press it onto a table had its
+  table row converge against the exact finger block at the hand's mass ratio to the box, and sank (box turn at 4
+  substeps and 16 iterations: 2.5 mm deep with blocks against 1.4 mm without; 0.9 mm with these members). Their rows
+  are matrix-free, numbered from MF_ROW in the block's row list.
 - Opposition (``mark_box``, ``candidates``): a body is pinched when its candidates push it from opposite sides, the
   shortest vector in the convex hull of their unit normals being shorter than OPPOSE = 0.5: two normals more than 120
   degrees apart, a tripod at 120 degrees, flat pads on both sides however many points each touches. Steel's speculative
@@ -64,6 +69,9 @@ GCAP = (KMAX // KG) * NB * NB  # a world's block matrices
 STATUS_OVERFLOW = 1
 STATUS_NO_CLOSED_FORM = 2
 STATUS_CANDIDATES_FULL = 4  # more candidates or bodies than a world's search holds: the rest were not searched
+# A block row id at or past MF_ROW names the response's other row family (the immediate response's free-body rows,
+# MF_ROW + the row); every id below it is a row of the family ``row_parent`` and the solve's ``impulses`` index.
+MF_ROW = 1 << 24
 COUPLING = 0.05
 TAU = 0.75
 OPPOSE = 0.5
@@ -647,7 +655,8 @@ def write_block_row(
     if slot % 3 == 0:
         blk_creg[world, slot] = creg
         blk_mu[world, slot] = mu
-        if row_parent.shape[1] > 1:
+        # A row of the other family (MF_ROW) pools no patch load: its friction carries its own normal's.
+        if row_parent.shape[1] > 1 and row < MF_ROW:
             p = row_parent[world, row]
             if p >= 0 and p != row:
                 nxt = -2 - p
@@ -684,6 +693,8 @@ _BLOCK_LOOP = """
     // A setup may drop the rows' regularization (a block table prepared for the position solve, reused for velocity).
     float creg_scale = 1.0f;
 {setup}
+    // The impulse of a block row id (a response with a second row family resolves MF_ROW ids here).
+    auto lam_ref = [&](int row) -> float& {{ {lam_ref} }};
     for (int g = 0; g < ng; ++g) {{
         const int base = 3 * gs[g];
         const int n = 3 * (gs[g + 1] - gs[g]);
@@ -703,12 +714,12 @@ _BLOCK_LOOP = """
                     row = rowid[nx];
                     if (row == self_row) break;
                     const int local = nx - base;
-                    ld += (local >= 0 && local < n) ? x[local] : lam[row];
+                    ld += (local >= 0 && local < n) ? x[local] : lam_ref(row);
                     nx = next[nx];
                 }} else {{
                     row = -2 - nx;
                     if (row == self_row) break;
-                    ld += lam[row];
+                    ld += lam_ref(row);
                     // The walk may come back into this block past a partner outside it: read that partner live.
                     const int p2 = parent[row];
                     nx = -1;
@@ -728,14 +739,19 @@ _BLOCK_LOOP = """
 """
 
 
-def block_loop_snippet(body: str, setup: str = "") -> str:
+def block_loop_snippet(body: str, setup: str = "", lam_ref: str = "return lam[row];") -> str:
     """The warp-per-world loop over a world's blocks around ``body`` (CUDA). The kernel's parameters include
     ``tile``, ``world_count``, ``blk_gs``, ``blk_goff``, ``blk_ng``, ``G``, the row table (``blk_rowid``, ``blk_next``,
-    ``blk_creg``, ``blk_mu``), ``row_parent`` and ``impulses``."""
-    return _BLOCK_LOOP.format(WW=WARP_WORLDS, NB=NB, KMAX=KMAX, SLOTS=3 * KMAX, GCAP=GCAP, setup=setup, body=body)
+    ``blk_creg``, ``blk_mu``), ``row_parent`` and ``impulses``. ``lam_ref`` is the body of ``lam_ref(row)``, a block
+    row id's impulse (by reference)."""
+    return _BLOCK_LOOP.format(
+        WW=WARP_WORLDS, NB=NB, KMAX=KMAX, SLOTS=3 * KMAX, GCAP=GCAP, setup=setup, body=body, lam_ref=lam_ref
+    )
 
 
-def block_solve_snippet(inner_max: int, residual: str, apply: str, setup: str = "") -> str:
+def block_solve_snippet(
+    inner_max: int, residual: str, apply: str, setup: str = "", lam_ref: str = "return lam[row];"
+) -> str:
     """CUDA: every block of a world solved against the current velocities. ``residual`` sets ``u``, row ``ra``'s velocity
     error (block row ``a``); ``apply`` moves the velocities by the impulse change ``s_x - s_l0`` of the block's rows
     ``rowid[base + a]``. Besides ``block_loop_snippet``'s parameters the kernel takes ``blk_L`` and ``friction``.
@@ -751,13 +767,13 @@ def block_solve_snippet(inner_max: int, residual: str, apply: str, setup: str = 
             float u = 0.0f;
 {residual}
             s_u[a] = u;
-            s_l0[a] = lam[ra];
+            s_l0[a] = lam_ref(ra);
             s_x[a] = s_l0[a];
         }}
         __syncwarp();
         const float pinch_L = blk_L.data[world * {KMAX} + g];
 {solve_snippet(inner_max)}
-        for (int a = lane; a < n; a += 32) lam[rowid[base + a]] = s_x[a];
+        for (int a = lane; a < n; a += 32) lam_ref(rowid[base + a]) = s_x[a];
         __syncwarp();
 {apply}
 """
@@ -770,7 +786,7 @@ def block_solve_snippet(inner_max: int, residual: str, apply: str, setup: str = 
     float* s_l0 = s_l0_all + wid * {NB};
     float* s_x = s_x_all + wid * {NB};
 {setup}"""
-    return block_loop_snippet(body, decl)
+    return block_loop_snippet(body, decl, lam_ref)
 
 
 @cache

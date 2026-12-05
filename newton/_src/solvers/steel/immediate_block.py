@@ -12,6 +12,11 @@ between two free bodies are matrix-free rows and stay with the sweep). This modu
 - the couplings and block matrices, ``G = J Y`` (``_couple``, ``_build``), and each block's row of the shared row table (``_build``);
 - the block solve (``_solve``) against the world velocity, whose impulse change moves it by ``Y dlambda``.
 
+A block also takes the contacts of its free bodies with static or kinematic geometry (``_attach``): free-body rows,
+whose ``J`` and ``Y = H^-1 J^T`` live on the body's six DOFs. They never start a block, but without them a pinched box
+resting on the table converges at the mass ratio again, between the block that holds it to the fingers and the table
+row the sweep solves alone: at 2 substeps x 16 iterations two descending arms pressed such a box 5 mm into the table.
+
 The search runs once per step (the rows are fixed for the step); every sweep of the step then solves the blocks at its
 iteration boundaries (``SolverSteel._launch_pgs_solve``), and a step without a block keeps the fused sweep.
 """
@@ -27,7 +32,10 @@ from .friction_patches import WARP_DETERMINISM_OFF
 from .kernels import PGS_CONSTRAINT_TYPE_CONTACT, PGS_CONSTRAINT_TYPE_FRICTION, PGS_LOCAL_SOLVE_OWNER_GENERAL
 from .pinch import (
     INNER_IMMEDIATE,
+    KG,
     KMAX,
+    MF_ROW,
+    STATUS_OVERFLOW,
     WARP_WORLDS,
     PinchSearch,
     block_slot,
@@ -144,6 +152,146 @@ def _entry(J: wp.array3d[float], Y: wp.array3d[float], world: int, ra: int, rb: 
     return value
 
 
+@wp.func
+def _dense_free(dense: wp.array3d[float], free: wp.array3d[float], dof: int, world: int, r: int, m: int):
+    """A dense row's entries on a free body's six DOFs (from ``dof``) dotted with one side of a free-body row."""
+    value = float(0.0)
+    if dof >= 0:
+        for k in range(6):
+            value += dense[world, r, dof + k] * free[world, m, k]
+    return value
+
+
+@wp.func
+def _free_free(a: wp.array3d[float], dof_a: int, b: wp.array3d[float], dof_b: int, world: int, ma: int, mb: int):
+    """One side of free-body row ``ma`` dotted with one side of ``mb`` where both act on the same body."""
+    value = float(0.0)
+    if dof_a >= 0 and dof_a == dof_b:
+        for k in range(6):
+            value += a[world, ma, k] * b[world, mb, k]
+    return value
+
+
+@wp.func
+def _g_entry(
+    J: wp.array3d[float],
+    Y: wp.array3d[float],
+    mf_J_a: wp.array3d[float],
+    mf_J_b: wp.array3d[float],
+    mf_Y_a: wp.array3d[float],
+    mf_Y_b: wp.array3d[float],
+    mf_dof_a: wp.array2d[int],
+    mf_dof_b: wp.array2d[int],
+    world: int,
+    ra: int,
+    rb: int,
+):
+    """G_ab = J_a Y_b for block row ids of either family (a free-body row is MF_ROW + its row)."""
+    if ra < MF_ROW and rb < MF_ROW:
+        return _entry(J, Y, world, ra, rb)
+    if ra < MF_ROW:
+        mb = rb - MF_ROW
+        return _dense_free(J, mf_Y_a, mf_dof_a[world, mb], world, ra, mb) + _dense_free(
+            J, mf_Y_b, mf_dof_b[world, mb], world, ra, mb
+        )
+    ma = ra - MF_ROW
+    if rb < MF_ROW:
+        return _dense_free(Y, mf_J_a, mf_dof_a[world, ma], world, rb, ma) + _dense_free(
+            Y, mf_J_b, mf_dof_b[world, ma], world, rb, ma
+        )
+    mb = rb - MF_ROW
+    da = mf_dof_a[world, ma]
+    db = mf_dof_b[world, ma]
+    ea = mf_dof_a[world, mb]
+    eb = mf_dof_b[world, mb]
+    return (
+        _free_free(mf_J_a, da, mf_Y_a, ea, world, ma, mb)
+        + _free_free(mf_J_a, da, mf_Y_b, eb, world, ma, mb)
+        + _free_free(mf_J_b, db, mf_Y_a, ea, world, ma, mb)
+        + _free_free(mf_J_b, db, mf_Y_b, eb, world, ma, mb)
+    )
+
+
+@wp.kernel(enable_backward=False)
+def _attach(
+    enabled: int,
+    body_a: wp.array2d[int],
+    body_b: wp.array2d[int],
+    mf_count: wp.array[int],
+    mf_type: wp.array2d[int],
+    mf_parent: wp.array2d[int],
+    mf_dof_a: wp.array2d[int],
+    mf_dof_b: wp.array2d[int],
+    mf_body_a: wp.array2d[int],
+    mf_body_b: wp.array2d[int],
+    mf_eff_mass_inv: wp.array2d[float],
+    scratch: wp.array2d[int],
+    # in/out
+    blk_row: wp.array2d[int],
+    blk_gs: wp.array2d[int],
+    blk_goff: wp.array2d[int],
+    blk_ng: wp.array[int],
+    blk_n: wp.array[int],
+    status: wp.array[int],
+):
+    """Append to each block the free-body contacts of its free bodies with static or kinematic geometry (a contact row
+    and its sliding pair, MF_ROW + the row), to the first block holding the body, up to KG contacts a block (one past
+    it sets STATUS_OVERFLOW). They join a block only by its bodies: a box between horizontal fingertips and on a table
+    couples to the table row through the fingers' friction, not through the normals."""
+    world = wp.tid()
+    ng = blk_ng[world]
+    if enabled == 0 or ng == 0:
+        return
+    nmf = wp.min(mf_count[world], mf_type.shape[1])
+    if nmf < 3:
+        return
+    total = blk_gs[world, ng]
+    for i in range(total):
+        scratch[world, i] = blk_row[world, i]
+    for g in range(ng + 1):
+        scratch[world, KMAX + g] = blk_gs[world, g]
+    flags = status[world]
+    n_out = int(0)
+    for g in range(ng):
+        s0 = scratch[world, KMAX + g]
+        s1 = scratch[world, KMAX + g + 1]
+        start = n_out
+        for i in range(s0, s1):
+            blk_row[world, n_out] = scratch[world, i]
+            n_out += 1
+        for m in range(nmf - 2):
+            if mf_type[world, m] != PGS_CONSTRAINT_TYPE_CONTACT or mf_eff_mass_inv[world, m] <= 0.0:
+                continue
+            if mf_type[world, m + 1] != PGS_CONSTRAINT_TYPE_FRICTION or mf_parent[world, m + 1] != m:
+                continue
+            if mf_type[world, m + 2] != PGS_CONSTRAINT_TYPE_FRICTION or mf_parent[world, m + 2] != m:
+                continue
+            da = mf_dof_a[world, m]
+            db = mf_dof_b[world, m]
+            if (da >= 0) == (db >= 0):
+                continue
+            body = mf_body_a[world, m]
+            if db >= 0:
+                body = mf_body_b[world, m]
+            first = int(-1)
+            for i in range(scratch[world, KMAX], s1):
+                r = scratch[world, i]
+                if first < 0 and (body_a[world, r] == body or body_b[world, r] == body):
+                    first = i
+            if first < s0:
+                continue
+            if n_out - start >= KG or n_out >= KMAX:
+                flags = flags | STATUS_OVERFLOW
+                continue
+            blk_row[world, n_out] = MF_ROW + m
+            n_out += 1
+        n = 3 * (n_out - start)
+        blk_gs[world, g + 1] = n_out
+        blk_goff[world, g + 1] = blk_goff[world, g] + n * n
+    blk_n[world] = n_out
+    status[world] = flags
+
+
 @wp.kernel(enable_backward=False)
 def _couple(
     cand_row: wp.array2d[int],
@@ -175,6 +323,15 @@ def _build(
     row_w: wp.array2d[float],
     row_mu: wp.array2d[float],
     row_parent: wp.array2d[int],
+    mf_J_a: wp.array3d[float],
+    mf_J_b: wp.array3d[float],
+    mf_Y_a: wp.array3d[float],
+    mf_Y_b: wp.array3d[float],
+    mf_dof_a: wp.array2d[int],
+    mf_dof_b: wp.array2d[int],
+    mf_eff_mass_inv: wp.array2d[float],
+    mf_row_w: wp.array2d[float],
+    mf_row_mu: wp.array2d[float],
     regularize: int,
     # outputs
     G: wp.array2d[float],
@@ -193,22 +350,35 @@ def _build(
     n = 3 * (blk_gs[world, g + 1] - c0)
     off = blk_goff[world, g]
     ra = blk_row[world, c0 + a // 3] + a % 3
+    own = float(0.0)
+    if ra < MF_ROW:
+        own = diag[world, ra]
+    else:
+        inv = mf_eff_mass_inv[world, ra - MF_ROW]
+        if inv > 0.0:
+            own = 1.0 / inv
     for b in range(n):
         rb = blk_row[world, c0 + b // 3] + b % 3
         value = float(0.0)
         if a == b:
-            value = diag[world, ra]
+            value = own
         else:
-            value = _entry(J, Y, world, ra, rb)
+            value = _g_entry(J, Y, mf_J_a, mf_J_b, mf_Y_a, mf_Y_b, mf_dof_a, mf_dof_b, world, ra, rb)
         G[world, off + a * n + b] = value
     creg = float(0.0)
     mu = float(0.0)
     if a % 3 == 0:
-        mu = row_mu[world, ra + 1]
-        if regularize != 0 and row_w.shape[1] > 1:
-            w = row_w[world, ra]
-            if w > 0.0 and w < 1.0:
-                creg = (1.0 - w) / w * diag[world, ra]
+        w = float(1.0)
+        if ra < MF_ROW:
+            mu = row_mu[world, ra + 1]
+            if row_w.shape[1] > 1:
+                w = row_w[world, ra]
+        else:
+            mu = mf_row_mu[world, ra - MF_ROW + 1]
+            if mf_row_w.shape[1] > 1:
+                w = mf_row_w[world, ra - MF_ROW]
+        if regularize != 0 and w > 0.0 and w < 1.0:
+            creg = (1.0 - w) / w * own
     write_block_row(world, slot, ra, creg, mu, blk_row, blk_gs, blk_ng, row_parent, blk_rowid, blk_next, blk_creg,
                     blk_mu)  # fmt: skip
 
@@ -216,11 +386,21 @@ def _build(
 # The residual of block row a at the world velocity, and the velocity change Y dlambda, each DOF one lane's sum in row
 # order (deterministic run to run).
 _RESIDUAL = """
-            const float* Ja = J.data + jy + (size_t)ra * D;
-            u = rhs.data[(size_t)world * rhs.shape[1] + ra];
-            for (int d = 0; d < D; ++d) {
-                const int gd = dofs[d];
-                if (gd >= 0) u += Ja[d] * v_out.data[gd];
+            if (ra < MF) {
+                const float* Ja = J.data + jy + (size_t)ra * D;
+                u = rhs.data[(size_t)world * rhs.shape[1] + ra];
+                for (int d = 0; d < D; ++d) {
+                    const int gd = dofs[d];
+                    if (gd >= 0) u += Ja[d] * v_out.data[gd];
+                }
+            } else {
+                const int m = ra - MF;
+                u = mf_rhs.data[(size_t)world * mf_rhs.shape[1] + m];
+                const int da = mfda[m], db = mfdb[m];
+                for (int k = 0; k < 6; ++k) {
+                    if (da >= 0) { const int gd = dofs[da + k]; if (gd >= 0) u += mfJa[m * 6 + k] * v_out.data[gd]; }
+                    if (db >= 0) { const int gd = dofs[db + k]; if (gd >= 0) u += mfJb[m * 6 + k] * v_out.data[gd]; }
+                }
             }
 """
 _APPLY = """
@@ -230,7 +410,15 @@ _APPLY = """
             float dv = 0.0f;
             for (int a = 0; a < n; ++a) {
                 const float da = s_x[a] - s_l0[a];
-                if (da != 0.0f) dv += Y.data[jy + (size_t)rowid[base + a] * D + d] * da;
+                if (da == 0.0f) continue;
+                const int ra = rowid[base + a];
+                if (ra < MF) {
+                    dv += Y.data[jy + (size_t)ra * D + d] * da;
+                } else {
+                    const int m = ra - MF, fa = mfda[m], fb = mfdb[m];
+                    if (fa >= 0 && d >= fa && d < fa + 6) dv += mfYa[m * 6 + d - fa] * da;
+                    if (fb >= 0 && d >= fb && d < fb + 6) dv += mfYb[m * 6 + d - fb] * da;
+                }
             }
             v_out.data[gd] += dv;
         }
@@ -241,12 +429,23 @@ _SETUP = """
     const int* dofs = world_dof_indices.data + (size_t)world * world_dof_indices.shape[1];
     // The table is prepared once per step for the position solve; velocity iterations solve the rigid law.
     if (!regularize) creg_scale = 0.0f;
-"""
+    // The free-body rows a block holds (MF_ROW ids): their J, Y = H^-1 J^T on six DOFs, DOF starts and impulses.
+    const int MF = MF_BASE;
+    const size_t mfo = (size_t)world * mf_rhs.shape[1];
+    const float* mfJa = mf_J_a.data + mfo * 6;
+    const float* mfJb = mf_J_b.data + mfo * 6;
+    const float* mfYa = mf_Y_a.data + mfo * 6;
+    const float* mfYb = mf_Y_b.data + mfo * 6;
+    const int* mfda = mf_dof_a.data + mfo;
+    const int* mfdb = mf_dof_b.data + mfo;
+    float* mflam = mf_impulses.data + mfo;
+""".replace("MF_BASE", str(MF_ROW))
+_LAM_REF = "return row >= MF ? mflam[row - MF] : lam[row];"
 
 
 @cache
 def _solve_kernel():
-    @wp.func_native(block_solve_snippet(INNER_IMMEDIATE, _RESIDUAL, _APPLY, _SETUP))
+    @wp.func_native(block_solve_snippet(INNER_IMMEDIATE, _RESIDUAL, _APPLY, _SETUP, _LAM_REF))
     def solve_native(
         tile: int,
         world_count: int,
@@ -264,9 +463,17 @@ def _solve_kernel():
         Y: wp.array3d[float],
         rhs: wp.array2d[float],
         world_dof_indices: wp.array2d[int],
+        mf_J_a: wp.array3d[float],
+        mf_J_b: wp.array3d[float],
+        mf_Y_a: wp.array3d[float],
+        mf_Y_b: wp.array3d[float],
+        mf_dof_a: wp.array2d[int],
+        mf_dof_b: wp.array2d[int],
+        mf_rhs: wp.array2d[float],
         friction: int,
         regularize: int,
         impulses: wp.array2d[float],
+        mf_impulses: wp.array2d[float],
         v_out: wp.array[float],
     ): ...
 
@@ -286,15 +493,24 @@ def _solve_kernel():
         Y: wp.array3d[float],
         rhs: wp.array2d[float],
         world_dof_indices: wp.array2d[int],
+        mf_J_a: wp.array3d[float],
+        mf_J_b: wp.array3d[float],
+        mf_Y_a: wp.array3d[float],
+        mf_Y_b: wp.array3d[float],
+        mf_dof_a: wp.array2d[int],
+        mf_dof_b: wp.array2d[int],
+        mf_rhs: wp.array2d[float],
         friction: int,
         regularize: int,
         impulses: wp.array2d[float],
+        mf_impulses: wp.array2d[float],
         v_out: wp.array[float],
     ):
         tile, _t = wp.tid()
         solve_native(
             tile, world_count, blk_gs, blk_goff, blk_ng, G, blk_rowid, blk_next, blk_creg, blk_mu, blk_L, row_parent,
-            J, Y, rhs, world_dof_indices, friction, regularize, impulses, v_out,
+            J, Y, rhs, world_dof_indices, mf_J_a, mf_J_b, mf_Y_a, mf_Y_b, mf_dof_a, mf_dof_b, mf_rhs, friction,
+            regularize, impulses, mf_impulses, v_out,
         )  # fmt: skip
 
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(immediate_block_solve)
@@ -329,6 +545,9 @@ class ImmediateBlock:
         self.dof_art = wp.array(dof_art, dtype=wp.int32, device=self.device)
         self.body_art = wp.array(body_art, dtype=wp.int32, device=self.device)
         self.any_block = sr.any_block
+        # Free-body members (``_attach``): the 3-row free-body contacts. Angular friction rows break that layout.
+        self.attach_free = int(bool(solver._has_free_rigid_bodies) and not solver._free_rigid_angular_rows)
+        self.scratch = wp.zeros((max(self.worlds, 1), 2 * KMAX + 2), dtype=wp.int32, device=self.device)
         self.plain_owner = wp.zeros(max(self.worlds, 1), dtype=wp.int32, device=self.device)
         self.block_owner = wp.zeros(max(self.worlds, 1), dtype=wp.int32, device=self.device)
 
@@ -389,11 +608,23 @@ class ImmediateBlock:
                 device=self.device,
             )
             sr.form_blocks(self.body_a, self.body_b)
+            if self.attach_free:
+                wp.launch(
+                    _attach,
+                    dim=self.worlds,
+                    inputs=[self.attach_free, self.body_a, self.body_b, solver._mf_constraint_count,
+                            solver._mf_row_type, solver._mf_row_parent, solver._mf_dof_a, solver._mf_dof_b,
+                            solver._mf_body_a, solver._mf_body_b, solver._mf_eff_mass_inv, self.scratch],
+                    outputs=[sr.blk_row, sr.blk_gs, sr.blk_goff, sr.blk_ng, sr.blk_n, sr.status],
+                    device=self.device,
+                )  # fmt: skip
             wp.launch(
                 _build,
                 dim=(self.worlds, 3 * KMAX),
                 inputs=[sr.blk_row, sr.blk_gs, sr.blk_goff, sr.blk_ng, solver._J_world, solver._Y_world, solver._diag,
-                        solver._row_w, solver._row_mu, solver._row_parent, int(regularize)],
+                        solver._row_w, solver._row_mu, solver._row_parent, solver._mf_J_a, solver._mf_J_b,
+                        solver._mf_MiJt_a, solver._mf_MiJt_b, solver._mf_dof_a, solver._mf_dof_b,
+                        solver._mf_eff_mass_inv, solver._mf_row_w, solver._mf_row_mu, int(regularize)],
                 outputs=[sr.G, sr.blk_rowid, sr.blk_next, sr.blk_creg, sr.blk_mu],
                 device=self.device,
             )  # fmt: skip
@@ -416,8 +647,9 @@ class ImmediateBlock:
             _solve_kernel(),
             dim=[(self.worlds + WARP_WORLDS - 1) // WARP_WORLDS],
             inputs=[self.worlds, *sr.table(), sr.blk_L, solver._row_parent, solver._J_world, solver._Y_world, rhs,
-                    solver._world_dof_indices, int(friction), int(regularize)],
-            outputs=[solver._impulses, solver._v_out],
+                    solver._world_dof_indices, solver._mf_J_a, solver._mf_J_b, solver._mf_MiJt_a, solver._mf_MiJt_b,
+                    solver._mf_dof_a, solver._mf_dof_b, solver._block_mf_rhs, int(friction), int(regularize)],
+            outputs=[solver._impulses, solver._mf_impulses, solver._v_out],
             block_dim=32 * WARP_WORLDS,
             device=self.device,
         )  # fmt: skip
