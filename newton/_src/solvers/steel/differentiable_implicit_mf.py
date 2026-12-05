@@ -40,6 +40,7 @@ from .differentiable_implicit import (
     spin_bound,
     spin_slide_entry,
 )
+from .friction import friction_pair_candidate
 from .kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
@@ -1440,13 +1441,27 @@ def mf_forward_residual_gs_sweep(
                 l0 = lam_out[world, i]
                 l1 = lam_out[world, sib]
                 ds = diag[world, sib]
-                t0 = l0 - w0 / d
-                t1 = l1 - (w1 / ds if ds > 0.0 else 0.0)
+                c01 = float(0.0)
+                for e in range(wg_start0[world], wg_start0[world + 1]):
+                    g = wg_groups0[e]
+                    for k in range(n_dofs0):
+                        c01 += J0[g, i, k] * Y0[g, sib, k]
+                if n_dofs1 > 0:
+                    for e in range(wg_start1[world], wg_start1[world + 1]):
+                        g = wg_groups1[e]
+                        for k in range(n_dofs1):
+                            c01 += J1[g, i, k] * Y1[g, sib, k]
+                trial = friction_pair_candidate(d, c01, ds, wp.vec2(w0, w1), wp.vec2(l0, l1), radius, 1.0)
+                t0 = trial[0]
+                t1 = trial[1]
                 nrm = wp.sqrt(t0 * t0 + t1 * t1)
                 if nrm > radius and nrm > 0.0:
                     s = radius / nrm
                     t0 *= s
                     t1 *= s
+                if radius <= 0.0:
+                    t0 = 0.0
+                    t1 = 0.0
                 d0 = t0 - l0
                 d1 = t1 - l1
                 lam_out[world, i] = t0

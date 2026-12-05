@@ -2053,6 +2053,7 @@ class DifferentiableStep:
                 inputs=[c.Y[size], vec, solver._group_to_art[size], solver._art_to_world, all_rows, 0, scratch["active_count"]],
                 outputs=[art_vec],
                 device=device,
+                record_tape=False,
             )
             wp.launch(
                 implicit_mf.mf_row_dot_art_add,
@@ -2070,6 +2071,7 @@ class DifferentiableStep:
                 ],
                 outputs=[out_row],
                 device=device,
+                record_tape=False,
             )
 
     def _record_implicit_adjoint(
@@ -2289,7 +2291,7 @@ class DifferentiableStep:
 
             # 3B. Matrix-free preconditioned GMRES for worlds with m_act > COMPACT_MAX.
             run_gmres = rows > int(implicit_mf.COMPACT_MAX)
-            if run_gmres and not wp.is_capturing():
+            if run_gmres and not wp.get_device(device).is_capturing:
                 run_gmres = int(scratch["active_count"].numpy().max()) > int(implicit_mf.COMPACT_MAX)
             if run_gmres:
                 K = int(implicit_mf.GMRES_K)
@@ -2889,7 +2891,7 @@ class DifferentiableStep:
         diagnostics = b.diagnostics()
         lam = c.impulses[solver._iterations]
         # Patch friction rows bound their pair by the region's pooled normal load, as the solve does.
-        patches = solver._friction_anchors_enabled and b.contacts is not None and len(c.pair_load) > 0
+        patches = solver._friction_anchors_enabled and b.contacts is not None and (self._skip_dense_C or len(c.pair_load) > 0)
         if self._skip_dense_C and 1 <= len(solver._size_groups) <= 2:
             scratch = self._ensure_mf_implicit_scratch(c.rows)
             for size in solver._size_groups:
