@@ -215,7 +215,9 @@ def test_production_gradient_matches_mirrored(test, device):
                 rng.normal(size=model.joint_coord_count).astype(np.float32),
                 rng.normal(size=model.joint_dof_count).astype(np.float32),
             )
-            mirrored_options = steel.DifferentiableOptions(pgs_adjoint=adjoint, world_diagnostics=True)
+            mirrored_options = steel.DifferentiableOptions(
+                forward="mirrored", pgs_adjoint=adjoint, world_diagnostics=True
+            )
             mirrored, _, _ = _loss_gradient(model, _solver(model, options, mirrored_options), inputs, 4, weights)
             production, _, _ = _loss_gradient(model, _solver(model, options, _options(adjoint)), inputs, 4, weights)
             scale = max(float(np.linalg.norm(np.concatenate(list(mirrored.values())))), 1.0e-6)
@@ -349,7 +351,7 @@ def test_production_forward_without_tape_runs_default_step_only(test, device):
 
 def test_production_forward_rejects_unsupported_configs(test, device):
     with test.assertRaisesRegex(ValueError, "pgs_adjoint"):
-        steel.DifferentiableOptions(forward="production")
+        steel.DifferentiableOptions(pgs_adjoint="unrolled", forward="production")
     with test.assertRaisesRegex(ValueError, "world_diagnostics"):
         steel.DifferentiableOptions(pgs_adjoint="implicit", forward="production", forward_residual_policy="zero")
     model = _build_box_chain_on_plane(device)
@@ -601,6 +603,29 @@ def test_production_rigid_velocity_limits_are_gathered(test, device):
             test.assertAlmostEqual(float(gradient[axis]), float(np.sum(plus - minus) / (2.0 * eps)), delta=0.02)
 
 
+def test_default_options_run_the_production_forward(test, device):
+    """Without options the step is the implicit adjoint of the default step, which it equals bitwise."""
+    test.assertEqual(steel.DifferentiableOptions().forward, "production")
+    test.assertEqual(steel.DifferentiableOptions().pgs_adjoint, "implicit")
+    test.assertEqual(steel.DifferentiableOptions(pgs_adjoint="barrier").forward, "production")
+    test.assertEqual(steel.DifferentiableOptions(pgs_adjoint="unrolled").forward, "mirrored")
+    with test.assertRaisesRegex(ValueError, "requires pgs_adjoint"):
+        steel.DifferentiableOptions(pgs_adjoint="truncated", forward="production")
+    options = {**_CONTACT_OPTIONS, "iterations": 16}
+    inputs = _contact_inputs(_build_box_chain_on_plane(device))
+    reference_model = _build_box_chain_on_plane(device, requires_grad=False)
+    reference, _, _ = _rollout(reference_model, _solver(reference_model, options), inputs, 6)
+    model = _build_box_chain_on_plane(device)
+    solver = _solver(model, {**options, "differentiable": True})
+    tape = wp.Tape()
+    result, _, _ = _rollout(model, solver, inputs, 6, tape=tape)
+    for attribute in ("joint_q", "joint_qd", "body_q", "body_qd"):
+        np.testing.assert_array_equal(getattr(result[-1], attribute).numpy(), getattr(reference[-1], attribute).numpy())
+    tape.backward(grads={result[-1].joint_qd: wp.ones_like(result[-1].joint_qd)})
+    test.assertTrue(np.all(np.isfinite(result[0].joint_qd.grad.numpy())))
+    test.assertGreater(float(np.abs(result[0].joint_qd.grad.numpy()).max()), 0.0)
+
+
 def test_production_forward_keeps_default_kernel_selection(test, device):
     """A model with gradients selects the default step's kernels under the production forward, so a joint-limited
     chain steps bitwise like the same chain without gradients (on CUDA the default step has specialized limit
@@ -624,7 +649,9 @@ def test_backward_keeps_barrier_flags(test, device):
     solver = _solver(
         model,
         {**_CONTACT_OPTIONS, "nesterov_momentum": False},
-        steel.DifferentiableOptions(pgs_adjoint="barrier", barrier_max_rows=0, world_diagnostics=True),
+        steel.DifferentiableOptions(
+            forward="mirrored", pgs_adjoint="barrier", barrier_max_rows=0, world_diagnostics=True
+        ),
     )
     weights = (np.ones(model.joint_coord_count, np.float32), np.ones(model.joint_dof_count, np.float32))
     _, _, diagnostics = _loss_gradient(model, solver, _contact_inputs(model), 2, weights)
@@ -695,6 +722,7 @@ for _device in get_test_devices():
         test_production_velocity_limit_impulses_reproduce_forward,
         test_implicit_refinement_removes_damping_bias,
         test_production_rigid_velocity_limits_are_gathered,
+        test_default_options_run_the_production_forward,
         test_production_forward_keeps_default_kernel_selection,
     ):
         add_function_test(TestSteelDifferentiableProduction, _test.__name__, _test, devices=[_device])

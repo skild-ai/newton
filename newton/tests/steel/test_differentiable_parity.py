@@ -82,7 +82,7 @@ def test_adjoints_accept_regularization_and_torsion(test, device):
                 model,
                 differentiable=True,
                 contact_regularization=0.01,
-                differentiable_options=steel.DifferentiableOptions(pgs_adjoint=adjoint),
+                differentiable_options=steel.DifferentiableOptions(forward="mirrored", pgs_adjoint=adjoint),
                 friction_anchor_beta=0.0,
             )
 
@@ -254,6 +254,7 @@ def _band_step(model, q, qd, *, adjoint, gate=None, band=None, seed=None, energy
         iterations=64,
         contact_gap_gate=gate,
         differentiable_options=steel.DifferentiableOptions(
+            forward="mirrored",
             pgs_adjoint=adjoint,
             barrier_energy=energy,
             backward_contact_band=band,
@@ -359,18 +360,20 @@ def test_band_rows_respect_their_budget(test, device):
 
 def test_band_options(test, device):
     with test.assertRaisesRegex(ValueError, "pgs_adjoint='barrier'"):
-        steel.DifferentiableOptions(pgs_adjoint="implicit", backward_contact_band=0.04)
+        steel.DifferentiableOptions(forward="mirrored", pgs_adjoint="implicit", backward_contact_band=0.04)
     for band in (0.0, -1.0, float("nan"), float("inf")):
         with test.subTest(band=band), test.assertRaisesRegex(ValueError, "backward_contact_band"):
-            steel.DifferentiableOptions(pgs_adjoint="barrier", backward_contact_band=band)
+            steel.DifferentiableOptions(forward="mirrored", pgs_adjoint="barrier", backward_contact_band=band)
     with test.assertRaisesRegex(ValueError, "barrier_band_rows"):
-        steel.DifferentiableOptions(pgs_adjoint="barrier", barrier_band_rows=-1)
+        steel.DifferentiableOptions(forward="mirrored", pgs_adjoint="barrier", barrier_band_rows=-1)
     model, _ = _slider_worlds(device, [0.02], _BAND_GAP)
     with test.assertRaisesRegex(ValueError, "contact_gap_gate"):
         SolverSteel(
             model,
             differentiable=True,
-            differentiable_options=steel.DifferentiableOptions(pgs_adjoint="barrier", backward_contact_band=0.04),
+            differentiable_options=steel.DifferentiableOptions(
+                forward="mirrored", pgs_adjoint="barrier", backward_contact_band=0.04
+            ),
             **_FRICTION_OPTIONS,
         )
 
@@ -379,7 +382,7 @@ def _parity_solver(model, *, differentiable, band=None, gate=None, adjoint="barr
     options = {}
     if differentiable:
         options["differentiable_options"] = steel.DifferentiableOptions(
-            pgs_adjoint=adjoint, backward_contact_band=band, world_diagnostics=True
+            forward="mirrored", pgs_adjoint=adjoint, backward_contact_band=band, world_diagnostics=True
         )
     profile = dict(_PARITY_PROFILE)
     if not model.device.is_cuda:

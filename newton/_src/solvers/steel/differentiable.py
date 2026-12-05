@@ -221,8 +221,10 @@ class DifferentiableOptions:
         The adjoint modes and diagnostics may change without prior notice.
     """
 
-    pgs_adjoint: Literal["unrolled", "truncated", "implicit", "barrier"] = "unrolled"
-    """How the PGS solve is differentiated. ``"unrolled"`` differentiates every sweep as executed.
+    pgs_adjoint: Literal["unrolled", "truncated", "implicit", "barrier"] = "implicit"
+    """How the PGS solve is differentiated. ``"unrolled"`` differentiates every sweep of the mirrored forward as
+    executed: it is the exact derivative of the executed solve with the contact set, normals and witness points held
+    fixed (stop-gradient), so a normal that turns or a witness that moves with the bodies contributes nothing.
     ``"truncated"`` differentiates only the last :attr:`truncated_sweeps` sweeps and treats the impulses entering
     them as constant. ``"implicit"`` differentiates the complementarity conditions at the final impulses with one
     dense solve per world, so its cost does not grow with the iteration count; it assumes a converged solve, treats
@@ -280,13 +282,15 @@ class DifferentiableOptions:
     zero_nonfinite_adjoints: bool = False
     """Drop a step's contribution to a world's input-state and control adjoints when the backward leaves it with a
     non-finite one, so one diverged world cannot spread NaN to the batch. Requires :attr:`world_diagnostics`."""
-    forward: Literal["mirrored", "production"] = "mirrored"
-    """``"mirrored"`` runs the step's own fixed-selection forward. ``"production"`` runs the default Steel step as
-    the forward, so its output equals the default step's bitwise under every option the default step takes, and
-    records the implicit or barrier adjoint at the impulses that step returned. It requires
-    ``pgs_adjoint="implicit"`` or ``"barrier"`` and accepts Nesterov momentum, contact warm start, colored and
-    propagation solves, ``parallel_tree`` and ``update_mass_matrix_interval > 1`` (whose stale mass matrix the
-    adjoint treats as fresh). Without an active :class:`warp.Tape` only the default step runs."""
+    forward: Literal["mirrored", "production"] | None = None
+    """``"production"`` runs the default Steel step as the forward, so its output equals the default step's bitwise
+    under every option the default step takes, and records the implicit or barrier adjoint at the impulses that step
+    returned. It requires ``pgs_adjoint="implicit"`` or ``"barrier"`` and accepts Nesterov momentum, contact warm
+    start, colored and propagation solves, ``parallel_tree`` and ``update_mass_matrix_interval > 1`` (whose stale
+    mass matrix the adjoint treats as fresh). Without an active :class:`warp.Tape` only the default step runs.
+    ``"mirrored"`` runs the step's own fixed-selection forward with plain sweeps, which the unrolled and truncated
+    adjoints differentiate. ``None`` selects ``"production"`` for the implicit and barrier adjoints and
+    ``"mirrored"`` for the others."""
     forward_residual_tolerance: float = 1.0e-2
     """Largest row relative-velocity change ``|C (lambda' - lambda)|`` [m/s or rad/s] one further plain sweep may
     make at the production forward's impulses before the world is flagged :attr:`DifferentiableDiagnostics.FORWARD_UNCONVERGED`. Checked
@@ -327,6 +331,10 @@ class DifferentiableOptions:
             raise ValueError(f"barrier_band_rows must be >= 0, got {self.barrier_band_rows}")
         if self.zero_nonfinite_adjoints and not self.world_diagnostics:
             raise ValueError("zero_nonfinite_adjoints requires world_diagnostics=True")
+        if self.forward is None:
+            # Frozen: resolve the default in place.
+            production = self.pgs_adjoint in ("implicit", "barrier")
+            object.__setattr__(self, "forward", "production" if production else "mirrored")
         if self.forward not in ("mirrored", "production"):
             raise ValueError(f"unknown forward {self.forward!r}")
         if self.forward == "production" and self.pgs_adjoint not in ("implicit", "barrier"):

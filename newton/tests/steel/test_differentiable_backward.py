@@ -104,11 +104,18 @@ def test_options_are_validated(test, device):
         {"zero_nonfinite_adjoints": True},
     ):
         with test.subTest(**kwargs), test.assertRaises(ValueError):
-            steel.DifferentiableOptions(**kwargs)
+            steel.DifferentiableOptions(forward="mirrored", **kwargs)
     model = _build_chain(device)
     with test.assertRaisesRegex(ValueError, "differentiable_options requires differentiable=True"):
-        SolverSteel(_build_chain(device, requires_grad=False), differentiable_options=steel.DifferentiableOptions())
-    solver = SolverSteel(model, differentiable=True)
+        SolverSteel(
+            _build_chain(device, requires_grad=False),
+            differentiable_options=steel.DifferentiableOptions(pgs_adjoint="unrolled", forward="mirrored"),
+        )
+    solver = SolverSteel(
+        model,
+        differentiable_options=steel.DifferentiableOptions(pgs_adjoint="unrolled", forward="mirrored"),
+        differentiable=True,
+    )
     state = model.state(requires_grad=True)
     with test.assertRaisesRegex(ValueError, "world_diagnostics=True"):
         solver.differentiable_diagnostics(state)
@@ -117,7 +124,7 @@ def test_options_are_validated(test, device):
 def test_world_diagnostics_measure_adjoint_norms(test, device):
     """The diagnostics hold each world's adjoint norm entering and leaving every step, and no flags."""
     model = _build_worlds(device)
-    options = steel.DifferentiableOptions(world_diagnostics=True)
+    options = steel.DifferentiableOptions(pgs_adjoint="unrolled", forward="mirrored", world_diagnostics=True)
     steps = 4
     solver, tape, states, _control = _taped_rollout(model, options, steps)
     seed_q, seed_qd = _seed(model)
@@ -176,8 +183,12 @@ def test_nonfinite_world_is_flagged_and_contained(test, device):
         }
         return result, solver, states
 
-    reference, _, _ = gradients(steel.DifferentiableOptions(world_diagnostics=True), poison=False)
-    flagged, solver, states = gradients(steel.DifferentiableOptions(world_diagnostics=True), poison=True)
+    reference, _, _ = gradients(
+        steel.DifferentiableOptions(pgs_adjoint="unrolled", forward="mirrored", world_diagnostics=True), poison=False
+    )
+    flagged, solver, states = gradients(
+        steel.DifferentiableOptions(pgs_adjoint="unrolled", forward="mirrored", world_diagnostics=True), poison=True
+    )
     test.assertTrue(np.isnan(flagged["joint_qd"][dofs[bad]]).any())
     for k in range(1, steps + 1):
         flags = solver.differentiable_diagnostics(states[k]).flags.numpy()
@@ -186,7 +197,10 @@ def test_nonfinite_world_is_flagged_and_contained(test, device):
             test.assertEqual(int(np.delete(flags, bad).max()), 0)
 
     contained, solver, states = gradients(
-        steel.DifferentiableOptions(world_diagnostics=True, zero_nonfinite_adjoints=True), poison=True
+        steel.DifferentiableOptions(
+            pgs_adjoint="unrolled", forward="mirrored", world_diagnostics=True, zero_nonfinite_adjoints=True
+        ),
+        poison=True,
     )
     for key, value in contained.items():
         with test.subTest(input=key):
@@ -201,7 +215,7 @@ def test_nonfinite_state_is_flagged_per_world(test, device):
     """A world whose state is not finite is flagged and leaves the other worlds' forward unchanged."""
     model = _build_worlds(device)
     _coords, dofs = _world_slices(model)
-    options = steel.DifferentiableOptions(world_diagnostics=True)
+    options = steel.DifferentiableOptions(pgs_adjoint="unrolled", forward="mirrored", world_diagnostics=True)
     velocity = _initial_velocity(model)
     _, _, reference, _ = _taped_rollout(model, options, 3, joint_qd=velocity)
     velocity[dofs[1][0]] = math.nan
@@ -221,7 +235,9 @@ def test_single_world_model_is_diagnosed(test, device):
     solver = SolverSteel(
         model,
         differentiable=True,
-        differentiable_options=steel.DifferentiableOptions(world_diagnostics=True, zero_nonfinite_adjoints=True),
+        differentiable_options=steel.DifferentiableOptions(
+            pgs_adjoint="unrolled", forward="mirrored", world_diagnostics=True, zero_nonfinite_adjoints=True
+        ),
     )
     states = [model.state(requires_grad=True) for _ in range(2)]
     newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
@@ -240,7 +256,7 @@ def test_single_world_model_is_diagnosed(test, device):
 def test_forward_clears_backward_norms(test, device):
     """Stepping into a state again clears the norms its previous backward pass wrote."""
     model = _build_worlds(device, worlds=2)
-    options = steel.DifferentiableOptions(world_diagnostics=True)
+    options = steel.DifferentiableOptions(pgs_adjoint="unrolled", forward="mirrored", world_diagnostics=True)
     solver, tape, states, control = _taped_rollout(model, options, 1)
     seed_q, seed_qd = _seed(model)
     tape.backward(
@@ -268,7 +284,9 @@ def test_recomputed_steps_match_one_tape(test, device):
     """
     model = _build_worlds(device, worlds=2)
     steps = 5
-    _, tape, states, control = _taped_rollout(model, steel.DifferentiableOptions(), steps)
+    _, tape, states, control = _taped_rollout(
+        model, steel.DifferentiableOptions(pgs_adjoint="unrolled", forward="mirrored"), steps
+    )
     seed_q, seed_qd = _seed(model)
     tape.backward(
         grads={
@@ -278,7 +296,12 @@ def test_recomputed_steps_match_one_tape(test, device):
     )
     expected = (states[0].joint_q.grad.numpy(), states[0].joint_qd.grad.numpy(), control.joint_target_q.grad.numpy())
 
-    solver = SolverSteel(model, differentiable=True, **_OPTIONS)
+    solver = SolverSteel(
+        model,
+        differentiable_options=steel.DifferentiableOptions(pgs_adjoint="unrolled", forward="mirrored"),
+        differentiable=True,
+        **_OPTIONS,
+    )
     pipeline = newton.CollisionPipeline(model, rigid_contact_max=128, deterministic=True)
     contacts = pipeline.contacts()
     saved = [(states[k].joint_q.numpy(), states[k].joint_qd.numpy()) for k in range(steps + 1)]
@@ -313,7 +336,11 @@ def test_plain_atomics_adjoint_matches_ordered(test, device):
     model = _build_worlds(device, worlds=2)
     gradients = []
     for ordered in (True, False):
-        _, tape, states, control = _taped_rollout(model, steel.DifferentiableOptions(deterministic_adjoint=ordered), 4)
+        _, tape, states, control = _taped_rollout(
+            model,
+            steel.DifferentiableOptions(pgs_adjoint="unrolled", forward="mirrored", deterministic_adjoint=ordered),
+            4,
+        )
         seed_q, seed_qd = _seed(model)
         tape.backward(
             grads={
@@ -329,7 +356,9 @@ def test_plain_atomics_adjoint_matches_ordered(test, device):
 def test_world_diagnostics_in_captured_graph(test, device):
     """A captured forward and backward with diagnostics and zeroing replays the eager diagnostics."""
     model = _build_worlds(device, worlds=2)
-    options = steel.DifferentiableOptions(world_diagnostics=True, zero_nonfinite_adjoints=True)
+    options = steel.DifferentiableOptions(
+        pgs_adjoint="unrolled", forward="mirrored", world_diagnostics=True, zero_nonfinite_adjoints=True
+    )
     solver = SolverSteel(model, differentiable=True, differentiable_options=options, **_OPTIONS)
     pipeline = newton.CollisionPipeline(model, rigid_contact_max=128, deterministic=True)
     contacts = pipeline.contacts()

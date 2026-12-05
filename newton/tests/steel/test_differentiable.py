@@ -19,15 +19,19 @@ from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_FRICTION,
     PGS_CONSTRAINT_TYPE_TORSION,
 )
+from newton.solvers import steel
 from newton.tests.steel._fixtures import set_torsion_radius
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 _DT = 1.0 / 120.0
+_MIRRORED = steel.DifferentiableOptions(pgs_adjoint="unrolled", forward="mirrored")
 
 
 def SolverSteel(model, **kwargs):
-    """Construct Steel on plain sweeps, the forward law the differentiable step mirrors."""
+    """Construct Steel on plain sweeps; a differentiable step mirrors that forward and unrolls its sweeps."""
     kwargs.setdefault("nesterov_momentum", False)
+    if kwargs.get("differentiable"):
+        kwargs.setdefault("differentiable_options", _MIRRORED)
     return newton.solvers.SolverSteel(model, **kwargs)
 
 
@@ -209,8 +213,13 @@ def test_rejects_unsupported_configs(test, device):
                 enable_joint_velocity_limits=True,
             )
 
-    # The CUDA default turns momentum on; the differentiable step resolves it to plain sweeps.
-    test.assertFalse(newton.solvers.SolverSteel(model, differentiable=True).nesterov_momentum)
+    # The CUDA default turns momentum on; the mirrored forward resolves it to plain sweeps, the default
+    # (production) forward keeps the default step's choice.
+    test.assertFalse(
+        newton.solvers.SolverSteel(model, differentiable=True, differentiable_options=_MIRRORED).nesterov_momentum
+    )
+    default = newton.solvers.SolverSteel(model, differentiable=True)
+    test.assertEqual(default.nesterov_momentum, wp.get_device(device).is_cuda)
     solver = SolverSteel(model, differentiable=True)
     state = model.state(requires_grad=True)
     with test.assertRaisesRegex(ValueError, "distinct input and output states"):

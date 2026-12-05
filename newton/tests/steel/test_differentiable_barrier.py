@@ -304,7 +304,7 @@ def _one_step_jacobian(model, adjoint, *, joint_q, joint_qd, joint_f, seed_qd, d
         differentiable=True,
         iterations=64,
         differentiable_options=steel.DifferentiableOptions(
-            pgs_adjoint=adjoint, barrier_energy=energy, world_diagnostics=True
+            forward="mirrored", pgs_adjoint=adjoint, barrier_energy=energy, world_diagnostics=True
         ),
         **{**_FRICTION_OPTIONS, **options},
     )
@@ -402,7 +402,7 @@ def test_barrier_redundant_supports_stay_finite(test, device):
             differentiable=True,
             iterations=24,
             differentiable_options=steel.DifferentiableOptions(
-                pgs_adjoint=adjoint, implicit_regularization=regularization, world_diagnostics=True
+                forward="mirrored", pgs_adjoint=adjoint, implicit_regularization=regularization, world_diagnostics=True
             ),
             **_FRICTION_OPTIONS,
         )
@@ -441,7 +441,7 @@ def test_barrier_forward_is_bitwise_hard(test, device):
             model,
             differentiable=True,
             iterations=12,
-            differentiable_options=steel.DifferentiableOptions(pgs_adjoint=adjoint),
+            differentiable_options=steel.DifferentiableOptions(forward="mirrored", pgs_adjoint=adjoint),
             **_FRICTION_OPTIONS,
         )
         states = [model.state(requires_grad=True) for _ in range(13)]
@@ -498,18 +498,18 @@ def test_barrier_smooth_gap_width_gradient(test, device):
 
 def test_barrier_options(test, device):
     with test.assertRaisesRegex(ValueError, "barrier_energy"):
-        steel.DifferentiableOptions(pgs_adjoint="barrier", barrier_energy=0.0)
+        steel.DifferentiableOptions(forward="mirrored", pgs_adjoint="barrier", barrier_energy=0.0)
     with test.assertRaisesRegex(ValueError, "barrier_max_rows"):
-        steel.DifferentiableOptions(pgs_adjoint="barrier", barrier_max_rows=-1)
+        steel.DifferentiableOptions(forward="mirrored", pgs_adjoint="barrier", barrier_max_rows=-1)
     for residual in (float("nan"), float("inf"), -1.0):
         with test.subTest(barrier_damped_residual=residual), test.assertRaisesRegex(ValueError, "barrier_damped"):
-            steel.DifferentiableOptions(pgs_adjoint="barrier", barrier_damped_residual=residual)
+            steel.DifferentiableOptions(forward="mirrored", pgs_adjoint="barrier", barrier_damped_residual=residual)
     model = _build_box_chain_on_plane(device)
     with test.assertRaisesRegex(NotImplementedError, "barrier"):
         SolverSteel(
             model,
             differentiable=True,
-            differentiable_options=steel.DifferentiableOptions(pgs_adjoint="barrier"),
+            differentiable_options=steel.DifferentiableOptions(forward="mirrored", pgs_adjoint="barrier"),
             drive_mode="rows",
         )
 

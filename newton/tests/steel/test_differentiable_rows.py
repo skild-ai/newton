@@ -72,7 +72,9 @@ def _chain_rollout(model, solver, joint_f, joint_qd, steps, tape=None):
 
 def _adjoint_options(adjoint):
     # A small backward damping: mimic rows are always held, so the default damping biases their adjoint.
-    return steel.DifferentiableOptions(pgs_adjoint=adjoint, truncated_sweeps=1, implicit_regularization=1.0e-6)
+    return steel.DifferentiableOptions(
+        forward="mirrored", pgs_adjoint=adjoint, truncated_sweeps=1, implicit_regularization=1.0e-6
+    )
 
 
 def _check_forward_and_gradient(test, device, build, options, joint_f, joint_qd, steps, row_kind, *, adjoints, eps):
@@ -253,7 +255,12 @@ def test_mimic_joints_under_every_adjoint(test, device):
 def test_mimic_rows_hold_the_relation(test, device):
     """The follower tracks ``0.05 - 0.8 q_leader`` through the differentiable step as through the default."""
     model = _build_chain(device, mimic=True)
-    solver = SolverSteel(model, differentiable=True, iterations=32)
+    solver = SolverSteel(
+        model,
+        differentiable_options=steel.DifferentiableOptions(pgs_adjoint="unrolled", forward="mirrored"),
+        differentiable=True,
+        iterations=32,
+    )
     states, _ = _chain_rollout(model, solver, _MIMIC_FORCE, _MIMIC_QD, 40)
     q = states[-1].joint_q.numpy()
     test.assertGreater(abs(float(q[1])), 0.05)
@@ -263,7 +270,12 @@ def test_mimic_rows_hold_the_relation(test, device):
 def test_mimic_rejects_preelimination(test, device):
     model = _build_chain(device, mimic=True)
     with test.assertRaisesRegex(ValueError, "enable_bilateral_preelimination=False"):
-        SolverSteel(model, differentiable=True, enable_bilateral_preelimination=True)
+        SolverSteel(
+            model,
+            differentiable_options=steel.DifferentiableOptions(pgs_adjoint="unrolled", forward="mirrored"),
+            differentiable=True,
+            enable_bilateral_preelimination=True,
+        )
 
 
 class TestSteelDifferentiableRows(unittest.TestCase):

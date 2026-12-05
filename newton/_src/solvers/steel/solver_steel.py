@@ -3066,9 +3066,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device defaults can produce different trajectories. Pass ``False`` for plain Gauss-Seidel
                 sweeps on CUDA. Construction-only.
             differentiable: Experimental opt-in step for reverse-mode differentiation with :class:`warp.Tape`.
-                It runs the same forward law with a fixed generic kernel selection and keeps every
-                intermediate in buffers owned by ``state_out``, so record each step into a distinct output
-                state, as in ``solver.step(states[i], states[i + 1], ...)``. Every step rewrites the buffers it
+                By default the forward is the default Steel step, so its output is the default step's bitwise,
+                and the step records a linearization of it whose intermediates are kept in buffers owned by
+                ``state_out``, so record each step into a distinct output state, as in
+                ``solver.step(states[i], states[i + 1], ...)``. Every step rewrites the buffers it
                 reads, so optimizer loops may reuse one solver and one list of states without :meth:`reset`.
                 Gradients reach ``State.joint_q``, ``State.joint_qd``, ``State.body_f``, ``Control.joint_f``,
                 ``Control.joint_target_q`` and ``Control.joint_target_qd``; model parameters are not validated
@@ -3080,9 +3081,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 torsion, free-body rolling and torsional friction, contact regularization and worlds that mix
                 free bodies with articulations. The contact set, its row layout and friction-patch history are
                 held fixed for the derivative. Contact points and normals come from the given buffers and are
-                stop-gradient, while the gap and Jacobians are recomputed from the step's poses. By default every
-                PGS sweep is differentiated as executed; ``differentiable_options`` selects a truncated or implicit
-                PGS adjoint instead. Each friction pair solve is differentiated in closed form
+                stop-gradient, while the gap and Jacobians are recomputed from the step's poses. By default the
+                implicit adjoint differentiates the complementarity conditions at the impulses the default step
+                returned; ``differentiable_options`` selects a barrier adjoint, or a mirrored forward with a fixed
+                generic kernel selection whose PGS sweeps are differentiated as executed (all or the last few).
+                In the mirrored forward each friction pair solve is differentiated in closed form
                 at its computed root, rather than through its root-finding iterates: the sticking
                 (pseudo-)inverse, or the implicit derivative of the sliding root. A rank-one tangent block, as
                 on low-DOF articulations, is differentiated along rank-preserving changes. Where the solve
@@ -3105,13 +3108,13 @@ class SolverSteel(SolverBase, CouplingInterface):
                 the default step's memory per environment and step.
 
                 Construction raises ``ValueError`` unless the model has ``requires_grad=True`` and no
-                particles or loop-closing joints, and the solver uses ``solve_mode="serial"``, immediate
-                response, ``row_schedule="interleaved"``, ``friction_mode="fixed_normal"``,
-                ``update_mass_matrix_interval=1``, no joint friction, warm start, compliance, adhesion, velocity
-                iterations, fused drive velocity limits, bilateral pre-elimination, ``nesterov_momentum=True``
-                or ``parallel_tree``; with ``nesterov_momentum=None`` it runs plain sweeps on every device.
-                ``DifferentiableOptions(forward="production")`` runs the default step as the forward instead and
-                accepts the options that change only the solve's iterates; see
+                particles or loop-closing joints, and the solver uses ``row_schedule="interleaved"``,
+                ``friction_mode="fixed_normal"``, no joint friction, compliance, adhesion, velocity iterations,
+                fused drive velocity limits or bilateral pre-elimination. The production forward also requires
+                ``reuse_kinematics=False``. The mirrored forward
+                (``DifferentiableOptions(forward="mirrored")``) requires ``solve_mode="serial"``, immediate
+                response, ``update_mass_matrix_interval=1``, no warm start, ``nesterov_momentum=True`` or
+                ``parallel_tree``, and with ``nesterov_momentum=None`` runs plain sweeps on every device; see
                 :attr:`~newton.solvers.steel.DifferentiableOptions.forward`. Defaults to False.
 
                 .. experimental::
@@ -3145,7 +3148,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         _validate_solve_mode(solve_mode, articulated_contact_response)
         if differentiable_options is not None and not differentiable:
             raise ValueError("differentiable_options requires differentiable=True")
-        production_forward = differentiable_options is not None and differentiable_options.forward == "production"
+        production_forward = (differentiable_options or DifferentiableOptions()).forward == "production"
         if differentiable:
             validate_differentiable_options(
                 model,

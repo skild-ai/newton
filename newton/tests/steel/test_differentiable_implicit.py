@@ -34,7 +34,7 @@ def _contact_gradients(
         differentiable=True,
         iterations=iterations,
         differentiable_options=steel.DifferentiableOptions(
-            pgs_adjoint=adjoint, truncated_sweeps=iterations, implicit_regularization=regularization
+            forward="mirrored", pgs_adjoint=adjoint, truncated_sweeps=iterations, implicit_regularization=regularization
         ),
         **options,
     )
@@ -156,7 +156,7 @@ def test_implicit_rejects_unlinearized_laws(test, device):
             SolverSteel(
                 model,
                 differentiable=True,
-                differentiable_options=steel.DifferentiableOptions(pgs_adjoint="implicit"),
+                differentiable_options=steel.DifferentiableOptions(forward="mirrored", pgs_adjoint="implicit"),
                 **options,
             )
 
@@ -198,7 +198,11 @@ def test_parallel_cholesky_adjoint_matches_serial(test, device):
     inputs = _random_inputs(model, 5)
     gradients = {}
     for parallel in (False, True):
-        solver = SolverSteel(model, differentiable=True)
+        solver = SolverSteel(
+            model,
+            differentiable_options=steel.DifferentiableOptions(pgs_adjoint="unrolled", forward="mirrored"),
+            differentiable=True,
+        )
         solver._differentiable_step._parallel_cholesky_adjoint = parallel
         tape = wp.Tape()
         final, initial, control = _rollout(model, solver, inputs, 6, tape=tape)

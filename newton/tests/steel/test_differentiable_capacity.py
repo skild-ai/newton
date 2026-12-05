@@ -41,7 +41,12 @@ def test_auto_capacity_counts_free_body_rows(test, device):
     reference_model = _build_free_boxes(device, 12, requires_grad=False)
     reference = _contact_rollout(reference_model, SolverSteel(reference_model, friction_anchor_beta=0.0), 3)
     model = _build_free_boxes(device, 12)
-    solver = SolverSteel(model, differentiable=True, friction_anchor_beta=0.0)
+    solver = SolverSteel(
+        model,
+        differentiable_options=steel.DifferentiableOptions(pgs_adjoint="unrolled", forward="mirrored"),
+        differentiable=True,
+        friction_anchor_beta=0.0,
+    )
     result = _contact_rollout(model, solver, 3)
     solver.check_constraint_capacity()
     for attribute in ("joint_q", "joint_qd"):
@@ -127,7 +132,7 @@ class _TapedContactStep:
         self.solver = SolverSteel(
             model,
             differentiable=True,
-            differentiable_options=steel.DifferentiableOptions(pgs_adjoint=adjoint),
+            differentiable_options=steel.DifferentiableOptions(forward="mirrored", pgs_adjoint=adjoint),
             friction_anchor_beta=0.0,
             iterations=16,
             articulation_constraint_max=64,
