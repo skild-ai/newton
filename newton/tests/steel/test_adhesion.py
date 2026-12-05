@@ -78,7 +78,7 @@ class _Run:
             model,
             contact_matching=contact_matching,
             contact_matching_body_frame=body_frame_matching,
-            deterministic=deterministic,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN if deterministic else wp.DeterministicMode.NOT_GUARANTEED,
         )
         self.contacts = self.pipeline.contacts()
         self.state, self.next = model.state(), model.state()

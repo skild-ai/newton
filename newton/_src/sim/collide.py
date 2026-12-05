@@ -59,6 +59,7 @@ from ..geometry.support_function import (
 )
 from ..geometry.tri_mesh_collision import TriMeshCollisionDetector
 from ..geometry.types import GeoType
+from ..geometry.utils import WARP_DETERMINISM_OFF, resolve_deterministic_mode
 from ..sim.contacts import GENERATION_SENTINEL, Contacts
 from ..sim.model import Model
 from ..sim.shape_contact_pairs import (
@@ -69,6 +70,10 @@ from ..sim.shape_contact_pairs import (
     _shape_contact_pair_sums_per_shape,
 )
 from ..sim.state import State
+
+# Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
+# option, which rejects some of them.
+wp.set_module_options(WARP_DETERMINISM_OFF)
 
 if TYPE_CHECKING:
     from ..solvers.coupled.model_view import ModelView
@@ -458,7 +463,10 @@ _TETRAHEDRON_AABB_MIN_SHAPE_COUNT = 128
 def _create_shape_aabb_kernel(tight_tetrahedra: bool = False) -> wp.Kernel:
     """Specialize tetrahedral bounds without changing other pipelines' kernel body."""
 
-    @wp.kernel(enable_backward=False, module=f"compute_shape_aabbs_{tight_tetrahedra}")
+    kernel_module = f"compute_shape_aabbs_{tight_tetrahedra}"
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=kernel_module)
+
+    @wp.kernel(enable_backward=False, module=kernel_module)
     def compute_shape_aabbs(
         body_q: wp.array[wp.transform],
         shape_transform: wp.array[wp.transform],
@@ -1322,7 +1330,7 @@ def _resolve_auto_triangle_pairs(
     if has_reducer and deterministic and capacity > packing_limit:
         warnings.warn(
             f"CollisionPipeline estimated max_triangle_pairs={capacity:,} but deterministic contact reduction "
-            f"(deterministic=True or contact matching) supports at most {packing_limit:,}, so mesh contacts may "
+            f"(deterministic=RUN_TO_RUN or contact matching) supports at most {packing_limit:,}, so mesh contacts may "
             "be dropped. Split the worlds across pipelines, or disable determinism and contact matching if "
             "acceptable.",
             NewtonWarning,
@@ -1827,7 +1835,7 @@ class CollisionPipeline:
         material_attributes: tuple[str, ...] | None = None
         """Per-shape custom attributes, by full name such as ``"steel:min_torsional_patch_radius"``, that
         must also match for shapes on one body to share a group.  ``None`` uses every per-shape custom
-        array attribute the model registers; string attributes, such as ``mujoco:shape_label``, only split
+        array attribute the model registers; string attributes, such as shape names, only split
         groups when named here."""
 
         def __post_init__(self):
@@ -1874,7 +1882,7 @@ class CollisionPipeline:
         narrow_phase: NarrowPhase | None = None,
         sdf_hydroelastic_config: HydroelasticSDF.Config | None = None,
         shape_pairs_max: int | None = None,
-        deterministic: bool = False,
+        deterministic: wp.DeterministicMode | None = None,
         box_box_sat: bool = False,
         convex_face_clip: bool = False,
         contact_matching: Literal["disabled", "latest", "sticky"] = "disabled",
@@ -1926,7 +1934,7 @@ class CollisionPipeline:
                 even when ``model.shape_contact_pairs`` has already been built.
                 The estimate never falls below 1,000,000 and warns when its
                 buffers require at least 256 MiB. With deterministic contact
-                reduction (``deterministic=True`` or contact matching) it is
+                reduction (``deterministic=RUN_TO_RUN`` or contact matching) it is
                 limited to ``2**20 - 1`` and warns when that drops part of the
                 estimate. It is a heuristic that assumes small contact patches,
                 so dense meshes under convex shapes may still need an explicit
@@ -2014,14 +2022,27 @@ class CollisionPipeline:
                 ``"explicit"`` mode (which uses the filtered pair list
                 length directly) and for expert paths that pass a
                 pre-built ``narrow_phase``.
-            deterministic: Sort contacts after the narrow phase so that results
-                are independent of GPU thread scheduling. This also enables
-                deterministic hydroelastic accumulation and contact allocation.
-                Adds a radix sort + gather pass. Limits the shape count; see
-                :ref:`Deterministic Contacts`.
+            deterministic: Run-to-run determinism of contact generation and
+                ordering. Pass a :class:`warp.DeterministicMode`, or ``None``
+                (default) to inherit ``wp.config.deterministic``, which defaults
+                to ``NOT_GUARANTEED``. With ``RUN_TO_RUN`` contacts are sorted
+                after the narrow phase so that results are independent of GPU
+                thread scheduling, and hydroelastic accumulation and contact
+                allocation become deterministic. Adds a radix sort + gather
+                pass. Limits the shape count; see :ref:`Deterministic Contacts`.
+                ``GPU_TO_GPU`` is not supported: passing it raises
+                :class:`ValueError`, and an inherited one emits a
+                :class:`~newton.NewtonWarning` and runs ``RUN_TO_RUN``.
+                The ``deterministic`` attribute holds the mode that runs.
+
+                .. deprecated:: 1.9
+                    Passing a ``bool`` is deprecated; pass
+                    ``wp.DeterministicMode.RUN_TO_RUN`` for ``True`` and
+                    ``wp.DeterministicMode.NOT_GUARANTEED`` for ``False``.
             contact_matching: Frame-to-frame contact matching mode.  One of
                 ``"disabled"``, ``"latest"``, or ``"sticky"``.  Any
-                non-disabled mode implies ``deterministic=True``, including
+                non-disabled mode implies
+                ``deterministic=wp.DeterministicMode.RUN_TO_RUN``, including
                 its shape-count limit, and populates
                 :attr:`Contacts.rigid_contact_match_index`.
                 Defaults to ``"disabled"``.
@@ -2130,9 +2151,11 @@ class CollisionPipeline:
                 f"got {speculative_contact_gap_max!r}"
             )
 
+        deterministic_mode = resolve_deterministic_mode(deterministic, "CollisionPipeline")
         # Any non-disabled matching mode implies deterministic sorting.
         if matching_enabled:
-            deterministic = True
+            deterministic_mode = wp.DeterministicMode.RUN_TO_RUN
+        deterministic = deterministic_mode != wp.DeterministicMode.NOT_GUARANTEED
 
         mode_from_broad_phase: str | None = None
         broad_phase_instance: BroadPhaseAllPairs | BroadPhaseSAP | BroadPhaseExplicit | None = None
@@ -2251,9 +2274,9 @@ class CollisionPipeline:
 
             if deterministic and not narrow_phase.deterministic:
                 raise ValueError(
-                    "CollisionPipeline(deterministic=True) requires a deterministic "
+                    "CollisionPipeline(deterministic=RUN_TO_RUN) requires a deterministic "
                     "NarrowPhase. Either omit narrow_phase or construct it with "
-                    "deterministic=True."
+                    "deterministic=wp.DeterministicMode.RUN_TO_RUN."
                 )
             if bool(getattr(narrow_phase, "speculative", False)) != self._speculative_enabled:
                 raise ValueError(
@@ -2339,7 +2362,7 @@ class CollisionPipeline:
                 model,
                 config=sdf_hydroelastic_config,
                 writer_func=contact_writer,
-                deterministic=deterministic,
+                deterministic=deterministic_mode,
                 shape_pairs_filtered=self.shape_pairs_filtered,
             )
 
@@ -2648,7 +2671,7 @@ class CollisionPipeline:
                 mesh_sdf_identity_scale_only=mesh_sdf_identity_scale_only,
                 mesh_sdf_texture_only=mesh_sdf_texture_only,
                 sdf_texture_paired_samples=model._sdf_texture_paired_samples,
-                deterministic=deterministic,
+                deterministic=deterministic_mode,
                 contact_max=rigid_contact_max,
                 verify_buffers=verify_buffers,
                 contact_reduction_hashtable_size_factor=contact_reduction_hashtable_size_factor,
@@ -2836,7 +2859,7 @@ class CollisionPipeline:
                 "Soft contacts with requires_grad=True or enable_rigid_soft_full_surface_contact=True "
                 "do not support body variants."
             )
-        self.deterministic = deterministic
+        self.deterministic = deterministic_mode
         per_contact_props = self.narrow_phase.hydroelastic_sdf is not None
         if deterministic:
             with wp.ScopedDevice(device):
@@ -3287,9 +3310,9 @@ class CollisionPipeline:
                 pair_max = min(pair_max, contacts.rigid_contact_max)
             capacity = 2 * pair_max
             storage = contacts._mesh_recovery_contacts
-            if storage is None or storage.keys.shape[0] < capacity or storage.deterministic != self.deterministic:
+            if storage is None or storage.keys.shape[0] < capacity or storage.deterministic != bool(self.deterministic):
                 contacts._mesh_recovery_contacts = allocate_mesh_recovery(
-                    capacity, self.device, deterministic=self.deterministic
+                    capacity, self.device, deterministic=bool(self.deterministic)
                 )
             return contacts._mesh_recovery_contacts
         return None

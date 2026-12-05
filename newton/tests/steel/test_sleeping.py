@@ -671,7 +671,9 @@ class _Run:
     def __init__(self, device, skip, interval, velocity_limits, graph, arm, options):
         self.model = _dynamics_scene(device, arm)
         # The bitwise comparison needs the same contact and row order in both runs.
-        self.pipeline = newton.CollisionPipeline(self.model, rigid_contact_max=512, deterministic=True)
+        self.pipeline = newton.CollisionPipeline(
+            self.model, rigid_contact_max=512, deterministic=wp.DeterministicMode.RUN_TO_RUN
+        )
         options = dict(options)
         overrides = options.pop("kernel_overrides", {})
         with kernel_overrides(overrides):
@@ -1411,7 +1413,7 @@ def _two_world_boxes(device):
     builder.add_ground_plane()
     builder.replicate(box, 2)
     model = builder.finalize(device=device)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=256, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=256, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     solver = newton.solvers.SolverSteel(model, **PROFILE)
     return model, pipeline, solver, [model.state(), model.state()]
 
@@ -1433,7 +1435,7 @@ def test_stiffness_without_a_spring_lets_articulations_sleep(test, device):
             )
         builder.joint_stiffness = [stiffness] * builder.joint_dof_count
         model = builder.finalize(device=device)
-        pipeline = newton.CollisionPipeline(model, rigid_contact_max=512, deterministic=True)
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=512, deterministic=wp.DeterministicMode.RUN_TO_RUN)
         # Construction warns that the FREE and BALL stiffness is ignored.
         with (
             test.assertWarnsRegex(newton.NewtonWarning, "stiffness on 18 DOF")
@@ -1470,7 +1472,7 @@ def _add_fixed_support(builder):
 def _expect_support_move_wakes(builder, support, sleepers, world_mask, device):
     """Let ``sleepers`` sleep on ``support``, slide it, reset with ``world_mask``, and require them awake a step later."""
     model = builder.finalize(device=device)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=256, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=256, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     solver = newton.solvers.SolverSteel(model, **PROFILE)
     states = [model.state(), model.state()]
     for state in states:
@@ -1525,7 +1527,10 @@ def test_replicated_stacks_sleep(test, device):
     for deterministic, options, steps in ((True, {}, 960), (False, {"sleep_angular_threshold": 0.3}, 480)):
         with test.subTest(deterministic=deterministic, **options):
             model = builder.finalize(device=device)
-            pipeline = newton.CollisionPipeline(model, deterministic=deterministic)
+            pipeline = newton.CollisionPipeline(
+                model,
+                deterministic=wp.DeterministicMode.RUN_TO_RUN if deterministic else wp.DeterministicMode.NOT_GUARANTEED,
+            )
             solver = SolverSteel(model, enable_sleeping=True, **options)
             observables = solver.observables({SolverSteel.ObservableKind.BODY_AWAKE})
             contacts = pipeline.contacts()
@@ -2861,7 +2866,7 @@ class _Heap:
         # Tests that compare joint wrenches set this to the solver's observables.
         self.observables = None
         self.pipeline = newton.CollisionPipeline(
-            self.model, rigid_contact_max=self.model.rigid_contact_max, deterministic=True
+            self.model, rigid_contact_max=self.model.rigid_contact_max, deterministic=wp.DeterministicMode.RUN_TO_RUN
         )
         self.contacts = self.pipeline.contacts()
         self.compliance_stiffness = compliance_stiffness

@@ -164,7 +164,7 @@ def test_box_box_corner_manifold_preserved(test: unittest.TestCase, device):
             reduce_contacts=True,
             rigid_contact_max=128,
             broad_phase="nxn",
-            deterministic=True,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
             contact_matching="latest",
             box_box_sat=True,
         )
@@ -204,7 +204,7 @@ def test_box_box_sat_speculative_approach(test: unittest.TestCase, device):
             reduce_contacts=True,
             rigid_contact_max=128,
             broad_phase="nxn",
-            deterministic=True,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
             contact_matching="latest",
             box_box_sat=True,
             speculative_contact_gap_max=0.1,
@@ -260,7 +260,7 @@ def test_box_box_sat_honors_shape_margin(test: unittest.TestCase, device):
             reduce_contacts=True,
             rigid_contact_max=64,
             broad_phase="nxn",
-            deterministic=True,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
             contact_matching="latest",
             box_box_sat=True,
         )
@@ -296,7 +296,7 @@ def test_box_box_aligned_manifold_distinct_corners(test: unittest.TestCase, devi
                 reduce_contacts=True,
                 rigid_contact_max=64,
                 broad_phase="nxn",
-                deterministic=True,
+                deterministic=wp.DeterministicMode.RUN_TO_RUN,
                 contact_matching="latest",
                 box_box_sat=True,
             )
@@ -337,7 +337,7 @@ def test_box_box_sat_feature_keys_survive_convex_key_width(test: unittest.TestCa
             reduce_contacts=True,
             rigid_contact_max=64,
             broad_phase="nxn",
-            deterministic=True,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
             contact_matching="latest",
             box_box_sat=True,
         )
