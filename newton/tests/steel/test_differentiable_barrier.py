@@ -282,7 +282,7 @@ def _slider(device, *, gap, mu=0.5, z=0.098):
     inertia = wp.mat33(np.eye(3) * 0.01)
     link_x = builder.add_link(mass=1.0, inertia=inertia)
     link_y = builder.add_link(mass=0.5, inertia=inertia)
-    link_z = builder.add_link(mass=0.3, xform=wp.transform(wp.vec3(0.0, 0.0, z), wp.quat_identity()))
+    link_z = builder.add_link(mass=0.3, inertia=inertia, xform=wp.transform(wp.vec3(0.0, 0.0, z), wp.quat_identity()))
     builder.add_shape_sphere(link_z, radius=0.1, cfg=cfg)
     joints = [
         builder.add_joint_prismatic(-1, link_x, axis=(1.0, 0.0, 0.0)),
