@@ -509,26 +509,16 @@ class DifferentiableStep:
             valid_fb = fb_world >= 0
             if np.any(valid_fb):
                 self._free_bodies_per_world = int(np.bincount(fb_world[valid_fb], minlength=solver._world_count).max())
-        self._limit_dofs_per_world = self._dofs_per_world
         if solver._enable_joint_limits:
-            # Count only DOFs with a finite lower or upper limit (at most 2 rows per such DOF).
+            # Topology-based upper bound (2 sides per limitable DOF); remains valid under in-place limit edits.
             q_idx = solver._joint_limit_q_index.numpy()
-            lim_lo = model.joint_limit_lower.numpy()
-            lim_hi = model.joint_limit_upper.numpy()
-            max_lim = 0
             lim_counts = np.zeros(solver._world_count, dtype=np.int64)
             for art in np.flatnonzero(valid_art):
                 w = int(art_world[art])
                 d0 = int(dof_start[art])
                 n_d = int(art_dofs[art])
-                for d in range(d0, d0 + n_d):
-                    if q_idx[d] >= 0:
-                        if abs(float(lim_lo[d])) < 1.0e10:
-                            lim_counts[w] += 1
-                        if abs(float(lim_hi[d])) < 1.0e10:
-                            lim_counts[w] += 1
-            max_lim = int(lim_counts.max()) if solver._world_count > 0 else 0
-            self._limit_rows_per_world = max_lim
+                lim_counts[w] += 2 * int(np.count_nonzero(q_idx[d0 : d0 + n_d] >= 0))
+            self._limit_rows_per_world = int(lim_counts.max()) if solver._world_count > 0 else 0
         else:
             self._limit_rows_per_world = 0
         max_size = max(solver._size_groups, default=1)
