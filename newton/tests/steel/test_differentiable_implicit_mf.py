@@ -913,7 +913,13 @@ def test_matrix_free_contact_spin_residual_matches_dense(test, device):
     builder.add_shape_sphere(
         b0,
         radius=0.05,
-        cfg=newton.ModelBuilder.ShapeConfig(mu=0.5, mu_torsional=0.02, mu_rolling=0.01, friction_mode=7),
+        cfg=newton.ModelBuilder.ShapeConfig(mu=0.5, mu_torsional=0.2, mu_rolling=0.1, friction_mode=7),
+    )
+    b1 = builder.add_body(xform=wp.transform((0.0, 0.0, 0.144), wp.quat_identity()), mass=1.0)
+    builder.add_shape_sphere(
+        b1,
+        radius=0.05,
+        cfg=newton.ModelBuilder.ShapeConfig(mu=0.5, mu_torsional=0.2, mu_rolling=0.1, friction_mode=7),
     )
     model = builder.finalize(device=device, requires_grad=True)
     pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=True)
@@ -928,7 +934,7 @@ def test_matrix_free_contact_spin_residual_matches_dense(test, device):
         )
         solver = SolverSteel(
             model,
-            iterations=1,
+            iterations=2,
             articulation_constraint_max=64,
             differentiable=True,
             differentiable_options=opts,
@@ -938,7 +944,7 @@ def test_matrix_free_contact_spin_residual_matches_dense(test, device):
         s0 = model.state(requires_grad=True)
         s1 = model.state(requires_grad=True)
         ctrl = model.control(requires_grad=True)
-        s0.joint_qd.assign(np.array([0.0, 0.0, -0.5, 0.0, 0.0, 20.0], dtype=np.float32))
+        s0.joint_qd.assign(np.array([0.0, 0.0, -0.5, 0.0, 0.0, 20.0, 0.0, 0.0, -0.5, 0.0, 0.0, -20.0], dtype=np.float32))
         newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
         contacts = pipeline.contacts()
         tape = wp.Tape()
