@@ -107,6 +107,16 @@ def _dahl_delta(history: DahlHistory, joint: int, strain: wp.vec3):
 
 
 @wp.func
+def _seed_dahl(history: DahlHistory, joint: int, strain: wp.vec3):
+    """Start a joint's history at its strain before its first step, so that step's increment counts."""
+    if history.initialized:
+        if not history.initialized[joint]:
+            history.strain[joint] = strain
+            history.stress[joint] = wp.vec3()
+            history.initialized[joint] = True
+
+
+@wp.func
 def _dahl_terms(history: DahlHistory, joint: int, axis: int, delta: float, k: float, rate: float):
     """Dahl stress of one angular axis after ``delta`` and its implicit tangent at the step's starting ``rate``.
 
@@ -182,6 +192,7 @@ def _linearize(
     owners: wp.array[int],
     h: float,
     history: DahlHistory,
+    seed_loops: int,
     write_blocks: int,
     tau: wp.array[float],
     blocks: wp.array[wp.spatial_matrix],
@@ -205,6 +216,8 @@ def _linearize(
     if lin == 0:
         # Inextensible: bend and twist only. The block's top-left 3x3 is the joint's own three DOFs.
         _rotation0, a0, Jw0 = _strain(q, rest, iq - 3)
+        if owners[joint] >= 0 or seed_loops != 0:
+            _seed_dahl(history, joint, a0)
         delta0 = _dahl_delta(history, joint, a0)
         w = wp.vec3(qd[iv], qd[iv + 1], qd[iv + 2])
         rate0 = Jw0 * w
@@ -226,6 +239,9 @@ def _linearize(
             joint_blocks[joint] = block
         return
     rotation, a, Jw = _strain(q, rest, iq)
+    # A loop-closing rod enforced as rows measures its strain from the bodies there, and seeds its history there.
+    if owners[joint] >= 0 or seed_loops != 0:
+        _seed_dahl(history, joint, a)
     delta = _dahl_delta(history, joint, a)
     error = wp.spatial_vector(wp.vec3(q[iq], q[iq + 1], q[iq + 2]), a)
     # Newton stores relative linear velocity at the child COM; material
@@ -715,6 +731,8 @@ def build_propagation_rod_loop_rows(
     intrinsic, _unused = _angular_measure(reference)
     strain = _angle_delta(angular, intrinsic)
     error = wp.spatial_vector(RpT * (o_c - o_p), strain)
+    if joint_enabled[j]:
+        _seed_dahl(history, j, strain)
     delta = _dahl_delta(history, j, strain)
 
     lever_p = wp.vec3()
@@ -966,6 +984,7 @@ class RodMaterial:
                 model.joint_articulation,
                 dt,
                 self.history,
+                int(self.loops is not None),
                 int(self.write_blocks),
             ],
             outputs=[tau, self.blocks, self.joint_blocks],

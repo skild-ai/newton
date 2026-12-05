@@ -1231,6 +1231,52 @@ def test_closed_rod_dahl_under_propagation(test, device):
     test.assertGreater(float(np.abs(released - propagation).max()), 1.0e-3)
 
 
+def test_dahl_history_counts_the_first_step(test, device):
+    """A rod joint's Dahl history starts at its strain before the first step, so that step's increment loads it.
+
+    One link bends about a kinematic one from rest. After one step the committed stress is the exact Dahl integral of
+    the committed strain from zero, under both responses, rather than zero with the first increment dropped.
+    """
+    eps_max, tau, h = 0.5, 0.1, 1.0 / 240.0
+
+    def run(**options):
+        builder = newton.ModelBuilder()
+        newton.solvers.SolverSteel.register_custom_attributes(builder)
+        bodies, _ = builder.add_rod(
+            rod=newton.Rod([wp.vec3(0.0, 0.0, 0.3), wp.vec3(0.1, 0.0, 0.3), wp.vec3(0.2, 0.0, 0.3)], radius=0.01),
+            stretch_stiffness=1.0e5,
+            bend_stiffness=1.0,
+            twist_stiffness=1.0,
+        )
+        builder.body_flags[int(bodies[0])] = int(newton.BodyFlags.KINEMATIC)
+        model = builder.finalize(device=device)
+        model.gravity.zero_()
+        model.steel.dahl_eps_max.fill_(eps_max)
+        model.steel.dahl_tau.fill_(tau)
+        rod = np.flatnonzero(model.joint_type.numpy() == int(newton.JointType.ROD))
+        test.assertEqual(len(rod), 1)
+        j = int(rod[0])
+        iv = int(model.joint_qd_start.numpy()[j])
+        lin = int(model.joint_dof_dim.numpy()[j, 0])
+        a, b, control = model.state(), model.state(), model.control()
+        qd = a.joint_qd.numpy()
+        qd[iv + lin] = 1.0
+        a.joint_qd.assign(qd)
+        newton.eval_fk(model, a.joint_q, a.joint_qd, a)
+        solver = newton.solvers.SolverSteel(model, **options)
+        solver.step(a, b, control, None, h)
+        history = solver._rod_material.history
+        ke = model.joint_target_ke.numpy()[iv + lin : iv + lin + 3]
+        return history.strain.numpy()[j], history.stress.numpy()[j], ke
+
+    for options in ({}, _PROPAGATION):
+        strain, stress, ke = run(**options)
+        test.assertGreater(abs(float(strain[0])), 1.0e-3, options)
+        bound = eps_max * ke
+        expected = np.sign(strain) * bound * (1.0 - np.exp(-np.abs(strain) / tau))
+        np.testing.assert_allclose(stress, expected, rtol=1.0e-3, atol=1.0e-7, err_msg=str(options))
+
+
 def test_branched_rod_children_keep_inherited_split_response(test, device):
     """A branched rod's child chains keep the split response they inherit from a loaded parent.
 
@@ -1495,6 +1541,7 @@ for _name, _fn in (
         test_carried_rod_state_follows_resets_and_velocity_edits,
     ),
     ("test_closed_rod_dahl_under_propagation", test_closed_rod_dahl_under_propagation),
+    ("test_dahl_history_counts_the_first_step", test_dahl_history_counts_the_first_step),
     ("test_cable_friction_modes_stop_a_slide", test_cable_friction_modes_stop_a_slide),
     ("test_cable_torsion_stops_a_spin_with_warm_start", test_cable_torsion_stops_a_spin_with_warm_start),
     ("test_cable_sleeps_and_wakes_with_warm_start", test_cable_sleeps_and_wakes_with_warm_start),
