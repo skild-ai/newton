@@ -74,7 +74,6 @@ from .differentiable import (
     DifferentiableDiagnostics,
     DifferentiableOptions,
     DifferentiableStep,
-    SmoothContactLaw,
     validate_differentiable_model,
     validate_differentiable_options,
 )
@@ -2165,7 +2164,6 @@ class SolverSteel(SolverBase, CouplingInterface):
     deterministic = _ConstructionOption()
     nesterov_momentum = _ConstructionOption()
     differentiable = _ConstructionOption()
-    smooth_contact = _ConstructionOption()
     differentiable_options = _ConstructionOption()
     drive_stiffness_theta = _ConstructionOption()
 
@@ -2439,7 +2437,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         nesterov_momentum: bool | None = None,
         drive_stiffness_theta: float = 1.0,
         differentiable: bool = False,
-        smooth_contact: SmoothContactLaw | None = None,
         differentiable_options: DifferentiableOptions | None = None,
     ):
         """Create a Steel solver for a finalized model.
@@ -3120,12 +3117,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 .. experimental::
 
                     ``differentiable=True`` and its supported combinations may change without prior notice.
-            smooth_contact: Experimental, forward-changing contact law for ``differentiable=True``: a smooth
-                explicit spring-damper, evaluated once per step from the predicted velocity, replaces the hard
-                normal rows, restitution and the depenetration clamp; point friction is still solved by PGS
-                against that normal impulse. It is a surrogate model, not Steel contact parity. Requires
-                ``enable_restitution=False``. See :class:`~newton.solvers.steel.SmoothContactLaw`.
-                Defaults to None.
             differentiable_options: Backward settings for ``differentiable=True``: the PGS adjoint mode and
                 per-world backward diagnostics. See :class:`~newton.solvers.steel.DifferentiableOptions`.
                 Defaults to None, which uses ``DifferentiableOptions()``.
@@ -3154,8 +3145,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         _validate_solve_mode(solve_mode, articulated_contact_response)
         if differentiable_options is not None and not differentiable:
             raise ValueError("differentiable_options requires differentiable=True")
-        if smooth_contact is not None and (not differentiable or enable_restitution):
-            raise ValueError("smooth_contact requires differentiable=True and enable_restitution=False")
         production_forward = differentiable_options is not None and differentiable_options.forward == "production"
         if differentiable:
             validate_differentiable_options(
@@ -3237,7 +3226,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._compliance = None
         super().__init__(model)
         self._differentiable = bool(differentiable)
-        self._smooth_contact = smooth_contact
         self._differentiable_options = differentiable_options
         self._solve_mode = solve_mode
         if model.requires_grad and not differentiable:
@@ -3947,7 +3935,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._differentiable_step = None
         if differentiable:
             validate_differentiable_model(self)
-            self._differentiable_step = DifferentiableStep(self, smooth_contact, differentiable_options)
+            self._differentiable_step = DifferentiableStep(self, differentiable_options)
 
     def _refresh_shape_materials(self) -> None:
         """Copy the model's current friction and restitution coefficients into the solver's fixed buffers."""

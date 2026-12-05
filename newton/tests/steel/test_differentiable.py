@@ -13,15 +13,12 @@ import newton
 from newton._src.solvers.steel.differentiable import (
     _dense_pgs_sweep,
     _friction_pair,
-    _smooth_contact_impulse,
-    _taped_compute_world_contact_bias,
 )
 from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_FRICTION,
     PGS_CONSTRAINT_TYPE_TORSION,
 )
-from newton.solvers import steel
 from newton.tests.steel._fixtures import set_torsion_radius
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
@@ -1366,8 +1363,6 @@ def _pair_sweep(device, a, c, d, rhs, seed=(0.0, 1.0, 0.0)):
                 1.0,
                 0,
                 0,
-                array([[0.0, 0.0, 0.0]]),
-                0,
                 array([[0, 0, 0]], int),
                 *(array([[0.0]]) for _ in range(4)),
                 array([[0.0, 0.0, 0.0]]),
@@ -1554,134 +1549,6 @@ def test_free_body_rows_use_dense_capacity(test, device):
                     solver.check_constraint_capacity()
         if capacity == 32:
             np.testing.assert_allclose(results[True], results[False], rtol=0.0, atol=1.0e-5)
-
-
-def test_smooth_contact_rejects_unsupported_configs(test, device):
-    model = _build_free_body(device)
-    law = steel.SmoothContactLaw(stiffness=1.0e4)
-    with test.assertRaises(ValueError):
-        SolverSteel(model, smooth_contact=law, enable_restitution=False)
-    with test.assertRaises(ValueError):
-        SolverSteel(model, differentiable=True, smooth_contact=law)
-    for bad in ({"softness": 0.0}, {"stiffness": math.inf}, {"damping": math.inf}, {"softness": math.inf}):
-        with test.assertRaises(ValueError):
-            steel.SmoothContactLaw(**{"stiffness": 1.0e4, **bad})
-
-
-@wp.kernel
-def _add_separating_velocity(bias: wp.array2d[float], velocity: float, rhs: wp.array2d[float]):
-    rhs[0, 0] = bias[0, 0] + velocity
-
-
-def _smooth_zero_gap_impulse(device, gap, velocity, damping, beta, grad=False):
-    """One contact row through the contact bias and the smooth impulse; return the impulse or d/dgap."""
-
-    def array(values, dtype=float):
-        return wp.array(values, dtype=dtype, device=device, requires_grad=dtype is float)
-
-    phi, target = array([[gap]]), array([[0.0]])
-    count, kind = array([1], int), array([[PGS_CONSTRAINT_TYPE_CONTACT]], int)
-    bias, row_w, rhs, impulse = (wp.zeros((1, 1), device=device, requires_grad=True) for _ in range(4))
-    dt, speculative = 0.01, 1.0
-    tape = wp.Tape()
-    with tape:
-        wp.launch(
-            _taped_compute_world_contact_bias,
-            1,
-            inputs=[count, phi, kind, target, beta, 0.0, speculative, 1.0, dt],
-            outputs=[bias, row_w],
-            device=device,
-        )
-        wp.launch(_add_separating_velocity, 1, inputs=[bias, velocity], outputs=[rhs], device=device)
-        wp.launch(
-            _smooth_contact_impulse,
-            (1, 1),
-            inputs=[count, phi, beta, kind, rhs, dt, speculative, 1000.0, damping, 1.0e-3],
-            outputs=[impulse],
-            device=device,
-        )
-    if not grad:
-        return float(impulse.numpy()[0, 0])
-    tape.backward(grads={impulse: wp.ones_like(impulse)})
-    return float(phi.grad.numpy()[0, 0])
-
-
-def test_smooth_contact_zero_gap_activation_gradient(test, device):
-    """At phi == 0 with no damping the impulse slope is -dt * k * sigmoid(0), on the activation branch point."""
-    for gap in (-1.0e-6, 0.0, 1.0e-6):
-        slope = _smooth_zero_gap_impulse(device, gap, 0.0, damping=0.0, beta=0.2, grad=True)
-        test.assertAlmostEqual(slope, -5.0, delta=1.0e-2)
-
-
-def test_smooth_contact_damped_zero_gap_gradient_matches_finite_difference(test, device):
-    """Damped zero-gap row with beta != speculative scale: the bias builder and the smooth law cancel exactly."""
-    eps = 1.0e-5
-    tape_slope = _smooth_zero_gap_impulse(device, 0.0, 0.1, damping=10.0, beta=0.2, grad=True)
-    fd_slope = (
-        _smooth_zero_gap_impulse(device, eps, 0.1, damping=10.0, beta=0.2)
-        - _smooth_zero_gap_impulse(device, -eps, 0.1, damping=10.0, beta=0.2)
-    ) / (2.0 * eps)
-    test.assertAlmostEqual(tape_slope, fd_slope, delta=1.0e-2 * abs(fd_slope))
-
-
-def test_smooth_contact_bounce_gradient_converges_across_eps(test, device):
-    """An elastic SmoothContactLaw bounce: central FD agrees with the tape at every eps, unlike hard restitution."""
-    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
-    cfg = newton.ModelBuilder.ShapeConfig(mu=0.3)
-    body = builder.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.15), wp.quat_identity()))
-    builder.add_shape_sphere(body, radius=0.1, cfg=cfg)
-    builder.add_articulation([builder.add_joint_free(parent=-1, child=body)])
-    builder.add_ground_plane(cfg=cfg)
-    model = builder.finalize(device=device, requires_grad=True)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=8)
-    law = steel.SmoothContactLaw(stiffness=1.0e4, softness=1.0e-2)
-    options = {"friction_anchor_beta": 0.0, "enable_restitution": False, "iterations": 8, "smooth_contact": law}
-    steps = 40
-    dt = 1.0 / 240.0
-    wq = wp.array(np.array([1.0, 0.5, 2.0, 0.0, 0.0, 0.0, 0.0], np.float32), device=device)
-    wqd = wp.array(np.array([0.3, 0.2, 1.0, 0.1, 0.1, 0.1], np.float32), device=device)
-    qd0 = np.array([0.3, 0.0, -2.0, 0.0, 0.0, 0.0], np.float32)
-    solver = SolverSteel(model, differentiable=True, **options)
-    states = [model.state(requires_grad=True) for _ in range(steps + 1)]
-    contacts = pipeline.contacts()
-
-    def rollout(qd, tape=None):
-        states[0].joint_q.assign(model.joint_q)
-        states[0].joint_qd.assign(qd)
-        newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
-        for k in range(steps):
-            pipeline.collide(states[k], contacts)
-            if tape is not None:
-                tape.__enter__()
-            solver.step(states[k], states[k + 1], None, contacts, dt)
-            if tape is not None:
-                tape.__exit__(None, None, None)
-        loss = wp.zeros(1, dtype=float, device=device, requires_grad=True)
-        if tape is not None:
-            tape.__enter__()
-        wp.launch(
-            _weighted_loss,
-            dim=7,
-            inputs=[states[-1].joint_q, wq, states[-1].joint_qd, wqd],
-            outputs=[loss],
-            device=device,
-        )
-        if tape is not None:
-            tape.__exit__(None, None, None)
-        return loss
-
-    tape = wp.Tape()
-    loss = rollout(qd0, tape)
-    tape.backward(loss)
-    gradient = states[0].joint_qd.grad.numpy().copy()
-    test.assertGreater(states[-1].joint_qd.numpy()[2], 1.0)
-    tape.zero()
-    direction = np.random.default_rng(3).normal(size=6).astype(np.float32)
-    direction /= np.linalg.norm(direction)
-    for eps in (1.0e-1, 1.0e-2):
-        fd = (rollout(qd0 + eps * direction).numpy()[0] - rollout(qd0 - eps * direction).numpy()[0]) / (2.0 * eps)
-        with test.subTest(eps=eps):
-            test.assertAlmostEqual(float(gradient @ direction), fd, delta=1.0e-2 * max(1.0, abs(fd)))
 
 
 def test_runtime_disabled_tree_joint_is_reported(test, device):
@@ -3338,10 +3205,6 @@ for _device in get_test_devices():
         test_rank_one_friction_pose_gradient,
         test_friction_pair_shift_dominated_slide,
         test_free_body_rows_use_dense_capacity,
-        test_smooth_contact_rejects_unsupported_configs,
-        test_smooth_contact_zero_gap_activation_gradient,
-        test_smooth_contact_damped_zero_gap_gradient_matches_finite_difference,
-        test_smooth_contact_bounce_gradient_converges_across_eps,
         test_taped_kernels_keep_adjoints,
         test_runtime_disabled_tree_joint_is_reported,
         test_unarticulated_body_contact_matches_default,

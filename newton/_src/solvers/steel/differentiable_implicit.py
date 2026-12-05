@@ -10,7 +10,6 @@ per world. Row equations:
 - inactive normal, limit or velocity-limit row (``lambda = 0``), zero-radius friction, unsupported kinds:
   ``dlambda_i = 0``
 - active normal, limit or velocity-limit row, and every mimic row: ``dw_i + eps_i dlambda_i = 0``
-- smooth normal row: ``dlambda_i = ds_i``
 - sticking friction pair: ``dw_t + eps dlambda_t = 0`` on both rows
 - sliding friction pair, ``lambda_t = mu lambda_n d``: ``d^T dlambda_t = mu dlambda_n`` and
   ``(alpha + eps) p^T dlambda_t + p^T dw_t = 0`` with ``p`` perpendicular to ``d`` and ``w_t = -alpha lambda_t``
@@ -51,7 +50,6 @@ wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 
 ROW_FROZEN = wp.constant(0)
 ROW_ACTIVE = wp.constant(1)
-ROW_SMOOTH = wp.constant(2)
 ROW_STICK = wp.constant(3)
 ROW_SLIDE_RADIAL = wp.constant(4)
 ROW_SLIDE_TANGENT = wp.constant(5)
@@ -218,7 +216,6 @@ def pgs_implicit_adjoint(
     torsion: int,
     torsion_group: wp.array2d[int],
     torsion_radius: wp.array2d[float],
-    smooth_normal: int,
     patches: int,
     ring: wp.array2d[int],
     regularization: float,
@@ -232,7 +229,6 @@ def pgs_implicit_adjoint(
     # outputs, accumulated
     C_bar: wp.array3d[float],
     rhs_bar: wp.array2d[float],
-    smooth_bar: wp.array2d[float],
     row_diag_bar: wp.array2d[float],
     status: wp.array[int],
 ):
@@ -255,22 +251,18 @@ def pgs_implicit_adjoint(
     for i in range(m):
         kind = row_type[world, i]
         if _is_equality_kind(kind):
-            if kind == PGS_CONSTRAINT_TYPE_CONTACT and smooth_normal != 0:
-                M[world, i, i] = 1.0
-                row_class[world, i] = ROW_SMOOTH
+            state = limit_row_state(kind, world, i, m, C, rhs, lam)
+            if state == LIMIT_ROW_HELD:
+                for j in range(m):
+                    M[world, i, j] = C[world, i, j]
+                compliance = regularized_compliance(world, i, regularize, row_type, row_w) * row_diag[world, i]
+                M[world, i, i] = M[world, i, i] + regularization * C[world, i, i] + compliance
+                row_class[world, i] = ROW_ACTIVE
             else:
-                state = limit_row_state(kind, world, i, m, C, rhs, lam)
-                if state == LIMIT_ROW_HELD:
-                    for j in range(m):
-                        M[world, i, j] = C[world, i, j]
-                    compliance = regularized_compliance(world, i, regularize, row_type, row_w) * row_diag[world, i]
-                    M[world, i, i] = M[world, i, i] + regularization * C[world, i, i] + compliance
-                    row_class[world, i] = ROW_ACTIVE
-                else:
-                    M[world, i, i] = 1.0
-                    if state == LIMIT_ROW_STUCK and freeze_stuck == 0:
-                        row_class[world, i] = ROW_UNSUPPORTED
-                        unsupported += 1
+                M[world, i, i] = 1.0
+                if state == LIMIT_ROW_STUCK and freeze_stuck == 0:
+                    row_class[world, i] = ROW_UNSUPPORTED
+                    unsupported += 1
         elif kind == PGS_CONSTRAINT_TYPE_FRICTION or kind == PGS_CONSTRAINT_TYPE_CONTACT_ROLLING:
             parent = row_parent[world, i]
             if i == pair_first_row(kind, parent) and i + 1 < m:
@@ -414,7 +406,7 @@ def pgs_implicit_adjoint(
     for k in range(m):
         u[world, k] = M[world, k, 0]
 
-    # b_bar = -B^T u; rhs_bar += b_bar; C_bar += b_bar lambda^T; smooth_bar += u on smooth rows.
+    # b_bar = -B^T u; rhs_bar += b_bar; C_bar += b_bar lambda^T.
     for i in range(m):
         cls = row_class[world, i]
         b = float(0.0)
@@ -434,8 +426,6 @@ def pgs_implicit_adjoint(
             t1 = lam[world, i]
             rho = wp.sqrt(t0 * t0 + t1 * t1)
             b = -(t0 / rho) * u[world, i]
-        elif cls == ROW_SMOOTH:
-            smooth_bar[world, i] = smooth_bar[world, i] + u[world, i]
         if b != 0.0:
             rhs_bar[world, i] = rhs_bar[world, i] + b
             for j in range(m):
@@ -522,7 +512,6 @@ def pgs_implicit_adjoint_tiled(
     torsion: int,
     torsion_group: wp.array2d[int],
     torsion_radius: wp.array2d[float],
-    smooth_normal: int,
     patches: int,
     ring: wp.array2d[int],
     regularization: float,
@@ -536,7 +525,6 @@ def pgs_implicit_adjoint_tiled(
     # outputs, accumulated
     C_bar: wp.array3d[float],
     rhs_bar: wp.array2d[float],
-    smooth_bar: wp.array2d[float],
     row_diag_bar: wp.array2d[float],
     status: wp.array[int],
 ):
@@ -558,24 +546,20 @@ def pgs_implicit_adjoint_tiled(
     for i in range(m):
         kind = row_type[world, i]
         if _is_equality_kind(kind):
-            if kind == PGS_CONSTRAINT_TYPE_CONTACT and smooth_normal != 0:
+            state = limit_row_state(kind, world, i, m, C, rhs, lam)
+            if state == LIMIT_ROW_HELD:
+                reg = (
+                    regularization * C[world, i, i]
+                    + regularized_compliance(world, i, regularize, row_type, row_w) * row_diag[world, i]
+                )
+                for j in range(lane, m, LANES):
+                    M[world, i, j] = C[world, i, j] + wp.where(i == j, reg, 0.0)
                 if lane == 0:
-                    row_class[world, i] = ROW_SMOOTH
-            else:
-                state = limit_row_state(kind, world, i, m, C, rhs, lam)
-                if state == LIMIT_ROW_HELD:
-                    reg = (
-                        regularization * C[world, i, i]
-                        + regularized_compliance(world, i, regularize, row_type, row_w) * row_diag[world, i]
-                    )
-                    for j in range(lane, m, LANES):
-                        M[world, i, j] = C[world, i, j] + wp.where(i == j, reg, 0.0)
-                    if lane == 0:
-                        row_class[world, i] = ROW_ACTIVE
-                elif state == LIMIT_ROW_STUCK and freeze_stuck == 0:
-                    unsupported += 1
-                    if lane == 0:
-                        row_class[world, i] = ROW_UNSUPPORTED
+                    row_class[world, i] = ROW_ACTIVE
+            elif state == LIMIT_ROW_STUCK and freeze_stuck == 0:
+                unsupported += 1
+                if lane == 0:
+                    row_class[world, i] = ROW_UNSUPPORTED
         elif kind == PGS_CONSTRAINT_TYPE_FRICTION or kind == PGS_CONSTRAINT_TYPE_CONTACT_ROLLING:
             parent = row_parent[world, i]
             if i == pair_first_row(kind, parent) and i + 1 < m:
@@ -760,8 +744,6 @@ def pgs_implicit_adjoint_tiled(
             t0 = lam[world, i - 1]
             t1 = lam[world, i]
             b = -(t0 / wp.sqrt(t0 * t0 + t1 * t1)) * u[world, i]
-        elif cls == ROW_SMOOTH and lane == 0:
-            smooth_bar[world, i] = smooth_bar[world, i] + u[world, i]
         if b != 0.0:
             if lane == 0:
                 rhs_bar[world, i] = rhs_bar[world, i] + b

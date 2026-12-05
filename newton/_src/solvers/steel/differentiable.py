@@ -205,36 +205,6 @@ def validate_differentiable_model(solver: SolverSteel) -> None:
             raise ValueError(f"differentiable=True requires {requirement}")
 
 
-@dataclass(frozen=True)
-class SmoothContactLaw:
-    """Smooth explicit spring-damper normal law for ``SolverSteel(differentiable=True)``.
-
-    .. experimental::
-
-        A forward-changing surrogate, not Steel contact parity. Each normal row applies
-        ``dt * k * s * softplus(-(phi + (c / k) * sigmoid(-phi / s) * u) / s)``, computed once per step from the
-        gap ``phi`` and predicted separating velocity ``u``. As ``s -> 0`` the impulse tends to
-        ``dt * max(0, -k phi - c u)`` for ``phi < 0``, to 0 for ``phi > 0``, and to ``dt * max(0, -c u / 2)`` at
-        ``phi = 0``. The parameters are fixed host configuration, not differentiable inputs; rebuild captured
-        graphs after changing them.
-    """
-
-    stiffness: float
-    """Spring stiffness k [N/m]. In an isolated linearized closed-contact model on mass m the explicit update
-    needs ``dt**2 * k / m + 2 * dt * c / m < 4``; this is a guide, and coupled contacts need more margin."""
-    damping: float = 0.0
-    """Dashpot c [N s/m], gated smoothly to closed gaps; zero gives an elastic contact."""
-    softness: float = 1.0e-3
-    """Activation length s [m]; small values approach a hard spring but sharpen the activation."""
-
-    def __post_init__(self):
-        values = (self.stiffness, self.damping, self.softness)
-        if not all(math.isfinite(v) for v in values) or not (
-            self.stiffness > 0.0 and self.damping >= 0.0 and self.softness > 0.0
-        ):
-            raise ValueError(f"SmoothContactLaw needs finite k > 0, c >= 0, s > 0; got {self}")
-
-
 _NONFINITE_STATE = wp.constant(1)
 _NONFINITE_ADJOINT = wp.constant(2)
 _FORWARD_UNCONVERGED = wp.constant(16)
@@ -421,15 +391,9 @@ class DifferentiableDiagnostics:
 class DifferentiableStep:
     """Fixed-selection Steel step whose intermediates are owned by the output state."""
 
-    def __init__(
-        self,
-        solver: SolverSteel,
-        smooth_contact: SmoothContactLaw | None = None,
-        options: DifferentiableOptions | None = None,
-    ):
+    def __init__(self, solver: SolverSteel, options: DifferentiableOptions | None = None):
         options = DifferentiableOptions() if options is None else options
         self.solver = solver
-        self.smooth_contact = smooth_contact
         self.options = options
         self._ordered_kernels = (
             _ordered_kernel_set(solver) if solver._ordered_rows and options.deterministic_adjoint else {}
@@ -1456,47 +1420,24 @@ class DifferentiableStep:
 
         rhs = c.rhs_restituted
         row_w = c.row_w_restituted
-        smooth = self.smooth_contact
-        if smooth is not None:
-            rhs = c.rhs
-            row_w = c.row_w
-            wp.launch(
-                _smooth_contact_impulse,
-                dim=(solver._world_count, rows),
-                inputs=[
-                    all_rows,
-                    c.phi,
-                    solver._baumgarte,
-                    c.row_type,
-                    c.rhs,
-                    dt,
-                    solver._contact_speculative_scale,
-                    smooth.stiffness,
-                    smooth.damping,
-                    smooth.softness,
-                ],
-                outputs=[c.smooth_impulse],
-                device=device,
-            )
-        else:
-            wp.launch(
-                _dense_contact_restitution,
-                dim=(solver._world_count, rows),
-                inputs=[
-                    all_rows,
-                    c.phi,
-                    solver._baumgarte,
-                    c.row_type,
-                    c.row_rebound_velocity,
-                    c.row_max_depenetration,
-                    c.rhs,
-                    c.row_w,
-                    dt,
-                    solver._contact_speculative_scale,
-                ],
-                outputs=[c.rhs_restituted, c.row_w_restituted],
-                device=device,
-            )
+        wp.launch(
+            _dense_contact_restitution,
+            dim=(solver._world_count, rows),
+            inputs=[
+                all_rows,
+                c.phi,
+                solver._baumgarte,
+                c.row_type,
+                c.row_rebound_velocity,
+                c.row_max_depenetration,
+                c.rhs,
+                c.row_w,
+                dt,
+                solver._contact_speculative_scale,
+            ],
+            outputs=[c.rhs_restituted, c.row_w_restituted],
+            device=device,
+        )
 
         # Fixed-iteration PGS; iteration k reads impulses[k] and writes impulses[k + 1] once.
         c.impulses[0].zero_()
@@ -1544,8 +1485,6 @@ class DifferentiableStep:
                     int(solver._regularization_enabled),
                     solver._relaxation,
                     int(k < friction_start),
-                    int(smooth is not None),
-                    c.smooth_impulse,
                     int(patches),
                     c.ring,
                     c.drive_bias,
@@ -1607,7 +1546,7 @@ class DifferentiableStep:
                 record_tape=False,
             )
         if self.pgs_adjoint == "implicit":
-            self._record_implicit_adjoint(c, all_rows, rhs, row_w, smooth is not None)
+            self._record_implicit_adjoint(c, all_rows, rhs, row_w)
         elif self.pgs_adjoint == "barrier":
             self._record_barrier_adjoint(b, c, all_rows, rhs, row_w, dt)
         for size in solver._size_groups:
@@ -1943,17 +1882,10 @@ class DifferentiableStep:
 
     def _validate_implicit(self, drives: bool) -> None:
         """Raise for forward laws the implicit adjoint does not linearize; rows that only appear at runtime poison their world."""
-        checks = (
-            (drives, "no PhysX drive rows"),
-            (self.pgs_adjoint == "barrier" and self.smooth_contact is not None, "smooth_contact=None"),
-        )
-        for unsupported, requirement in checks:
-            if unsupported:
-                raise NotImplementedError(f"pgs_adjoint={self.pgs_adjoint!r} requires {requirement}")
+        if drives:
+            raise NotImplementedError(f"pgs_adjoint={self.pgs_adjoint!r} requires no PhysX drive rows")
 
-    def _record_implicit_adjoint(
-        self, c: _ContactBuffers, all_rows: wp.array, rhs: wp.array, row_w: wp.array, smooth: bool
-    ) -> None:
+    def _record_implicit_adjoint(self, c: _ContactBuffers, all_rows: wp.array, rhs: wp.array, row_w: wp.array) -> None:
         """Record the implicit PGS adjoint on the active tape; the sweeps themselves stay off the tape."""
         tape = wp._src.context.runtime.tape
         if tape is None:
@@ -1988,7 +1920,6 @@ class DifferentiableStep:
                     lam,
                     lam.grad,
                     *self._row_law_inputs(c, row_w),
-                    int(smooth),
                     int(solver._friction_anchors_enabled),
                     c.ring,
                     regularization,
@@ -2000,11 +1931,11 @@ class DifferentiableStep:
                     perm,
                     u,
                 ],
-                outputs=[c.C.grad, rhs.grad, c.smooth_impulse.grad, c.diag.grad, self.implicit_status],
+                outputs=[c.C.grad, rhs.grad, c.diag.grad, self.implicit_status],
                 device=solver.model.device,
             )
 
-        tape.record_func(backward, [c.C, rhs, lam, c.smooth_impulse, c.diag])
+        tape.record_func(backward, [c.C, rhs, lam, c.diag])
 
     def _row_law_inputs(self, c: _ContactBuffers, row_w: wp.array) -> list:
         """diag, row_w, regularize, torsion, torsion_group, torsion_radius of the adjoint kernels."""
@@ -2144,7 +2075,6 @@ class DifferentiableStep:
                     lam,
                     lam.grad,
                     *law,
-                    0,
                     int(solver._friction_anchors_enabled),
                     c.ring,
                     self.implicit_regularization,
@@ -2156,7 +2086,7 @@ class DifferentiableStep:
                     implicit_perm,
                     u,
                 ],
-                outputs=[c.C.grad, rhs.grad, c.smooth_impulse.grad, c.diag.grad, self.implicit_status],
+                outputs=[c.C.grad, rhs.grad, c.diag.grad, self.implicit_status],
                 device=device,
             )
 
@@ -2345,8 +2275,6 @@ class DifferentiableStep:
                     int(solver._regularization_enabled),
                     1.0,
                     0,
-                    0,
-                    c.smooth_impulse,
                     int(patches),
                     c.ring,
                     c.drive_bias,
@@ -3846,7 +3774,6 @@ class _ContactBuffers:
         self.rhs_restituted = zeros((worlds, rows))
         self.row_rebound_velocity = zeros((worlds, rows))
         self.row_max_depenetration = zeros((worlds, rows))
-        self.smooth_impulse = zeros((worlds, rows))
         self.diag = zeros((worlds, rows))
         self.C = zeros((worlds, rows, rows))
         self.impulses = [zeros((worlds, rows)) for _ in range(solver._iterations + 1)]
@@ -5200,120 +5127,6 @@ def _dense_contact_restitution(
 
 
 @wp.kernel
-def _smooth_contact_impulse(
-    row_count: wp.array[int],
-    row_phi: wp.array2d[float],
-    baumgarte: float,
-    row_type: wp.array2d[int],
-    rhs: wp.array2d[float],
-    dt: float,
-    contact_speculative_scale: float,
-    stiffness: float,
-    damping: float,
-    softness: float,
-    # outputs
-    impulse: wp.array2d[float],
-):
-    """SmoothContactLaw normal impulse from the gap and the predicted separating velocity."""
-    world, i = wp.tid()
-    if i >= row_count[world]:
-        return
-    value = float(0.0)
-    if row_type[world, i] == PGS_CONSTRAINT_TYPE_CONTACT:
-        phi = row_phi[world, i]
-        # Same branch as compute_world_contact_bias, so the bias and its derivative cancel at phi == 0.
-        geometric_bias = contact_speculative_scale * phi / dt
-        if phi <= 0.0:
-            geometric_bias = baumgarte * phi / dt
-        separating_velocity = rhs[world, i] - geometric_bias
-        gate = _sigmoid(-phi / softness)
-        depth = -(phi + damping / stiffness * gate * separating_velocity)
-        value = dt * stiffness * softness * _softplus(depth / softness)
-    impulse[world, i] = value
-
-
-@wp.func
-def _softplus(x: float):
-    # One branch per side keeps exp's argument non-positive and gives the exact derivative 0.5 at x == 0.
-    if x > 0.0:
-        return x + wp.log(1.0 + wp.exp(-x))
-    return wp.log(1.0 + wp.exp(x))
-
-
-@wp.func
-def _sigmoid(x: float):
-    # Branches keep exp's argument non-positive, so neither the value nor its adjoint overflows.
-    if x >= 0.0:
-        return 1.0 / (1.0 + wp.exp(-x))
-    e = wp.exp(x)
-    return e / (1.0 + e)
-
-
-@wp.kernel
-def _delassus_dense(
-    J_group: wp.array3d[float],
-    Y_group: wp.array3d[float],
-    group_to_art: wp.array[int],
-    art_to_world: wp.array[int],
-    row_count: wp.array[int],
-    n_dofs: int,
-    max_rows: int,
-    n_arts: int,
-    # outputs
-    world_C: wp.array3d[float],
-    world_diag: wp.array2d[float],
-):
-    """delassus_par_row_col without its nonzero gate, which the reverse pass evaluates before the loop sum."""
-    idx, i, j = wp.tid()
-    world = art_to_world[group_to_art[idx]]
-    m = row_count[world]
-    if i >= m or j >= m:
-        return
-    val = float(0.0)
-    for k in range(n_dofs):
-        val += J_group[idx, i, k] * Y_group[idx, j, k]
-    wp.atomic_add(world_C, world, i, j, val)
-    if i == j:
-        wp.atomic_add(world_diag, world, i, val)
-
-
-@wp.kernel
-def _delassus_dense_ordered(
-    J_group: wp.array3d[float],
-    Y_group: wp.array3d[float],
-    world_group_start: wp.array[int],
-    world_groups: wp.array[int],
-    row_count: wp.array[int],
-    n_dofs: int,
-    C_in: wp.array3d[float],
-    diag_in: wp.array2d[float],
-    # outputs
-    world_C: wp.array3d[float],
-    world_diag: wp.array2d[float],
-):
-    """_delassus_dense with each world's articulations of one size summed in their listed order, added to the
-    previous size groups' ``C_in`` and ``diag_in`` (None for the first group)."""
-    world, i, j = wp.tid()
-    m = row_count[world]
-    if i >= m or j >= m:
-        return
-    val = float(0.0)
-    for g in range(world_group_start[world], world_group_start[world + 1]):
-        group = world_groups[g]
-        for k in range(n_dofs):
-            val += J_group[group, i, k] * Y_group[group, j, k]
-    entry = val
-    if C_in:
-        entry = C_in[world, i, j] + val
-    world_C[world, i, j] = entry
-    if i == j:
-        diagonal = val
-        if diag_in:
-            diagonal = diag_in[world, i] + val
-        world_diag[world, i] = diagonal
-
-
-@wp.kernel
 def _dense_pgs_sweep(
     row_count: wp.array[int],
     diag: wp.array2d[float],
@@ -5326,8 +5139,6 @@ def _dense_pgs_sweep(
     regularize: int,
     omega: float,
     skip_friction: int,
-    smooth_normal: int,
-    smooth_impulse: wp.array2d[float],
     patches: int,
     ring: wp.array2d[int],
     drive_bias: wp.array2d[float],
@@ -5364,9 +5175,7 @@ def _dense_pgs_sweep(
             residuals[world, i] = w
             residual = residuals[world, i]
             denom = diag[world, i]
-            if kind == PGS_CONSTRAINT_TYPE_CONTACT and smooth_normal != 0:
-                impulses_out[world, i] = smooth_impulse[world, i]
-            elif kind == PGS_CONSTRAINT_TYPE_JOINT_TARGET:
+            if kind == PGS_CONSTRAINT_TYPE_JOINT_TARGET:
                 # PhysX's PGS force-drive update; a drive row's rhs is J * v_hat, so the residual is J * v.
                 new_impulse = impulses_in[world, i]
                 if denom > 0.0:
@@ -5454,8 +5263,6 @@ def _dense_pgs_sweep_tiled(
     regularize: int,
     omega: float,
     skip_friction: int,
-    smooth_normal: int,
-    smooth_impulse: wp.array2d[float],
     patches: int,
     ring: wp.array2d[int],
     drive_bias: wp.array2d[float],
@@ -5492,9 +5299,7 @@ def _dense_pgs_sweep_tiled(
             residual = rhs[world, i] + wp.tile_extract(wp.tile_sum(wp.tile(partial)), 0)
             residuals[world, i] = residual
             denom = diag[world, i]
-            if kind == PGS_CONSTRAINT_TYPE_CONTACT and smooth_normal != 0:
-                impulses_out[world, i] = smooth_impulse[world, i]
-            elif kind == PGS_CONSTRAINT_TYPE_JOINT_TARGET:
+            if kind == PGS_CONSTRAINT_TYPE_JOINT_TARGET:
                 # PhysX's PGS force-drive update; a drive row's rhs is J * v_hat, so the residual is J * v.
                 new_impulse = impulses_in[world, i]
                 if denom > 0.0:

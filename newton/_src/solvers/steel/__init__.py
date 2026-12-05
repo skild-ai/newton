@@ -6,10 +6,9 @@
 Use :class:`~newton.solvers.SolverSteel` as the canonical public solver class.
 """
 
-from .differentiable import DifferentiableDiagnostics, DifferentiableOptions, SmoothContactLaw
+from .differentiable import DifferentiableDiagnostics, DifferentiableOptions
 
 __all__ = [
     "DifferentiableDiagnostics",
     "DifferentiableOptions",
-    "SmoothContactLaw",
 ]
