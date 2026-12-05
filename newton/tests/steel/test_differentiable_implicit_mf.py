@@ -567,6 +567,9 @@ def test_matrix_free_shared_row_grad_pool_multistep_replay(test, device):
         model,
         iterations=24,
         articulation_constraint_max=64,
+        nesterov_momentum=False,
+        contact_warmstart=False,
+        friction_anchor_beta=0.0,
         deterministic=wp.DeterministicMode.RUN_TO_RUN,
         differentiable=True,
         differentiable_options=DifferentiableOptions(
@@ -577,6 +580,9 @@ def test_matrix_free_shared_row_grad_pool_multistep_replay(test, device):
         model,
         iterations=24,
         articulation_constraint_max=64,
+        nesterov_momentum=False,
+        contact_warmstart=False,
+        friction_anchor_beta=0.0,
         deterministic=wp.DeterministicMode.RUN_TO_RUN,
         differentiable=True,
         differentiable_options=DifferentiableOptions(
