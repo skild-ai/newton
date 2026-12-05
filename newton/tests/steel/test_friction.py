@@ -246,6 +246,7 @@ class TestSteelFrictionAnchors(unittest.TestCase):
 
     def _check_anchor_drift(self, momentum):
         squeeze = functools.partial(_run_squeeze, nesterov_momentum=momentum)
+
         steps = int(3.0 / 0.005)
         drift_off, _, _ = squeeze(5.0, steps, friction_anchor_beta=0.0)
         drift_on, solver_on, _ = squeeze(5.0, steps, friction_anchor_beta=0.05)
