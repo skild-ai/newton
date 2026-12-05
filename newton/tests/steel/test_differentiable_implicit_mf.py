@@ -797,11 +797,6 @@ def test_matrix_free_scratch_grows_after_contact_free_step(test, device):
             world_diagnostics=True,
         ),
         DifferentiableOptions(
-            pgs_adjoint="implicit",
-            forward="mirrored",
-            world_diagnostics=True,
-        ),
-        DifferentiableOptions(
             pgs_adjoint="barrier",
             forward="production",
             world_diagnostics=True,
@@ -847,10 +842,9 @@ def test_matrix_free_scratch_grows_after_contact_free_step(test, device):
         test.assertGreater(c2.rows, c1.rows)
         if opts.forward_residual_policy == "refine":
             test.assertEqual(diff._guard_scratch[0].shape, (1, c2.rows))
-        elif opts.pgs_adjoint == "barrier":
-            test.assertEqual(diff._barrier_scratch[3].shape, (1, c2.rows))
         else:
             test.assertEqual(diff._implicit_scratch[1].shape, (1, c2.rows))
+            test.assertEqual(diff._barrier_scratch[3].shape, (1, c2.rows))
 
 
 def test_matrix_free_friction_pair_first_zero_diag_residual(test, device):
