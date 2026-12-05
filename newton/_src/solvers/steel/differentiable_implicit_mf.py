@@ -63,6 +63,69 @@ GMRES_FAIL_TOL = wp.constant(1.0e-3)
 
 
 # ---------------------------------------------------------------------------
+# Active-row zeroing (zeros only 0 <= row < row_count[world])
+# ---------------------------------------------------------------------------
+
+
+@wp.kernel
+def mf_zero_active_world_rows(row_count: wp.array[int], arr: wp.array2d[float]):
+    """Zero arr[world, i] for i < row_count[world]."""
+    world, i = wp.tid()
+    if i < row_count[world]:
+        arr[world, i] = 0.0
+
+
+@wp.kernel
+def mf_zero_active_row_bank(row_count: wp.array[int], bank: wp.array3d[float], num_arrays: int):
+    """Zero bank[k, world, i] for all k < num_arrays and i < row_count[world]."""
+    world, i = wp.tid()
+    if i < row_count[world]:
+        for k in range(num_arrays):
+            bank[k, world, i] = 0.0
+
+
+@wp.kernel
+def mf_zero_active_art_rows(
+    row_count: wp.array[int],
+    group_to_art: wp.array[int],
+    art_to_world: wp.array[int],
+    n_dofs: int,
+    arr: wp.array3d[float],
+):
+    """Zero arr[g, row, :] for row < row_count[world(g)]."""
+    g, row = wp.tid()
+    if row < row_count[art_to_world[group_to_art[g]]]:
+        for d in range(n_dofs):
+            arr[g, row, d] = 0.0
+
+
+@wp.kernel
+def mf_zero_active_art_rows_pair(
+    row_count: wp.array[int],
+    group_to_art: wp.array[int],
+    art_to_world: wp.array[int],
+    n_dofs: int,
+    arr_a: wp.array3d[float],
+    arr_b: wp.array3d[float],
+):
+    """Zero arr_a[g, row, :] and arr_b[g, row, :] for row < row_count[world(g)]."""
+    g, row = wp.tid()
+    if row < row_count[art_to_world[group_to_art[g]]]:
+        for d in range(n_dofs):
+            arr_a[g, row, d] = 0.0
+            arr_b[g, row, d] = 0.0
+
+
+@wp.kernel
+def mf_zero_active_mat_rows(row_count: wp.array[int], mat: wp.array3d[float]):
+    """Zero mat[world, i, j] for i, j < row_count[world]."""
+    world, i, j = wp.tid()
+    m = row_count[world]
+    if i < m and j < m:
+        mat[world, i, j] = 0.0
+
+
+# ---------------------------------------------------------------------------
 # Diagonal-only Delassus build and adjoint (replaces dense C when matrix-free)
 # ---------------------------------------------------------------------------
 

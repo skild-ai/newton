@@ -475,9 +475,22 @@ class DifferentiableStep:
             self.crba_gathers[size] = _crba_gathers(body, dofs, dof_start[arts], model.body_count, device)
         self.mass_update_mask = wp.ones(model.articulation_count, dtype=wp.int32, device=device)
         # Ordered rows / matrix-free implicit adjoint: each size group's articulations listed per world.
+        art_world = solver._art_to_world.numpy()
+        art_dofs = solver._articulation_H_rows.numpy()
+        valid_art = art_world >= 0
+        self._dofs_per_world = (
+            int(np.bincount(art_world[valid_art], weights=art_dofs[valid_art], minlength=solver._world_count).max())
+            if np.any(valid_art)
+            else 0
+        )
+        self._mimics_per_world = 0
+        if solver._mimic_count:
+            mimic_world = solver._mimic_world.numpy()
+            valid_m = mimic_world >= 0
+            if np.any(valid_m):
+                self._mimics_per_world = int(np.bincount(mimic_world[valid_m], minlength=solver._world_count).max())
         self.world_groups_by_size = {}
         if solver._ordered_rows or options.pgs_adjoint == "implicit":
-            art_world = solver._art_to_world.numpy()
             for size in solver._size_groups:
                 group_world = art_world[solver._group_to_art[size].numpy()].astype(np.int64)
                 listed = np.flatnonzero(group_world >= 0)
@@ -490,6 +503,34 @@ class DifferentiableStep:
                 )
         # body_dof_chain[body, d]: DOF d of the body's articulation moves the body (its joint chain).
         body_art = solver._body_to_articulation.numpy()
+        self._free_bodies_per_world = 0
+        if solver._has_free_rigid_bodies and solver._free_rigid_body_count:
+            fb_world = art_world[body_art[solver._free_rigid_body_indices.numpy()]]
+            valid_fb = fb_world >= 0
+            if np.any(valid_fb):
+                self._free_bodies_per_world = int(np.bincount(fb_world[valid_fb], minlength=solver._world_count).max())
+        self._limit_dofs_per_world = self._dofs_per_world
+        if solver._enable_joint_limits:
+            # Count only DOFs with a finite lower or upper limit (at most 2 rows per such DOF).
+            q_idx = solver._joint_limit_q_index.numpy()
+            lim_lo = model.joint_limit_lower.numpy()
+            lim_hi = model.joint_limit_upper.numpy()
+            max_lim = 0
+            lim_counts = np.zeros(solver._world_count, dtype=np.int64)
+            for art in np.flatnonzero(valid_art):
+                w = int(art_world[art])
+                d0 = int(dof_start[art])
+                n_d = int(art_dofs[art])
+                for d in range(d0, d0 + n_d):
+                    if q_idx[d] >= 0:
+                        if abs(float(lim_lo[d])) < 1.0e10:
+                            lim_counts[w] += 1
+                        if abs(float(lim_hi[d])) < 1.0e10:
+                            lim_counts[w] += 1
+            max_lim = int(lim_counts.max()) if solver._world_count > 0 else 0
+            self._limit_rows_per_world = max_lim
+        else:
+            self._limit_rows_per_world = 0
         max_size = max(solver._size_groups, default=1)
         chain = np.zeros((max(model.body_count, 1), max_size), dtype=np.int32)
         for body, body_joint in body_to_joint.items():
@@ -514,6 +555,9 @@ class DifferentiableStep:
         self.implicit_slide_tolerance = 1.0e-3
         self._implicit_scratch = None
         self._mf_implicit_scratch = None
+        self._y_tmp_scratch = {}
+        self._shared_Y = {}
+        self._shared_row_grad_pools = {}
         self._hinv_adjoint_scratch = {}
         self._torsion_gather_scratch = None
         self._solve_adjoint_scratch = {}
@@ -564,6 +608,54 @@ class DifferentiableStep:
         if self.world_diagnostics:
             self._world_joints = _world_index(model.joint_world, model.joint_count, model.world_count, device)
             self._world_bodies = _world_index(model.body_world, model.body_count, model.world_count, device)
+
+    def _non_contact_max_rows(self) -> int:
+        solver = self.solver
+        total = 0
+        if solver._has_drive_rows:
+            total += self._dofs_per_world
+        if solver._mimic_count:
+            total += self._mimics_per_world
+        if solver._enable_joint_limits:
+            total += self._limit_rows_per_world
+        if solver._enable_joint_velocity_limits:
+            total += 2 * self._dofs_per_world
+        if solver._has_free_rigid_bodies and solver._has_rigid_body_velocity_limits:
+            total += 12 * self._free_bodies_per_world
+        return min(total, solver._articulation_constraint_max)
+
+    def _ensure_y_tmp_scratch(self, rows: int) -> dict[int, wp.array]:
+        scratch = self._y_tmp_scratch.get(rows)
+        if scratch is None:
+            solver = self.solver
+            device = solver.model.device
+            scratch = {
+                size: wp.zeros((solver._n_arts_by_size[size], rows, size), dtype=wp.float32, device=device)
+                for size in solver._size_groups
+            }
+            self._y_tmp_scratch[rows] = scratch
+        return scratch
+
+    def _ensure_shared_row_grad_pool(self, rows: int, num_2d: int) -> _SharedRowGradPool:
+        key = (rows, num_2d)
+        pool = self._shared_row_grad_pools.get(key)
+        if pool is None:
+            pool = _SharedRowGradPool(self.solver, rows, num_2d)
+            self._shared_row_grad_pools[key] = pool
+        return pool
+
+    def _ensure_shared_Y(self, rows: int, pool: _SharedRowGradPool) -> dict[int, wp.array]:
+        shared = self._shared_Y.get(rows)
+        if shared is None:
+            solver = self.solver
+            device = solver.model.device
+            shared = {}
+            for size in solver._size_groups:
+                arr = wp.zeros((solver._n_arts_by_size[size], rows, size), dtype=wp.float32, device=device)
+                arr.grad = pool.Y_grad[size]
+                shared[size] = arr
+            self._shared_Y[rows] = shared
+        return shared
 
     def _ordered(self, kernel: wp.Kernel) -> wp.Kernel:
         """The copy of ``kernel`` whose atomics, its adjoint's included, reduce in a fixed order under RUN_TO_RUN."""
@@ -922,14 +1014,7 @@ class DifferentiableStep:
                 device=device,
             )
             v_out = b.v_gyro
-        if (
-            contacts is not None
-            or solver._enable_joint_limits
-            or solver._enable_joint_velocity_limits
-            or solver._has_rigid_body_velocity_limits
-            or solver._has_drive_rows
-            or solver._mimic_count
-        ):
+        if contacts is not None or self._non_contact_max_rows() > 0:
             v_out = self._solve_dense_rows(b, state_in, control, contacts, v_out, dt)
         wp.launch(
             _taped_update_qdd_from_velocity,
@@ -1091,8 +1176,8 @@ class DifferentiableStep:
         model = solver.model
         device = model.device
         # Every contact row takes a dense slot, including free-body rows the default budgets as matrix-free.
-        max_rows = solver._articulation_constraint_max
         c = b.contact_buffers(contacts)
+        max_rows = c.max_rows
         if wp._src.context.runtime.tape is not None:
             # The step's intermediate adjoints start at zero, so a backward needs only the user arrays zeroed.
             c.gradients.zero()
@@ -1133,8 +1218,44 @@ class DifferentiableStep:
         c.propagation_slot_counter.zero_()
         c.propagation_first_rejected.fill_(_ROW_SLOT_UNBOUNDED)
         ordered = int(solver._ordered_rows)
-        for array in (c.C, c.diag, c.rhs, *c.C_chain, *c.diag_chain, *c.rhs_chain, *c.J.values(), *c.Y.values()):
-            array.zero_()
+        rows = c.rows
+        for size in solver._size_groups:
+            wp.launch(
+                implicit_mf.mf_zero_active_art_rows,
+                dim=(solver._n_arts_by_size[size], rows),
+                inputs=[c.prev_row_count, solver._group_to_art[size], solver._art_to_world, size],
+                outputs=[c.J[size]],
+                device=device,
+                record_tape=False,
+            )
+        if not self._skip_dense_C:
+            for mat in (c.C, *c.C_chain):
+                wp.launch(
+                    implicit_mf.mf_zero_active_mat_rows,
+                    dim=(solver._world_count, rows, rows),
+                    inputs=[c.prev_row_count],
+                    outputs=[mat],
+                    device=device,
+                    record_tape=False,
+                )
+            for vec in (c.diag, *c.diag_chain, c.rhs, *c.rhs_chain):
+                wp.launch(
+                    implicit_mf.mf_zero_active_world_rows,
+                    dim=(solver._world_count, rows),
+                    inputs=[c.prev_row_count],
+                    outputs=[vec],
+                    device=device,
+                    record_tape=False,
+                )
+        elif not ordered:
+            wp.launch(
+                implicit_mf.mf_zero_active_world_rows,
+                dim=(solver._world_count, rows),
+                inputs=[c.prev_row_count],
+                outputs=[c.rhs],
+                device=device,
+                record_tape=False,
+            )
         # The default reserves drive rows, then joint-limit rows, then velocity-limit rows, ahead of the contacts.
         drives = solver._has_drive_rows
         if drives:
@@ -1311,6 +1432,7 @@ class DifferentiableStep:
                     record_tape=False,
                 )
         rows = c.rows
+        y_tmp = self._ensure_y_tmp_scratch(rows)
         for size in solver._size_groups:
             n_arts = solver._n_arts_by_size[size]
             wp.launch(
@@ -1324,7 +1446,7 @@ class DifferentiableStep:
                     all_rows,
                     size,
                     rows,
-                    c.Y_tmp[size],
+                    y_tmp[size],
                 ],
                 outputs=[c.Y[size]],
                 device=device,
@@ -1647,6 +1769,34 @@ class DifferentiableStep:
                 self._record_apply_impulses_adjoint(
                     c.Y[size], c.impulses[solver._iterations], all_rows, size, v_hat, c.v_out
                 )
+        wp.copy(c.prev_row_count, all_rows)
+        pool = c.shared_row_grad_pool
+        tape = wp._src.context.runtime.tape
+        if pool is not None and tape is not None:
+
+            def _prepare_row_backward():
+                pool.zero_active(solver)
+                wp.copy(pool.prev_row_count, all_rows)
+                for size in solver._size_groups:
+                    wp.launch(
+                        _hinv_jt_dense,
+                        dim=(solver._n_arts_by_size[size], rows),
+                        inputs=[
+                            b.L[size],
+                            c.J[size],
+                            solver._group_to_art[size],
+                            solver._art_to_world,
+                            all_rows,
+                            size,
+                            rows,
+                            y_tmp[size],
+                        ],
+                        outputs=[c.Y[size]],
+                        device=device,
+                        record_tape=False,
+                    )
+
+            tape.record_func(_prepare_row_backward, [])
         return c.v_out
 
     def _record_project_tau_adjoint(self, inputs: list, tau: wp.array) -> None:
@@ -2807,7 +2957,7 @@ class DifferentiableStep:
         """Copy the default step's solved rows into this layout's final impulses; unmapped rows set FORWARD_LAYOUT."""
         solver = self.solver
         device = solver.model.device
-        worlds, rows = solver._world_count, solver._articulation_constraint_max
+        worlds, rows = solver._world_count, c.max_rows
         lam = c.impulses[solver._iterations]
         flags = b.diagnostics().flags if self.world_diagnostics else b.layout_flags()
         propagation_row_type = solver._propagation_row_type if solver._propagation_active else solver._row_type
@@ -2863,9 +3013,9 @@ class DifferentiableStep:
         history; the implicit adjoint holds them constant (``freeze_stuck``)."""
         solver = self.solver
         device = solver.model.device
-        worlds, rows = solver._world_count, solver._articulation_constraint_max
+        worlds, rows = solver._world_count, c.max_rows
         lam = c.impulses[solver._iterations]
-        if self._velocity_limit_scratch is None:
+        if self._velocity_limit_scratch is None or self._velocity_limit_scratch[1].shape != (worlds, rows):
             dofs = solver.model.joint_dof_count
             self._velocity_limit_scratch = (
                 wp.zeros(dofs, dtype=wp.float32, device=device),
@@ -3032,7 +3182,7 @@ class DifferentiableStep:
         """Measure one further plain sweep at the gathered impulses; flag, or refine, unconverged worlds."""
         solver = self.solver
         device = solver.model.device
-        worlds, rows = solver._world_count, solver._articulation_constraint_max
+        worlds, rows = solver._world_count, c.max_rows
         diagnostics = b.diagnostics()
         lam = c.impulses[solver._iterations]
         # Patch friction rows bound their pair by the region's pooled normal load, as the solve does.
@@ -3255,7 +3405,7 @@ class DifferentiableStep:
                     solver._mimic_equality,
                     solver._equality_enabled,
                     solver._mimic_world,
-                    solver._articulation_constraint_max,
+                    c.max_rows,
                 ],
                 outputs=[
                     solver._mimic_slot,
@@ -3317,7 +3467,7 @@ class DifferentiableStep:
                     model.joint_target_ke,
                     model.joint_target_kd,
                     solver._art_to_world,
-                    solver._articulation_constraint_max,
+                    c.max_rows,
                 ],
                 outputs=[c.drive_slot, c.slot_counter, mode, solver._row_cursor],
                 device=model.device,
@@ -3388,7 +3538,7 @@ class DifferentiableStep:
                         v_hat,
                         solver._joint_limit_activation_speed_scale,
                         dt,
-                        solver._articulation_constraint_max,
+                        c.max_rows,
                         size,
                         mode,
                     ],
@@ -3433,7 +3583,7 @@ class DifferentiableStep:
                     c.drive_slot,
                     int(solver._velocity_limits_fused),
                     solver._art_to_world,
-                    solver._articulation_constraint_max,
+                    c.max_rows,
                     solver._constraint_art_active,
                 ],
                 outputs=[
@@ -3887,7 +4037,7 @@ class DifferentiableStep:
                     v_hat,
                     solver._free_root_anchor,
                     solver._velocity_limit_activation_fraction,
-                    solver._articulation_constraint_max,
+                    c.max_rows,
                     solver._constraint_art_active,
                 ],
                 outputs=[
@@ -3930,7 +4080,7 @@ class DifferentiableStep:
         wp.launch(
             _clamp_row_count,
             dim=solver._world_count,
-            inputs=[solver._articulation_constraint_max],
+            inputs=[c.max_rows],
             outputs=[c.row_count, self.status.row_dropped_dense],
             device=model.device,
             record_tape=False,
@@ -4556,15 +4706,20 @@ class _StepBuffers:
         return self.observables
 
     def contact_buffers(self, contacts: Contacts | None) -> _ContactBuffers:
-        capacity = 1 if contacts is None else contacts.rigid_contact_max
-        if self.contacts is None or self.contacts.capacity != capacity:
+        has_contacts = contacts is not None
+        capacity = 1 if not has_contacts else contacts.rigid_contact_max
+        max_rows = self.owner.solver._articulation_constraint_max if has_contacts else max(self.owner._non_contact_max_rows(), 1)
+        band_rows = self.owner.band_rows if has_contacts else 0
+        if self.contacts is None or self.contacts.capacity != capacity or self.contacts.rows != max_rows + band_rows:
             self.contacts = _ContactBuffers(
                 self.owner.solver,
                 capacity,
-                self.owner.band_rows,
+                band_rows,
+                max_rows=max_rows,
                 skip_dense_C=self.owner._skip_dense_C,
                 c_requires_grad=not self.owner._matrix_free_implicit,
                 compact_iterates=self.owner.production_forward and self.owner._skip_dense_C,
+                owner=self.owner if (self.owner.production_forward and self.owner._skip_dense_C) else None,
             )
         return self.contacts
 
@@ -4590,20 +4745,30 @@ class _ContactBuffers:
         capacity: int,
         band_rows: int,
         *,
+        max_rows: int | None = None,
         skip_dense_C: bool = False,
         c_requires_grad: bool = True,
         compact_iterates: bool = False,
+        owner: DifferentiableStep | None = None,
     ):
         device = solver.model.device
         self.capacity = capacity
         # Forward rows, then the backward-only band rows of each world.
-        worlds, rows = solver._world_count, solver._articulation_constraint_max + band_rows
+        self.max_rows = solver._articulation_constraint_max if max_rows is None else max_rows
+        worlds, rows = solver._world_count, self.max_rows + band_rows
         self.rows = rows
+        self.prev_row_count = wp.zeros(worlds, dtype=wp.int32, device=device)
 
         self.gradients = _GradientPool(device)
+        row_2d_arrays: list[wp.array] = []
+        share_rows = owner is not None
 
         def zeros(shape, dtype=wp.float32, requires_grad=True):
             if requires_grad:
+                if share_rows and shape == (worlds, rows) and dtype == wp.float32:
+                    arr = wp.zeros(shape, dtype=dtype, device=device)
+                    row_2d_arrays.append(arr)
+                    return arr
                 return self.gradients.array(shape, dtype)
             return wp.zeros(shape, dtype=dtype, device=device)
 
@@ -4728,13 +4893,71 @@ class _ContactBuffers:
         self.velocity_limit_residuals = [zeros((worlds, rows)) for _ in range(limit_iterations)]
         self.residuals = [zeros((1, 1), wp.float32, False) for _ in range(solver._iterations)] if compact_iterates else [zeros((worlds, rows)) for _ in range(solver._iterations)]
         self.v_out = zeros(solver.model.joint_dof_count)
-        self.J, self.Y, self.Y_tmp = {}, {}, {}
-        for size in solver._size_groups:
-            n_arts = solver._n_arts_by_size[size]
-            self.J[size] = zeros((n_arts, rows, size))
-            self.Y[size] = zeros((n_arts, rows, size))
-            self.Y_tmp[size] = zeros((n_arts, rows, size), requires_grad=False)
+        self.J, self.Y = {}, {}
+        if share_rows:
+            pool = owner._ensure_shared_row_grad_pool(rows, len(row_2d_arrays))
+            for idx, arr in enumerate(row_2d_arrays):
+                arr.grad = pool.bank_2d[idx]
+            for size in solver._size_groups:
+                n_arts = solver._n_arts_by_size[size]
+                arr = wp.zeros((n_arts, rows, size), dtype=wp.float32, device=device)
+                arr.grad = pool.J_grad[size]
+                self.J[size] = arr
+            self.Y = owner._ensure_shared_Y(rows, pool)
+            self.shared_row_grad_pool = pool
+        else:
+            for size in solver._size_groups:
+                n_arts = solver._n_arts_by_size[size]
+                self.J[size] = zeros((n_arts, rows, size))
+                self.Y[size] = zeros((n_arts, rows, size))
+            self.shared_row_grad_pool = None
         self.gradients.allocate()
+
+
+class _SharedRowGradPool:
+    """One shared row-gradient pool across steps, zeroed per step only for active rows."""
+
+    def __init__(self, solver: SolverSteel, rows: int, num_2d: int):
+        device = solver.model.device
+        worlds = solver._world_count
+        self.rows = rows
+        self.num_2d = num_2d
+        self.prev_row_count = wp.zeros(worlds, dtype=wp.int32, device=device)
+        self.bank_2d = wp.zeros((max(num_2d, 1), worlds, rows), dtype=wp.float32, device=device)
+        self.J_grad = {
+            size: wp.zeros((solver._n_arts_by_size[size], rows, size), dtype=wp.float32, device=device)
+            for size in solver._size_groups
+        }
+        self.Y_grad = {
+            size: wp.zeros((solver._n_arts_by_size[size], rows, size), dtype=wp.float32, device=device)
+            for size in solver._size_groups
+        }
+
+    def zero_active(self, solver: SolverSteel) -> None:
+        device = solver.model.device
+        if self.num_2d > 0:
+            wp.launch(
+                implicit_mf.mf_zero_active_row_bank,
+                dim=(solver._world_count, self.rows),
+                inputs=[self.prev_row_count, self.bank_2d, self.num_2d],
+                device=device,
+                record_tape=False,
+            )
+        for size in solver._size_groups:
+            wp.launch(
+                implicit_mf.mf_zero_active_art_rows_pair,
+                dim=(solver._n_arts_by_size[size], self.rows),
+                inputs=[
+                    self.prev_row_count,
+                    solver._group_to_art[size],
+                    solver._art_to_world,
+                    size,
+                    self.J_grad[size],
+                    self.Y_grad[size],
+                ],
+                device=device,
+                record_tape=False,
+            )
 
 
 class _GradientPool:

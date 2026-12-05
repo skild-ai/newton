@@ -487,6 +487,146 @@ def test_matrix_free_gmres_unconverged_correction_poisons_gradients(test, device
     test.assertTrue(np.all(np.isnan(rhs.grad.numpy())), "Expected NaN-poisoned rhs.grad on unconverged correction")
 
 
+def test_matrix_free_non_contact_rows_sized_and_skipped(test, device):
+    """Free-space steps skip _solve_dense_rows when no non-contact rows exist, and size by non-contact bound when limits are on."""
+    world = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    l0 = world.add_link(mass=1.0)
+    l1 = world.add_link(mass=0.8)
+    j0 = world.add_joint_free(l0, parent_xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()))
+    j1 = world.add_joint_revolute(
+        parent=l0,
+        child=l1,
+        axis=(0.0, 1.0, 0.0),
+        parent_xform=wp.transform((0.0, 0.0, -0.1), wp.quat_identity()),
+        child_xform=wp.transform((0.0, 0.0, 0.1), wp.quat_identity()),
+        limit_lower=-0.5,
+        limit_upper=0.5,
+    )
+    world.add_articulation([j0, j1])
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.replicate(world, 2)
+    model = builder.finalize(device=device, requires_grad=True)
+
+    # limits=False, contacts=None: no non-contact rows possible -> _solve_dense_rows skipped.
+    solver_free = SolverSteel(
+        model,
+        iterations=8,
+        articulation_constraint_max=384,
+        enable_joint_limits=False,
+        differentiable=True,
+        differentiable_options=DifferentiableOptions(pgs_adjoint="implicit", forward="production"),
+    )
+    s0, s1 = model.state(requires_grad=True), model.state(requires_grad=True)
+    ctrl = model.control(requires_grad=True)
+    newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+    tape = wp.Tape()
+    with tape:
+        solver_free.step(s0, s1, ctrl, None, 1.0 / 60.0)
+    test.assertIsNone(s1._steel_differentiable_buffers.contacts)
+    s1.joint_qd.grad.fill_(1.0)
+    tape.backward()
+    wp.synchronize_device(device)
+    test.assertTrue(np.all(np.isfinite(s0.joint_qd.grad.numpy())))
+
+    # limits=True, contacts=None: row buffers sized to finite limit rows (2), not 384.
+    solver_lim = SolverSteel(
+        model,
+        iterations=8,
+        articulation_constraint_max=384,
+        enable_joint_limits=True,
+        differentiable=True,
+        differentiable_options=DifferentiableOptions(pgs_adjoint="implicit", forward="production"),
+    )
+    s0, s1 = model.state(requires_grad=True), model.state(requires_grad=True)
+    ctrl = model.control(requires_grad=True)
+    newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+    tape = wp.Tape()
+    with tape:
+        solver_lim.step(s0, s1, ctrl, None, 1.0 / 60.0)
+    c = s1._steel_differentiable_buffers.contacts
+    test.assertIsNotNone(c)
+    test.assertEqual(c.rows, 2)
+    s1.joint_qd.grad.fill_(1.0)
+    tape.backward()
+    wp.synchronize_device(device)
+    test.assertTrue(np.all(np.isfinite(s0.joint_qd.grad.numpy())))
+
+
+def test_matrix_free_shared_row_grad_pool_multistep_replay(test, device):
+    """Multi-step contact rollout shares row-grad pool and Y across steps and replays identically."""
+    world = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    world.add_ground_plane()
+    b0 = world.add_body(xform=wp.transform((0.0, 0.0, 0.08), wp.quat_identity()), mass=1.0)
+    world.add_shape_box(b0, hx=0.05, hy=0.05, hz=0.05, cfg=newton.ModelBuilder.ShapeConfig(mu=0.6))
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.replicate(world, 2)
+    model = builder.finalize(device=device, requires_grad=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=256, deterministic=True)
+
+    solver_prod = SolverSteel(
+        model,
+        iterations=24,
+        articulation_constraint_max=64,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        differentiable=True,
+        differentiable_options=DifferentiableOptions(
+            pgs_adjoint="implicit", forward="production", implicit_regularization=1e-2
+        ),
+    )
+    solver_ref = SolverSteel(
+        model,
+        iterations=24,
+        articulation_constraint_max=64,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        differentiable=True,
+        differentiable_options=DifferentiableOptions(
+            pgs_adjoint="implicit", forward="mirrored", implicit_regularization=1e-2
+        ),
+    )
+
+    def _run_rollout(solver):
+        states = [model.state(requires_grad=True) for _ in range(4)]
+        ctrl = model.control(requires_grad=True)
+        qd0 = np.array([0.4, -0.2, -1.5, 0.1, 0.0, 0.0, -0.3, 0.5, -1.2, 0.0, 0.2, 0.0], dtype=np.float32)
+        grads = []
+        for _replay in range(2):
+            for st in states:
+                st.joint_q.grad.zero_()
+                st.joint_qd.grad.zero_()
+            states[0].joint_q.assign(model.joint_q)
+            states[0].joint_qd.assign(qd0)
+            newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+            contacts = pipeline.contacts()
+            tape = wp.Tape()
+            with tape:
+                for k in range(3):
+                    pipeline.collide(states[k], contacts)
+                    solver.step(states[k], states[k + 1], ctrl, contacts, 1.0 / 60.0)
+            states[-1].joint_qd.grad.assign(np.arange(1, 13, dtype=np.float32) / 12.0)
+            tape.backward()
+            wp.synchronize_device(device)
+            grads.append(states[0].joint_qd.grad.numpy().copy())
+        return states, grads
+
+    states_prod, grads_prod = _run_rollout(solver_prod)
+    _, grads_ref = _run_rollout(solver_ref)
+
+    # All 3 steps share the same row-grad pool and Y dict.
+    c1 = states_prod[1]._steel_differentiable_buffers.contacts
+    c2 = states_prod[2]._steel_differentiable_buffers.contacts
+    c3 = states_prod[3]._steel_differentiable_buffers.contacts
+    test.assertIsNotNone(c1.shared_row_grad_pool)
+    test.assertIs(c1.shared_row_grad_pool, c2.shared_row_grad_pool)
+    test.assertIs(c2.shared_row_grad_pool, c3.shared_row_grad_pool)
+    test.assertIs(c1.Y[6], c2.Y[6])
+    test.assertIs(c2.Y[6], c3.Y[6])
+
+    # Replay 1 and replay 2 are identical, and match mirrored implicit reference.
+    np.testing.assert_allclose(grads_prod[0], grads_prod[1], rtol=0.0, atol=1.0e-6)
+    cos = float(np.dot(grads_prod[0], grads_ref[0]) / (np.linalg.norm(grads_prod[0]) * np.linalg.norm(grads_ref[0])))
+    test.assertGreater(cos, 0.9999)
+
+
 class TestSteelDifferentiableImplicitMF(unittest.TestCase):
     pass
 
@@ -532,6 +672,18 @@ add_function_test(
     TestSteelDifferentiableImplicitMF,
     "test_matrix_free_gmres_unconverged_correction_poisons_gradients",
     test_matrix_free_gmres_unconverged_correction_poisons_gradients,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableImplicitMF,
+    "test_matrix_free_non_contact_rows_sized_and_skipped",
+    test_matrix_free_non_contact_rows_sized_and_skipped,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableImplicitMF,
+    "test_matrix_free_shared_row_grad_pool_multistep_replay",
+    test_matrix_free_shared_row_grad_pool_multistep_replay,
     devices=devices,
 )
 
