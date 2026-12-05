@@ -97,6 +97,8 @@ class _PatchFrame:
     tangent_impulse: wp.array[wp.vec3]
     # Per sorted pair start: nonzero when a frozen pair's contacts differ from the previous frame's.
     carry_failed: wp.array[int]
+    # Per anchor: the previous anchor its carried displacement was interpolated with, else -1.
+    partner: wp.array[int]
 
 
 @wp.func
@@ -178,6 +180,7 @@ def _prepare(
     frame.valid[c] = 0
     frame.used[c] = 0
     frame.source[c] = -1
+    frame.partner[c] = -1
     frame.eligible[c] = 0
     frame.tangent_impulse[c] = wp.vec3(0.0)
     frame.carry_failed[c] = 0
@@ -1104,6 +1107,7 @@ def _build(
                         span -= n * wp.dot(span, n)
                         span_sq = wp.length_sq(span)
                         if span_sq > 1.0e-8 * r * r:
+                            frame.partner[c] = partner
                             other_error = _carried_displacement(q, prev, partner, n)
                             spin = wp.dot(other_error - error, wp.cross(n, span)) / span_sq
                             error = 0.5 * (error + other_error) + spin * wp.cross(
@@ -1580,6 +1584,7 @@ class _FrictionPatchState:
             "region_stop",
             "second",
             "carry_failed",
+            "partner",
         ):
             setattr(frame, field, wp.zeros(n, dtype=int, device=device))
         return frame
@@ -1597,6 +1602,7 @@ class _FrictionPatchState:
         angular_mu=None,
         recovery_phi=None,
         dt=0.0,
+        record_tape=True,
     ):
         """Build this step's friction patches.
 
@@ -1604,6 +1610,7 @@ class _FrictionPatchState:
         coefficients [m], a per-body flag of the bodies whose contacts take the free-rigid route and the
         per-shape friction modes that enable the rows. Such
         contacts then share a patch only if their pair coefficients match.
+        ``record_tape=False`` keeps the build off an active :class:`warp.Tape`; the patches are stop-gradient.
         """
         wp.launch(
             _prepare,
@@ -1635,6 +1642,7 @@ class _FrictionPatchState:
                 self.view,
             ],
             device=model.device,
+            record_tape=record_tape,
         )
         wp.utils.radix_sort_pairs(self.current.keys, self.current.indices, self.capacity)
         if frozen_bodies is not None:
@@ -1643,12 +1651,14 @@ class _FrictionPatchState:
                 dim=self.capacity,
                 inputs=[contacts.rigid_contact_count, frozen_bodies, self.current, self.previous],
                 device=model.device,
+                record_tape=record_tape,
             )
             wp.launch(
                 _carry_frozen_pairs,
                 dim=self.capacity,
                 inputs=[contacts.rigid_contact_count, state.body_q, frozen_bodies, self.current, self.previous],
                 device=model.device,
+                record_tape=record_tape,
             )
         # The warp-per-pair flood matches the serial one exactly; the switch exists so
         # tests can compare them.
@@ -1669,6 +1679,7 @@ class _FrictionPatchState:
                     self._flood_pair_count,
                 ],
                 device=model.device,
+                record_tape=record_tape,
             )
             wp.launch_tiled(
                 _flood_regions,
@@ -1686,6 +1697,7 @@ class _FrictionPatchState:
                 ],
                 block_dim=32,
                 device=model.device,
+                record_tape=record_tape,
             )
         wp.launch(
             _build,
@@ -1705,17 +1717,30 @@ class _FrictionPatchState:
                 dt,
             ],
             device=model.device,
+            record_tape=record_tape,
         )
 
     def reserve_history_snapshot(self):
         """Allocate the buffers :meth:`snapshot_history` writes; call outside graph capture."""
         if self.view.enabled and self._history_snapshot is None:
-            device = self.previous_q.device
-            frame = _PatchFrame()
-            for name in _PatchFrame.vars:
-                count = self.capacity if name in _CARRIED_HISTORY_FIELDS else 0
-                setattr(frame, name, wp.empty(count, dtype=getattr(self.previous, name).dtype, device=device))
-            self._history_snapshot = (frame, wp.empty_like(self.previous_q))
+            self._history_snapshot = self.history_buffers()
+
+    def history_buffers(self):
+        """New ``(frame, previous_q)`` buffers for a copy of the carried history (see :meth:`copy_history`)."""
+        device = self.previous_q.device
+        frame = _PatchFrame()
+        for name in _PatchFrame.vars:
+            count = self.capacity if name in _CARRIED_HISTORY_FIELDS else 0
+            setattr(frame, name, wp.empty(count, dtype=getattr(self.previous, name).dtype, device=device))
+        return frame, wp.empty_like(self.previous_q)
+
+    def copy_history(self, buffers, *, restore=False):
+        """Copy the carried history into ``buffers`` from :meth:`history_buffers`, or back with ``restore``."""
+        frame, q = buffers
+        if restore:
+            self._copy_history(frame, q, self.previous, self.previous_q)
+        else:
+            self._copy_history(self.previous, self.previous_q, frame, q)
 
     def snapshot_history(self):
         """Save the carried history so a repeated solve of the same step can restore it."""

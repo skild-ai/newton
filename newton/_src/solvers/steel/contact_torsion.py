@@ -23,6 +23,7 @@ import warp as wp
 from ...exceptions import NewtonWarning
 from ...geometry import GeoType
 from ...sim.enums import FRICTION_TORSIONAL_BIT
+from ...utils.deprecation import external_stacklevel
 from .kernels import (
     _CONTACT_END_GAP_SLOP,
     PGS_CONSTRAINT_TYPE_CONTACT,
@@ -97,8 +98,15 @@ def configure_contact_torsion(solver):
 
 def _validate_torsion_mode(solver):
     """Reject unsupported construction and runtime mode combinations."""
-    if not solver.model.device.is_cuda or solver.model.requires_grad or solver._contact_warmstart:
-        raise ValueError("Contact torsion requires a non-differentiable CUDA model and contact_warmstart=False")
+    if (
+        not solver.model.device.is_cuda
+        or (solver.model.requires_grad and not solver._differentiable)
+        or solver._contact_warmstart
+    ):
+        raise ValueError(
+            "Contact torsion requires a CUDA model without requires_grad (unless differentiable) and "
+            "contact_warmstart=False"
+        )
     if solver._friction_mode != "fixed_normal":
         raise ValueError(
             f"Contact torsion requires SolverSteel(friction_mode='fixed_normal'), got {solver._friction_mode!r}"
@@ -490,7 +498,7 @@ def _flag_torsion_overflow(solver, requested, count):
         f"limit {solver._articulation_constraint_max}; dropped {int(requested[world] - count[world])} torsion rows. "
         "Increase articulation_constraint_max.",
         NewtonWarning,
-        stacklevel=5,
+        stacklevel=external_stacklevel(),
     )
 
 
