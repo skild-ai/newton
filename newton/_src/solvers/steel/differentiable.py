@@ -180,6 +180,8 @@ def validate_differentiable_options(model: Model, production_forward: bool, opti
         (mirrored and options["parallel_tree"], "parallel_tree=False"),
         (mirrored and options["nesterov_momentum"], "nesterov_momentum=False"),
         (production_forward and options["reuse_kinematics"], "reuse_kinematics=False"),
+        # The lagged velocity-product correction carries the solved velocity into the next step off the tape.
+        (options["velocity_terms_theta"] != 0.0, "velocity_terms_theta=0"),
     )
     for unsupported, requirement in checks:
         if unsupported:

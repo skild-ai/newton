@@ -361,6 +361,7 @@ def test_production_forward_rejects_unsupported_configs(test, device):
         {"enable_joint_friction": True},
         {"row_schedule": "phased"},
         {"reuse_kinematics": True},
+        {"velocity_terms_theta": 0.5},
     ):
         with test.subTest(**kwargs), test.assertRaisesRegex(ValueError, "differentiable=True requires"):
             _solver(model, {**_CONTACT_OPTIONS, "nesterov_momentum": False, **kwargs}, _options())

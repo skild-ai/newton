@@ -3260,6 +3260,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     "parallel_tree": parallel_tree,
                     "nesterov_momentum": nesterov_momentum,
                     "reuse_kinematics": reuse_kinematics,
+                    "velocity_terms_theta": velocity_terms_theta,
                 },
             )
         if solve_mode == "colored" and not model.device.is_cuda:
