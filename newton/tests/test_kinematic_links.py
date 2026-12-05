@@ -376,33 +376,6 @@ def _build_free_root_to_prismatic_scene(device):
     _configure_contact_defaults(builder)
 
     kinematic_body = builder.add_body(
-        xform=wp.transform(wp.vec3(-0.2, 0.0, 0.0), wp.quat_identity()),
-        mass=1.0,
-        is_kinematic=True,
-        label="kinematic_free",
-    )
-    builder.add_shape_box(kinematic_body, hx=0.25, hy=0.15, hz=0.15)
-
-    probe_body = builder.add_link(mass=1.0, label="prismatic_probe")
-    builder.add_shape_sphere(probe_body, radius=0.1)
-    probe_joint = builder.add_joint_prismatic(
-        parent=-1,
-        child=probe_body,
-        axis=newton.Axis.X,
-        parent_xform=wp.transform(wp.vec3(0.45, 0.0, 0.0), wp.quat_identity()),
-    )
-    builder.add_articulation([probe_joint])
-
-    builder.color()
-    model = builder.finalize(device=device)
-    return model, kinematic_body, probe_body, _find_joint_for_child(model, kinematic_body), probe_joint
-
-
-def _build_free_root_to_prismatic_scene(device):
-    builder = ModelBuilder(gravity=(0.0, 0.0, 0.0))
-    _configure_contact_defaults(builder)
-
-    kinematic_body = builder.add_body(
         xform=wp.transform(wp.vec3(-0.1, 0.0, 0.0), wp.quat_identity()),
         mass=1.0,
         is_kinematic=True,
