@@ -5068,13 +5068,13 @@ def test_sparse_direct_closure_solve_sizes_shared_memory_from_the_device(test, d
             run(steps=1)
 
 
-def _build_scissor_linkage(device, units, angle=0.0):
+def _build_scissor_linkage(device, units, angle=0.0, worlds=1):
     """A planar scissor linkage (lazy tongs) of ``units`` crossed bar pairs on a free root, without gravity.
 
     Bars are 0.1 m long (0.1 kg, thin-rod inertia) at ``angle`` [rad] to the x axis; ``angle = 0`` is the flat, fully
     extended pose. Bar A of unit 0 is the free root; the tree runs along the bars' ends (A_i carries B_(i+1), B_i carries
     A_(i+1)) and the centre pivots of units 1 to ``units - 1`` are the revolute closures: ``6 + 2 * units - 1`` tree
-    DOFs and ``units - 1`` closures (29 DOFs and 11 closures for 12 units).
+    DOFs and ``units - 1`` closures (29 DOFs and 11 closures for 12 units). ``worlds`` copies sit 3 m apart.
     """
     b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     inertia = wp.mat33(np.diag([1.0e-6, 8.4e-5, 8.4e-5]))
@@ -5105,6 +5105,10 @@ def _build_scissor_linkage(device, units, angle=0.0):
     b.add_articulation(joints)
     for i in range(1, units):
         hinge(bars[i][0], bars[i][1], 0.0, 0.0, qa, qb)
+    if worlds > 1:
+        scene = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        scene.replicate(b, worlds, spacing=(3.0, 3.0, 0.0))
+        b = scene
     return b.finalize(device=device)
 
 
@@ -5163,7 +5167,7 @@ def _scissor_run(device, units, steps, eps=1.0e-3, speed=0.0, angle=0.0, overrid
     return solver, model, state_0, np.asarray(gaps)
 
 
-def _scissor_float64_step(solver, cap, shift=0.0):
+def _scissor_float64_step(solver, cap, shift=0.0, world=0):
     """Velocity change of one sparse direct solve (one solve plus one refinement) from a float64 dense solve.
 
     ``K = H + J^T W J`` is rebuilt from the solve's own rows and mass matrix; ``shift`` adds ``shift * K_jj`` to the
@@ -5173,14 +5177,14 @@ def _scissor_float64_step(solver, cap, shift=0.0):
     plan, D, KL, MAXR, KJ = buf.plan, buf.D, buf.KL, buf.MAXR, buf.KJ
     sup_dof, sup_count = buf.sup_dof.numpy().reshape(KL, KJ), buf.sup_count.numpy()
     rows_local = buf.rows_local.numpy()
-    Ha = cap["Ha"][0].astype(np.float64)
+    Ha = cap["Ha"][world].astype(np.float64)
     H = np.zeros((D, D))
     for d in range(D):
         for k in range(int(plan.na[d])):
             a = int(plan.ancestors[d, k])
             H[d, a] = H[a, d] = Ha[d, k]
-    Jt = cap["Jw"][0].astype(np.float64).reshape(KL, MAXR, KJ)
-    q = cap["qrow"][0].astype(np.float64).reshape(KL, MAXR)
+    Jt = cap["Jw"][world].astype(np.float64).reshape(KL, MAXR, KJ)
+    q = cap["qrow"][world].astype(np.float64).reshape(KL, MAXR)
     K, g0 = H.copy(), np.zeros(D)
     for k in range(KL):
         for r in range(rows_local[k]):
@@ -5283,11 +5287,11 @@ _SPARSE_ELIM = {
 }
 
 
-def _build_landing_four_bar(device, worlds=2):
+def _build_landing_four_bar(device, worlds=2, heights=None):
     """A free-floating four-bar (base, two cranks, coupler, one BALL closure) that lands on four feet.
 
     The cranks carry stiff, damped drives, so the mechanism comes to rest; it starts tilted with its parallelogram
-    sheared, so the feet touch down one after another.
+    sheared, so the feet touch down one after another. ``heights`` [m] raises each world's start (default 0).
     """
     template = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
     base = template.add_link(mass=1.0, inertia=wp.mat33(np.diag([0.002, 0.014, 0.014])))
@@ -5337,22 +5341,23 @@ def _build_landing_four_bar(device, worlds=2):
     # Tilt each base and shear its parallelogram (joint coordinates are relative to the free joint's parent frame).
     q, q_start = model.joint_q.numpy(), model.joint_q_start.numpy()
     tilt = np.array(wp.quat_from_axis_angle(wp.normalize(wp.vec3(0.4, 1.0, 0.0)), 0.35))
-    for j in np.flatnonzero(model.joint_type.numpy() == newton.JointType.FREE):
+    for w, j in enumerate(np.flatnonzero(model.joint_type.numpy() == newton.JointType.FREE)):
         q[q_start[j] : q_start[j] + 3] = 0.0
+        q[q_start[j] + 2] = heights[w] if heights is not None else 0.0
         q[q_start[j] + 3 : q_start[j] + 7] = tilt
         q[q_start[j] + 7 : q_start[j] + 9] = 0.4
     model.joint_q.assign(q)
     return model
 
 
-def _four_bar_drop(device, overrides, iterations, steps=240, rest=40):
+def _four_bar_drop(device, overrides, iterations, steps=240, rest=40, worlds=2, heights=None):
     """Drop the floating four-bar; return the solver, the body origins [m] per step and the resting impulses.
 
     Per world: ``"contact"`` the last step's normal rows; ``"closure"`` the loop-closure rows and ``"parent_f"`` the
     ``body_parent_f`` [N, N m], each the median over the last ``rest`` steps. The loop is planar, so its out-of-plane
     closure row is nearly redundant with the hinges and a single step can carry an indeterminate self-stress.
     """
-    model = _build_landing_four_bar(device)
+    model = _build_landing_four_bar(device, worlds, heights)
     with kernel_overrides(overrides):
         solver = SolverSteel(
             model,
@@ -5598,6 +5603,250 @@ def test_sparse_direct_contact_elim_rejects_unsupported_options_at_construction(
             SolverSteel(model, iterations=2, articulation_constraint_max=256, **options)
 
 
+def test_dense_direct_closure_solve_matches_the_block_solve(test, device):
+    """The dense per-thread closure solve writes what the sparse block solve writes, to float32 rounding.
+
+    The landing four-bar (9 DOFs) takes the dense kernel by default. At every solve of its 240-step landing, both
+    kernels run from the same inputs: the scaled rows, weights and ``diag(K)`` agree to float32 rounding, the contact
+    responses and diagonals to 2e-4, the velocity change to 2e-3 and the closure impulses (a difference of two terms
+    of order ``1 / eps``) to 1e-2, all relative to their largest entry. The two trajectories agree to 0.1 mm.
+    """
+    from newton._src.solvers.steel import closure_direct_sparse  # noqa: PLC0415
+
+    buffers = ("Jw", "qrow", "swrow", "kdiag", "cY", "status")
+    arrays = ("_v_out", "_impulses", "_diag")
+    tolerances = {"Jw": 1e-5, "qrow": 5e-5, "swrow": 1e-5, "kdiag": 1e-5, "cY": 2e-4, "_diag": 2e-4}
+    tolerances.update({"_v_out": 2e-3, "_impulses": 1e-2})
+    worst = dict.fromkeys(tolerances, 0.0)
+    original = closure_direct_sparse.launch_solve
+
+    def both(s, rhs, n, dt):
+        buf = s._closure_direct_sparse
+        test.assertTrue(buf.dense)
+        before = {k: getattr(buf, k).numpy().copy() for k in buffers}
+        before.update({k: getattr(s, k).numpy().copy() for k in arrays})
+        out = {}
+        for dense in (False, True):
+            for k in buffers:
+                getattr(buf, k).assign(before[k])
+            for k in arrays:
+                getattr(s, k).assign(before[k])
+            buf.dense = dense
+            original(s, rhs, n, dt)
+            out[dense] = {k: getattr(buf, k).numpy().astype(np.float64) for k in buffers}
+            out[dense].update({k: getattr(s, k).numpy().astype(np.float64) for k in arrays})
+        np.testing.assert_array_equal(out[True]["status"], out[False]["status"])
+        for k in tolerances:
+            a, b = out[False][k], out[True][k]
+            if k == "_v_out":
+                a, b = a - before[k], b - before[k]
+            worst[k] = max(worst[k], float(np.abs(a - b).max() / max(np.abs(a).max(), 1.0e-12)))
+
+    overrides = {**_SPARSE_ELIM, "closure_direct_eps": 1.0e-3, "closure_direct_contact_sweeps": 4}
+    with mock.patch.object(closure_direct_sparse, "launch_solve", both):
+        solver, dense, _ = _four_bar_drop(device, overrides, iterations=2)
+    for k, tol in tolerances.items():
+        test.assertLess(worst[k], tol, msg=k)
+    np.testing.assert_array_equal(solver._closure_direct_sparse.status.numpy(), 0)
+    solver, block, _ = _four_bar_drop(device, {**overrides, "closure_direct_dense_max_dofs": 0}, iterations=2)
+    test.assertFalse(solver._closure_direct_sparse.dense)
+    test.assertLess(np.linalg.norm(dense - block, axis=2).max(), 1.0e-4)
+
+
+def test_dense_direct_closure_solve_is_as_accurate_as_the_block_solve(test, device):
+    """On an ill-conditioned closure system the dense solve is about as close to float64 as the block solve.
+
+    Sixty-four 9-unit scissor linkages (23 DOFs, the dense kernel by default) folded to 35 deg, every joint at up to
+    0.5 rad/s, follow the block solve for 30 steps. At every solve both kernels run from the same inputs and each
+    world's velocity change is compared with a float64 solve of that kernel's own rows. ``K``'s scaled condition
+    number is about 1e6, so both are off by about 1% on average. The dense kernel once added each closure row into
+    ``K`` separately and was 1.4x to 1.5x further off; summing each closure's rows first, as the block solve does,
+    brings it to 1.1x.
+    """
+    from newton._src.solvers.steel import closure_direct_sparse  # noqa: PLC0415
+
+    model = _build_scissor_linkage(device, 9, angle=float(np.radians(35.0)), worlds=64)
+    with kernel_overrides({"closure_direct_factor": "sparse", "closure_direct_eps": 1.0e-3}):
+        solver = SolverSteel(model, iterations=2, update_mass_matrix_interval=1, articulation_constraint_max=72)
+    buf = solver._closure_direct_sparse
+    test.assertTrue(buf.dense)
+    test.assertEqual(buf.D, 23)
+    buffers = ("Jw", "qrow", "swrow", "kdiag", "status")
+    arrays = ("_v_out", "_impulses")
+    errors = {True: [], False: []}
+    original = closure_direct_sparse.launch_solve
+
+    def both(s, rhs, n, dt):
+        before = {k: getattr(buf, k).numpy().copy() for k in buffers}
+        before.update({k: getattr(s, k).numpy().copy() for k in arrays})
+        cap = {"Ha": buf.Ha.numpy()}
+        dofs = s._world_dof_indices.numpy()
+        for dense in (True, False):  # the block solve last: the trajectory follows it
+            for k in buffers:
+                getattr(buf, k).assign(before[k])
+            for k in arrays:
+                getattr(s, k).assign(before[k])
+            buf.dense = dense
+            original(s, rhs, n, dt)
+            cap.update(Jw=buf.Jw.numpy(), qrow=buf.qrow.numpy())
+            dv = s._v_out.numpy().astype(np.float64) - before["_v_out"].astype(np.float64)
+            for w in range(buf.W):
+                ref = _scissor_float64_step(solver, cap, world=w)
+                errors[dense].append(np.abs(dv[dofs[w]] - ref).max() / np.abs(ref).max())
+        buf.dense = True
+
+    state_0, state_1 = model.state(), model.state()
+    qd = np.random.default_rng(0).uniform(-0.5, 0.5, model.joint_dof_count).astype(np.float32)
+    state_0.joint_qd.assign(qd)
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    control = model.control()
+    with mock.patch.object(closure_direct_sparse, "launch_solve", both):
+        for _ in range(30):
+            solver.step(state_0, state_1, control, None, 1.0 / 400.0)
+            state_0, state_1 = state_1, state_0
+    dense, block = np.asarray(errors[True]), np.asarray(errors[False])
+    test.assertEqual(len(dense), 30 * 64)
+    test.assertTrue(np.all(np.isfinite(dense)) and np.all(np.isfinite(block)))
+    test.assertLess(dense.mean() / block.mean(), 1.25)
+
+
+def _packed_sweeps(test, G, record=None):
+    """A ``closure_direct_compact.launch_sweeps`` that runs every sweep unpacked and with ``G`` worlds per warp.
+
+    Both launches start from the same velocities and impulses; the packed one runs last, so the step continues from
+    it. ``record`` collects the per-world velocity changes and impulses of both launches and the status counters.
+    """
+    from newton._src.solvers.steel import closure_direct_compact  # noqa: PLC0415
+
+    original = closure_direct_compact.launch_sweeps
+
+    def run(s, rhs, iterations, friction_start_iteration):
+        buf = s._closure_direct_sparse
+        before = {k: getattr(s, k).numpy().copy() for k in ("_v_out", "_impulses")}
+        status = buf.status.numpy().copy()
+        out = {}
+        for g in (1, G):
+            for k, v in before.items():
+                getattr(s, k).assign(v)
+            buf.status.assign(status)
+            buf.compact_g = g
+            original(s, rhs, iterations, friction_start_iteration)
+            out[g] = {k: getattr(s, k).numpy().astype(np.float64) for k in before}
+            out[g]["_v_out"] -= before["_v_out"]
+            out[g]["status"] = buf.status.numpy()
+        test.assertEqual(buf.compact_g, G)
+        if record is not None:
+            record.append(out)
+
+    return run
+
+
+def test_packed_contact_sweep_matches_the_unpacked_sweep(test, device):
+    """elim: the compact contact sweep with several worlds per warp solves what one world per warp solves.
+
+    At every sweep of the landing four-bar's 240-step landing, both launches run from the same inputs, with 4 worlds
+    per warp (8 lanes each) and with 16 (2 lanes each). A contact row's support is at most 8 DOFs, one per lane at 8
+    lanes, so the sub-warp sums add the same nonzero terms in the same order: velocities, impulses and status are
+    bitwise equal. At 2 lanes the sums group the terms differently and agree to float32 rounding: velocity changes
+    to 1e-5 and impulses to 1e-4, relative to their largest entry, with equal status.
+    """
+    from newton._src.solvers.steel import closure_direct_compact  # noqa: PLC0415
+
+    overrides = {**_SPARSE_ELIM, "closure_direct_eps": 1.0e-3, "closure_direct_contact_sweeps": 4}
+    for G, tolerance in ((4, 0.0), (16, {"_v_out": 1.0e-5, "_impulses": 1.0e-4})):
+        record = []
+        with mock.patch.object(closure_direct_compact, "launch_sweeps", _packed_sweeps(test, G, record)):
+            solver, _, _ = _four_bar_drop(device, overrides, iterations=2)
+        test.assertEqual(len(record), 240)
+        np.testing.assert_array_equal(solver._closure_direct_sparse.status.numpy(), 0)
+        for step, out in enumerate(record):
+            np.testing.assert_array_equal(out[G]["status"], out[1]["status"])
+            for k in ("_v_out", "_impulses"):
+                a, b = out[1][k], out[G][k]
+                if tolerance == 0.0:
+                    np.testing.assert_array_equal(b, a, err_msg=f"G={G} step {step} {k}")
+                else:
+                    error = np.abs(a - b).max() / max(np.abs(a).max(), 1.0e-12)
+                    test.assertLessEqual(error, tolerance[k], msg=f"G={G} step {step} {k}")
+
+
+def test_packed_contact_sweep_handles_partial_warps_and_uneven_contacts(test, device):
+    """elim: worlds that share a warp sweep independently, and a last warp with fewer worlds than G is safe.
+
+    Six landing four-bars start at different heights, so at most steps the worlds of a warp have different contact
+    counts, and some have none (and leave the sweep at once) while their warp mates sweep. At 4 worlds per warp the
+    last warp holds two worlds. Each world's trajectory and last impulses equal the unpacked run's bitwise (each
+    world's support fits its 8 lanes), and a packed run repeats bitwise (``RUN_TO_RUN``), also at 16 worlds per warp
+    (2 lanes each), where the sums differ from the unpacked run's in rounding: the landing amplifies that to 0.11 mm
+    at its peak (step 109), and the four-bars come to rest within 3.3e-6 m of the unpacked run.
+    """
+    from newton._src.solvers.steel import closure_direct_compact  # noqa: PLC0415
+
+    heights = [0.0, 0.15, 0.03, 0.3, 0.08, 0.2]
+    overrides = {**_SPARSE_ELIM, "closure_direct_eps": 1.0e-3, "closure_direct_contact_sweeps": 4}
+    counts = []
+    original = closure_direct_compact.launch_sweeps
+
+    def count(s, *args):
+        counts.append(s._constraint_count.numpy() - s._closure_direct_sparse.cbase.numpy())
+        original(s, *args)
+
+    with mock.patch.object(closure_direct_compact, "launch_sweeps", count):
+        _, unpacked, unpacked_last = _four_bar_drop(device, overrides, 2, worlds=6, heights=heights)
+    rows = np.maximum(np.asarray(counts), 0)
+    # The test's premise: warp mates (worlds 0-3, 4-5 at G = 4) differ in contact count, and some have none.
+    mates = (rows[:, :4], rows[:, 4:])
+    test.assertTrue(any(((m == 0).any(axis=1) & (m > 0).any(axis=1)).any() for m in mates))
+    test.assertTrue(any(((m.min(axis=1) > 0) & (m.min(axis=1) != m.max(axis=1))).any() for m in mates))
+    for G in (4, 16):
+        packed = [
+            _four_bar_drop(device, {**overrides, "closure_compact_worlds_per_warp": G}, 2, worlds=6, heights=heights)
+            for _ in range(2)
+        ]
+        test.assertEqual(packed[0][0]._closure_direct_sparse.compact_g, G)
+        others = {"repeat": packed[1][1:]}
+        if G == 4:
+            others["unpacked"] = (unpacked, unpacked_last)
+        for what, (traj, last) in others.items():
+            np.testing.assert_array_equal(packed[0][1], traj, err_msg=f"G={G} {what}")
+            for kind in ("contact", "closure"):
+                for a, b in zip(packed[0][2][kind], last[kind], strict=True):
+                    np.testing.assert_array_equal(a, b, err_msg=f"G={G} {what} {kind}")
+        apart = np.linalg.norm(packed[0][1] - unpacked, axis=2)
+        test.assertLess(apart.max(), 5.0e-4)
+        test.assertLess(apart[-1].max(), 2.0e-5)
+
+
+def test_packed_contact_sweep_sizes_shared_memory_from_the_device(test, device):
+    """The packed sweep's shared memory, G worlds' velocities, impulses and row metadata, fits the device's limit.
+
+    An explicit ``closure_compact_worlds_per_warp`` that does not fit raises at construction, as does one that is not
+    a power of two dividing 32; the automatic choice halves G until it fits.
+    """
+    from newton._src.solvers.steel import closure_direct_compact, closure_direct_sparse  # noqa: PLC0415
+
+    dev = wp.get_device(device)
+    model = _build_landing_four_bar(device)
+
+    def build(G):
+        with kernel_overrides({**_SPARSE_ELIM, "closure_compact_worlds_per_warp": G}):
+            return SolverSteel(model, iterations=2, articulation_constraint_max=256)
+
+    buf = build(4)._closure_direct_sparse
+    test.assertEqual(buf.compact_g, 4)
+    per_world = closure_direct_compact.sweep_smem_bytes(buf.D, buf.C, 1)
+    test.assertEqual(closure_direct_compact.sweep_smem_bytes(buf.D, buf.C, 4), 4 * per_world)
+    with test.assertRaisesRegex(ValueError, "closure_compact_worlds_per_warp"):
+        build(3)
+    limit = 4 * per_world + closure_direct_sparse.WARP_STATIC_SMEM
+    with mock.patch.object(dev, "max_shared_memory_per_block", limit):
+        test.assertEqual(build(4)._closure_direct_sparse.compact_g, 4)
+        with test.assertRaisesRegex(ValueError, "shared memory"):
+            build(8)
+        with mock.patch.object(closure_direct_compact, "auto_worlds_per_warp", lambda *args: 16):
+            test.assertEqual(closure_direct_compact.worlds_per_warp(buf.D, buf.C, 65536, dev), 4)
+
+
 class TestSteelRevoluteLoop(unittest.TestCase):
     pass
 
@@ -5627,6 +5876,32 @@ class TestSteelSparseDirectClosureSolve(unittest.TestCase):
     pass
 
 
+def _on_the_block_solve(func):
+    """``func`` with the sparse block solve for every articulation size (no dense per-thread solve by default)."""
+
+    @functools.wraps(func)
+    def run(*args, **kwargs):
+        from newton._src.solvers.steel import closure_direct_dense  # noqa: PLC0415
+
+        with mock.patch.object(closure_direct_dense, "DENSE_MAX_DOFS", 0):
+            return func(*args, **kwargs)
+
+    return run
+
+
+def _on_the_dense_solve(func):
+    """``func`` with the dense per-thread solve for articulations of up to 32 DOFs."""
+
+    @functools.wraps(func)
+    def run(*args, **kwargs):
+        from newton._src.solvers.steel import closure_direct_dense  # noqa: PLC0415
+
+        with mock.patch.object(closure_direct_dense, "DENSE_MAX_DOFS", 32):
+            return func(*args, **kwargs)
+
+    return run
+
+
 for _name in (
     "test_sparse_direct_closure_solve_matches_float64",
     "test_sparse_direct_closure_solve_matches_the_serial_sweep",
@@ -5641,8 +5916,43 @@ for _name in (
     "test_sparse_direct_contact_responses_match_float64",
     "test_sparse_direct_contact_elim_is_translation_invariant",
     "test_sparse_direct_contact_elim_rejects_unsupported_options_at_construction",
+    "test_dense_direct_closure_solve_matches_the_block_solve",
+    "test_dense_direct_closure_solve_is_as_accurate_as_the_block_solve",
+    "test_packed_contact_sweep_matches_the_unpacked_sweep",
+    "test_packed_contact_sweep_handles_partial_warps_and_uneven_contacts",
+    "test_packed_contact_sweep_sizes_shared_memory_from_the_device",
 ):
     add_function_test(TestSteelSparseDirectClosureSolve, _name, globals()[_name], devices=get_cuda_test_devices())
+
+
+# The small mechanisms above take the dense per-thread solve by default; run the block solve's tests on it as well.
+for _name in (
+    "test_sparse_direct_closure_solve_matches_float64",
+    "test_sparse_direct_closure_solve_matches_the_serial_sweep",
+    "test_sparse_direct_closure_solve_matches_with_the_articulated_body_solve",
+    "test_sparse_direct_closure_solve_keeps_moving_scissors_finite",
+    "test_sparse_direct_contact_elim_matches_the_serial_sweep",
+    "test_sparse_direct_contact_responses_match_float64",
+    "test_sparse_direct_contact_elim_is_translation_invariant",
+):
+    add_function_test(
+        TestSteelSparseDirectClosureSolve,
+        _name + "_on_the_block_solve",
+        _on_the_block_solve(globals()[_name]),
+        devices=get_cuda_test_devices(),
+    )
+# The 12-unit scissors (29 DOFs) take the block solve by default; run them on the dense solve too, up to its 32-DOF
+# override.
+for _name in (
+    "test_sparse_direct_closure_solve_refactors_a_flat_scissor",
+    "test_sparse_direct_closure_solve_keeps_folded_scissors_unshifted",
+):
+    add_function_test(
+        TestSteelSparseDirectClosureSolve,
+        _name + "_on_the_dense_solve",
+        _on_the_dense_solve(globals()[_name]),
+        devices=get_cuda_test_devices(),
+    )
 for _name, _func in (
     ("test_sparse_direct_closure_rows_are_translation_invariant", test_closure_rows_are_translation_invariant),
     (

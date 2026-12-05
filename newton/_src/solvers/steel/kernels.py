@@ -1103,9 +1103,9 @@ def jcalc_integrate(
         if parent < 0:
             v_com = v_com + (a_s + wp.cross(w_prev, v_com)) * dt
         else:
-            # A descendant free joint's coordinate is a RELATIVE twist in the parent anchor
-            # frame; the root transport rule above is not derived for it, so integrate
-            # component-wise until the parent-frame transport is.
+            # A descendant free joint's coordinate is the child-COM twist relative to the parent
+            # anchor frame. The forward pass already adds the moving pivot's apparent term
+            # (v_rel x w_rel) to joint_qdd, so the velocity integrates component-wise, exactly.
             v_com = v_com + a_s * dt
         w_s_integrate = w_s
 
@@ -1136,8 +1136,9 @@ def jcalc_integrate(
             x_com_new = p_s + wp.quat_rotate(r_s, r_ac) + v_com * dt
             p_s_new = x_com_new - wp.quat_rotate(r_s_new, r_ac)
         else:
-            # Descendant free joints keep the linearized relative update until
-            # the moving-parent-frame transport is derived.
+            # Descendant free joints advance the anchor with the linearized
+            # relative update, which is first order in dt (the convergence that
+            # test_non_root_free_joint_conserves_momentum measures).
             dpdt_s = v_com - wp.cross(w_s_integrate, wp.quat_rotate(r_s, r_ac))
             p_s_new = p_s + dpdt_s * dt
 
