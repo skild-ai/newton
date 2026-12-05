@@ -358,6 +358,29 @@ def test_band_rows_respect_their_budget(test, device):
     test.assertEqual(int(status[3]), 2)
 
 
+def test_recorded_step_clears_band_counts(test, device):
+    """A recorded step without contacts into a band step's output reports no band rows or drops."""
+    for band_rows, rows, dropped in ((192, 3, 0), (0, 0, 1)):
+        model, q = _slider_worlds(device, [0.025], _BAND_GAP)
+        qd = np.array([0.0, 0.0, -0.5], np.float32)
+        result = _band_step(model, q, qd, adjoint="barrier", gate=_GATE, band=_BAND, band_rows=band_rows)
+        solver, state = result["solver"], result["state"]
+        diagnostics = solver.differentiable_diagnostics(state)
+        with test.subTest(band_rows=band_rows, step="band"):
+            test.assertEqual(int(diagnostics.band_rows.numpy()[0]), rows)
+            test.assertEqual(int(diagnostics.band_dropped.numpy()[0]), dropped)
+        start = model.state(requires_grad=True)
+        start.joint_q.assign(q)
+        newton.eval_fk(model, start.joint_q, start.joint_qd, start)
+        with wp.Tape():
+            solver.step(start, state, None, None, 0.01)
+        diagnostics = solver.differentiable_diagnostics(state)
+        with test.subTest(band_rows=band_rows, step="no contacts"):
+            test.assertEqual(int(diagnostics.band_rows.numpy()[0]), 0)
+            test.assertEqual(int(diagnostics.band_dropped.numpy()[0]), 0)
+            test.assertFalse(diagnostics.flags.numpy()[0] & steel.DifferentiableDiagnostics.BARRIER_BAND_DROPPED)
+
+
 def test_band_options(test, device):
     with test.assertRaisesRegex(ValueError, "pgs_adjoint='barrier'"):
         steel.DifferentiableOptions(forward="mirrored", pgs_adjoint="implicit", backward_contact_band=0.04)
@@ -702,6 +725,7 @@ for _device in get_test_devices():
         test_barrier_free_rigid_angular_rows_match_finite_differences,
         test_band_near_miss_gradient_matches_finite_differences,
         test_band_rows_respect_their_budget,
+        test_recorded_step_clears_band_counts,
         test_band_options,
         test_band_forward_matches_production_gap,
         test_parity_gripper_gradients_match_finite_differences,

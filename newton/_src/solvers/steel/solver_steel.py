@@ -9877,7 +9877,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if step is None or not step.world_diagnostics:
             raise ValueError("differentiable_diagnostics requires DifferentiableOptions(world_diagnostics=True)")
         buffers = getattr(state_out, "_steel_differentiable_buffers", None)
-        if buffers is None or buffers.owner is not step:
+        if buffers is None or buffers.owner is not step or not buffers.written:
             raise ValueError("state_out was not written by this solver's differentiable step")
         return buffers.diagnostics()
 

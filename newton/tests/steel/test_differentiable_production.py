@@ -555,7 +555,7 @@ def test_production_velocity_limit_impulses_reproduce_forward(test, device):
         rows = state._steel_differentiable_buffers.contacts
         count = int(rows.row_count.numpy()[0])
         kinds = rows.row_type.numpy()[0, :count]
-        impulses = rows.impulses[solver._iterations].numpy()[0, :count]
+        impulses = rows.impulses[-1].numpy()[0, :count]
         held += int(np.sum((kinds == 4) & (impulses > 0.0)))
     test.assertGreater(held, 0)
     # Impulses the stateless projection left inside the limit are history: held constant, not a NaN world.
@@ -701,6 +701,64 @@ def test_implicit_refinement_removes_damping_bias(test, device):
     test.assertLess(estimates[1], 0.05 * estimates[0])
 
 
+def _speed_limited_hinges_step(device, policy, iterations=1):
+    """Plain sweeps of three hinges entering at 3 rad/s against 1.5 rad/s limits; the loss weighs final speeds."""
+    options = {"iterations": iterations, "nesterov_momentum": False, "enable_joint_limits": True}
+    options["enable_joint_velocity_limits"] = True
+    model = _build_limited_chain(device, velocity_limit=1.5)
+    solver = _solver(model, options, _options(forward_residual_policy=policy))
+    tape = wp.Tape()
+    states, control = _limited_rollout(model, solver, np.zeros(3, np.float32), 1, np.full(3, 3.0, np.float32), tape)
+    weights = wp.array([0.36, -0.81, 0.29], dtype=float, device=device)
+    tape.backward(grads={states[1].joint_qd: weights})
+    return control.joint_f.grad.numpy(), solver.differentiable_diagnostics(states[1])
+
+
+def test_residual_guard_sweeps_velocity_limit_rows(test, device):
+    """The guard's sweep includes the velocity-limit phase, which moves this one-sweep solve's joint speeds."""
+    unconverged = steel.DifferentiableDiagnostics.FORWARD_UNCONVERGED
+    tolerance = steel.DifferentiableOptions().forward_residual_tolerance
+    _, diagnostics = _speed_limited_hinges_step(device, "flag")
+    test.assertTrue(diagnostics.flags.numpy()[0] & unconverged)
+    test.assertGreater(float(diagnostics.forward_residual.numpy()[0]), tolerance)
+    refined, diagnostics = _speed_limited_hinges_step(device, "refine")
+    test.assertFalse(diagnostics.flags.numpy()[0] & unconverged)
+    test.assertLess(float(diagnostics.forward_residual.numpy()[0]), tolerance)
+    # Refinement converges the velocity-limit rows too: it linearizes where a long solve does.
+    converged, _ = _speed_limited_hinges_step(device, "flag", iterations=64)
+    np.testing.assert_allclose(refined, converged, rtol=1.0e-3, atol=1.0e-5)
+
+
+def test_untaped_step_invalidates_diagnostics(test, device):
+    """An untaped production step into a taped step's output leaves no diagnostics behind, as for a fresh output."""
+    model = _build_box_chain_on_plane(device)
+    solver = _solver(model, {**_CONTACT_OPTIONS, "iterations": 1, "nesterov_momentum": False}, _options())
+    tape = wp.Tape()
+    states, control, counts = _rollout(model, solver, _contact_inputs(model), 1, tape=tape)
+    test.assertGreater(counts[0], 0)
+    test.assertGreater(float(solver.differentiable_diagnostics(states[1]).forward_residual.numpy()[0]), 0.0)
+    solver.step(states[0], states[1], control, None, _DT)
+    with test.assertRaisesRegex(ValueError, "not written"):
+        solver.differentiable_diagnostics(states[1])
+    with wp.Tape():
+        solver.step(states[0], states[1], control, None, _DT)
+    test.assertEqual(float(solver.differentiable_diagnostics(states[1]).forward_residual.numpy()[0]), 0.0)
+
+
+def test_production_buffers_skip_sweep_iterates(test, device):
+    """The production forward differentiates no sweep, so its buffers keep no per-sweep iterates."""
+    sizes = []
+    for iterations in (1, 8):
+        model = _build_box_chain_on_plane(device)
+        solver = _solver(model, {**_CONTACT_OPTIONS, "iterations": iterations, "nesterov_momentum": False}, _options())
+        states, _, _ = _rollout(model, solver, _contact_inputs(model), 1, tape=wp.Tape())
+        rows = states[1]._steel_differentiable_buffers.contacts
+        test.assertEqual(len(rows.impulses), 1)
+        test.assertEqual(len(rows.residuals), 0)
+        sizes.append(rows.gradients.buffer.capacity)
+    test.assertEqual(sizes[0], sizes[1])
+
+
 class TestSteelDifferentiableProduction(unittest.TestCase):
     pass
 
@@ -725,6 +783,9 @@ for _device in get_test_devices():
         test_production_rigid_velocity_limits_are_gathered,
         test_default_options_run_the_production_forward,
         test_reused_state_clears_implicit_error,
+        test_residual_guard_sweeps_velocity_limit_rows,
+        test_untaped_step_invalidates_diagnostics,
+        test_production_buffers_skip_sweep_iterates,
     ):
         add_function_test(TestSteelDifferentiableProduction, _test.__name__, _test, devices=[_device])
     if _device.is_cuda:
