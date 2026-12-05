@@ -286,6 +286,8 @@ class DifferentiableOptions:
     world_diagnostics: bool = False
     """Record per-world adjoint norms and non-finite flags for every step; read them with
     :meth:`~newton.solvers.SolverSteel.differentiable_diagnostics`."""
+    contact_geometry_derivatives: bool = True
+    """Differentiate analytic contact witnesses and turning normals (sphere, capsule, plane, box) wrt body_q."""
     zero_nonfinite_adjoints: bool = False
     """Drop a step's contribution to a world's input-state and control adjoints when the backward leaves it with a
     non-finite one, so one diverged world cannot spread NaN to the batch. Requires :attr:`world_diagnostics`."""
@@ -583,6 +585,7 @@ class DifferentiableStep:
         # Cumulative redundant/rank-deficient rows resolved via min-norm QR.
         self.implicit_rank_deficient = wp.zeros(1, dtype=wp.int32, device=device)
         self.world_diagnostics = options.world_diagnostics
+        self.contact_geometry_derivatives = options.contact_geometry_derivatives and options.pgs_adjoint == "implicit"
         self.zero_nonfinite_adjoints = options.zero_nonfinite_adjoints
         self.production_forward = options.forward == "production"
         # The production forward gathers the default step's final impulses and differentiates no sweep.
@@ -4237,11 +4240,72 @@ class DifferentiableStep:
         solver = self.solver
         model = solver.model
         device = model.device
+        if self.contact_geometry_derivatives and contacts is not None:
+            wp.launch(
+                _prepare_contact_geometry,
+                dim=c.capacity,
+                inputs=[
+                    c.count,
+                    c.point0,
+                    c.point1,
+                    c.normal,
+                    c.shape0,
+                    c.shape1,
+                    c.margin0,
+                    c.margin1,
+                    route.path,
+                    route.slot,
+                    model.shape_body,
+                    model.shape_type,
+                    model.shape_scale,
+                    model.shape_transform,
+                    b.body_q,
+                ],
+                outputs=[
+                    c.geom_kind,
+                    c.geom_seg0,
+                    c.geom_seg1,
+                    c.geom_delta_p0,
+                    c.geom_delta_p1,
+                    c.geom_delta_n,
+                ],
+                device=device,
+                record_tape=False,
+            )
+            wp.launch(
+                self._ordered(_taped_contact_geometry_eval),
+                dim=c.capacity,
+                inputs=[
+                    c.count,
+                    c.shape0,
+                    c.shape1,
+                    c.margin0,
+                    c.margin1,
+                    c.geom_kind,
+                    c.geom_seg0,
+                    c.geom_seg1,
+                    c.geom_delta_p0,
+                    c.geom_delta_p1,
+                    c.geom_delta_n,
+                    c.point0,
+                    c.point1,
+                    c.normal,
+                    model.shape_body,
+                    model.shape_scale,
+                    model.shape_transform,
+                    b.body_q,
+                ],
+                outputs=[c.geom_point0, c.geom_point1, c.geom_normal],
+                device=device,
+            )
+            pt0, pt1, nrm = c.geom_point0, c.geom_point1, c.geom_normal
+        else:
+            pt0, pt1, nrm = c.point0, c.point1, c.normal
         routes = [
             c.count,
-            c.point0,
-            c.point1,
-            c.normal,
+            pt0,
+            pt1,
+            nrm,
             c.shape0,
             c.shape1,
             c.margin0,
@@ -4332,9 +4396,9 @@ class DifferentiableStep:
                 dim=(c.capacity, size),
                 inputs=[
                     c.count,
-                    c.point0,
-                    c.point1,
-                    c.normal,
+                    pt0,
+                    pt1,
+                    nrm,
                     c.shape0,
                     c.shape1,
                     c.margin0,
@@ -4849,6 +4913,15 @@ class _ContactBuffers:
         self.point0 = zeros(capacity, wp.vec3, False)
         self.point1 = zeros(capacity, wp.vec3, False)
         self.normal = zeros(capacity, wp.vec3, False)
+        self.geom_kind = zeros(capacity, wp.int32, False)
+        self.geom_seg0 = zeros(capacity, wp.vec3, False)
+        self.geom_seg1 = zeros(capacity, wp.vec3, False)
+        self.geom_delta_p0 = zeros(capacity, wp.vec3, False)
+        self.geom_delta_p1 = zeros(capacity, wp.vec3, False)
+        self.geom_delta_n = zeros(capacity, wp.vec3, False)
+        self.geom_point0 = zeros(capacity, wp.vec3, True)
+        self.geom_point1 = zeros(capacity, wp.vec3, True)
+        self.geom_normal = zeros(capacity, wp.vec3, True)
         self.shape0 = zeros(capacity, wp.int32, False)
         self.shape1 = zeros(capacity, wp.int32, False)
         self.margin0 = zeros(capacity, wp.float32, False)
@@ -5616,6 +5689,275 @@ def _free_rigid_angular_row(
             return PGS_CONSTRAINT_TYPE_CONTACT_ROLLING, rolling, t1
         return PGS_CONSTRAINT_TYPE_CONTACT_ROLLING, rolling, t0
     return PGS_CONSTRAINT_TYPE_CONTACT_SPIN, torsional, normal
+
+
+_GEO_PLANE = wp.constant(1)
+_GEO_SPHERE = wp.constant(3)
+_GEO_CAPSULE = wp.constant(4)
+_GEO_BOX = wp.constant(7)
+
+
+@wp.func
+def _body_xform(body: int, body_q: wp.array[wp.transform]) -> wp.transform:
+    if body >= 0:
+        return body_q[body]
+    return wp.transform_identity()
+
+
+@wp.func
+def _eval_analytic_contact_geom(
+    kind: int,
+    body_a: int,
+    body_b: int,
+    s0: int,
+    s1: int,
+    m0: float,
+    m1: float,
+    seg0: wp.vec3,
+    seg1: wp.vec3,
+    body_q: wp.array[wp.transform],
+    shape_scale: wp.array[wp.vec3],
+    shape_transform: wp.array[wp.transform],
+):
+    """Analytic (point0_loc, point1_loc, contact_normal) for sphere/capsule vs sphere/capsule/plane/box."""
+    Xa = _body_xform(body_a, body_q)
+    Xb = _body_xform(body_b, body_q)
+    p0_out = wp.vec3(0.0, 0.0, 0.0)
+    p1_out = wp.vec3(0.0, 0.0, 0.0)
+    n_out = wp.vec3(0.0, 0.0, 0.0)
+    if kind == 1:
+        # Round-round (sphere/capsule vs sphere/capsule): turning normal + rolling witnesses.
+        p0_w = wp.transform_point(Xa, seg0)
+        p1_w = wp.transform_point(Xb, seg1)
+        d = p1_w - p0_w
+        dist = wp.length(d)
+        if dist > 1.0e-6:
+            n_out = d / dist
+            r0 = wp.max(shape_scale[s0][0] - m0, 0.0)
+            r1 = wp.max(shape_scale[s1][0] - m1, 0.0)
+            p0_out = seg0 + r0 * wp.quat_rotate_inv(wp.transform_get_rotation(Xa), n_out)
+            p1_out = seg1 - r1 * wp.quat_rotate_inv(wp.transform_get_rotation(Xb), n_out)
+    elif kind == 2:
+        # Round 0 vs Plane 1: seg1 holds signed plane normal in body_b frame.
+        n_out = wp.quat_rotate(wp.transform_get_rotation(Xb), seg1)
+        r0 = wp.max(shape_scale[s0][0] - m0, 0.0)
+        p0_out = seg0 + r0 * wp.quat_rotate_inv(wp.transform_get_rotation(Xa), n_out)
+        p0_w = wp.transform_point(Xa, p0_out) + m0 * n_out
+        plane_p = wp.transform_point(Xb, wp.transform_get_translation(shape_transform[s1]))
+        p1_w = p0_w - wp.dot(p0_w - plane_p, n_out) * n_out
+        p1_out = wp.transform_point(wp.transform_inverse(Xb), p1_w)
+    elif kind == 3:
+        # Plane 0 vs Round 1: seg0 holds signed plane normal in body_a frame.
+        n_out = wp.quat_rotate(wp.transform_get_rotation(Xa), seg0)
+        r1 = wp.max(shape_scale[s1][0] - m1, 0.0)
+        p1_out = seg1 - r1 * wp.quat_rotate_inv(wp.transform_get_rotation(Xb), n_out)
+        p1_w = wp.transform_point(Xb, p1_out) - m1 * n_out
+        plane_p = wp.transform_point(Xa, wp.transform_get_translation(shape_transform[s0]))
+        p0_w = p1_w - wp.dot(p1_w - plane_p, n_out) * n_out
+        p0_out = wp.transform_point(wp.transform_inverse(Xa), p0_w)
+    elif kind == 4:
+        # Round 0 vs Box 1 (face / edge / vertex via box-local clamp).
+        S1 = shape_transform[s1]
+        W1 = wp.transform_multiply(Xb, S1)
+        p0_w = wp.transform_point(Xa, seg0)
+        q_loc = wp.transform_point(wp.transform_inverse(W1), p0_w)
+        hb = shape_scale[s1]
+        c_loc = wp.vec3(
+            wp.clamp(q_loc[0], -hb[0], hb[0]),
+            wp.clamp(q_loc[1], -hb[1], hb[1]),
+            wp.clamp(q_loc[2], -hb[2], hb[2]),
+        )
+        p1_w = wp.transform_point(W1, c_loc)
+        d = p1_w - p0_w
+        dist = wp.length(d)
+        if dist > 1.0e-6:
+            n_out = d / dist
+            r0 = wp.max(shape_scale[s0][0] - m0, 0.0)
+            p0_out = seg0 + r0 * wp.quat_rotate_inv(wp.transform_get_rotation(Xa), n_out)
+            p1_out = wp.transform_point(S1, c_loc)
+    elif kind == 5:
+        # Box 0 vs Round 1 (face / edge / vertex via box-local clamp).
+        S0 = shape_transform[s0]
+        W0 = wp.transform_multiply(Xa, S0)
+        p1_w = wp.transform_point(Xb, seg1)
+        q_loc = wp.transform_point(wp.transform_inverse(W0), p1_w)
+        hb = shape_scale[s0]
+        c_loc = wp.vec3(
+            wp.clamp(q_loc[0], -hb[0], hb[0]),
+            wp.clamp(q_loc[1], -hb[1], hb[1]),
+            wp.clamp(q_loc[2], -hb[2], hb[2]),
+        )
+        p0_w = wp.transform_point(W0, c_loc)
+        d = p1_w - p0_w
+        dist = wp.length(d)
+        if dist > 1.0e-6:
+            n_out = d / dist
+            r1 = wp.max(shape_scale[s1][0] - m1, 0.0)
+            p0_out = wp.transform_point(S0, c_loc)
+            p1_out = seg1 - r1 * wp.quat_rotate_inv(wp.transform_get_rotation(Xb), n_out)
+    return p0_out, p1_out, n_out
+
+
+@wp.kernel
+def _prepare_contact_geometry(
+    contact_count: wp.array[int],
+    point0: wp.array[wp.vec3],
+    point1: wp.array[wp.vec3],
+    contact_normal: wp.array[wp.vec3],
+    shape0: wp.array[int],
+    shape1: wp.array[int],
+    margin0: wp.array[float],
+    margin1: wp.array[float],
+    contact_path: wp.array[int],
+    contact_slot: wp.array[int],
+    shape_body: wp.array[int],
+    shape_type: wp.array[int],
+    shape_scale: wp.array[wp.vec3],
+    shape_transform: wp.array[wp.transform],
+    body_q: wp.array[wp.transform],
+    # outputs
+    geom_kind: wp.array[int],
+    geom_seg0: wp.array[wp.vec3],
+    geom_seg1: wp.array[wp.vec3],
+    geom_delta_p0: wp.array[wp.vec3],
+    geom_delta_p1: wp.array[wp.vec3],
+    geom_delta_n: wp.array[wp.vec3],
+):
+    """Classify analytic contact geometry and compute value-preserving offsets off-tape."""
+    c = wp.tid()
+    if c >= wp.min(contact_count[0], point0.shape[0]):
+        geom_kind[c] = 0
+        return
+    if contact_path[c] < 0 or contact_path[c] > 1 or contact_slot[c] < 0:
+        geom_kind[c] = 0
+        return
+    s0 = shape0[c]
+    s1 = shape1[c]
+    if s0 < 0 or s1 < 0:
+        geom_kind[c] = 0
+        return
+    t0 = shape_type[s0]
+    t1 = shape_type[s1]
+    round0 = t0 == _GEO_SPHERE or t0 == _GEO_CAPSULE
+    round1 = t1 == _GEO_SPHERE or t1 == _GEO_CAPSULE
+    kind = int(0)
+    if round0 and round1:
+        kind = 1
+    elif round0 and t1 == _GEO_PLANE:
+        kind = 2
+    elif t0 == _GEO_PLANE and round1:
+        kind = 3
+    elif round0 and t1 == _GEO_BOX:
+        kind = 4
+    elif t0 == _GEO_BOX and round1:
+        kind = 5
+    if kind == 0:
+        geom_kind[c] = 0
+        return
+
+    body_a = shape_body[s0]
+    body_b = shape_body[s1]
+    seg0 = wp.vec3(0.0, 0.0, 0.0)
+    seg1 = wp.vec3(0.0, 0.0, 0.0)
+    if round0:
+        S0 = shape_transform[s0]
+        c0 = wp.transform_get_translation(S0)
+        if t0 == _GEO_CAPSULE:
+            ax0 = wp.quat_rotate(wp.transform_get_rotation(S0), wp.vec3(0.0, 0.0, 1.0))
+            hh0 = shape_scale[s0][1]
+            seg0 = c0 + wp.clamp(wp.dot(point0[c] - c0, ax0), -hh0, hh0) * ax0
+        else:
+            seg0 = c0
+    elif t0 == _GEO_PLANE:
+        S0 = shape_transform[s0]
+        n_loc = wp.quat_rotate(wp.transform_get_rotation(S0), wp.vec3(0.0, 0.0, 1.0))
+        Xa = _body_xform(body_a, body_q)
+        n_w = wp.quat_rotate(wp.transform_get_rotation(Xa), n_loc)
+        seg0 = n_loc if wp.dot(n_w, contact_normal[c]) >= 0.0 else -n_loc
+
+    if round1:
+        S1 = shape_transform[s1]
+        c1 = wp.transform_get_translation(S1)
+        if t1 == _GEO_CAPSULE:
+            ax1 = wp.quat_rotate(wp.transform_get_rotation(S1), wp.vec3(0.0, 0.0, 1.0))
+            hh1 = shape_scale[s1][1]
+            seg1 = c1 + wp.clamp(wp.dot(point1[c] - c1, ax1), -hh1, hh1) * ax1
+        else:
+            seg1 = c1
+    elif t1 == _GEO_PLANE:
+        S1 = shape_transform[s1]
+        n_loc = wp.quat_rotate(wp.transform_get_rotation(S1), wp.vec3(0.0, 0.0, 1.0))
+        Xb = _body_xform(body_b, body_q)
+        n_w = wp.quat_rotate(wp.transform_get_rotation(Xb), n_loc)
+        seg1 = n_loc if wp.dot(n_w, contact_normal[c]) >= 0.0 else -n_loc
+
+    p0_ref, p1_ref, n_ref = _eval_analytic_contact_geom(
+        kind, body_a, body_b, s0, s1, margin0[c], margin1[c], seg0, seg1, body_q, shape_scale, shape_transform
+    )
+    if wp.dot(n_ref, contact_normal[c]) < 0.95:
+        geom_kind[c] = 0
+        return
+    geom_kind[c] = kind
+    geom_seg0[c] = seg0
+    geom_seg1[c] = seg1
+    geom_delta_p0[c] = point0[c] - p0_ref
+    geom_delta_p1[c] = point1[c] - p1_ref
+    geom_delta_n[c] = contact_normal[c] - n_ref
+
+
+@wp.kernel
+def _taped_contact_geometry_eval(
+    contact_count: wp.array[int],
+    shape0: wp.array[int],
+    shape1: wp.array[int],
+    margin0: wp.array[float],
+    margin1: wp.array[float],
+    geom_kind: wp.array[int],
+    geom_seg0: wp.array[wp.vec3],
+    geom_seg1: wp.array[wp.vec3],
+    geom_delta_p0: wp.array[wp.vec3],
+    geom_delta_p1: wp.array[wp.vec3],
+    geom_delta_n: wp.array[wp.vec3],
+    point0: wp.array[wp.vec3],
+    point1: wp.array[wp.vec3],
+    contact_normal: wp.array[wp.vec3],
+    shape_body: wp.array[int],
+    shape_scale: wp.array[wp.vec3],
+    shape_transform: wp.array[wp.transform],
+    body_q: wp.array[wp.transform],
+    # outputs
+    geom_point0: wp.array[wp.vec3],
+    geom_point1: wp.array[wp.vec3],
+    geom_normal: wp.array[wp.vec3],
+):
+    """Differentiable analytic contact witnesses and normals anchored to the collision pipeline values."""
+    c = wp.tid()
+    if c < wp.min(contact_count[0], point0.shape[0]):
+        kind = geom_kind[c]
+        if kind > 0:
+            s0 = shape0[c]
+            s1 = shape1[c]
+            p0_calc, p1_calc, n_calc = _eval_analytic_contact_geom(
+                kind,
+                shape_body[s0],
+                shape_body[s1],
+                s0,
+                s1,
+                margin0[c],
+                margin1[c],
+                geom_seg0[c],
+                geom_seg1[c],
+                body_q,
+                shape_scale,
+                shape_transform,
+            )
+            geom_point0[c] = p0_calc + geom_delta_p0[c]
+            geom_point1[c] = p1_calc + geom_delta_p1[c]
+            geom_normal[c] = n_calc + geom_delta_n[c]
+        else:
+            geom_point0[c] = point0[c]
+            geom_point1[c] = point1[c]
+            geom_normal[c] = contact_normal[c]
 
 
 @wp.func
@@ -7828,6 +8170,7 @@ def _ordered_kernel_set(solver: SolverSteel) -> dict[wp.Kernel, wp.Kernel]:
     (H^-1 J^T, Delassus, rhs, impulse application) record atomic-free adjoints instead.
     """
     bounds = {
+        _taped_contact_geometry_eval: 0,
         _dense_contact_rows: 0,
         _body_dynamics: 0,
         _dense_contact_friction_rows: 0,

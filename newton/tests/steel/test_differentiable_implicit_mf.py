@@ -867,6 +867,162 @@ def test_matrix_free_qr_redundant_box_contacts_no_damping(test, device):
     np.testing.assert_allclose(grad, fd, rtol=1e-2, atol=1e-2)
 
 
+def test_contact_geometry_turning_sphere_pair_fd(test, device):
+    """Turning sphere-sphere contact normal differentiates through body_q and matches central FD with re-collision."""
+    world = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    b0 = world.add_body(xform=wp.transform((0.0, 0.0, 0.5), wp.quat_identity()), mass=1.0)
+    world.add_shape_sphere(b0, radius=0.1, cfg=newton.ModelBuilder.ShapeConfig(mu=0.0))
+    b1 = world.add_body(xform=wp.transform((0.05, 0.0, 0.69), wp.quat_identity()), mass=1.0)
+    world.add_shape_sphere(b1, radius=0.1, cfg=newton.ModelBuilder.ShapeConfig(mu=0.0))
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.replicate(world, 1)
+    model = builder.finalize(device=device, requires_grad=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=True)
+
+    def _make_solver(geom_deriv):
+        return SolverSteel(
+            model,
+            iterations=32,
+            articulation_constraint_max=32,
+            nesterov_momentum=False,
+            contact_warmstart=False,
+            friction_anchor_beta=0.0,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            differentiable=True,
+            differentiable_options=DifferentiableOptions(
+                pgs_adjoint="implicit",
+                forward="production",
+                implicit_regularization=0.0,
+                contact_geometry_derivatives=geom_deriv,
+            ),
+        )
+
+    q0 = model.joint_q.numpy().copy()
+    qd0 = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    seed = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+    def _step(solver, q_in, tape=None):
+        s0 = model.state(requires_grad=tape is not None)
+        s1 = model.state(requires_grad=tape is not None)
+        ctrl = model.control(requires_grad=tape is not None)
+        s0.joint_q.assign(q_in)
+        s0.joint_qd.assign(qd0)
+        newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+        contacts = pipeline.contacts()
+        pipeline.collide(s0, contacts)
+        if tape is not None:
+            with tape:
+                solver.step(s0, s1, ctrl, contacts, 1.0 / 120.0)
+        else:
+            solver.step(s0, s1, ctrl, contacts, 1.0 / 120.0)
+        return s0, s1
+
+    solver_on = _make_solver(True)
+    solver_off = _make_solver(False)
+
+    tape_on = wp.Tape()
+    s0_on, s1_on = _step(solver_on, q0, tape=tape_on)
+    s1_on.joint_qd.grad.assign(seed)
+    tape_on.backward()
+    wp.synchronize_device(device)
+    g_on = float(s0_on.joint_q.grad.numpy()[7])  # d(vx_1)/d(x_1)
+
+    tape_off = wp.Tape()
+    s0_off, s1_off = _step(solver_off, q0, tape=tape_off)
+    s1_off.joint_qd.grad.assign(seed)
+    tape_off.backward()
+    wp.synchronize_device(device)
+    g_off = float(s0_off.joint_q.grad.numpy()[7])
+
+    eps = 1.0e-3
+    qp, qm = q0.copy(), q0.copy()
+    qp[7] += eps
+    qm[7] -= eps
+    _, sp = _step(solver_on, qp)
+    _, sm = _step(solver_on, qm)
+    fd = float(np.dot(seed, sp.joint_qd.numpy() - sm.joint_qd.numpy()) / (2.0 * eps))
+
+    test.assertGreater(abs(fd), 1.0, f"Expected strong turning-normal sensitivity, got fd={fd}")
+    test.assertLess(abs(g_on - fd) / abs(fd), 0.05, f"geom=True grad {g_on} vs fd {fd} (geom=False was {g_off})")
+    test.assertLess(abs(g_on - fd), 0.2 * abs(g_off - fd), f"Expected geom=True ({g_on}) >> closer to fd ({fd}) than geom=False ({g_off})")
+
+
+def test_contact_geometry_rolling_capsule_plane_fd(test, device):
+    """Rolling capsule-plane witness differentiates through body_q and matches central FD with re-collision."""
+    world = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    world.add_ground_plane()
+    # Tilted capsule resting on ground plane (like G1 sole capsules).
+    angle = 0.4
+    q_rot = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), angle)
+    # Lowest point of capsule: z - hh * cos(angle) - r = 0 -> z = 0.1 * cos(0.4) + 0.05 ~ 0.142
+    b0 = world.add_body(xform=wp.transform((0.0, 0.0, 0.140), q_rot), mass=1.0)
+    world.add_shape_capsule(b0, radius=0.05, half_height=0.10, cfg=newton.ModelBuilder.ShapeConfig(mu=0.5))
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.replicate(world, 1)
+    model = builder.finalize(device=device, requires_grad=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=True)
+
+    solver = SolverSteel(
+        model,
+        iterations=32,
+        articulation_constraint_max=32,
+        nesterov_momentum=False,
+        contact_warmstart=False,
+        friction_anchor_beta=0.0,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        differentiable=True,
+        differentiable_options=DifferentiableOptions(
+            pgs_adjoint="implicit",
+            forward="production",
+            implicit_regularization=0.0,
+            contact_geometry_derivatives=True,
+        ),
+    )
+
+    q0 = model.joint_q.numpy().copy()
+    qd0 = np.array([0.4, 0.0, -0.3, 0.0, 1.5, 0.0], dtype=np.float32)
+    seed = np.array([1.0, 0.0, 0.5, 0.0, 0.8, 0.0], dtype=np.float32)
+
+    def _step(q_in, tape=None):
+        s0 = model.state(requires_grad=tape is not None)
+        s1 = model.state(requires_grad=tape is not None)
+        ctrl = model.control(requires_grad=tape is not None)
+        s0.joint_q.assign(q_in)
+        s0.joint_qd.assign(qd0)
+        newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+        contacts = pipeline.contacts()
+        pipeline.collide(s0, contacts)
+        if tape is not None:
+            with tape:
+                solver.step(s0, s1, ctrl, contacts, 1.0 / 120.0)
+        else:
+            solver.step(s0, s1, ctrl, contacts, 1.0 / 120.0)
+        return s0, s1
+
+    tape = wp.Tape()
+    s0, s1 = _step(q0, tape=tape)
+    s1.joint_qd.grad.assign(seed)
+    tape.backward()
+    wp.synchronize_device(device)
+    g_q = s0.joint_q.grad.numpy().copy()
+
+    # Compare directional derivative along pitch perturbation (rotates capsule on plane).
+    eps = 1.0e-3
+    qp, qm = q0.copy(), q0.copy()
+    dq_rot_p = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), angle + eps)
+    dq_rot_m = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), angle - eps)
+    qp[3:7] = np.array([dq_rot_p[0], dq_rot_p[1], dq_rot_p[2], dq_rot_p[3]], dtype=np.float32)
+    qm[3:7] = np.array([dq_rot_m[0], dq_rot_m[1], dq_rot_m[2], dq_rot_m[3]], dtype=np.float32)
+    _, sp = _step(qp)
+    _, sm = _step(qm)
+    fd_pitch = float(np.dot(seed, sp.joint_qd.numpy() - sm.joint_qd.numpy()) / (2.0 * eps))
+    dq_vec = (qp - qm) / (2.0 * eps)
+    ad_pitch = float(np.dot(g_q, dq_vec))
+
+    test.assertGreater(abs(fd_pitch), 0.1, f"Expected nonzero pitch sensitivity, got {fd_pitch}")
+    test.assertLess(abs(ad_pitch - fd_pitch) / abs(fd_pitch), 0.05, f"Capsule-plane pitch AD {ad_pitch} vs FD {fd_pitch}")
+
+
 class TestSteelDifferentiableImplicitMF(unittest.TestCase):
     pass
 
@@ -942,6 +1098,18 @@ add_function_test(
     TestSteelDifferentiableImplicitMF,
     "test_matrix_free_runtime_joint_limit_edits",
     test_matrix_free_runtime_joint_limit_edits,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableImplicitMF,
+    "test_contact_geometry_turning_sphere_pair_fd",
+    test_contact_geometry_turning_sphere_pair_fd,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableImplicitMF,
+    "test_contact_geometry_rolling_capsule_plane_fd",
+    test_contact_geometry_rolling_capsule_plane_fd,
     devices=devices,
 )
 
