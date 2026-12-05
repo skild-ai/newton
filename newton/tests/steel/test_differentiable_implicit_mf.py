@@ -91,57 +91,110 @@ def test_matrix_free_implicit_gmres_large_active_set(test, device):
 
 
 def test_matrix_free_implicit_cuda_graph_capture(test, device):
-    """Matrix-free implicit adjoint (both compact LU and GMRES paths) captures cleanly into CUDA graphs."""
+    """Matrix-free implicit adjoint (including GMRES >64 active rows) captures forward+backward under an active tape."""
     if not wp.get_device(device).is_cuda:
         test.skipTest("CUDA graph capture requires CUDA")
     world = newton.ModelBuilder(up_axis=newton.Axis.Z)
     world.add_ground_plane()
-    b0 = world.add_body(xform=wp.transform((0.0, 0.0, 0.062), wp.quat_identity()), mass=1.0)
-    world.add_shape_box(b0, hx=0.06, hy=0.06, hz=0.06, cfg=newton.ModelBuilder.ShapeConfig(mu=0.6))
+    for k in range(30):
+        ox, oy = (k % 6) * 0.5, (k // 6) * 0.5
+        b0 = world.add_body(xform=wp.transform((ox, oy, 0.062), wp.quat_identity()), mass=1.0)
+        world.add_shape_box(b0, hx=0.06, hy=0.06, hz=0.06, cfg=newton.ModelBuilder.ShapeConfig(mu=0.6))
     builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
-    builder.replicate(world, 4)
+    builder.replicate(world, 1)
     model = builder.finalize(device=device, requires_grad=True)
-    pipeline = newton.CollisionPipeline(model)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=4096, deterministic=True)
     solver = SolverSteel(
         model,
-        iterations=16,
-        articulation_constraint_max=128,
+        iterations=40,
+        articulation_constraint_max=512,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
         differentiable=True,
         differentiable_options=DifferentiableOptions(
             pgs_adjoint="implicit",
             forward="production",
             world_diagnostics=True,
-            implicit_regularization=1e-4,
+            implicit_regularization=1e-2,
         ),
     )
     s0 = model.state(requires_grad=True)
     s1 = model.state(requires_grad=True)
     ctrl = model.control(requires_grad=True)
+    rng = np.random.default_rng(11)
+    qd_warm = np.zeros(model.joint_dof_count, dtype=np.float32)
+    for k in range(30):
+        qd_warm[k * 6 + 0] = rng.uniform(-1.0, 1.0)
+        qd_warm[k * 6 + 1] = rng.uniform(-0.5, 0.5)
+        qd_warm[k * 6 + 2] = -0.3
+    s0.joint_qd.assign(qd_warm)
+    newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
     contacts = pipeline.contacts()
-    seed = np.ones(model.joint_dof_count, dtype=np.float32)
+    for _ in range(3):
+        pipeline.collide(s0, contacts)
+        solver.step(s0, s1, ctrl, contacts, 1.0 / 120.0)
+        s0, s1 = s1, s0
 
+    q_base = s0.joint_q.numpy().copy()
+    qd_a = s0.joint_qd.numpy().copy()
+    qd_b = qd_a.copy()
+    qd_b[0::6] = -qd_a[0::6] * 0.7 + 0.35
+    qd_b[1::6] = qd_a[1::6] * 0.5 - 0.25
+    seed = np.arange(1, model.joint_dof_count + 1, dtype=np.float32) / model.joint_dof_count
+
+    s2 = model.state(requires_grad=True)
+    # Warmup allocations and capture forward under an active tape.
     tape = wp.Tape()
     with tape:
         pipeline.collide(s0, contacts)
-        solver.step(s0, s1, ctrl, contacts, 1.0 / 60.0)
-    s1.joint_qd.grad.assign(seed)
+        solver.step(s0, s2, ctrl, contacts, 1.0 / 120.0)
+    s2.joint_qd.grad.assign(seed)
     tape.backward()
-    eager_grad = s0.joint_qd.grad.numpy().copy()
+    wp.synchronize_device(device)
+    warm_grad = s0.joint_qd.grad.numpy().copy()
 
-    tape.zero()
+    diff = solver._differentiable_step
+    test.assertTrue(diff._matrix_free_implicit)
+    test.assertIsNotNone(diff._mf_implicit_scratch)
+    test.assertGreater(int(diff._mf_implicit_scratch["active_count"].numpy()[0]), 64)
+    cb = diff.buffers(s2).contacts
+    test.assertEqual(cb.C.shape, (1, 1, 1))
+    test.assertEqual(len(cb.C_chain), 0)
+
+    tape.reset()
+    s0.joint_qd.grad.zero_()
     with wp.ScopedCapture(device=device) as cap_f:
-        pipeline.collide(s0, contacts)
-        solver.step(s0, s1, ctrl, contacts, 1.0 / 60.0)
+        with tape:
+            pipeline.collide(s0, contacts)
+            solver.step(s0, s2, ctrl, contacts, 1.0 / 120.0)
     with wp.ScopedCapture(device=device) as cap_b:
         tape.backward()
 
+    # Replay captured forward + backward on changed inputs and compare against eager.
+    s0.joint_q.assign(q_base)
+    s0.joint_qd.assign(qd_b)
+    newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
     tape.zero()
     wp.capture_launch(cap_f.graph)
-    s1.joint_qd.grad.assign(seed)
+    s2.joint_qd.grad.assign(seed)
     wp.capture_launch(cap_b.graph)
     wp.synchronize_device(device)
     graph_grad = s0.joint_qd.grad.numpy().copy()
+
+    s0.joint_q.assign(q_base)
+    s0.joint_qd.assign(qd_b)
+    newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+    s0.joint_qd.grad.zero_()
+    eager_tape = wp.Tape()
+    with eager_tape:
+        pipeline.collide(s0, contacts)
+        solver.step(s0, s2, ctrl, contacts, 1.0 / 120.0)
+    s2.joint_qd.grad.assign(seed)
+    eager_tape.backward()
+    wp.synchronize_device(device)
+    eager_grad = s0.joint_qd.grad.numpy().copy()
+
     test.assertGreater(_cosine(eager_grad, graph_grad), 0.999999)
+    test.assertGreater(float(np.linalg.norm(graph_grad - warm_grad)), 1e-2)
 
 
 def test_matrix_free_gmres_unconverged_poisons_gradients(test, device):
@@ -404,6 +457,11 @@ def test_matrix_free_gmres_refinement_and_error(test, device):
     wp.synchronize_device(device)
 
     err = float(solver.differentiable_diagnostics(s2).implicit_error.numpy()[0])
+    diff = solver._differentiable_step
+    test.assertTrue(diff._matrix_free_implicit)
+    test.assertIsNotNone(diff._mf_implicit_scratch)
+    test.assertGreater(int(diff._mf_implicit_scratch["active_count"].numpy()[0]), 64)
+    test.assertEqual(diff.buffers(s2).contacts.C.shape, (1, 1, 1))
     test.assertTrue(np.isfinite(err) and err > 0.0, f"Expected finite positive implicit_error, got {err}")
     test.assertTrue(np.all(np.isfinite(s0.joint_qd.grad.numpy())))
 
@@ -481,6 +539,8 @@ def test_matrix_free_gmres_unconverged_correction_poisons_gradients(test, device
     wp.synchronize_device(device)
 
     status = step.implicit_status.numpy()
+    test.assertIsNotNone(step._mf_implicit_scratch)
+    test.assertGreater(int(step._mf_implicit_scratch["active_count"].numpy()[0]), 64)
     test.assertEqual(int(status[0]), 0)
     test.assertGreater(int(status[1]), 0, f"Expected unconverged correction status > 0, got {status}")
     test.assertTrue(np.isnan(error.numpy()[0]), f"Expected NaN implicit_error, got {error.numpy()[0]}")
@@ -673,6 +733,9 @@ def test_matrix_free_runtime_joint_limit_edits(test, device):
 
     qd_b, g_b, f_b = _run_step(solver_before)
     qd_a, g_a, f_a = _run_step(solver_after)
+    test.assertTrue(solver_before._differentiable_step._matrix_free_implicit)
+    test.assertIsNotNone(solver_before._differentiable_step._mf_implicit_scratch)
+    test.assertLess(solver_before._differentiable_step._mf_implicit_scratch["rows"], solver_before.articulation_constraint_max)
     np.testing.assert_allclose(qd_b, qd_a, rtol=0.0, atol=1.0e-6)
     np.testing.assert_allclose(g_b, g_a, rtol=1.0e-5, atol=1.0e-5)
     np.testing.assert_array_equal(f_b, f_a)
@@ -709,7 +772,180 @@ def test_matrix_free_runtime_joint_limit_edits(test, device):
         wp.capture_launch(cap_fwd.graph)
         wp.capture_launch(cap_bwd.graph)
         wp.synchronize_device(device)
+        test.assertTrue(solver_g._differentiable_step._matrix_free_implicit)
+        test.assertIsNotNone(solver_g._differentiable_step._mf_implicit_scratch)
         np.testing.assert_allclose(s0.joint_qd.grad.numpy(), g_a, rtol=1.0e-5, atol=1.0e-5)
+
+
+def test_matrix_free_scratch_grows_after_contact_free_step(test, device):
+    """Residual, implicit, and barrier scratch resize when a contact step follows a contact-free step."""
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.add_ground_plane()
+    l0 = builder.add_link(mass=1.0)
+    builder.add_shape_box(l0, hx=0.05, hy=0.05, hz=0.05, cfg=newton.ModelBuilder.ShapeConfig(mu=0.5))
+    j0 = builder.add_joint_prismatic(parent=-1, child=l0, axis=(0.0, 0.0, 1.0), limit_lower=-1.0, limit_upper=1.0)
+    builder.add_articulation([j0])
+    model = builder.finalize(device=device, requires_grad=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=True)
+
+    for opts in (
+        DifferentiableOptions(
+            pgs_adjoint="implicit",
+            forward="production",
+            forward_residual_policy="refine",
+            world_diagnostics=True,
+        ),
+        DifferentiableOptions(
+            pgs_adjoint="implicit",
+            forward="mirrored",
+            world_diagnostics=True,
+        ),
+        DifferentiableOptions(
+            pgs_adjoint="barrier",
+            forward="production",
+            world_diagnostics=True,
+        ),
+    ):
+        solver = SolverSteel(
+            model,
+            iterations=8,
+            articulation_constraint_max=64,
+            enable_joint_limits=True,
+            differentiable=True,
+            differentiable_options=opts,
+        )
+        s0 = model.state(requires_grad=True)
+        s1 = model.state(requires_grad=True)
+        s2 = model.state(requires_grad=True)
+        ctrl = model.control(requires_grad=True)
+        s0.joint_q.assign(np.array([0.04], dtype=np.float32))
+        s0.joint_qd.assign(np.array([-0.5], dtype=np.float32))
+        newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+        contacts = pipeline.contacts()
+
+        # First taped step has contacts=None (2 limit rows), second has contacts (64 rows).
+        tape = wp.Tape()
+        with tape:
+            solver.step(s0, s1, ctrl, None, 1.0 / 60.0)
+            pipeline.collide(s1, contacts)
+            solver.step(s1, s2, ctrl, contacts, 1.0 / 60.0)
+        s2.joint_qd.grad.fill_(1.0)
+        tape.backward()
+        wp.synchronize_device(device)
+        test.assertTrue(np.all(np.isfinite(s0.joint_qd.grad.numpy())))
+        c1 = solver._differentiable_step.buffers(s1).contacts
+        c2 = solver._differentiable_step.buffers(s2).contacts
+        test.assertEqual(c1.rows, 2)
+        test.assertGreater(c2.rows, c1.rows)
+
+
+def test_matrix_free_friction_pair_first_zero_diag_residual(test, device):
+    """Matrix-free residual sweep must not skip the second friction tangent when only the first has zero diagonal."""
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.add_ground_plane()
+    l0 = builder.add_link(mass=1.0)
+    l1 = builder.add_link(mass=1.0)
+    builder.add_shape_sphere(l1, radius=0.05, cfg=newton.ModelBuilder.ShapeConfig(mu=0.6))
+    j0 = builder.add_joint_prismatic(parent=-1, child=l0, axis=(1.0, 0.0, 0.0))
+    j1 = builder.add_joint_prismatic(parent=l0, child=l1, axis=(0.0, 0.0, 1.0))
+    builder.add_articulation([j0, j1])
+    model = builder.finalize(device=device, requires_grad=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=True)
+
+    def _run(skip_dense_c: bool):
+        opts = DifferentiableOptions(
+            pgs_adjoint="implicit",
+            forward="production",
+            forward_residual_policy="zero",
+            forward_residual_tolerance=1e-3,
+            world_diagnostics=True,
+        )
+        solver = SolverSteel(
+            model,
+            iterations=1,
+            contact_friction_position_iterations=0,
+            cfm=0.0,
+            articulation_constraint_max=64,
+            differentiable=True,
+            differentiable_options=opts,
+        )
+        if not skip_dense_c:
+            solver._differentiable_step._skip_dense_C = False
+        s0 = model.state(requires_grad=True)
+        s1 = model.state(requires_grad=True)
+        ctrl = model.control(requires_grad=True)
+        s0.joint_q.assign(np.array([0.0, 0.04], dtype=np.float32))
+        s0.joint_qd.assign(np.array([2.0, -1.0], dtype=np.float32))
+        newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+        contacts = pipeline.contacts()
+        tape = wp.Tape()
+        with tape:
+            pipeline.collide(s0, contacts)
+            solver.step(s0, s1, ctrl, contacts, 1.0 / 60.0)
+        s1.joint_qd.grad.fill_(1.0)
+        tape.backward()
+        wp.synchronize_device(device)
+        res = float(solver.differentiable_diagnostics(s1).forward_residual.numpy()[0])
+        return res, s0.joint_qd.grad.numpy().copy()
+
+    res_mf, grad_mf = _run(skip_dense_c=True)
+    res_dense, grad_dense = _run(skip_dense_c=False)
+    test.assertGreater(res_dense, 0.05)
+    np.testing.assert_allclose(res_mf, res_dense, rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(grad_mf, grad_dense, rtol=0.0, atol=1e-6)
+
+
+def test_matrix_free_contact_spin_residual_matches_dense(test, device):
+    """Matrix-free residual sweep handles CONTACT_SPIN rows identically to the dense sweep."""
+    if not wp.get_device(device).is_cuda:
+        test.skipTest("Free-body angular friction (CONTACT_SPIN) is CUDA-only in Steel")
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.add_ground_plane()
+    b0 = builder.add_body(xform=wp.transform((0.0, 0.0, 0.048), wp.quat_identity()), mass=1.0)
+    builder.add_shape_sphere(
+        b0,
+        radius=0.05,
+        cfg=newton.ModelBuilder.ShapeConfig(mu=0.5, mu_torsional=0.02, mu_rolling=0.01, friction_mode=7),
+    )
+    model = builder.finalize(device=device, requires_grad=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=True)
+
+    def _run(skip_dense_c: bool):
+        opts = DifferentiableOptions(
+            pgs_adjoint="implicit",
+            forward="production",
+            forward_residual_policy="zero",
+            forward_residual_tolerance=1e-6,
+            world_diagnostics=True,
+        )
+        solver = SolverSteel(
+            model,
+            iterations=4,
+            articulation_constraint_max=64,
+            differentiable=True,
+            differentiable_options=opts,
+        )
+        if not skip_dense_c:
+            solver._differentiable_step._skip_dense_C = False
+        s0 = model.state(requires_grad=True)
+        s1 = model.state(requires_grad=True)
+        ctrl = model.control(requires_grad=True)
+        s0.joint_qd.assign(np.array([0.4, -0.3, -0.5, 5.0, -4.0, 8.0], dtype=np.float32))
+        newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+        contacts = pipeline.contacts()
+        tape = wp.Tape()
+        with tape:
+            pipeline.collide(s0, contacts)
+            solver.step(s0, s1, ctrl, contacts, 1.0 / 60.0)
+        s1.joint_qd.grad.fill_(1.0)
+        tape.backward()
+        wp.synchronize_device(device)
+        return float(solver.differentiable_diagnostics(s1).forward_residual.numpy()[0])
+
+    res_mf = _run(skip_dense_c=True)
+    res_dense = _run(skip_dense_c=False)
+    test.assertGreater(res_dense, 0.0)
+    np.testing.assert_allclose(res_mf, res_dense, rtol=1e-4, atol=1e-5)
 
 
 class TestSteelDifferentiableImplicitMF(unittest.TestCase):
@@ -775,6 +1011,24 @@ add_function_test(
     TestSteelDifferentiableImplicitMF,
     "test_matrix_free_runtime_joint_limit_edits",
     test_matrix_free_runtime_joint_limit_edits,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableImplicitMF,
+    "test_matrix_free_scratch_grows_after_contact_free_step",
+    test_matrix_free_scratch_grows_after_contact_free_step,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableImplicitMF,
+    "test_matrix_free_friction_pair_first_zero_diag_residual",
+    test_matrix_free_friction_pair_first_zero_diag_residual,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableImplicitMF,
+    "test_matrix_free_contact_spin_residual_matches_dense",
+    test_matrix_free_contact_spin_residual_matches_dense,
     devices=devices,
 )
 
