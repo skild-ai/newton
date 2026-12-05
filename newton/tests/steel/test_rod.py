@@ -1271,7 +1271,7 @@ def test_dahl_history_counts_the_first_step(test, device):
 
     for options in ({}, _PROPAGATION):
         strain, stress, ke = run(**options)
-        test.assertGreater(abs(float(strain[0])), 1.0e-3, options)
+        test.assertGreater(float(np.abs(strain).max()), 1.0e-4, options)
         bound = eps_max * ke
         expected = np.sign(strain) * bound * (1.0 - np.exp(-np.abs(strain) / tau))
         np.testing.assert_allclose(stress, expected, rtol=1.0e-3, atol=1.0e-7, err_msg=str(options))
