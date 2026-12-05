@@ -5127,6 +5127,70 @@ def _dense_contact_restitution(
 
 
 @wp.kernel
+def _delassus_dense(
+    J_group: wp.array3d[float],
+    Y_group: wp.array3d[float],
+    group_to_art: wp.array[int],
+    art_to_world: wp.array[int],
+    row_count: wp.array[int],
+    n_dofs: int,
+    max_rows: int,
+    n_arts: int,
+    # outputs
+    world_C: wp.array3d[float],
+    world_diag: wp.array2d[float],
+):
+    """delassus_par_row_col without its nonzero gate, which the reverse pass evaluates before the loop sum."""
+    idx, i, j = wp.tid()
+    world = art_to_world[group_to_art[idx]]
+    m = row_count[world]
+    if i >= m or j >= m:
+        return
+    val = float(0.0)
+    for k in range(n_dofs):
+        val += J_group[idx, i, k] * Y_group[idx, j, k]
+    wp.atomic_add(world_C, world, i, j, val)
+    if i == j:
+        wp.atomic_add(world_diag, world, i, val)
+
+
+@wp.kernel
+def _delassus_dense_ordered(
+    J_group: wp.array3d[float],
+    Y_group: wp.array3d[float],
+    world_group_start: wp.array[int],
+    world_groups: wp.array[int],
+    row_count: wp.array[int],
+    n_dofs: int,
+    C_in: wp.array3d[float],
+    diag_in: wp.array2d[float],
+    # outputs
+    world_C: wp.array3d[float],
+    world_diag: wp.array2d[float],
+):
+    """_delassus_dense with each world's articulations of one size summed in their listed order, added to the
+    previous size groups' ``C_in`` and ``diag_in`` (None for the first group)."""
+    world, i, j = wp.tid()
+    m = row_count[world]
+    if i >= m or j >= m:
+        return
+    val = float(0.0)
+    for g in range(world_group_start[world], world_group_start[world + 1]):
+        group = world_groups[g]
+        for k in range(n_dofs):
+            val += J_group[group, i, k] * Y_group[group, j, k]
+    entry = val
+    if C_in:
+        entry = C_in[world, i, j] + val
+    world_C[world, i, j] = entry
+    if i == j:
+        diagonal = val
+        if diag_in:
+            diagonal = diag_in[world, i] + val
+        world_diag[world, i] = diagonal
+
+
+@wp.kernel
 def _dense_pgs_sweep(
     row_count: wp.array[int],
     diag: wp.array2d[float],
