@@ -241,6 +241,10 @@ class DifferentiableOptions:
     """Damping ``eps * C_ii`` added to the active rows of the implicit backward system only (the forward solve is
     unchanged). It bounds the adjoint of redundant contacts; smaller values follow the exact fixed-point
     derivative more closely and let rare worlds' adjoints grow by orders of magnitude."""
+    implicit_refinement: int = 0
+    """Corrections of the damped implicit solve toward the undamped one, each a pair of triangular solves with the
+    same factors: the damping's error shrinks by about ``eps`` per correction where the undamped system is well
+    conditioned, and a redundant contact's adjoint stays bounded by the damping."""
     barrier_energy: float = 1.0e-5
     """Barrier energy ``e`` [J] per shape pair of ``pgs_adjoint="barrier"``, split evenly across the pair's witnesses.
     Each witness's backward normal impulse ``n`` and slack ``s`` satisfy ``n s = e``; larger values smooth more and
@@ -304,6 +308,8 @@ class DifferentiableOptions:
             raise ValueError(f"truncated_sweeps must be at least 1, got {self.truncated_sweeps}")
         if not (math.isfinite(self.implicit_regularization) and self.implicit_regularization >= 0.0):
             raise ValueError(f"implicit_regularization must be finite and >= 0, got {self.implicit_regularization}")
+        if self.implicit_refinement < 0:
+            raise ValueError(f"implicit_refinement must be >= 0, got {self.implicit_refinement}")
         if not (math.isfinite(self.barrier_energy) and self.barrier_energy > 0.0):
             raise ValueError(f"barrier_energy must be finite and > 0, got {self.barrier_energy}")
         if self.barrier_iterations < 0:
@@ -381,6 +387,10 @@ class DifferentiableDiagnostics:
     forward_mismatch: wp.array[wp.float32]
     """Production forward: the largest difference between the default step's joint velocities and those the
     adjoint's linearization reproduces from its impulses, else zero."""
+    implicit_error: wp.array[wp.float32]
+    """Implicit adjoint (and the barrier's implicit fallback worlds): the norm of one further correction toward the
+    undamped solve relative to the world's adjoint, an estimate of the relative error that
+    :attr:`DifferentiableOptions.implicit_regularization` leaves; NaN for a world with NaN gradients, else zero."""
     band_rows: wp.array[wp.int32]
     """Backward-only band rows of the world (``backward_contact_band``) in this step."""
     band_dropped: wp.array[wp.int32]
@@ -486,6 +496,7 @@ class DifferentiableStep:
             self._validate_implicit(solver._drive_mode == "rows")
         self.pgs_truncate = options.truncated_sweeps
         self.implicit_regularization = options.implicit_regularization
+        self.implicit_refinement = options.implicit_refinement
         self.implicit_slide_tolerance = 1.0e-3
         self._implicit_scratch = None
         self._hinv_adjoint_scratch = {}
@@ -1546,7 +1557,7 @@ class DifferentiableStep:
                 record_tape=False,
             )
         if self.pgs_adjoint == "implicit":
-            self._record_implicit_adjoint(c, all_rows, rhs, row_w)
+            self._record_implicit_adjoint(b, c, all_rows, rhs, row_w)
         elif self.pgs_adjoint == "barrier":
             self._record_barrier_adjoint(b, c, all_rows, rhs, row_w, dt)
         for size in solver._size_groups:
@@ -1885,7 +1896,9 @@ class DifferentiableStep:
         if drives:
             raise NotImplementedError(f"pgs_adjoint={self.pgs_adjoint!r} requires no PhysX drive rows")
 
-    def _record_implicit_adjoint(self, c: _ContactBuffers, all_rows: wp.array, rhs: wp.array, row_w: wp.array) -> None:
+    def _record_implicit_adjoint(
+        self, b: _StepBuffers, c: _ContactBuffers, all_rows: wp.array, rhs: wp.array, row_w: wp.array
+    ) -> None:
         """Record the implicit PGS adjoint on the active tape; the sweeps themselves stay off the tape."""
         tape = wp._src.context.runtime.tape
         if tape is None:
@@ -1898,14 +1911,17 @@ class DifferentiableStep:
                 wp.zeros((worlds, rows, rows), dtype=wp.float32, device=device),
                 wp.zeros((worlds, rows), dtype=wp.int32, device=device),
                 wp.zeros((worlds, rows), dtype=wp.int32, device=device),
-                wp.zeros((worlds, rows), dtype=wp.float32, device=device),
+                *(wp.zeros((worlds, rows), dtype=wp.float32, device=device) for _ in range(3)),
             )
-        M, row_class, perm, u = self._implicit_scratch
+        M, row_class, perm, u, z, r = self._implicit_scratch
         lam = c.impulses[solver._iterations]
         regularization, tolerance = self.implicit_regularization, self.implicit_slide_tolerance
+        error = b.diagnostics().implicit_error if self.world_diagnostics else None
 
         def backward():
             tiled = self._tiled_sweeps and wp.get_device(solver.model.device).is_cuda
+            if error is not None:
+                error.zero_()
             wp.launch(
                 pgs_implicit_adjoint_tiled if tiled else pgs_implicit_adjoint,
                 dim=(worlds, TILE_LANES) if tiled else worlds,
@@ -1925,13 +1941,16 @@ class DifferentiableStep:
                     regularization,
                     tolerance,
                     int(self.production_forward),
+                    self.implicit_refinement,
                     None,
                     M,
                     row_class,
                     perm,
                     u,
+                    z,
+                    r,
                 ],
-                outputs=[c.C.grad, rhs.grad, c.diag.grad, self.implicit_status],
+                outputs=[c.C.grad, rhs.grad, c.diag.grad, self.implicit_status, error],
                 device=solver.model.device,
             )
 
@@ -1964,7 +1983,7 @@ class DifferentiableStep:
                 wp.zeros((worlds, rows, rows), dtype=wp.float32, device=device),
                 wp.zeros((worlds, rows), dtype=wp.int32, device=device),
                 wp.zeros((worlds, rows), dtype=wp.int32, device=device),
-                wp.zeros((worlds, rows), dtype=wp.float32, device=device),
+                *(wp.zeros((worlds, rows), dtype=wp.float32, device=device) for _ in range(3)),
             )
         if self._barrier_scratch is None:
             # The dense barrier matrices only hold systems up to barrier_max_slots.
@@ -1984,11 +2003,12 @@ class DifferentiableStep:
                 wp.zeros(worlds, dtype=wp.int32, device=device),
             )
         Wm, Am, vec, slot_row, kinds, perm, pair_a, pair_b, impulse, handled, residual, flags = self._barrier_scratch
-        M, row_class, implicit_perm, u = self._implicit_scratch
+        M, row_class, implicit_perm, u, z, r = self._implicit_scratch
         lam = c.impulses[solver._iterations]
+        error = None
         if self.world_diagnostics:
             diagnostics = b.diagnostics()
-            flags, residual = diagnostics.flags, diagnostics.barrier_residual
+            flags, residual, error = diagnostics.flags, diagnostics.barrier_residual, diagnostics.implicit_error
         self.barrier_impulse = impulse
         law = self._row_law_inputs(c, row_w)
         band = all_rows is not c.row_count
@@ -2008,6 +2028,8 @@ class DifferentiableStep:
                     device=device,
                 )
             handled.zero_()
+            if error is not None:
+                error.zero_()
             for lanes, min_slots, max_slots in self._barrier_bands(device):
                 wp.launch(
                     pgs_barrier_adjoint,
@@ -2080,13 +2102,16 @@ class DifferentiableStep:
                     self.implicit_regularization,
                     self.implicit_slide_tolerance,
                     int(self.production_forward),
+                    self.implicit_refinement,
                     handled,
                     M,
                     row_class,
                     implicit_perm,
                     u,
+                    z,
+                    r,
                 ],
-                outputs=[c.C.grad, rhs.grad, c.diag.grad, self.implicit_status],
+                outputs=[c.C.grad, rhs.grad, c.diag.grad, self.implicit_status, error],
                 device=device,
             )
 
@@ -3613,6 +3638,7 @@ class _StepBuffers:
                 barrier_residual=wp.zeros(worlds, dtype=wp.float32, device=model.device),
                 forward_residual=wp.zeros(worlds, dtype=wp.float32, device=model.device),
                 forward_mismatch=wp.zeros(worlds, dtype=wp.float32, device=model.device),
+                implicit_error=wp.zeros(worlds, dtype=wp.float32, device=model.device),
                 band_rows=wp.zeros(worlds, dtype=wp.int32, device=model.device),
                 band_dropped=wp.zeros(worlds, dtype=wp.int32, device=model.device),
             )

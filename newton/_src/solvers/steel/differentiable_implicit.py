@@ -200,6 +200,59 @@ def _in_ring(row_type: wp.array2d[int], ring: wp.array2d[int], patches: int, wor
     return row_type[world, j] == PGS_CONSTRAINT_TYPE_CONTACT and ring[world, j] == ring[world, parent]
 
 
+@wp.func
+def _solve_transposed(
+    M: wp.array3d[float],
+    perm: wp.array2d[int],
+    world: int,
+    m: int,
+    b: wp.array2d[float],
+    z: wp.array2d[float],
+    x: wp.array2d[float],
+):
+    """``x = M^-T b`` from the in-place factors ``P M = L U``; ``x`` may be ``b``."""
+    for k in range(m):
+        value = b[world, k]
+        for i in range(k):
+            value -= M[world, i, k] * z[world, i]
+        z[world, k] = value / M[world, k, k]
+    for kk in range(m):
+        k = m - 1 - kk
+        value = z[world, k]
+        for i in range(k + 1, m):
+            value -= M[world, i, k] * z[world, i]
+        z[world, k] = value
+    for k in range(m):
+        x[world, perm[world, k]] = z[world, k]
+
+
+@wp.func
+def _apply_damping_transposed(
+    world: int,
+    m: int,
+    regularization: float,
+    row_class: wp.array2d[int],
+    C: wp.array3d[float],
+    lam: wp.array2d[float],
+    r: wp.array2d[float],
+):
+    """``r <- E^T r`` in place for the backward-only damping ``E = M_eps - M_0``."""
+    for i in range(m):
+        cls = row_class[world, i]
+        if cls == ROW_ACTIVE or cls == ROW_STICK or cls == ROW_SPIN_STICK:
+            r[world, i] = regularization * C[world, i, i] * r[world, i]
+        elif cls == ROW_SLIDE_TANGENT:
+            # The pair's radial row has no damping of its own; its entry comes from the tangent row's shift.
+            t0 = lam[world, i - 1]
+            t1 = lam[world, i]
+            rho = wp.sqrt(t0 * t0 + t1 * t1)
+            shift = regularization * 0.5 * (C[world, i - 1, i - 1] + C[world, i, i]) * r[world, i]
+            r[world, i - 1] = -shift * t1 / rho
+            r[world, i] = shift * t0 / rho
+        elif cls != ROW_SLIDE_RADIAL:
+            r[world, i] = 0.0
+
+
 @wp.kernel
 def pgs_implicit_adjoint(
     row_count: wp.array[int],
@@ -221,20 +274,25 @@ def pgs_implicit_adjoint(
     regularization: float,
     slide_tolerance: float,
     freeze_stuck: int,
+    refinement: int,
     skip_world: wp.array[int],
     M: wp.array3d[float],
     row_class: wp.array2d[int],
     perm: wp.array2d[int],
     u: wp.array2d[float],
+    z: wp.array2d[float],
+    r: wp.array2d[float],
     # outputs, accumulated
     C_bar: wp.array3d[float],
     rhs_bar: wp.array2d[float],
     row_diag_bar: wp.array2d[float],
     status: wp.array[int],
+    error: wp.array[float],
 ):
     """One world: build M, factor it with partial pivoting, solve M^T u = lambda_bar, scatter -B^T u.
 
-    Worlds with ``skip_world[world] != 0`` are left to another adjoint.
+    Worlds with ``skip_world[world] != 0`` are left to another adjoint. ``refinement`` corrections move ``u`` toward
+    the undamped solution; with ``error``, it receives one more correction's ``C``-norm relative to ``u``'s.
     """
     world = wp.tid()
     m = row_count[world]
@@ -388,23 +446,27 @@ def pgs_implicit_adjoint(
                 for j in range(k + 1, m):
                     M[world, i, j] = M[world, i, j] - factor * M[world, k, j]
 
-    # M^T u = lam_bar with P M = L U: U^T y = lam_bar, then L^T z = y in place, then u[perm[k]] = z[k].
-    for k in range(m):
-        value = lam_bar[world, k]
-        for i in range(k):
-            value -= M[world, i, k] * u[world, i]
-        u[world, k] = value / M[world, k, k]
-    for kk in range(m):
-        k = m - 1 - kk
-        value = u[world, k]
-        for i in range(k + 1, m):
-            value -= M[world, i, k] * u[world, i]
-        u[world, k] = value
-    # M's first column is free after the solve; stage z there to undo the permutation.
-    for k in range(m):
-        M[world, perm[world, k], 0] = u[world, k]
-    for k in range(m):
-        u[world, k] = M[world, k, 0]
+    _solve_transposed(M, perm, world, m, lam_bar, z, u)
+    # The undamped solution is u + sum_k delta_k with delta_0 = M^-T E^T u and delta_k = M^-T E^T delta_(k-1).
+    corrections = refinement
+    if error:
+        corrections += 1
+    for i in range(m):
+        r[world, i] = u[world, i]
+    for correction in range(corrections):
+        _apply_damping_transposed(world, m, regularization, row_class, C, lam, r)
+        _solve_transposed(M, perm, world, m, r, z, r)
+        if correction < refinement:
+            for i in range(m):
+                u[world, i] = u[world, i] + r[world, i]
+        else:
+            delta_sq = float(0.0)
+            u_sq = float(0.0)
+            for i in range(m):
+                for j in range(m):
+                    delta_sq += r[world, i] * C[world, i, j] * r[world, j]
+                    u_sq += u[world, i] * C[world, i, j] * u[world, j]
+            error[world] = wp.sqrt(wp.max(delta_sq, 0.0) / wp.max(u_sq, 1.0e-30))
 
     # b_bar = -B^T u; rhs_bar += b_bar; C_bar += b_bar lambda^T.
     for i in range(m):
@@ -434,6 +496,8 @@ def pgs_implicit_adjoint(
         # The linearization does not hold for this world: poison its gradient rather than return a surrogate.
         for i in range(m):
             rhs_bar[world, i] = wp.nan
+        if error:
+            error[world] = wp.nan
         wp.atomic_add(status, 0, unsupported)
         wp.atomic_add(status, 1, singular)
 
@@ -496,6 +560,37 @@ def _barrier():
     return wp.tile_extract(wp.tile_sum(wp.tile(0.0)), 0)
 
 
+@wp.func
+def _solve_transposed_tiled(
+    M: wp.array3d[float],
+    perm: wp.array2d[int],
+    world: int,
+    lane: int,
+    m: int,
+    b: wp.array2d[float],
+    z: wp.array2d[float],
+    x: wp.array2d[float],
+):
+    """_solve_transposed with one reduction per row; every lane writes the same value of ``z``."""
+    for k in range(m):
+        part = float(0.0)
+        for i in range(lane, k, LANES):
+            part += M[world, i, k] * z[world, i]
+        s = wp.tile_extract(wp.tile_sum(wp.tile(part)), 0)
+        z[world, k] = (b[world, k] - s) / M[world, k, k]
+    for kk in range(m):
+        k = m - 1 - kk
+        part = float(0.0)
+        for i in range(k + 1 + lane, m, LANES):
+            part += M[world, i, k] * z[world, i]
+        s = wp.tile_extract(wp.tile_sum(wp.tile(part)), 0)
+        z[world, k] = z[world, k] - s
+    _barrier()
+    for k in range(lane, m, LANES):
+        x[world, perm[world, k]] = z[world, k]
+    _barrier()
+
+
 @wp.kernel
 def pgs_implicit_adjoint_tiled(
     row_count: wp.array[int],
@@ -517,16 +612,20 @@ def pgs_implicit_adjoint_tiled(
     regularization: float,
     slide_tolerance: float,
     freeze_stuck: int,
+    refinement: int,
     skip_world: wp.array[int],
     M: wp.array3d[float],
     row_class: wp.array2d[int],
     perm: wp.array2d[int],
     u: wp.array2d[float],
+    z: wp.array2d[float],
+    r: wp.array2d[float],
     # outputs, accumulated
     C_bar: wp.array3d[float],
     rhs_bar: wp.array2d[float],
     row_diag_bar: wp.array2d[float],
     status: wp.array[int],
+    error: wp.array[float],
 ):
     """pgs_implicit_adjoint with one warp per world: lanes split columns while building, rows while factoring."""
     world, lane = wp.tid()
@@ -705,27 +804,34 @@ def pgs_implicit_adjoint_tiled(
                     M[world, i, j] = M[world, i, j] - factor * M[world, k, j]
     _barrier()
 
-    # U^T y = lam_bar, then L^T z = y, one reduction per row; every lane writes the same value.
-    for k in range(m):
-        part = float(0.0)
-        for i in range(lane, k, LANES):
-            part += M[world, i, k] * u[world, i]
-        s = wp.tile_extract(wp.tile_sum(wp.tile(part)), 0)
-        u[world, k] = (lam_bar[world, k] - s) / M[world, k, k]
-    for kk in range(m):
-        k = m - 1 - kk
-        part = float(0.0)
-        for i in range(k + 1 + lane, m, LANES):
-            part += M[world, i, k] * u[world, i]
-        s = wp.tile_extract(wp.tile_sum(wp.tile(part)), 0)
-        u[world, k] = u[world, k] - s
+    _solve_transposed_tiled(M, perm, world, lane, m, lam_bar, z, u)
+    corrections = refinement
+    if error:
+        corrections += 1
+    for i in range(lane, m, LANES):
+        r[world, i] = u[world, i]
     _barrier()
-    for k in range(lane, m, LANES):
-        M[world, perm[world, k], 0] = u[world, k]
-    _barrier()
-    for k in range(lane, m, LANES):
-        u[world, k] = M[world, k, 0]
-    _barrier()
+    for correction in range(corrections):
+        if lane == 0:
+            # Tangent rows also write their radial row's entry, so one lane applies the damping.
+            _apply_damping_transposed(world, m, regularization, row_class, C, lam, r)
+        _barrier()
+        _solve_transposed_tiled(M, perm, world, lane, m, r, z, r)
+        if correction < refinement:
+            for i in range(lane, m, LANES):
+                u[world, i] = u[world, i] + r[world, i]
+            _barrier()
+        else:
+            delta_sq = float(0.0)
+            u_sq = float(0.0)
+            for i in range(lane, m, LANES):
+                for j in range(m):
+                    delta_sq += r[world, i] * C[world, i, j] * r[world, j]
+                    u_sq += u[world, i] * C[world, i, j] * u[world, j]
+            delta_sq = wp.tile_extract(wp.tile_sum(wp.tile(delta_sq)), 0)
+            u_sq = wp.tile_extract(wp.tile_sum(wp.tile(u_sq)), 0)
+            if lane == 0:
+                error[world] = wp.sqrt(wp.max(delta_sq, 0.0) / wp.max(u_sq, 1.0e-30))
 
     for i in range(m):
         cls = row_class[world, i]
@@ -753,5 +859,7 @@ def pgs_implicit_adjoint_tiled(
         for i in range(lane, m, LANES):
             rhs_bar[world, i] = wp.nan
         if lane == 0:
+            if error:
+                error[world] = wp.nan
             wp.atomic_add(status, 0, unsupported)
             wp.atomic_add(status, 1, singular)

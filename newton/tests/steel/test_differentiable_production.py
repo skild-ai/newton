@@ -573,6 +573,48 @@ def test_backward_keeps_barrier_flags(test, device):
     test.assertTrue(diagnostics.flags.numpy()[0] & steel.DifferentiableDiagnostics.BARRIER_HARD_ROWS)
 
 
+def test_implicit_refinement_removes_damping_bias(test, device):
+    """Each correction shrinks the bias the backward damping leaves, and ``implicit_error`` tracks it.
+
+    One step of the articulated box chain resting on the plane, whose redundant contacts need the damping (the
+    undamped system is singular). The step is piecewise linear in the incoming velocity, so a wide stencil is exact.
+    """
+    options = {**_CONTACT_OPTIONS, "iterations": 8, "nesterov_momentum": False}
+    inputs = _contact_inputs(_build_box_chain_on_plane(device))
+    reference = _build_box_chain_on_plane(device, requires_grad=False)
+    default = _solver(reference, options)
+    rng = np.random.default_rng(1)
+    weights = (
+        rng.normal(size=reference.joint_coord_count).astype(np.float32),
+        rng.normal(size=reference.joint_dof_count).astype(np.float32),
+    )
+    directions = rng.normal(size=(4, reference.joint_dof_count))
+    directions /= np.linalg.norm(directions, axis=1, keepdims=True)
+
+    def loss(joint_qd):
+        states, _, _ = _rollout(reference, default, {**inputs, "joint_qd": joint_qd.astype(np.float32)}, 1)
+        return float(weights[0] @ states[-1].joint_q.numpy() + weights[1] @ states[-1].joint_qd.numpy())
+
+    eps = 1.0e-2
+    fd = np.array(
+        [(loss(inputs["joint_qd"] + eps * d) - loss(inputs["joint_qd"] - eps * d)) / (2.0 * eps) for d in directions]
+    )
+    errors, estimates = [], []
+    for refinement in (0, 1, 2):
+        model = _build_box_chain_on_plane(device)
+        solver = _solver(model, options, _options(implicit_regularization=1.0e-2, implicit_refinement=refinement))
+        gradients, _, diagnostics = _loss_gradient(model, solver, inputs, 1, weights)
+        errors.append(np.linalg.norm(directions @ gradients["joint_qd"] - fd) / np.linalg.norm(fd))
+        estimates.append(float(diagnostics.implicit_error.numpy()[0]))
+    test.assertGreater(errors[0], 3.0e-3)
+    test.assertLess(errors[1], 0.05 * errors[0])
+    test.assertLess(errors[2], 2.0e-4)
+    # The estimate has the damping error's order of magnitude and falls with it.
+    test.assertGreater(estimates[0], 0.1 * errors[0])
+    test.assertLess(estimates[0], errors[0])
+    test.assertLess(estimates[1], 0.05 * estimates[0])
+
+
 class TestSteelDifferentiableProduction(unittest.TestCase):
     pass
 
@@ -593,6 +635,7 @@ for _device in get_test_devices():
         test_step_history_rejects_another_solver,
         test_production_patch_gradient_matches_finite_difference,
         test_production_velocity_limit_impulses_reproduce_forward,
+        test_implicit_refinement_removes_damping_bias,
     ):
         add_function_test(TestSteelDifferentiableProduction, _test.__name__, _test, devices=[_device])
     if _device.is_cuda:
