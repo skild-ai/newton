@@ -240,13 +240,17 @@ class DifferentiableOptions:
     truncated_sweeps: int = 1
     """Sweeps differentiated by ``pgs_adjoint="truncated"``."""
     implicit_regularization: float = 1.0e-2
-    """Damping ``eps * C_ii`` added to the active rows of the implicit backward system only (the forward solve is
-    unchanged). It bounds the adjoint of redundant contacts; smaller values follow the exact fixed-point
-    derivative more closely and let rare worlds' adjoints grow by orders of magnitude."""
+    """Damping ``eps * C_ii`` added to the held rows of the implicit backward system only (the forward solve is
+    unchanged). It bounds the adjoint of redundant contacts, and on a solve that stopped short of its fixed point it
+    tracks differences of the executed forward more closely than the undamped derivative. On a converged solve it
+    biases the gradient by about ``eps`` relative: :attr:`implicit_refinement` removes that bias and
+    :attr:`DifferentiableDiagnostics.implicit_error` estimates it. Smaller values let rare worlds' adjoints grow by
+    orders of magnitude."""
     implicit_refinement: int = 0
     """Corrections of the damped implicit solve toward the undamped one, each a pair of triangular solves with the
     same factors: the damping's error shrinks by about ``eps`` per correction where the undamped system is well
-    conditioned, and a redundant contact's adjoint stays bounded by the damping."""
+    conditioned, and a redundant contact's adjoint stays bounded by the damping. Use it where the forward converges;
+    on an unconverged solve it can move the gradient away from differences of the forward."""
     barrier_energy: float = 1.0e-5
     """Barrier energy ``e`` [J] per shape pair of ``pgs_adjoint="barrier"``, split evenly across the pair's witnesses.
     Each witness's backward normal impulse ``n`` and slack ``s`` satisfy ``n s = e``; larger values smooth more and
@@ -294,7 +298,8 @@ class DifferentiableOptions:
     forward_residual_tolerance: float = 1.0e-2
     """Largest row relative-velocity change ``|C (lambda' - lambda)|`` [m/s or rad/s] one further plain sweep may
     make at the production forward's impulses before the world is flagged :attr:`DifferentiableDiagnostics.FORWARD_UNCONVERGED`. Checked
-    only with :attr:`world_diagnostics`."""
+    only with :attr:`world_diagnostics`. It measures the forward's convergence, not the gradient's accuracy; a world
+    below it can still be far from its fixed point relative to its velocities."""
     forward_residual_policy: Literal["flag", "zero", "refine"] = "flag"
     """What an unconverged production-forward world gets: ``"flag"`` keeps its adjoint, ``"zero"`` drops the step's
     contribution to its input-state and control adjoints (gradients reaching them by other paths are kept),
