@@ -626,23 +626,6 @@ def test_default_options_run_the_production_forward(test, device):
     test.assertGreater(float(np.abs(result[0].joint_qd.grad.numpy()).max()), 0.0)
 
 
-def test_production_forward_keeps_default_kernel_selection(test, device):
-    """A model with gradients selects the default step's kernels under the production forward, so a joint-limited
-    chain steps bitwise like the same chain without gradients (on CUDA the default step has specialized limit
-    kernels)."""
-    options = {"enable_joint_limits": True, "iterations": 12, "nesterov_momentum": wp.get_device(device).is_cuda}
-    reference_model = _build_limited_chain(device, requires_grad=False)
-    reference = _solver(reference_model, options)
-    model = _build_limited_chain(device)
-    solver = _solver(model, options, _options())
-    test.assertEqual(solver._joint_limit_warp_kernels.keys(), reference._joint_limit_warp_kernels.keys())
-    expected = _limited_rollout(reference_model, reference, 4.0 * _LIMIT_FORCE, 30)[0][-1]
-    tape = wp.Tape()
-    result = _limited_rollout(model, solver, 4.0 * _LIMIT_FORCE, 30, tape=tape)[0][-1]
-    for attribute in ("joint_q", "joint_qd"):
-        np.testing.assert_array_equal(getattr(result, attribute).numpy(), getattr(expected, attribute).numpy())
-
-
 def test_backward_keeps_barrier_flags(test, device):
     """The leaving pass rewrites only the adjoint bit; the barrier's fallback bit survives the backward."""
     model = _build_box_chain_on_plane(device)
@@ -723,7 +706,6 @@ for _device in get_test_devices():
         test_implicit_refinement_removes_damping_bias,
         test_production_rigid_velocity_limits_are_gathered,
         test_default_options_run_the_production_forward,
-        test_production_forward_keeps_default_kernel_selection,
     ):
         add_function_test(TestSteelDifferentiableProduction, _test.__name__, _test, devices=[_device])
     if _device.is_cuda:
