@@ -85,7 +85,7 @@ def test_matrix_free_implicit_gmres_large_active_set(test, device):
     test.assertTrue(np.all(np.isfinite(grad_qd)))
     test.assertGreater(float(np.linalg.norm(grad_qd)), 0.1)
     # Confirm zero dense C allocation on the step buffer.
-    cb = s2._steel_diff_buffers.contacts
+    cb = solver._differentiable_step.buffers(s2).contacts
     test.assertEqual(cb.C.shape, (1, 1, 1))
     test.assertEqual(len(cb.C_chain), 0)
 
