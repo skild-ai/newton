@@ -287,9 +287,9 @@ class DifferentiableOptions:
     """Drop a step's contribution to a world's input-state and control adjoints when the backward leaves it with a
     non-finite one, so one diverged world cannot spread NaN to the batch. Requires :attr:`world_diagnostics`."""
     forward: Literal["mirrored", "production"] | None = None
-    """``"production"`` runs the default Steel step as the forward, so its output equals the default step's bitwise
-    under every option the default step takes, and records the implicit or barrier adjoint at the impulses that step
-    returned. It requires ``pgs_adjoint="implicit"`` or ``"barrier"`` and accepts Nesterov momentum, contact warm
+    """``"production"`` runs the default Steel step as the forward, so from the same input state and contacts its
+    output equals the default step's bitwise for every option it accepts, while no island sleeps (the differentiable
+    step keeps every island awake), and records the implicit or barrier adjoint at the impulses that step returned. It requires ``pgs_adjoint="implicit"`` or ``"barrier"`` and accepts Nesterov momentum, contact warm
     start, colored and propagation solves, ``parallel_tree`` and ``update_mass_matrix_interval > 1`` (whose stale
     mass matrix the adjoint treats as fresh). Without an active :class:`warp.Tape` only the default step runs.
     ``"mirrored"`` runs the step's own fixed-selection forward with plain sweeps, which the unrolled and truncated
@@ -623,13 +623,23 @@ class DifferentiableStep:
         if not model.joint_count:
             if self.world_diagnostics:
                 diagnostics = self.buffers(state_out).diagnostics()
-                for array in (diagnostics.adjoint_out, diagnostics.adjoint_in, diagnostics.flags):
+                for array in (
+                    diagnostics.adjoint_out,
+                    diagnostics.adjoint_in,
+                    diagnostics.flags,
+                    diagnostics.implicit_error,
+                    diagnostics.barrier_residual,
+                ):
                     array.zero_()
             return state_out
         b = self.buffers(state_out)
         if wp._src.context.runtime.tape is not None:
             b.gradients.zero()
         if self.world_diagnostics:
+            # The PGS adjoints write these only for steps with rows; a reused state must not keep a previous step's.
+            diagnostics = b.diagnostics()
+            diagnostics.implicit_error.zero_()
+            diagnostics.barrier_residual.zero_()
             self._record_world_adjoint(b, state_in, state_out, control, leaving=True)
         # The wrench recursion accumulates into body_ft_s; buffers are reused when a state is stepped into again.
         b.body_ft_s.zero_()

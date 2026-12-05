@@ -3066,8 +3066,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device defaults can produce different trajectories. Pass ``False`` for plain Gauss-Seidel
                 sweeps on CUDA. Construction-only.
             differentiable: Experimental opt-in step for reverse-mode differentiation with :class:`warp.Tape`.
-                By default the forward is the default Steel step, so its output is the default step's bitwise,
-                and the step records a linearization of it whose intermediates are kept in buffers owned by
+                By default the forward is the default Steel step, so from the same inputs its output is the
+                default step's bitwise while no island sleeps, and the step records a linearization of it whose intermediates are kept in buffers owned by
                 ``state_out``, so record each step into a distinct output state, as in
                 ``solver.step(states[i], states[i + 1], ...)``. Every step rewrites the buffers it
                 reads, so optimizer loops may reuse one solver and one list of states without :meth:`reset`.

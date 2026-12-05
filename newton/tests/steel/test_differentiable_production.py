@@ -626,6 +626,24 @@ def test_default_options_run_the_production_forward(test, device):
     test.assertGreater(float(np.abs(result[0].joint_qd.grad.numpy()).max()), 0.0)
 
 
+def test_reused_state_clears_implicit_error(test, device):
+    """A state stepped into again without rows reports no implicit error, as a fresh one does, after the backward."""
+    model = _build_box_chain_on_plane(device)
+    options = {**_CONTACT_OPTIONS, "iterations": 8, "nesterov_momentum": False}
+    solver = _solver(model, options, _options(implicit_regularization=1.0e-2))
+    tape = wp.Tape()
+    states, control, _ = _rollout(model, solver, _contact_inputs(model), 1, tape=tape)
+    tape.backward(grads={states[-1].joint_qd: wp.ones_like(states[-1].joint_qd)})
+    diagnostics = solver.differentiable_diagnostics(states[-1])
+    test.assertGreater(float(diagnostics.implicit_error.numpy()[0]), 0.0)
+    tape = wp.Tape()
+    with tape:
+        solver.step(states[0], states[1], control, None, _DT)
+    test.assertEqual(float(diagnostics.implicit_error.numpy()[0]), 0.0)
+    tape.backward(grads={states[-1].joint_qd: wp.ones_like(states[-1].joint_qd)})
+    test.assertEqual(float(diagnostics.implicit_error.numpy()[0]), 0.0)
+
+
 def test_backward_keeps_barrier_flags(test, device):
     """The leaving pass rewrites only the adjoint bit; the barrier's fallback bit survives the backward."""
     model = _build_box_chain_on_plane(device)
@@ -706,6 +724,7 @@ for _device in get_test_devices():
         test_implicit_refinement_removes_damping_bias,
         test_production_rigid_velocity_limits_are_gathered,
         test_default_options_run_the_production_forward,
+        test_reused_state_clears_implicit_error,
     ):
         add_function_test(TestSteelDifferentiableProduction, _test.__name__, _test, devices=[_device])
     if _device.is_cuda:
