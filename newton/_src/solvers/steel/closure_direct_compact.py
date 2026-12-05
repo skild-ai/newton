@@ -28,7 +28,7 @@ import numpy as np
 import warp as wp
 
 from ...geometry.flags import ShapeFlags
-from .closure_direct_sparse import CLOSURE_FLOATS
+from .closure_direct_sparse import CLOSURE_FLOATS, WARP_STATIC_SMEM, smem_limit
 from .friction import FRICTION_PAIR_CUDA, contact_tangent_basis
 from .friction_patches import WARP_DETERMINISM_OFF, FrictionPatches
 from .kernels import (
@@ -46,6 +46,95 @@ wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 STATUS_COMPACT_OVERFLOW = 4
 STATUS_COMPACT_SIDE = 5
 STATUS_COMPACT_TYPE = 6
+
+# Worlds per warp of the compact contact sweep (``closure_compact_worlds_per_warp``): 32 / G lanes per world.
+WORLDS_PER_WARP_CHOICES = (1, 2, 4, 8, 16, 32)
+# Shared memory a block may declare statically [bytes]; the sweep's arrays are static.
+STATIC_SMEM_LIMIT = 48 * 1024
+# The automatic choice (see :func:`auto_worlds_per_warp`), fit on an RTX PRO 6000 Blackwell (188 SMs).
+AUTO_MAX_WORLDS_PER_WARP = 8
+AUTO_MIN_LANES = 4
+AUTO_DOFS_PER_LANE = 4
+AUTO_WARPS_PER_SM = 20
+# Packing may not leave fewer than AUTO_MIN_RESIDENT_WARPS of the sweep's one-warp blocks resident per SM, so each
+# doubling of G at least multiplies the resident worlds by 2 * 18 / 24 = 1.5. The residency model is sm_120's: at most
+# 24 blocks, 100 KiB of shared memory per SM, 1 KiB reserved per block, 128-byte allocation granularity.
+AUTO_MIN_RESIDENT_WARPS = 18
+SM_MAX_BLOCKS = 24
+SM_SHARED_MEMORY = 100 * 1024
+SM_SMEM_PER_BLOCK_RESERVED = 1024
+SM_SMEM_GRANULARITY = 128
+
+
+def sweep_smem_bytes(D: int, C: int, G: int) -> int:
+    """Shared memory [bytes] of one compact sweep block: velocity, impulses and row metadata of each of its worlds."""
+    return 4 * G * (D + 2 * C)
+
+
+def resident_sweep_warps(D: int, C: int, G: int) -> int:
+    """One-warp sweep blocks of ``G`` worlds that the shared memory of one SM holds at once (at most ``SM_MAX_BLOCKS``).
+
+    Registers can lower it further (the sweep uses 72 to 96 per thread, 20 to 24 blocks on sm_120); they are only
+    known once the kernel is compiled, so the automatic choice counts shared memory alone.
+    """
+    smem = -(-sweep_smem_bytes(D, C, G) // SM_SMEM_GRANULARITY) * SM_SMEM_GRANULARITY
+    return min(SM_MAX_BLOCKS, SM_SHARED_MEMORY // (smem + SM_SMEM_PER_BLOCK_RESERVED))
+
+
+def auto_worlds_per_warp(D: int, C: int, W: int, sm_count: int) -> int:
+    """Worlds per warp of the compact sweep when ``closure_compact_worlds_per_warp`` is ``"auto"``.
+
+    One world per warp leaves most lanes idle on a small mechanism, but it gives each world the shortest sweep. Packing
+    pays only once the warps no longer fit on the device at once, so G stays 1 up to ``AUTO_WARPS_PER_SM`` worlds per
+    SM and then doubles until the packed warps fit, within three caps: at most ``AUTO_MAX_WORLDS_PER_WARP`` worlds, at
+    least ``max(AUTO_MIN_LANES, D / AUTO_DOFS_PER_LANE)`` lanes per world, and at least ``AUTO_MIN_RESIDENT_WARPS``
+    packed blocks resident per SM (:func:`resident_sweep_warps`). The block's shared memory grows with G and the
+    contact-row capacity ``C``; once it limits the resident blocks, packing trades warps for worlds, and that pays only
+    while each doubling still raises the resident worlds by half.
+
+    Args:
+        D: DOFs of the articulation.
+        C: Contact-row capacity per world.
+        W: Number of worlds.
+        sm_count: Streaming multiprocessors of the device (0 if unknown: no packing).
+    """
+    if sm_count <= 0:
+        return 1
+    G = 1
+    while (
+        -(-W // G) > AUTO_WARPS_PER_SM * sm_count
+        and 2 * G <= AUTO_MAX_WORLDS_PER_WARP
+        and 32 // (2 * G) >= max(AUTO_MIN_LANES, D / AUTO_DOFS_PER_LANE)
+        and resident_sweep_warps(D, C, 2 * G) >= AUTO_MIN_RESIDENT_WARPS
+    ):
+        G *= 2
+    return G
+
+
+def worlds_per_warp(D: int, C: int, W: int, device, request: int | str = "auto") -> int:
+    """Worlds per warp of the compact sweep: ``request``, or the :func:`auto_worlds_per_warp` choice.
+
+    The block's shared memory (:func:`sweep_smem_bytes`) must fit the device's per-block limit and the static limit;
+    the automatic choice halves G until it does, an explicit G that does not fit raises :class:`ValueError`.
+    """
+    if request == "auto":
+        G = auto_worlds_per_warp(D, C, W, int(getattr(device, "sm_count", 0) or 0)) if device.is_cuda else 1
+        explicit = False
+    else:
+        G, explicit = int(request), True
+        if G not in WORLDS_PER_WARP_CHOICES:
+            raise ValueError(f"closure_compact_worlds_per_warp must be 'auto' or one of {WORLDS_PER_WARP_CHOICES}")
+    if not device.is_cuda:
+        return G
+    budget = min(smem_limit(device), STATIC_SMEM_LIMIT - WARP_STATIC_SMEM)
+    while G > 1 and sweep_smem_bytes(D, C, G) > budget:
+        if explicit:
+            raise ValueError(
+                f"closure_compact_worlds_per_warp={G}: the compact contact sweep needs {sweep_smem_bytes(D, C, G)} "
+                f"bytes of shared memory for {G} worlds of {D} DOFs and {C} contact rows, but {device} allows {budget}"
+            )
+        G //= 2
+    return G
 
 
 def self_contacts_possible(solver, art: int) -> bool:
@@ -351,9 +440,13 @@ def ds_compact_contact_restitution(
 
 @cache
 def get_compact_pgs_kernel(
-    D: int, C: int, KS: int, KZ: int, NA: int, M_D: int, SIDES: int, KL: int, MAXR: int, KJ: int, CF: int
+    D: int, C: int, KS: int, KZ: int, NA: int, M_D: int, SIDES: int, KL: int, MAXR: int, KJ: int, CF: int, G: int = 1
 ) -> wp.Kernel:
-    """Projected Gauss-Seidel over a world's compact contact rows, one warp per world.
+    """Projected Gauss-Seidel over a world's compact contact rows, ``G`` worlds per warp.
+
+    Each world takes ``32 / G`` consecutive lanes of a one-warp block, with its own lane mask, reductions over those
+    lanes only and its own slice of the shared memory, so the worlds of a warp sweep, exit early and finish
+    independently. ``G = 1`` gives a world the whole warp.
 
     The update is the dense matrix-free sweep's for contact and friction rows (``_get_pgs_solve_mf_gs_kernel`` with
     ``friction_mode="fixed_normal"``): relaxed, regularized normal rows projected onto ``lambda >= 0``; each contact's
@@ -366,13 +459,16 @@ def get_compact_pgs_kernel(
     (from the closure solve's scaled rows ``sqrt(W) J_c`` and ``sqrt(W)``). The accumulated impulses then satisfy
     ``H (v_out - v_hat) = J^T lambda`` over all rows, which the outputs that read them (``body_parent_f``) rely on.
     """
-    E = (D + 31) // 32
+    if G not in WORLDS_PER_WARP_CHOICES:
+        raise ValueError(f"G must be one of {WORLDS_PER_WARP_CHOICES}, got {G}")
+    L = 32 // G
+    E = (D + L - 1) // L
     CONTACT = int(PGS_CONSTRAINT_TYPE_CONTACT)
     FRICTION = int(PGS_CONSTRAINT_TYPE_FRICTION)
 
     def lanes(template: str) -> str:
         return "\n".join(
-            template.replace("{k}", str(k)).replace("{d}", f"lane + {k * 32}" if k else "lane") for k in range(E)
+            template.replace("{k}", str(k)).replace("{d}", f"lane + {k * L}" if k else "lane") for k in range(E)
         )
 
     decl = lanes("    float pre_y{k} = 0.0f;")
@@ -386,20 +482,25 @@ def get_compact_pgs_kernel(
             if (head >= 0) {{
                 const int n = na.data[head];
                 const int* apath = &ancestors.data[(size_t)head * {NA}];
-                for (int s = lane; s < n; s += 32) acc += Jr[{k * KZ} + s] * vec[apath[s]];
+                for (int s = lane; s < n; s += {L}) acc += Jr[{k * KZ} + s] * vec[apath[s]];
             }}
         }}"""
         for k in range(SIDES)
     )
+    mask = "0xFFFFFFFFu" if G == 1 else f"(0x{(1 << L) - 1:X}u << (sub * {L}))"
     snippet = f"""
 #if defined(__CUDA_ARCH__)
 {FRICTION_PAIR_CUDA}
+    // World ``sub`` of this warp owns lanes [sub * L, sub * L + L); every sync, shuffle and ballot below stays on them.
+    const int sub = threadIdx.x / {L};
+    const int lane = threadIdx.x - sub * {L};
+    const unsigned MASK = {mask};
     auto warp_sum = [&](float value) {{
-        for (int offset = 16; offset > 0; offset >>= 1) value += __shfl_xor_sync(0xFFFFFFFF, value, offset);
+        for (int offset = {L // 2}; offset > 0; offset >>= 1) value += __shfl_xor_sync(MASK, value, offset);
         return value;
     }};
-    const unsigned MASK = 0xFFFFFFFF;
-    const int lane = threadIdx.x;
+    world = world * {G} + sub;
+    if (world >= cbase.shape[0]) return;
     const int cb = cbase.data[world];
     int nc = min(constraint_count.data[world], {M_D}) - cb;
     if (nc > {C}) nc = {C};
@@ -409,22 +510,25 @@ def get_compact_pgs_kernel(
     const float* Yw = &cY.data[(size_t)world * {C} * {D}];
     const int* Hw = &chead.data[(size_t)world * {C}];
     const int* dofi = &world_dof_indices.data[(size_t)world * {D}];
-    __shared__ float s_v[{D}];
-    __shared__ float s_lam[{C}];
+    __shared__ float s_v_all[{G * D}];
+    __shared__ float s_lam_all[{G * C}];
     // Low byte: row type; above it, the compact parent row + 1 (0: none).
-    __shared__ int s_meta[{C}];
-    for (int d = lane; d < {D}; d += 32) {{
+    __shared__ int s_meta_all[{G * C}];
+    float* s_v = s_v_all + sub * {D};
+    float* s_lam = s_lam_all + sub * {C};
+    int* s_meta = s_meta_all + sub * {C};
+    for (int d = lane; d < {D}; d += {L}) {{
         const int gd = dofi[d];
         s_v[d] = gd >= 0 ? v_out.data[gd] : 0.0f;
     }}
-    for (int r = lane; r < nc; r += 32) {{
+    for (int r = lane; r < nc; r += {L}) {{
         s_lam[r] = impulses.data[wrow + r];
         const int t = row_type.data[wrow + r];
         const int p = row_parent.data[wrow + r];
         const int pr = p >= cb && p - cb < nc ? p - cb : -1;
         s_meta[r] = (t & 0xFF) | ((pr + 1) << 8);
     }}
-    __syncwarp();
+    __syncwarp(MASK);
     // J_r . vec on the row's support (vec indexed by local DOF).
     auto jdot = [&](int r, const float* vec) {{
         const int packed = Hw[r];
@@ -451,7 +555,7 @@ def get_compact_pgs_kernel(
             if (row_type_i != {CONTACT} && row_type_i != {FRICTION}) continue;
             if (row_type_i == {FRICTION} && iter < friction_start_iteration) {{
                 s_lam[i] = 0.0f;
-                __syncwarp();
+                __syncwarp(MASK);
                 continue;
             }}
             if (row_type_i == {FRICTION} && i != parent_idx + 1) continue;
@@ -481,28 +585,28 @@ def get_compact_pgs_kernel(
                 const float scale = mag > radius ? radius / mag : 1.0f;
                 new_impulse = pair.x * scale;
                 const float sib_delta = pair.y * scale - s_lam[sib];
-                __syncwarp();
+                __syncwarp(MASK);
                 s_lam[sib] = pair.y * scale;
                 if (sib_delta != 0.0f) {{
                     iteration_changed = 1;
-                    for (int d = lane; d < {D}; d += 32) s_v[d] += Ys[d] * sib_delta;
+                    for (int d = lane; d < {D}; d += {L}) s_v[d] += Ys[d] * sib_delta;
                 }}
             }} else if (new_impulse < 0.0f) {{
                 new_impulse = 0.0f;
             }}
             const float delta_impulse = new_impulse - old_impulse;
-            __syncwarp();
+            __syncwarp(MASK);
             s_lam[i] = new_impulse;
             if (delta_impulse != 0.0f) {{
                 iteration_changed = 1;
 {v_update}
             }}
-            __syncwarp();
+            __syncwarp(MASK);
         }}
-        if (iter >= friction_start_iteration && __ballot_sync(MASK, iteration_changed != 0) == 0u) break;
+        if (iter >= friction_start_iteration && (__ballot_sync(MASK, iteration_changed != 0) & MASK) == 0u) break;
     }}
     // Write v and keep the sweep's velocity change dv in s_v.
-    for (int d = lane; d < {D}; d += 32) {{
+    for (int d = lane; d < {D}; d += {L}) {{
         const int gd = dofi[d];
         float dv = 0.0f;
         if (gd >= 0) {{
@@ -511,14 +615,14 @@ def get_compact_pgs_kernel(
         }}
         s_v[d] = dv;
     }}
-    for (int r = lane; r < nc; r += 32) impulses.data[wrow + r] = s_lam[r];
-    __syncwarp();
+    for (int r = lane; r < nc; r += {L}) impulses.data[wrow + r] = s_lam[r];
+    __syncwarp(MASK);
     // The closure rows' share of the contact impulses, one row per lane: lambda_c -= W J_c dv, with sqrt(W) J_c and
     // sqrt(W) from the closure solve.
     const int kbase = world_closure_start.data[world];
     const float* Jb = &closure_J.data[(size_t)world * {KL * MAXR * KJ}];
     const float* SW = &closure_sw.data[(size_t)world * {KL * MAXR}];
-    for (int i = lane; i < {KL * MAXR}; i += 32) {{
+    for (int i = lane; i < {KL * MAXR}; i += {L}) {{
         const int kl = i / {MAXR}, r = i - kl * {MAXR};
         const int k = kbase + kl;
         const int slot = connect_slot.data[k];
@@ -629,7 +733,7 @@ def get_compact_pgs_kernel(
             impulses,
         )
 
-    name = f"closure_ds_compact_pgs_{D}_{C}_{KS}_{KZ}_{NA}_{M_D}_{SIDES}_{KL}_{MAXR}_{KJ}"
+    name = f"closure_ds_compact_pgs_{D}_{C}_{KS}_{KZ}_{NA}_{M_D}_{SIDES}_{KL}_{MAXR}_{KJ}_g{G}"
     compact_pgs.__name__ = name
     compact_pgs.__qualname__ = name
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(compact_pgs)
@@ -714,11 +818,22 @@ def launch_sweeps(solver, rhs: wp.array, iterations: int, friction_start_iterati
     """Contact PGS on the compact rows after the sparse direct closure solve."""
     buf = solver._closure_direct_sparse
     kernel = get_compact_pgs_kernel(
-        buf.D, buf.C, buf.KS, buf.KZ, buf.NA, buf.M_D, buf.sides, buf.KL, buf.MAXR, buf.KJ, CLOSURE_FLOATS
+        buf.D,
+        buf.C,
+        buf.KS,
+        buf.KZ,
+        buf.NA,
+        buf.M_D,
+        buf.sides,
+        buf.KL,
+        buf.MAXR,
+        buf.KJ,
+        CLOSURE_FLOATS,
+        buf.compact_g,
     )
     wp.launch_tiled(
         kernel,
-        dim=[buf.W],
+        dim=[(buf.W + buf.compact_g - 1) // buf.compact_g],
         inputs=[
             solver._constraint_count,
             buf.cbase,

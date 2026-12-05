@@ -319,8 +319,12 @@ class _PatchScene:
         iterations=64,
         solver_options=None,
         forward="mirrored",
+        deterministic=False,
     ):
         model = self.build(device, self.worlds)
+        options = _PATCH_OPTIONS if solver_options is None else solver_options
+        if deterministic:
+            options = {**options, "deterministic": wp.DeterministicMode.RUN_TO_RUN}
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", UserWarning)
             solver = SolverSteel(
@@ -330,10 +334,10 @@ class _PatchScene:
                 differentiable_options=steel.DifferentiableOptions(
                     pgs_adjoint=adjoint, implicit_regularization=1.0e-6, forward=forward
                 ),
-                **(_PATCH_OPTIONS if solver_options is None else solver_options),
+                **options,
             )
         solver._differentiable_step._patch_history_chain = chain
-        pipeline = newton.CollisionPipeline(model, rigid_contact_max=64 * self.worlds)
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=64 * self.worlds, deterministic=deterministic)
         states = [model.state(requires_grad=True) for _ in range(self.settle + self.steps + 1)]
         newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
         settling, control = model.control(), model.control()
@@ -514,10 +518,10 @@ def test_patch_anchor_birth_gradient_matches_finite_difference(test, device):
 def test_patch_grasp_gradient_matches_finite_difference(test, device):
     """Flat pads holding a lifted box: two pooled patches per grasp, against central differences per world."""
     scene = _held_grasps()
-    # The barrier differentiates its smoothed problem, not the hard forward the differences see. On CUDA the
-    # first world's cosine varies between runs with the atomics' summation order.
+    # The barrier differentiates its smoothed problem, not the hard forward the differences see. A run-to-run
+    # deterministic forward keeps CUDA atomics from moving the first world's cosine between runs.
     for adjoint, floor in (("implicit", 0.995), ("barrier", 0.99)):
-        cosines, plan = scene.cosines(device, adjoint)
+        cosines, plan = scene.cosines(device, adjoint, deterministic=True)
         with test.subTest(adjoint=adjoint):
             test.assertEqual(plan.implicit_status.numpy().tolist(), [0, 0])
             test.assertTrue(np.all(cosines > floor), cosines)

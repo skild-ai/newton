@@ -208,21 +208,20 @@ def test_warmstart_holds_carried_pinch(test, device):
 
 
 def test_rotating_color_order_holds_pinch_from_sorted_contacts(test, device):
-    """Hold the pinch from a sorted contact stream with the rotating color order as well as from an unsorted stream.
+    """Hold the pinch from a sorted contact stream with the rotating color order.
 
     The fixed contact order over the same sorted stream is the control: it twists the box several times more.
+    Both streams are sorted, so both twists are deterministic; 8 deg is about twice an unsorted stream's twist.
     """
-    unsorted, _ = _twist_deg(device, warmstart=False, lift_speed=0.0, seconds=2.0)
     fixed, _ = _twist_deg(device, warmstart=False, lift_speed=0.0, seconds=2.0, deterministic=True)
     rotating, _ = _twist_deg(
         device, warmstart=False, lift_speed=0.0, seconds=2.0, deterministic=True, color_order="rotating"
     )
-    bound = 2.0 * float(np.median(unsorted))
-    test.assertGreater(float(np.median(fixed)), bound, f"control: fixed order twisted only {np.round(fixed, 2)} deg")
-    test.assertLess(
-        float(np.median(rotating)),
-        bound,
-        f"rotating order twisted the box {np.round(rotating, 2)} deg against {np.round(unsorted, 2)} unsorted",
+    test.assertLess(float(np.median(rotating)), 8.0, f"rotating order twisted the box {np.round(rotating, 2)} deg")
+    test.assertGreater(
+        float(np.median(fixed)),
+        3.0 * float(np.median(rotating)),
+        f"fixed order twisted {np.round(fixed, 2)} deg against {np.round(rotating, 2)} rotating",
     )
 
 
