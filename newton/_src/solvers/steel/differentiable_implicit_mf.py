@@ -57,8 +57,9 @@ wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 
 COMPACT_MAX = wp.constant(64)
 GMRES_K = wp.constant(32)
-GMRES_RESTARTS = wp.constant(2)
+GMRES_RESTARTS = wp.constant(4)
 GMRES_TOL = wp.constant(1.0e-6)
+GMRES_FAIL_TOL = wp.constant(1.0e-3)
 
 
 # ---------------------------------------------------------------------------
@@ -1214,6 +1215,118 @@ def gmres_add_update(
     u_full[world, i] = u_full[world, i] + z_upd[world, i]
 
 
+@wp.kernel
+def gmres_check_final_residual(
+    active_rows: wp.array2d[int],
+    active_count: wp.array[int],
+    unsupported_flag: wp.array[int],
+    b_vec: wp.array2d[float],
+    y_au: wp.array2d[float],
+    b_norm_buf: wp.array[float],
+    converged: wp.array[int],
+    singular_flag: wp.array[int],
+):
+    """Verify final relative residual ||b - A u|| / ||b|| for m_act > 64; flag non-converged worlds as singular."""
+    world = wp.tid()
+    m_act = active_count[world]
+    if m_act <= COMPACT_MAX or unsupported_flag[world] > 0:
+        return
+    if converged[world] != 0:
+        return
+    r_sq = float(0.0)
+    for a in range(m_act):
+        i = active_rows[world, a]
+        diff = b_vec[world, i] - y_au[world, i]
+        r_sq += diff * diff
+    res_norm = wp.sqrt(r_sq)
+    b_norm = b_norm_buf[world]
+    if (not wp.isfinite(res_norm)) or res_norm > GMRES_FAIL_TOL * wp.max(b_norm, 1.0e-30):
+        singular_flag[world] = singular_flag[world] + 1
+    else:
+        converged[world] = 1
+
+
+@wp.kernel
+def gmres_apply_damping_transposed(
+    active_rows: wp.array2d[int],
+    active_count: wp.array[int],
+    unsupported_flag: wp.array[int],
+    singular_flag: wp.array[int],
+    regularization: float,
+    row_class: wp.array2d[int],
+    diag_raw: wp.array2d[float],
+    lam: wp.array2d[float],
+    r_in: wp.array2d[float],
+    r_out: wp.array2d[float],
+):
+    """r_out = E^T r_in on active rows for worlds with m_act > 64 (damping refinement / error estimate)."""
+    world = wp.tid()
+    m_act = active_count[world]
+    if m_act <= COMPACT_MAX or unsupported_flag[world] > 0 or singular_flag[world] > 0:
+        return
+    for a in range(m_act):
+        i = active_rows[world, a]
+        cls = row_class[world, i]
+        if cls == ROW_ACTIVE or cls == ROW_STICK or cls == ROW_SPIN_STICK:
+            r_out[world, i] = regularization * diag_raw[world, i] * r_in[world, i]
+        elif cls == ROW_SLIDE_TANGENT:
+            t0 = lam[world, i - 1]
+            t1 = lam[world, i]
+            rho = wp.sqrt(t0 * t0 + t1 * t1)
+            shift = regularization * 0.5 * (diag_raw[world, i - 1] + diag_raw[world, i]) * r_in[world, i]
+            r_out[world, i - 1] = -shift * t1 / rho
+            r_out[world, i] = shift * t0 / rho
+        elif cls != ROW_SLIDE_RADIAL:
+            r_out[world, i] = 0.0
+
+
+@wp.kernel
+def gmres_copy_active_vec(
+    active_rows: wp.array2d[int],
+    active_count: wp.array[int],
+    unsupported_flag: wp.array[int],
+    src: wp.array2d[float],
+    dst: wp.array2d[float],
+    add_mode: int,
+):
+    """Copy or accumulate src into dst on active rows for worlds with m_act > 64."""
+    world, a = wp.tid()
+    m_act = active_count[world]
+    if m_act <= COMPACT_MAX or unsupported_flag[world] > 0 or a >= m_act:
+        return
+    i = active_rows[world, a]
+    if add_mode != 0:
+        dst[world, i] = dst[world, i] + src[world, i]
+    else:
+        dst[world, i] = src[world, i]
+
+
+@wp.kernel
+def gmres_compute_c_norm_error(
+    active_rows: wp.array2d[int],
+    active_count: wp.array[int],
+    unsupported_flag: wp.array[int],
+    singular_flag: wp.array[int],
+    delta: wp.array2d[float],
+    c_delta: wp.array2d[float],
+    u_full: wp.array2d[float],
+    c_u: wp.array2d[float],
+    error: wp.array[float],
+):
+    """error[world] = sqrt(max(delta^T C delta, 0) / max(u^T C u, 1e-30)) for m_act > 64."""
+    world = wp.tid()
+    m_act = active_count[world]
+    if m_act <= COMPACT_MAX or unsupported_flag[world] > 0 or singular_flag[world] > 0:
+        return
+    delta_sq = float(0.0)
+    u_sq = float(0.0)
+    for a in range(m_act):
+        i = active_rows[world, a]
+        delta_sq += delta[world, i] * c_delta[world, i]
+        u_sq += u_full[world, i] * c_u[world, i]
+    error[world] = wp.sqrt(wp.max(delta_sq, 0.0) / wp.max(u_sq, 1.0e-30))
+
+
 # ---------------------------------------------------------------------------
 # Rank-1 C_bar scatter directly into J.grad, Y.grad, rhs.grad, diag.grad
 # ---------------------------------------------------------------------------
@@ -1505,15 +1618,14 @@ def mf_collect_vlim_rows(
     active_count: wp.array[int],
     unsupported_flag: wp.array[int],
 ):
-    """Collect velocity-limit rows with positive mobility into active_rows for compact C_ll build."""
+    """Collect ALL mobile velocity-limit rows into active_rows (no truncation)."""
     world = wp.tid()
     m = row_count[world]
     n = int(0)
     for i in range(m):
         if row_type[world, i] == PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT and diag_raw[world, i] > 0.0:
-            if n < COMPACT_MAX:
-                active_rows[world, n] = i
-                n += 1
+            active_rows[world, n] = i
+            n += 1
     active_count[world] = n
     unsupported_flag[world] = 0
 
@@ -1526,10 +1638,10 @@ def mf_solve_vlim_compact(
     change: wp.array2d[float],
     impulses: wp.array2d[float],
 ):
-    """PGS on compact velocity-limit block C_ll lambda_l = change using C_small (no dense C)."""
+    """PGS on compact velocity-limit block C_ll lambda_l = change for 1 <= n <= COMPACT_MAX."""
     world = wp.tid()
     n = active_count[world]
-    if n == 0:
+    if n == 0 or n > COMPACT_MAX:
         return
     scale = float(0.0)
     for a in range(n):
@@ -1547,5 +1659,88 @@ def mf_solve_vlim_compact(
             updated = wp.max(value / diag, 0.0)
             moved = wp.max(moved, diag * wp.abs(updated - impulses[world, i]))
             impulses[world, i] = updated
+        if moved <= tolerance:
+            break
+
+
+@wp.kernel
+def mf_solve_vlim_large(
+    active_count: wp.array[int],
+    active_rows: wp.array2d[int],
+    diag_raw: wp.array2d[float],
+    change: wp.array2d[float],
+    J0: wp.array3d[float],
+    Y0: wp.array3d[float],
+    wg_start0: wp.array[int],
+    wg_groups0: wp.array[int],
+    n_dofs0: int,
+    dv0: wp.array2d[float],
+    J1: wp.array3d[float],
+    Y1: wp.array3d[float],
+    wg_start1: wp.array[int],
+    wg_groups1: wp.array[int],
+    n_dofs1: int,
+    dv1: wp.array2d[float],
+    impulses: wp.array2d[float],
+):
+    """Matrix-free Gauss-Seidel PGS on ALL mobile velocity-limit rows when n > COMPACT_MAX."""
+    world = wp.tid()
+    n = active_count[world]
+    if n <= COMPACT_MAX:
+        return
+    scale = float(0.0)
+    for a in range(n):
+        i = active_rows[world, a]
+        scale = wp.max(scale, wp.abs(change[world, i]))
+    tolerance = 1.0e-7 * scale
+    # Initialize dv from current velocity-limit impulses.
+    for e in range(wg_start0[world], wg_start0[world + 1]):
+        g = wg_groups0[e]
+        for k in range(n_dofs0):
+            s = float(0.0)
+            for a in range(n):
+                i = active_rows[world, a]
+                s += Y0[g, i, k] * impulses[world, i]
+            dv0[g, k] = s
+    if n_dofs1 > 0:
+        for e in range(wg_start1[world], wg_start1[world + 1]):
+            g = wg_groups1[e]
+            for k in range(n_dofs1):
+                s = float(0.0)
+                for a in range(n):
+                    i = active_rows[world, a]
+                    s += Y1[g, i, k] * impulses[world, i]
+                dv1[g, k] = s
+    for _sweep in range(256):
+        moved = float(0.0)
+        for a in range(n):
+            i = active_rows[world, a]
+            diag = diag_raw[world, i]
+            old = impulses[world, i]
+            cv = float(0.0)
+            for e in range(wg_start0[world], wg_start0[world + 1]):
+                g = wg_groups0[e]
+                for k in range(n_dofs0):
+                    cv += J0[g, i, k] * dv0[g, k]
+            if n_dofs1 > 0:
+                for e in range(wg_start1[world], wg_start1[world + 1]):
+                    g = wg_groups1[e]
+                    for k in range(n_dofs1):
+                        cv += J1[g, i, k] * dv1[g, k]
+            # value = change[i] - sum_{j != i} C_ij lam_j = change[i] - (cv - diag * old)
+            updated = wp.max((change[world, i] - cv + diag * old) / diag, 0.0)
+            delta = updated - old
+            moved = wp.max(moved, diag * wp.abs(delta))
+            impulses[world, i] = updated
+            if delta != 0.0:
+                for e in range(wg_start0[world], wg_start0[world + 1]):
+                    g = wg_groups0[e]
+                    for k in range(n_dofs0):
+                        dv0[g, k] = dv0[g, k] + Y0[g, i, k] * delta
+                if n_dofs1 > 0:
+                    for e in range(wg_start1[world], wg_start1[world + 1]):
+                        g = wg_groups1[e]
+                        for k in range(n_dofs1):
+                            dv1[g, k] = dv1[g, k] + Y1[g, i, k] * delta
         if moved <= tolerance:
             break
