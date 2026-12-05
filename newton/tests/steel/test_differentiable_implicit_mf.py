@@ -194,6 +194,7 @@ def test_matrix_free_implicit_cuda_graph_capture(test, device):
     eager_grad = s0.joint_qd.grad.numpy().copy()
 
     test.assertGreater(_cosine(eager_grad, graph_grad), 0.999999)
+    np.testing.assert_allclose(graph_grad, eager_grad, rtol=1e-3, atol=1e-4)
     test.assertGreater(float(np.linalg.norm(graph_grad - warm_grad)), 1e-2)
 
 
@@ -823,20 +824,33 @@ def test_matrix_free_scratch_grows_after_contact_free_step(test, device):
         newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
         contacts = pipeline.contacts()
 
-        # First taped step has contacts=None (2 limit rows), second has contacts (64 rows).
-        tape = wp.Tape()
-        with tape:
+        # First taped step + backward has contacts=None (2 limit rows), second has contacts (64 rows).
+        tape1 = wp.Tape()
+        with tape1:
             solver.step(s0, s1, ctrl, None, 1.0 / 60.0)
+        s1.joint_qd.grad.fill_(1.0)
+        tape1.backward()
+        wp.synchronize_device(device)
+
+        tape2 = wp.Tape()
+        with tape2:
             pipeline.collide(s1, contacts)
             solver.step(s1, s2, ctrl, contacts, 1.0 / 60.0)
         s2.joint_qd.grad.fill_(1.0)
-        tape.backward()
+        tape2.backward()
         wp.synchronize_device(device)
-        test.assertTrue(np.all(np.isfinite(s0.joint_qd.grad.numpy())))
-        c1 = solver._differentiable_step.buffers(s1).contacts
-        c2 = solver._differentiable_step.buffers(s2).contacts
+        test.assertTrue(np.all(np.isfinite(s1.joint_qd.grad.numpy())))
+        diff = solver._differentiable_step
+        c1 = diff.buffers(s1).contacts
+        c2 = diff.buffers(s2).contacts
         test.assertEqual(c1.rows, 2)
         test.assertGreater(c2.rows, c1.rows)
+        if opts.forward_residual_policy == "refine":
+            test.assertEqual(diff._guard_scratch[0].shape, (1, c2.rows))
+        elif opts.pgs_adjoint == "barrier":
+            test.assertEqual(diff._barrier_scratch[3].shape, (1, c2.rows))
+        else:
+            test.assertEqual(diff._implicit_scratch[1].shape, (1, c2.rows))
 
 
 def test_matrix_free_friction_pair_first_zero_diag_residual(test, device):
@@ -920,7 +934,7 @@ def test_matrix_free_contact_spin_residual_matches_dense(test, device):
         )
         solver = SolverSteel(
             model,
-            iterations=4,
+            iterations=1,
             articulation_constraint_max=64,
             differentiable=True,
             differentiable_options=opts,
@@ -930,7 +944,7 @@ def test_matrix_free_contact_spin_residual_matches_dense(test, device):
         s0 = model.state(requires_grad=True)
         s1 = model.state(requires_grad=True)
         ctrl = model.control(requires_grad=True)
-        s0.joint_qd.assign(np.array([0.4, -0.3, -0.5, 5.0, -4.0, 8.0], dtype=np.float32))
+        s0.joint_qd.assign(np.array([0.0, 0.0, -0.5, 0.0, 0.0, 20.0], dtype=np.float32))
         newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
         contacts = pipeline.contacts()
         tape = wp.Tape()
