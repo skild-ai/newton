@@ -38,6 +38,9 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     steps of flat 6- and 8-unit scissors land 12-17% off a 256-iteration serial sweep instead of 1-3%), while
     worlds whose factor never meets the floor run the unshifted arithmetic. Where that mode's accuracy matters,
     use the serial sweep.
+    Articulations of at most ``closure_direct_dense_max_dofs`` DOFs (default 24; 0 disables it) take a
+    dense variant instead (``closure_direct_dense.py``): ``closure_dd_lanes`` threads per world (default 4)
+    each factor ``K`` in registers and split the contact rows, ``closure_dd_threads`` per block (default 64).
     ``closure_direct_contacts="elim"`` adds contact rows to it: their responses come from the
     closure factor and ``closure_direct_contact_sweeps`` (default 16) sweeps solve them
     (``closure_ds_contact_warps`` and ``closure_ds_contact_rows_per_warp`` shape the response phase).
@@ -51,6 +54,12 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     ``1e-4``; under the landing impact it reaches about 200 N on the non-root bodies, about half the serial sweep's
     parent force, while the in-plane part stays within the serial sweeps' own spread (about 0.1% of the closure
     force at ``1e-4`` with 64 sweeps).
+    ``closure_compact_worlds_per_warp`` packs that many worlds into each warp of those sweeps (1, 2, 4, 8,
+    16 or 32, each world on ``32 / G`` lanes; same results to float32 rounding, bitwise when ``32 / G`` lanes
+    cover the longest DOF path). The default ``"auto"`` keeps one world per warp until the warps no longer fit
+    on the device at once and caps G by the mechanism's size and contact-row capacity
+    (``closure_direct_compact.auto_worlds_per_warp``); a G whose shared memory does not fit raises
+    :class:`ValueError` at construction.
     The sparse direct solve is correct on either mass solve, but on large looped mechanisms the dense Cholesky
     mass solve dominates the step (the Hoberman flower at resolution 2, one world: 199 ms per frame against
     2.37 ms with ``mass_solve="articulated_body"``), so pair it with the articulated-body solve there. Past the

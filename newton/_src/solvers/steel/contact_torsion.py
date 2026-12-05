@@ -23,6 +23,7 @@ import warp as wp
 from ...exceptions import NewtonWarning
 from ...geometry import GeoType
 from ...sim.enums import FRICTION_TORSIONAL_BIT
+from ...utils.deprecation import external_stacklevel
 from .kernels import (
     _CONTACT_END_GAP_SLOP,
     PGS_CONSTRAINT_TYPE_CONTACT,
@@ -497,7 +498,7 @@ def _flag_torsion_overflow(solver, requested, count):
         f"limit {solver._articulation_constraint_max}; dropped {int(requested[world] - count[world])} torsion rows. "
         "Increase articulation_constraint_max.",
         NewtonWarning,
-        stacklevel=5,
+        stacklevel=external_stacklevel(),
     )
 
 

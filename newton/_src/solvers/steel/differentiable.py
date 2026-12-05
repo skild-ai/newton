@@ -181,6 +181,8 @@ def validate_differentiable_options(model: Model, production_forward: bool, opti
         (mirrored and options["parallel_tree"], "parallel_tree=False"),
         (mirrored and options["nesterov_momentum"], "nesterov_momentum=False"),
         (production_forward and options["reuse_kinematics"], "reuse_kinematics=False"),
+        # The lagged velocity-product correction carries the solved velocity into the next step off the tape.
+        (options["velocity_terms_theta"] != 0.0, "velocity_terms_theta=0"),
     )
     for unsupported, requirement in checks:
         if unsupported:
@@ -583,16 +585,22 @@ class DifferentiableStep:
         self.world_diagnostics = options.world_diagnostics
         self.zero_nonfinite_adjoints = options.zero_nonfinite_adjoints
         self.production_forward = options.forward == "production"
+        # The production forward gathers the default step's final impulses and differentiates no sweep.
+        self.stored_sweeps = 0 if self.production_forward else solver._iterations
         self.forward_residual_tolerance = options.forward_residual_tolerance
         self.forward_residual_policy = options.forward_residual_policy
         self.forward_refine_sweeps = options.forward_refine_sweeps
         self.zero_unconverged = self.production_forward and options.forward_residual_policy != "flag"
         self._matrix_free_implicit = self.pgs_adjoint == "implicit"
+        has_vlim = solver._enable_joint_velocity_limits or (
+            solver._has_free_rigid_bodies and solver._has_rigid_body_velocity_limits
+        )
         self._skip_dense_C = (
             self._matrix_free_implicit
             and self.production_forward
             and self.forward_residual_policy != "refine"
             and len(solver._size_groups) <= 2
+            and not (self.world_diagnostics and (solver._contact_torsion_enabled or has_vlim))
         )
         # Row-loss bookkeeping: the production forward reports the default step's own, so the adjoint's layout
         # (which also budgets free-body rows as articulated) writes to its own arrays.
@@ -658,6 +666,7 @@ class DifferentiableStep:
         if buffers is None or buffers.owner is not self:
             buffers = _StepBuffers(self)
             state_out._steel_differentiable_buffers = buffers
+        buffers.written = True
         return buffers
 
     def step(
@@ -684,6 +693,10 @@ class DifferentiableStep:
             if wp._src.context.runtime.tape is None:
                 # An untaped step breaks the anchor-history chain: the next taped step treats the history as constant.
                 self._patch_history_buffers = None
+                previous = getattr(state_out, "_steel_differentiable_buffers", None)
+                if previous is not None and previous.owner is self:
+                    # The output's buffers now describe an overwritten step.
+                    previous.written = False
                 return solver._default_step(state_in, state_out, control, contacts, dt, observables)
             with _untaped():
                 if solver._friction_anchors_enabled:
@@ -722,6 +735,8 @@ class DifferentiableStep:
                     diagnostics.flags,
                     diagnostics.implicit_error,
                     diagnostics.barrier_residual,
+                    diagnostics.band_rows,
+                    diagnostics.band_dropped,
                 ):
                     array.zero_()
             return state_out
@@ -731,8 +746,13 @@ class DifferentiableStep:
         if self.world_diagnostics:
             # The PGS adjoints write these only for steps with rows; a reused state must not keep a previous step's.
             diagnostics = b.diagnostics()
-            diagnostics.implicit_error.zero_()
-            diagnostics.barrier_residual.zero_()
+            for array in (
+                diagnostics.implicit_error,
+                diagnostics.barrier_residual,
+                diagnostics.band_rows,
+                diagnostics.band_dropped,
+            ):
+                array.zero_()
             self._record_world_adjoint(b, state_in, state_out, control, leaving=True)
         # The wrench recursion accumulates into body_ft_s; buffers are reused when a state is stepped into again.
         b.body_ft_s.zero_()
@@ -1728,7 +1748,7 @@ class DifferentiableStep:
                 _zero_band_impulses,
                 dim=(solver._world_count, rows),
                 inputs=[c.row_count, all_rows],
-                outputs=[c.impulses[solver._iterations]],
+                outputs=[c.impulses[-1]],
                 device=device,
                 record_tape=False,
             )
@@ -1750,7 +1770,7 @@ class DifferentiableStep:
                     n_arts,
                     all_rows,
                     c.Y[size],
-                    c.impulses[solver._iterations],
+                    c.impulses[-1],
                     v_hat,
                 ],
                 outputs=[c.v_out],
@@ -1758,9 +1778,7 @@ class DifferentiableStep:
                 record_tape=not ordered,
             )
             if ordered:
-                self._record_apply_impulses_adjoint(
-                    c.Y[size], c.impulses[solver._iterations], all_rows, size, v_hat, c.v_out
-                )
+                self._record_apply_impulses_adjoint(c.Y[size], c.impulses[-1], all_rows, size, v_hat, c.v_out)
         wp.copy(c.prev_row_count, all_rows)
         pool = c.shared_row_grad_pool
         tape = wp._src.context.runtime.tape
@@ -2236,7 +2254,7 @@ class DifferentiableStep:
         device = solver.model.device
         worlds, rows = solver._world_count, c.rows
         scratch = self._ensure_mf_implicit_scratch(rows)
-        lam = c.impulses[solver._iterations]
+        lam = c.impulses[-1]
         regularization, tolerance = self.implicit_regularization, self.implicit_slide_tolerance
         error = b.diagnostics().implicit_error if self.world_diagnostics else None
         regularize = int(solver._regularization_enabled)
@@ -2843,7 +2861,7 @@ class DifferentiableStep:
             )
         Wm, Am, vec, slot_row, kinds, perm, pair_a, pair_b, impulse, handled, residual, flags = self._barrier_scratch
         M, row_class, implicit_perm, u, z, r = self._implicit_scratch
-        lam = c.impulses[solver._iterations]
+        lam = c.impulses[-1]
         error = None
         if self.world_diagnostics:
             diagnostics = b.diagnostics()
@@ -2963,7 +2981,7 @@ class DifferentiableStep:
         solver = self.solver
         device = solver.model.device
         worlds, rows = solver._world_count, c.max_rows
-        lam = c.impulses[solver._iterations]
+        lam = c.impulses[-1]
         flags = b.diagnostics().flags if self.world_diagnostics else b.layout_flags()
         propagation_row_type = solver._propagation_row_type if solver._propagation_active else solver._row_type
         velocity_limits = solver._enable_joint_velocity_limits or solver._has_rigid_body_velocity_limits
@@ -3019,7 +3037,7 @@ class DifferentiableStep:
         solver = self.solver
         device = solver.model.device
         worlds, rows = solver._world_count, c.max_rows
-        lam = c.impulses[solver._iterations]
+        lam = c.impulses[-1]
         if self._velocity_limit_scratch is None or self._velocity_limit_scratch[1].shape != (worlds, rows):
             dofs = solver.model.joint_dof_count
             self._velocity_limit_scratch = (
@@ -3189,13 +3207,17 @@ class DifferentiableStep:
         device = solver.model.device
         worlds, rows = solver._world_count, c.max_rows
         diagnostics = b.diagnostics()
-        lam = c.impulses[solver._iterations]
+        lam = c.impulses[-1]
         # Patch friction rows bound their pair by the region's pooled normal load, as the solve does.
-        patches = solver._friction_anchors_enabled and b.contacts is not None and (self._skip_dense_C or len(c.pair_load) > 0)
-        if self._skip_dense_C and len(solver._size_groups) == 0:
+        patches = solver._friction_anchors_enabled and b.contacts is not None
+        torsion = solver._contact_torsion_enabled
+        velocity_limits = solver._enable_joint_velocity_limits or (
+            solver._has_free_rigid_bodies and solver._has_rigid_body_velocity_limits
+        )
+        if self._skip_dense_C and not torsion and not velocity_limits and len(solver._size_groups) == 0:
             diagnostics.forward_residual.zero_()
             return
-        if self._skip_dense_C and 1 <= len(solver._size_groups) <= 2:
+        if self._skip_dense_C and not torsion and not velocity_limits and 1 <= len(solver._size_groups) <= 2:
             scratch = self._ensure_mf_implicit_scratch(c.rows)
             for size in solver._size_groups:
                 n_arts = solver._n_arts_by_size[size]
@@ -3276,13 +3298,18 @@ class DifferentiableStep:
             )
             return
 
-        if self._guard_scratch is None:
-            self._guard_scratch = tuple(wp.zeros((worlds, rows), dtype=wp.float32, device=device) for _ in range(3))
-        first, second, residuals = self._guard_scratch
+        if self._guard_scratch is None or self._guard_scratch[0].shape != (worlds, rows):
+            # first, second, residuals, pair load, torsion input and outputs (6), velocity-limit input and residuals.
+            self._guard_scratch = tuple(wp.zeros((worlds, rows), dtype=wp.float32, device=device) for _ in range(12))
+        first, second, residuals, pair_load = self._guard_scratch[:4]
+        torsion_input, *torsion_outputs = self._guard_scratch[4:10]
+        limit_input, limit_residuals = self._guard_scratch[10:]
 
         tiled = self._tiled_sweeps and wp.get_device(device).is_cuda
 
         def sweep(source, target):
+            # A plain sweep as the solve runs it: contact and limit rows, then torsion rows, then velocity limits.
+            torsion_out = limit_input if velocity_limits else target
             wp.launch(
                 _dense_pgs_sweep_tiled if tiled else _dense_pgs_sweep,
                 dim=(worlds, TILE_LANES) if tiled else worlds,
@@ -3307,10 +3334,45 @@ class DifferentiableStep:
                     c.drive_max_impulse,
                     source,
                 ],
-                outputs=[residuals, c.pair_load[0] if patches else c.pair_load_dummy, target],
+                outputs=[
+                    residuals,
+                    pair_load if patches else c.pair_load_dummy,
+                    torsion_input if torsion else torsion_out,
+                ],
                 device=device,
                 record_tape=False,
             )
+            if torsion:
+                wp.launch(
+                    _dense_torsion_sweep,
+                    dim=worlds,
+                    inputs=[
+                        c.row_count,
+                        c.row_type,
+                        c.row_parent,
+                        c.torsion_group,
+                        c.torsion_radius,
+                        c.row_mu,
+                        c.diag,
+                        c.C,
+                        rhs,
+                        1.0,
+                        0,
+                        torsion_input,
+                    ],
+                    outputs=[*torsion_outputs, torsion_out],
+                    device=device,
+                    record_tape=False,
+                )
+            if velocity_limits:
+                wp.launch(
+                    _dense_velocity_limit_sweep,
+                    dim=worlds,
+                    inputs=[c.row_count, c.row_type, c.diag, c.C, rhs, limit_input],
+                    outputs=[limit_residuals, target],
+                    device=device,
+                    record_tape=False,
+                )
 
         def measure():
             sweep(lam, first)
@@ -3875,7 +3937,7 @@ class DifferentiableStep:
                     device=device,
                 )
                 if solver._free_rigid_angular_rows:
-                    impulses = c.impulses[solver._iterations]
+                    impulses = c.impulses[-1]
                     wp.launch(
                         self._ordered(_taped_accumulate_free_rigid_angular_wrenches_from_impulses),
                         dim=c.capacity,
@@ -3909,7 +3971,7 @@ class DifferentiableStep:
                             c.row_count,
                             c.row_type,
                             c.row_parent,
-                            c.impulses[solver._iterations],
+                            c.impulses[-1],
                             o.dense_slot_contact,
                             0,
                             c.count,
@@ -4010,7 +4072,7 @@ class DifferentiableStep:
                     route,
                     c.row_parent,
                     c.row_mu,
-                    c.impulses[solver._iterations],
+                    c.impulses[-1],
                     dt,
                 ],
                 device=model.device,
@@ -4578,6 +4640,7 @@ class _StepBuffers:
 
     def __init__(self, plan: DifferentiableStep):
         self.owner = plan
+        self.written = True
         solver = plan.solver
         model = solver.model
         device = model.device
@@ -4713,18 +4776,21 @@ class _StepBuffers:
     def contact_buffers(self, contacts: Contacts | None) -> _ContactBuffers:
         has_contacts = contacts is not None
         capacity = 1 if not has_contacts else contacts.rigid_contact_max
-        max_rows = self.owner.solver._articulation_constraint_max if has_contacts else max(self.owner._non_contact_max_rows(), 1)
-        band_rows = self.owner.band_rows if has_contacts else 0
+        owner = self.owner
+        max_rows = owner.solver._articulation_constraint_max if has_contacts else max(owner._non_contact_max_rows(), 1)
+        band = owner.backward_contact_band is not None and has_contacts
+        band_rows = owner.band_rows if has_contacts else 0
         if self.contacts is None or self.contacts.capacity != capacity or self.contacts.rows != max_rows + band_rows:
             self.contacts = _ContactBuffers(
-                self.owner.solver,
+                owner.solver,
                 capacity,
+                band,
                 band_rows,
+                owner.stored_sweeps,
                 max_rows=max_rows,
-                skip_dense_C=self.owner._skip_dense_C,
-                c_requires_grad=not self.owner._matrix_free_implicit,
-                compact_iterates=self.owner.production_forward and self.owner._skip_dense_C,
-                owner=self.owner if (self.owner.production_forward and self.owner._skip_dense_C) else None,
+                skip_dense_C=owner._skip_dense_C,
+                c_requires_grad=not owner._matrix_free_implicit,
+                owner=owner if (owner.production_forward and owner._skip_dense_C) else None,
             )
         return self.contacts
 
@@ -4748,14 +4814,16 @@ class _ContactBuffers:
         self,
         solver: SolverSteel,
         capacity: int,
+        band: bool,
         band_rows: int,
+        sweeps: int,
         *,
         max_rows: int | None = None,
         skip_dense_C: bool = False,
         c_requires_grad: bool = True,
-        compact_iterates: bool = False,
         owner: DifferentiableStep | None = None,
     ):
+        """``sweeps`` is the number of PGS sweeps whose iterates are stored; ``impulses[-1]`` holds the final ones."""
         device = solver.model.device
         self.capacity = capacity
         # Forward rows, then the backward-only band rows of each world.
@@ -4788,7 +4856,7 @@ class _ContactBuffers:
         for name in ("world", "slot", "art_a", "art_b", "path", "slots_needed"):
             setattr(self, name, zeros(capacity, wp.int32, False))
         # Routes of backward-only band contacts: path 0 and a slot after the world's forward rows, else -1.
-        band_capacity = capacity if band_rows else 1
+        band_capacity = capacity if band else 1
         for name in ("world", "slot", "art_a", "art_b", "path", "slots_needed"):
             setattr(self, f"band_{name}", zeros(band_capacity, wp.int32, False))
         self.forward_route = _ContactRoute(self.world, self.slot, self.art_a, self.art_b, self.path, self.slots_needed)
@@ -4834,12 +4902,9 @@ class _ContactBuffers:
         self.diag = zeros((worlds, rows))
         self.diag_raw = zeros((worlds, rows), wp.float32, False)
         self.C = zeros((1, 1, 1), wp.float32, False) if skip_dense_C else zeros((worlds, rows, rows), requires_grad=c_requires_grad)
-        if compact_iterates:
-            self.impulses = [zeros((1, 1), wp.float32, False) for _ in range(solver._iterations)] + [zeros((worlds, rows))]
-        else:
-            self.impulses = [zeros((worlds, rows)) for _ in range(solver._iterations + 1)]
+        self.impulses = [zeros((worlds, rows)) for _ in range(sweeps + 1)]
         # Contact torsion: the spin rows of each sweep read the contact rows' impulses after their own sweep.
-        torsion_iterations = 0 if compact_iterates else (solver._iterations if solver._contact_torsion_enabled else 0)
+        torsion_iterations = sweeps if solver._contact_torsion_enabled else 0
         torsion_shape = (worlds, rows) if solver._contact_torsion_enabled else (1, 1)
         self.torsion_group = wp.full(torsion_shape, -1, dtype=wp.int32, device=device)
         self.torsion_radius = zeros(torsion_shape, wp.float32, False)
@@ -4874,7 +4939,7 @@ class _ContactBuffers:
         self.patch_history_carry_partner = zeros(patch_capacity, wp.mat33, False)
         self.patch_history_normal = zeros(patch_capacity, wp.vec3, False)
         self.patch_history_bodies = zeros(patch_capacity, wp.vec3i, False)
-        patch_iterations = 0 if compact_iterates else (solver._iterations if solver._friction_anchors_enabled else 0)
+        patch_iterations = sweeps if solver._friction_anchors_enabled else 0
         self.pair_load = [zeros((worlds, rows)) for _ in range(patch_iterations)]
         self.pair_load_dummy = zeros((1, 1))
         self.limit_dof = zeros((worlds, rows), wp.int32, False)
@@ -4893,10 +4958,10 @@ class _ContactBuffers:
         ):
             setattr(self, name, zeros(drive_shape))
         velocity_limits = solver._enable_joint_velocity_limits or solver._has_rigid_body_velocity_limits
-        limit_iterations = 0 if compact_iterates else (solver._iterations if velocity_limits else 0)
+        limit_iterations = sweeps if velocity_limits else 0
         self.velocity_limit_input = [zeros((worlds, rows)) for _ in range(limit_iterations)]
         self.velocity_limit_residuals = [zeros((worlds, rows)) for _ in range(limit_iterations)]
-        self.residuals = [zeros((1, 1), wp.float32, False) for _ in range(solver._iterations)] if compact_iterates else [zeros((worlds, rows)) for _ in range(solver._iterations)]
+        self.residuals = [zeros((worlds, rows)) for _ in range(sweeps)]
         self.v_out = zeros(solver.model.joint_dof_count)
         self.J, self.Y = {}, {}
         if share_rows:

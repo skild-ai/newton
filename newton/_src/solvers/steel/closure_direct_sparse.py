@@ -343,6 +343,13 @@ class DirectSparseBuffers:
 
             self.sides = 2 if self_contacts_possible(solver, a0) else 1
             self.C = max(1, M_D - int(rows_np[:KL].sum()))
+        # Worlds per warp of the compact contact sweep (closure_direct_compact.py).
+        self.compact_g = 1
+        if self.compact:
+            from .closure_direct_compact import worlds_per_warp  # noqa: PLC0415
+
+            request = solver._kernel_overrides.get("closure_compact_worlds_per_warp", "auto")
+            self.compact_g = worlds_per_warp(D, self.C, W, device, request)
         self.KS = self.KZ * self.sides
         self.cJ = wp.zeros((W, self.C, self.KS) if self.compact else (1, 1, 1), dtype=wp.float32, device=device)
         self.cY = wp.zeros((W, self.C, D) if self.compact else (1, 1, 1), dtype=wp.float32, device=device)
@@ -379,6 +386,21 @@ class DirectSparseBuffers:
         # Per-world phase times [ns] (rows, factor, solves) and world 0's level stamps, with ``closure_ds_timing``.
         self.timing_enabled = bool(solver._kernel_overrides.get("closure_ds_timing", False))
         self.timing = wp.zeros(max(W * 4, 160) if self.timing_enabled else 1, dtype=wp.int64, device=device)
+        # Small mechanisms: a few threads per world with a dense factor in registers (closure_direct_dense.py), same
+        # outputs. ``closure_direct_dense_max_dofs`` sets the largest articulation it takes (0: always the block solve).
+        from . import closure_direct_dense  # noqa: PLC0415
+
+        dense_max = int(
+            solver._kernel_overrides.get("closure_direct_dense_max_dofs", closure_direct_dense.DENSE_MAX_DOFS)
+        )
+        self.dense = closure_direct_dense.dense_supported(self, dense_max)
+        self.dense_threads = int(solver._kernel_overrides.get("closure_dd_threads", closure_direct_dense.DENSE_THREADS))
+        if self.dense_threads < 32 or self.dense_threads > 1024 or self.dense_threads % 32:
+            raise ValueError("closure_dd_threads must be a multiple of 32 between 32 and 1024")
+        self.dense_lanes = int(solver._kernel_overrides.get("closure_dd_lanes", closure_direct_dense.DENSE_LANES))
+        if self.dense_lanes not in (1, 2, 4, 8, 16, 32):
+            raise ValueError("closure_dd_lanes must be one of 1, 2, 4, 8, 16, 32")
+        self.dense_key = None
         self.info = {
             "n": D,
             "nnz": p.nnz,
@@ -397,7 +419,11 @@ class DirectSparseBuffers:
             "compact_sides": self.sides if self.compact else 0,
             "y_warps": self.yw,
             "y_rows_per_warp": self.yr,
+            "compact_worlds_per_warp": self.compact_g,
+            "dense": self.dense,
         }
+        if self.dense:  # the dense kernel's static plan, read on the host here rather than inside a graph capture
+            self.dense_key = closure_direct_dense.plan_key(self)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -2091,6 +2117,11 @@ def launch_solve(solver, rhs: wp.array, iterations: int, dt: float) -> None:
     spring_k = 1.0 / (tau * tau * zeta * zeta)
     spring_b = 2.0 / tau
     qd0 = solver._closure_direct_qd0 if solver._closure_direct_qd0 is not None else solver._v_out
+    if buf.dense:
+        from . import closure_direct_dense  # noqa: PLC0415
+
+        closure_direct_dense.launch_solve(solver, rhs, iterations, dt, spring_k, spring_b, qd0)
+        return
     kernel = _set_dynamic_smem(
         get_ds_solve_kernel(
             buf.D,

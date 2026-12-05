@@ -4,6 +4,7 @@
 """CUDA graph capture of the production-forward differentiable step: a taped window and its backward."""
 
 import unittest
+import warnings
 
 import numpy as np
 import warp as wp
@@ -32,14 +33,17 @@ class _Window:
     def __init__(self, device, adjoint, anchor_beta=0.0):
         self.device = device
         self.model = model = _parity_gripper(device, _PRODUCTION_GAP, worlds=_WORLDS)
-        self.solver = SolverSteel(
-            model,
-            differentiable=True,
-            differentiable_options=steel.DifferentiableOptions(
-                pgs_adjoint=adjoint, forward="production", world_diagnostics=True
-            ),
-            **{**_PROFILE, "friction_anchor_beta": anchor_beta},
-        )
+        with warnings.catch_warnings():
+            # Patch friction under the profile's shared anchors warns about the combination.
+            warnings.filterwarnings("ignore", message="Patch friction selects its own friction locations")
+            self.solver = SolverSteel(
+                model,
+                differentiable=True,
+                differentiable_options=steel.DifferentiableOptions(
+                    pgs_adjoint=adjoint, forward="production", world_diagnostics=True
+                ),
+                **{**_PROFILE, "friction_anchor_beta": anchor_beta},
+            )
         self.pipeline = _production_pipeline(model)
         self.contacts = self.pipeline.contacts()
         self.states = [model.state(requires_grad=True) for _ in range(_STEPS + 1)]

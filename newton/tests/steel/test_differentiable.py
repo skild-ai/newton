@@ -708,13 +708,11 @@ def test_contact_gradient_matches_finite_difference(test, device):
         }
         if use_contacts:
             nominal_counts = counts
-            # Strict complementarity keeps the FD interval off active-set kinks.
+            # Every row stays active, which keeps the FD interval off active-set kinks.
             for state in states[1:]:
                 rows = state._steel_differentiable_buffers.contacts
                 count = int(rows.row_count.numpy()[0])
-                impulse = rows.impulses[-1].numpy()[0, :count]
-                residual = rows.residuals[-1].numpy()[0, :count]
-                test.assertGreater(float(np.min(np.maximum(impulse, np.abs(residual)))), 1.0e-5)
+                test.assertGreater(float(np.min(rows.impulses[-1].numpy()[0, :count])), 1.0e-5)
     for key, gradient in gradients[True].items():
         direction = rng.normal(size=gradient.shape[0]).astype(np.float32)
         if key == "joint_q":
