@@ -3227,6 +3227,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         super().__init__(model)
         self._differentiable = bool(differentiable)
         self._differentiable_options = differentiable_options
+        # The production forward runs the default step off the tape, so it keeps the default kernel selection.
+        self._generic_kernels = bool(model.requires_grad and not production_forward)
         self._solve_mode = solve_mode
         if model.requires_grad and not differentiable:
             raise NotImplementedError("SolverSteel supports model.requires_grad=True only with differentiable=True.")
@@ -3901,7 +3903,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             and model.device.is_cuda
             and model.articulation_count
             and model.joint_count
-            and not model.requires_grad
+            and not self._generic_kernels
             and not self._enable_joint_velocity_limits
             and self._tree_plan is None
             and self._sleeping is None
@@ -6192,7 +6194,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 )
                 for size in self._joint_limit_sizes
             }
-            if model.device.is_cuda and not model.requires_grad
+            if model.device.is_cuda and not self._generic_kernels
             else {}
         )
 
@@ -6316,7 +6318,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             size
             for size in self._size_groups
             if model.device.is_cuda
-            and not model.requires_grad
+            and not self._generic_kernels
             and not self._preelim_active
             and self._sparse_mass_matrix_size is None
             and not self._sparse_diagonal_contact_solve
@@ -6449,7 +6451,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         return bool(
             self._use_parallel_streams
             and model.device.is_cuda
-            and not model.requires_grad
+            and not self._generic_kernels
             and self._drive_mode == "augmented"
             and model.joint_dof_count
             and not np.any(plan.loop_joint_articulation >= 0)
@@ -6607,7 +6609,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         local_contact_batch = self._world_count <= _LOCAL_CONTACT_WORLDS_PER_SM * sm_count
         local_base_supported = bool(
             model.device.is_cuda
-            and not model.requires_grad
+            and not self._generic_kernels
             and self._has_free_rigid_bodies
             and self._articulated_contact_response == "immediate"
             and self._row_schedule == "interleaved"
