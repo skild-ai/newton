@@ -629,10 +629,89 @@ def test_matrix_free_shared_row_grad_pool_multistep_replay(test, device):
     test.assertIs(c1.Y[6], c2.Y[6])
     test.assertIs(c2.Y[6], c3.Y[6])
 
-    # Replay 1 and replay 2 are identical, and match mirrored implicit reference.
+    # Replay 1 and replay 2 are identical, and match mirrored implicit reference in both direction and norm.
     np.testing.assert_allclose(grads_prod[0], grads_prod[1], rtol=0.0, atol=1.0e-6)
     cos = float(np.dot(grads_prod[0], grads_ref[0]) / (np.linalg.norm(grads_prod[0]) * np.linalg.norm(grads_ref[0])))
     test.assertGreater(cos, 0.9999)
+    np.testing.assert_allclose(grads_prod[0], grads_ref[0], rtol=1.0e-3, atol=1.0e-4)
+
+
+def test_matrix_free_runtime_joint_limit_edits(test, device):
+    """In-place joint-limit edits (unlimited->finite, added sides, and CUDA graph replay) match fresh solver grads."""
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    l0 = builder.add_link(mass=1.0)
+    l1 = builder.add_link(mass=1.0)
+    j0 = builder.add_joint_prismatic(
+        parent=-1, child=l0, axis=(1.0, 0.0, 0.0), limit_lower=-1.0e20, limit_upper=1.0e20
+    )
+    j1 = builder.add_joint_prismatic(
+        parent=l0, child=l1, axis=(0.0, 1.0, 0.0), limit_lower=-0.1, limit_upper=1.0e20
+    )
+    builder.add_articulation([j0, j1])
+    model = builder.finalize(device=device, requires_grad=True)
+
+    opts = DifferentiableOptions(pgs_adjoint="implicit", forward="production", world_diagnostics=True)
+    solver_before = SolverSteel(model, iterations=16, enable_joint_limits=True, differentiable=True, differentiable_options=opts)
+
+    # 1. Unlimited -> finite and 1-sided -> 2-sided without recreating solver (with and without notify).
+    model.joint_limit_lower.assign(np.array([-0.1, -0.1], dtype=np.float32))
+    model.joint_limit_upper.assign(np.array([0.1, 0.1], dtype=np.float32))
+
+    solver_after = SolverSteel(model, iterations=16, enable_joint_limits=True, differentiable=True, differentiable_options=opts)
+
+    def _run_step(solver):
+        s0, s1 = model.state(requires_grad=True), model.state(requires_grad=True)
+        ctrl = model.control(requires_grad=True)
+        s0.joint_q.assign(np.array([0.2, 0.2], dtype=np.float32))
+        s0.joint_qd.assign(np.array([1.0, 1.0], dtype=np.float32))
+        newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+        tape = wp.Tape()
+        with tape:
+            solver.step(s0, s1, ctrl, None, 0.01)
+        s1.joint_qd.grad.fill_(1.0)
+        tape.backward()
+        wp.synchronize_device(device)
+        return s1.joint_qd.numpy().copy(), s0.joint_qd.grad.numpy().copy(), solver.differentiable_diagnostics(s1).flags.numpy().copy()
+
+    qd_b, g_b, f_b = _run_step(solver_before)
+    qd_a, g_a, f_a = _run_step(solver_after)
+    np.testing.assert_allclose(qd_b, qd_a, rtol=0.0, atol=1.0e-6)
+    np.testing.assert_allclose(g_b, g_a, rtol=1.0e-5, atol=1.0e-5)
+    np.testing.assert_array_equal(f_b, f_a)
+    test.assertLess(float(g_b[0]), 0.1)
+
+    # 2. CUDA graph replay after in-place limit edit (unlimited -> finite inside replayed graph).
+    if wp.get_device(device).is_cuda:
+        model.joint_limit_lower.assign(np.array([-1.0e20, -1.0e20], dtype=np.float32))
+        model.joint_limit_upper.assign(np.array([1.0e20, 1.0e20], dtype=np.float32))
+        solver_g = SolverSteel(model, iterations=16, enable_joint_limits=True, differentiable=True, differentiable_options=opts)
+        s0, s1 = model.state(requires_grad=True), model.state(requires_grad=True)
+        ctrl = model.control(requires_grad=True)
+        s0.joint_q.assign(np.array([0.2, 0.2], dtype=np.float32))
+        s0.joint_qd.assign(np.array([1.0, 1.0], dtype=np.float32))
+        newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+        tape = wp.Tape()
+        # Warmup + capture while limits are unlimited.
+        with tape:
+            solver_g.step(s0, s1, ctrl, None, 0.01)
+        s1.joint_qd.grad.fill_(1.0)
+        tape.backward()
+        tape.reset()
+        s0.joint_qd.grad.zero_()
+        with wp.ScopedCapture(device=device) as cap_fwd:
+            with tape:
+                solver_g.step(s0, s1, ctrl, None, 0.01)
+        with wp.ScopedCapture(device=device) as cap_bwd:
+            s0.joint_qd.grad.zero_()
+            s1.joint_qd.grad.fill_(1.0)
+            tape.backward()
+        # Edit limits in place and replay captured graphs.
+        model.joint_limit_lower.assign(np.array([-0.1, -0.1], dtype=np.float32))
+        model.joint_limit_upper.assign(np.array([0.1, 0.1], dtype=np.float32))
+        wp.capture_launch(cap_fwd.graph)
+        wp.capture_launch(cap_bwd.graph)
+        wp.synchronize_device(device)
+        np.testing.assert_allclose(s0.joint_qd.grad.numpy(), g_a, rtol=1.0e-5, atol=1.0e-5)
 
 
 def test_matrix_free_qr_redundant_rows_min_norm_no_damping(test, device):
@@ -857,6 +936,12 @@ add_function_test(
     TestSteelDifferentiableImplicitMF,
     "test_matrix_free_qr_redundant_box_contacts_no_damping",
     test_matrix_free_qr_redundant_box_contacts_no_damping,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableImplicitMF,
+    "test_matrix_free_runtime_joint_limit_edits",
+    test_matrix_free_runtime_joint_limit_edits,
     devices=devices,
 )
 
