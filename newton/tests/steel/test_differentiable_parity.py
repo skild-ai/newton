@@ -223,7 +223,7 @@ def _slider_worlds(device, heights, gap, requires_grad=True):
     inertia = wp.mat33(np.eye(3) * 0.01)
     link_x = robot.add_link(mass=1.0, inertia=inertia)
     link_y = robot.add_link(mass=0.5, inertia=inertia)
-    link_z = robot.add_link(mass=0.3, xform=wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity()))
+    link_z = robot.add_link(mass=0.3, inertia=inertia, xform=wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity()))
     robot.add_shape_sphere(link_z, radius=0.1, cfg=cfg)
     joints = [
         robot.add_joint_prismatic(-1, link_x, axis=(1.0, 0.0, 0.0)),
