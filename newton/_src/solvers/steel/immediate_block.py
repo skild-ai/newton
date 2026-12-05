@@ -225,6 +225,7 @@ def _attach(
     mf_body_a: wp.array2d[int],
     mf_body_b: wp.array2d[int],
     mf_eff_mass_inv: wp.array2d[float],
+    is_free: wp.array[int],
     scratch: wp.array2d[int],
     # in/out
     blk_row: wp.array2d[int],
@@ -256,10 +257,17 @@ def _attach(
         s0 = scratch[world, KMAX + g]
         s1 = scratch[world, KMAX + g + 1]
         start = n_out
+        free = int(0)
         for i in range(s0, s1):
-            blk_row[world, n_out] = scratch[world, i]
+            r = scratch[world, i]
+            blk_row[world, n_out] = r
             n_out += 1
-        for m in range(nmf - 2):
+            ba = body_a[world, r]
+            bb = body_b[world, r]
+            if (ba >= 0 and is_free[ba] != 0) or (bb >= 0 and is_free[bb] != 0):
+                free = 1
+        # A block on articulated links alone (a cable between fingers) has no free-body contacts to take.
+        for m in range(wp.where(free != 0, nmf - 2, 0)):
             if mf_type[world, m] != PGS_CONSTRAINT_TYPE_CONTACT or mf_eff_mass_inv[world, m] <= 0.0:
                 continue
             if mf_type[world, m + 1] != PGS_CONSTRAINT_TYPE_FRICTION or mf_parent[world, m + 1] != m:
@@ -443,9 +451,28 @@ _SETUP = """
 _LAM_REF = "return row >= MF ? mflam[row - MF] : lam[row];"
 
 
+def _dense_only(snippet):
+    """``snippet`` for blocks of dense rows alone: no free-body member branches in the solve's inner loops."""
+    a = snippet.index("if (ra < MF) {")
+    b = snippet.index("} else {", a)
+    depth, c = 0, b
+    for c in range(b + len("} else "), len(snippet)):
+        depth += {"{": 1, "}": -1}.get(snippet[c], 0)
+        if depth == 0:
+            break
+    return snippet[:a] + snippet[a + len("if (ra < MF) ") : b + 1] + snippet[c + 1 :]
+
+
 @cache
-def _solve_kernel():
-    @wp.func_native(block_solve_snippet(INNER_IMMEDIATE, _RESIDUAL, _APPLY, _SETUP, _LAM_REF))
+def _solve_kernel(free_members: bool):
+    """The block solve; ``free_members`` compiles in the free-body rows ``_attach`` adds (MF_ROW ids)."""
+    if free_members:
+        snippet = block_solve_snippet(INNER_IMMEDIATE, _RESIDUAL, _APPLY, _SETUP, _LAM_REF)
+    else:
+        setup = _SETUP[: _SETUP.index("    // The free-body rows")]
+        snippet = block_solve_snippet(INNER_IMMEDIATE, _dense_only(_RESIDUAL), _dense_only(_APPLY), setup)
+
+    @wp.func_native(snippet)
     def solve_native(
         tile: int,
         world_count: int,
@@ -614,7 +641,8 @@ class ImmediateBlock:
                     dim=self.worlds,
                     inputs=[self.attach_free, self.body_a, self.body_b, solver._mf_constraint_count,
                             solver._mf_row_type, solver._mf_row_parent, solver._mf_dof_a, solver._mf_dof_b,
-                            solver._mf_body_a, solver._mf_body_b, solver._mf_eff_mass_inv, self.scratch],
+                            solver._mf_body_a, solver._mf_body_b, solver._mf_eff_mass_inv, solver._is_free_rigid,
+                            self.scratch],
                     outputs=[sr.blk_row, sr.blk_gs, sr.blk_goff, sr.blk_ng, sr.blk_n, sr.status],
                     device=self.device,
                 )  # fmt: skip
@@ -644,7 +672,7 @@ class ImmediateBlock:
         """
         sr = self.search
         wp.launch_tiled(
-            _solve_kernel(),
+            _solve_kernel(bool(self.attach_free)),
             dim=[(self.worlds + WARP_WORLDS - 1) // WARP_WORLDS],
             inputs=[self.worlds, *sr.table(), sr.blk_L, solver._row_parent, solver._J_world, solver._Y_world, rhs,
                     solver._world_dof_indices, solver._mf_J_a, solver._mf_J_b, solver._mf_MiJt_a, solver._mf_MiJt_b,
