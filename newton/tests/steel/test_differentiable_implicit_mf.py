@@ -192,6 +192,7 @@ def test_matrix_free_gmres_unconverged_poisons_gradients(test, device):
     diff.production_forward = True
     diff.world_diagnostics = True
     diff.implicit_status = wp.zeros(2, dtype=wp.int32, device=device)
+    diff.implicit_rank_deficient = wp.zeros(1, dtype=wp.int32, device=device)
     diff.world_groups_by_size = {
         rows: (wp.array([0, 1], dtype=wp.int32, device=device), wp.array([0], dtype=wp.int32, device=device))
     }
@@ -450,6 +451,7 @@ def test_matrix_free_gmres_unconverged_correction_poisons_gradients(test, device
     step.production_forward = True
     step._tiled_sweeps = False
     step.implicit_status = _zeros(2, wp.int32)
+    step.implicit_rank_deficient = _zeros(1, wp.int32)
 
     lam = _arr(np.ones((1, n), dtype=np.float32), grad=True)
     c = SimpleNamespace(
@@ -633,6 +635,159 @@ def test_matrix_free_shared_row_grad_pool_multistep_replay(test, device):
     test.assertGreater(cos, 0.9999)
 
 
+def test_matrix_free_qr_redundant_rows_min_norm_no_damping(test, device):
+    """Rank-deficient m_act <= 64 system at implicit_regularization=0.0 returns exact min-norm solution and reports rank deficiency."""
+    from types import SimpleNamespace
+
+    from newton._src.solvers.steel.differentiable import DifferentiableStep
+    from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_MIMIC
+
+    n, rank_true = 16, 6
+    rng = np.random.default_rng(11)
+    # Construct rank-6 matrix L (16 x 6) -> pad to 16 x 16 so C = L L^T has exact rank 6.
+    base = rng.normal(size=(n, rank_true)).astype(np.float32)
+    # Include exact duplicate rows as well as linear combinations.
+    base[rank_true] = base[0]
+    base[rank_true + 1] = 0.5 * base[1] - 0.3 * base[2]
+    L = np.zeros((n, n), dtype=np.float32)
+    L[:, :rank_true] = base
+    C = L @ L.T
+
+    def _arr(x, dtype=wp.float32, grad=False):
+        return wp.array(np.asarray(x), dtype=dtype, device=device, requires_grad=grad)
+
+    def _zeros(shape, dtype=wp.float32, grad=False):
+        return wp.zeros(shape, dtype=dtype, device=device, requires_grad=grad)
+
+    step = DifferentiableStep.__new__(DifferentiableStep)
+    step.solver = SimpleNamespace(
+        model=SimpleNamespace(device=device),
+        _world_count=1,
+        _size_groups=[n],
+        _n_arts_by_size={n: 1},
+        _group_to_art={n: _arr([0], wp.int32)},
+        _art_to_world=_arr([0], wp.int32),
+        _iterations=1,
+        _regularization_enabled=False,
+        _contact_torsion_enabled=False,
+        _friction_anchors_enabled=False,
+    )
+    step.world_groups_by_size = {n: (_arr([0, 1], wp.int32), _arr([0], wp.int32))}
+    step._mf_implicit_scratch = None
+    step.implicit_regularization = 0.0
+    step.implicit_slide_tolerance = 1e-3
+    step.implicit_refinement = 0
+    step.world_diagnostics = True
+    step.production_forward = True
+    step._tiled_sweeps = wp.get_device(device).is_cuda
+    step.implicit_status = _zeros(2, wp.int32)
+    step.implicit_rank_deficient = _zeros(1, wp.int32)
+    step.implicit_rank_deficient = _zeros(1, wp.int32)
+
+    lam = _arr(np.ones((1, n), dtype=np.float32), grad=True)
+    c = SimpleNamespace(
+        rows=n,
+        J={n: _arr(L[None], grad=True)},
+        Y={n: _arr(L[None], grad=True)},
+        diag=_arr(np.diag(C)[None], grad=True),
+        diag_raw=_arr(np.diag(C)[None]),
+        impulses=[None, lam],
+        row_type=_arr(np.full((1, n), PGS_CONSTRAINT_TYPE_MIMIC, dtype=np.int32), wp.int32),
+        row_parent=_zeros((1, n), wp.int32),
+        row_mu=_zeros((1, n)),
+        torsion_group=_zeros((1, n), wp.int32),
+        torsion_radius=_zeros((1, n)),
+        ring=_zeros((1, n), wp.int32),
+    )
+    rhs = _arr(-(C @ np.ones(n, dtype=np.float32))[None], grad=True)
+    count = _arr([n], wp.int32)
+    row_w = _zeros((1, n))
+    error = _zeros(1)
+    buf = SimpleNamespace(diagnostics=lambda: SimpleNamespace(implicit_error=error))
+
+    tape = wp.Tape()
+    with tape:
+        step._record_implicit_adjoint(buf, c, count, rhs, row_w)
+    seed = (C @ rng.normal(size=n)).astype(np.float32)
+    lam.grad.assign(seed[None])
+    tape.backward()
+    wp.synchronize_device(device)
+
+    u_got = step._mf_implicit_scratch["u_full"].numpy()[0]
+    u_ref = (np.linalg.pinv(C.T.astype(np.float64), rcond=1e-5) @ seed.astype(np.float64)).astype(np.float32)
+    test.assertEqual(step.implicit_status.numpy().tolist(), [0, 0])
+    test.assertEqual(int(step.implicit_rank_deficient.numpy()[0]), n - rank_true)
+    test.assertTrue(np.all(np.isfinite(u_got)))
+    np.testing.assert_allclose(u_got, u_ref, rtol=1e-3, atol=1e-3)
+    np.testing.assert_allclose(rhs.grad.numpy()[0], -u_got, rtol=1e-5, atol=1e-5)
+
+
+def test_matrix_free_qr_redundant_box_contacts_no_damping(test, device):
+    """Flat box on plane (4 corners = 12 redundant rows for 6 DOFs) stays finite and matches FD at regularization=0.0."""
+    world = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    world.add_ground_plane()
+    b0 = world.add_body(xform=wp.transform((0.0, 0.0, 0.05), wp.quat_identity()), mass=1.0)
+    world.add_shape_box(b0, hx=0.05, hy=0.05, hz=0.05, cfg=newton.ModelBuilder.ShapeConfig(mu=0.6))
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.replicate(world, 1)
+    model = builder.finalize(device=device, requires_grad=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=True)
+    solver = SolverSteel(
+        model,
+        iterations=40,
+        articulation_constraint_max=64,
+        nesterov_momentum=False,
+        contact_warmstart=False,
+        friction_anchor_beta=0.0,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        differentiable=True,
+        differentiable_options=DifferentiableOptions(
+            pgs_adjoint="implicit",
+            forward="production",
+            implicit_regularization=0.0,
+            world_diagnostics=True,
+        ),
+    )
+
+    def _run_qd(qd_in, tape=None):
+        s0 = model.state(requires_grad=tape is not None)
+        s1 = model.state(requires_grad=tape is not None)
+        ctrl = model.control(requires_grad=tape is not None)
+        s0.joint_qd.assign(qd_in)
+        newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+        contacts = pipeline.contacts()
+        pipeline.collide(s0, contacts)
+        if tape is not None:
+            with tape:
+                solver.step(s0, s1, ctrl, contacts, 1.0 / 120.0)
+        else:
+            solver.step(s0, s1, ctrl, contacts, 1.0 / 120.0)
+        return s0, s1
+
+    qd0 = np.array([0.8, 0.0, -0.5, 0.0, 0.0, 0.0], dtype=np.float32)
+    tape = wp.Tape()
+    s0, s1 = _run_qd(qd0, tape=tape)
+    seed = np.array([1.0, 0.3, 0.5, 0.1, -0.2, 0.4], dtype=np.float32)
+    s1.joint_qd.grad.assign(seed)
+    tape.backward()
+    wp.synchronize_device(device)
+
+    grad = s0.joint_qd.grad.numpy().copy()
+    test.assertTrue(np.all(np.isfinite(grad)))
+    test.assertEqual(solver._differentiable_step.implicit_status.numpy().tolist(), [0, 0])
+    test.assertGreater(int(solver._differentiable_step.implicit_rank_deficient.numpy()[0]), 0)
+
+    eps = 1.0e-3
+    fd = np.zeros(6, dtype=np.float32)
+    for k in range(6):
+        dp = np.zeros(6, dtype=np.float32)
+        dp[k] = eps
+        _, sp = _run_qd(qd0 + dp)
+        _, sm = _run_qd(qd0 - dp)
+        fd[k] = float(np.dot(seed, sp.joint_qd.numpy() - sm.joint_qd.numpy()) / (2.0 * eps))
+    np.testing.assert_allclose(grad, fd, rtol=1e-2, atol=1e-2)
+
+
 class TestSteelDifferentiableImplicitMF(unittest.TestCase):
     pass
 
@@ -690,6 +845,18 @@ add_function_test(
     TestSteelDifferentiableImplicitMF,
     "test_matrix_free_shared_row_grad_pool_multistep_replay",
     test_matrix_free_shared_row_grad_pool_multistep_replay,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableImplicitMF,
+    "test_matrix_free_qr_redundant_rows_min_norm_no_damping",
+    test_matrix_free_qr_redundant_rows_min_norm_no_damping,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableImplicitMF,
+    "test_matrix_free_qr_redundant_box_contacts_no_damping",
+    test_matrix_free_qr_redundant_box_contacts_no_damping,
     devices=devices,
 )
 

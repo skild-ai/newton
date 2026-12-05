@@ -588,6 +588,8 @@ class DifferentiableStep:
         self._patch_history_chain = True
         # Cumulative [unsupported rows, singular pivots] seen by the implicit adjoint.
         self.implicit_status = wp.zeros(2, dtype=wp.int32, device=device)
+        # Cumulative redundant/rank-deficient rows resolved via min-norm QR.
+        self.implicit_rank_deficient = wp.zeros(1, dtype=wp.int32, device=device)
         self.world_diagnostics = options.world_diagnostics
         self.zero_nonfinite_adjoints = options.zero_nonfinite_adjoints
         self.production_forward = options.forward == "production"
@@ -2158,11 +2160,17 @@ class DifferentiableStep:
             "active_count": wp.zeros(worlds, dtype=wp.int32, device=device),
             "unsupported_flag": wp.zeros(worlds, dtype=wp.int32, device=device),
             "singular_flag": wp.zeros(worlds, dtype=wp.int32, device=device),
+            "rank_def_flag": wp.zeros(worlds, dtype=wp.int32, device=device),
             "u_full": wp.zeros((worlds, rows), dtype=wp.float32, device=device),
             "b_bar": wp.zeros((worlds, rows), dtype=wp.float32, device=device),
             "C_small": wp.zeros((worlds, compact_m, compact_m), dtype=wp.float32, device=device),
             "M_small": wp.zeros((worlds, compact_m, compact_m), dtype=wp.float32, device=device),
             "perm_small": wp.zeros((worlds, compact_m), dtype=wp.int32, device=device),
+            "row_scale_small": wp.zeros((worlds, compact_m), dtype=wp.float32, device=device),
+            "q_tau_small": wp.zeros((worlds, compact_m), dtype=wp.float32, device=device),
+            "rz_tau_small": wp.zeros((worlds, compact_m), dtype=wp.float32, device=device),
+            "col_norms_small": wp.zeros((worlds, compact_m), dtype=wp.float32, device=device),
+            "ref_norms_small": wp.zeros((worlds, compact_m), dtype=wp.float32, device=device),
             "u_small": wp.zeros((worlds, compact_m), dtype=wp.float32, device=device),
             "z_small": wp.zeros((worlds, compact_m), dtype=wp.float32, device=device),
             "r_small": wp.zeros((worlds, compact_m), dtype=wp.float32, device=device),
@@ -2382,8 +2390,9 @@ class DifferentiableStep:
             )
 
             scratch["u_full"].zero_()
+            scratch["rank_def_flag"].zero_()
 
-            # 3A. Compact direct LU for worlds with 1 <= m_act <= COMPACT_MAX (64).
+            # 3A. Compact column-pivoted QR + min-norm RZ for worlds with 1 <= m_act <= COMPACT_MAX (64).
             for g_idx, size in enumerate(solver._size_groups):
                 world_group_start, world_groups = self.world_groups_by_size[size]
                 wp.launch(
@@ -2404,7 +2413,7 @@ class DifferentiableStep:
                     device=device,
                 )
             wp.launch(
-                implicit_mf.mf_compact_lu_solve_tiled if tiled else implicit_mf.mf_compact_lu_solve,
+                implicit_mf.mf_compact_qr_solve_tiled if tiled else implicit_mf.mf_compact_qr_solve,
                 dim=(worlds, TILE_LANES) if tiled else worlds,
                 block_dim=TILE_LANES if tiled else 256,
                 inputs=[
@@ -2434,11 +2443,16 @@ class DifferentiableStep:
                     scratch["C_small"],
                     scratch["M_small"],
                     scratch["perm_small"],
+                    scratch["row_scale_small"],
+                    scratch["q_tau_small"],
+                    scratch["rz_tau_small"],
+                    scratch["col_norms_small"],
+                    scratch["ref_norms_small"],
                     scratch["u_small"],
                     scratch["z_small"],
                     scratch["r_small"],
                 ],
-                outputs=[scratch["u_full"], scratch["singular_flag"], error],
+                outputs=[scratch["u_full"], scratch["singular_flag"], scratch["rank_def_flag"], error],
                 device=device,
             )
 
@@ -2746,8 +2760,9 @@ class DifferentiableStep:
                     scratch["u_full"],
                     scratch["unsupported_flag"],
                     scratch["singular_flag"],
+                    scratch["rank_def_flag"],
                 ],
-                outputs=[scratch["b_bar"], rhs.grad, c.diag.grad, self.implicit_status, error],
+                outputs=[scratch["b_bar"], rhs.grad, c.diag.grad, self.implicit_status, self.implicit_rank_deficient, error],
                 device=device,
             )
 

@@ -467,6 +467,659 @@ def _apply_damping_transposed_compact(
             r_small[world, a] = 0.0
 
 
+@wp.func
+def _qr_apply_solve(
+    M_small: wp.array3d[float],
+    perm_small: wp.array2d[int],
+    row_scale: wp.array2d[float],
+    q_tau: wp.array2d[float],
+    rz_tau: wp.array2d[float],
+    world: int,
+    m_act: int,
+    rank: int,
+    rhs: wp.array2d[float],
+    u_out: wp.array2d[float],
+):
+    """Apply stored (Q, T, Z, P, row_scale) to solve M_AA^T u = rhs (minimum-norm when rank < m_act)."""
+    for i in range(m_act):
+        rhs[world, i] = rhs[world, i] / row_scale[world, i]
+    for k in range(rank):
+        dot = rhs[world, k]
+        for i in range(k + 1, m_act):
+            dot += M_small[world, i, k] * rhs[world, i]
+        s = q_tau[world, k] * dot
+        rhs[world, k] = rhs[world, k] - s
+        for i in range(k + 1, m_act):
+            rhs[world, i] = rhs[world, i] - s * M_small[world, i, k]
+    for i in range(rank, m_act):
+        rhs[world, i] = 0.0
+    for kk in range(rank):
+        k = rank - 1 - kk
+        val = rhs[world, k]
+        for j in range(k + 1, rank):
+            val -= M_small[world, k, j] * rhs[world, j]
+        rhs[world, k] = val / M_small[world, k, k]
+    if rank < m_act:
+        for k in range(rank):
+            tau = rz_tau[world, k]
+            if tau == 0.0:
+                continue
+            dot = rhs[world, k]
+            for j in range(rank, m_act):
+                dot += M_small[world, k, j] * rhs[world, j]
+            s = tau * dot
+            rhs[world, k] = rhs[world, k] - s
+            for j in range(rank, m_act):
+                rhs[world, j] = rhs[world, j] - s * M_small[world, k, j]
+    for i in range(m_act):
+        u_out[world, perm_small[world, i]] = rhs[world, i]
+
+
+@wp.func
+def _qr_apply_solve_tiled(
+    M_small: wp.array3d[float],
+    perm_small: wp.array2d[int],
+    row_scale: wp.array2d[float],
+    q_tau: wp.array2d[float],
+    rz_tau: wp.array2d[float],
+    world: int,
+    lane: int,
+    m_act: int,
+    rank: int,
+    rhs: wp.array2d[float],
+    u_out: wp.array2d[float],
+):
+    """Warp-tiled minimum-norm QR back-solve for M_AA^T u = rhs."""
+    for i in range(lane, m_act, LANES):
+        rhs[world, i] = rhs[world, i] / row_scale[world, i]
+    _barrier()
+    for k in range(rank):
+        part = rhs[world, k] if lane == 0 else 0.0
+        for i in range(k + 1 + ((lane - (k + 1) % LANES + LANES) % LANES), m_act, LANES):
+            part += M_small[world, i, k] * rhs[world, i]
+        s = wp.tile_extract(wp.tile_sum(wp.tile(part)), 0) * q_tau[world, k]
+        if lane == 0:
+            rhs[world, k] = rhs[world, k] - s
+        for i in range(k + 1 + ((lane - (k + 1) % LANES + LANES) % LANES), m_act, LANES):
+            rhs[world, i] = rhs[world, i] - s * M_small[world, i, k]
+        _barrier()
+    for i in range(rank + ((lane - rank % LANES + LANES) % LANES), m_act, LANES):
+        rhs[world, i] = 0.0
+    _barrier()
+    if lane == 0:
+        for kk in range(rank):
+            k = rank - 1 - kk
+            val = rhs[world, k]
+            for j in range(k + 1, rank):
+                val -= M_small[world, k, j] * rhs[world, j]
+            rhs[world, k] = val / M_small[world, k, k]
+    _barrier()
+    if rank < m_act:
+        for k in range(rank):
+            tau = rz_tau[world, k]
+            if tau == 0.0:
+                continue
+            part = rhs[world, k] if lane == 0 else 0.0
+            for j in range(rank + ((lane - rank % LANES + LANES) % LANES), m_act, LANES):
+                part += M_small[world, k, j] * rhs[world, j]
+            s = wp.tile_extract(wp.tile_sum(wp.tile(part)), 0) * tau
+            if lane == 0:
+                rhs[world, k] = rhs[world, k] - s
+            for j in range(rank + ((lane - rank % LANES + LANES) % LANES), m_act, LANES):
+                rhs[world, j] = rhs[world, j] - s * M_small[world, k, j]
+            _barrier()
+    for i in range(lane, m_act, LANES):
+        u_out[world, perm_small[world, i]] = rhs[world, i]
+    _barrier()
+
+
+@wp.kernel
+def mf_compact_qr_solve(
+    row_count: wp.array[int],
+    row_type: wp.array2d[int],
+    row_parent: wp.array2d[int],
+    row_mu: wp.array2d[float],
+    diag_raw: wp.array2d[float],
+    lam: wp.array2d[float],
+    lam_bar: wp.array2d[float],
+    row_diag: wp.array2d[float],
+    row_w: wp.array2d[float],
+    regularize: int,
+    torsion: int,
+    torsion_group: wp.array2d[int],
+    torsion_radius: wp.array2d[float],
+    patches: int,
+    ring: wp.array2d[int],
+    regularization: float,
+    refinement: int,
+    row_class: wp.array2d[int],
+    alpha_buf: wp.array2d[float],
+    active_rows: wp.array2d[int],
+    row_to_active: wp.array2d[int],
+    active_count: wp.array[int],
+    unsupported_flag: wp.array[int],
+    C_small: wp.array3d[float],
+    M_small: wp.array3d[float],
+    perm_small: wp.array2d[int],
+    row_scale: wp.array2d[float],
+    q_tau: wp.array2d[float],
+    rz_tau: wp.array2d[float],
+    col_norms: wp.array2d[float],
+    ref_norms: wp.array2d[float],
+    u_small: wp.array2d[float],
+    z_small: wp.array2d[float],
+    r_small: wp.array2d[float],
+    # outputs
+    u_full: wp.array2d[float],
+    singular_flag: wp.array[int],
+    rank_def_flag: wp.array[int],
+    error: wp.array[float],
+):
+    """Build M_AA^T, factor with column-pivoted Householder QR + min-norm RZ completion for m_act <= 64."""
+    world = wp.tid()
+    m_act = active_count[world]
+    if m_act == 0 or m_act > COMPACT_MAX or unsupported_flag[world] > 0:
+        return
+    m = row_count[world]
+
+    # Assemble A = M_AA^T directly: M_small[world, col, row] = (M_AA)[row, col].
+    for a in range(m_act):
+        i = active_rows[world, a]
+        cls = row_class[world, i]
+        if cls == ROW_ACTIVE:
+            reg = regularization * diag_raw[world, i] + regularized_compliance(world, i, regularize, row_type, row_w) * row_diag[world, i]
+            for b in range(m_act):
+                M_small[world, b, a] = C_small[world, a, b] + wp.where(a == b, reg, 0.0)
+        elif cls == ROW_STICK or cls == ROW_SPIN_STICK:
+            reg = regularization * diag_raw[world, i]
+            for b in range(m_act):
+                M_small[world, b, a] = C_small[world, a, b] + wp.where(a == b, reg, 0.0)
+        elif cls == ROW_SLIDE_RADIAL:
+            sib = i + 1
+            a_sib = a + 1
+            parent = row_parent[world, i]
+            mu = row_mu[world, i]
+            t0 = lam[world, i]
+            t1 = lam[world, sib]
+            rho = wp.sqrt(t0 * t0 + t1 * t1)
+            d0 = t0 / rho
+            d1 = t1 / rho
+            p0 = -d1
+            p1 = d0
+            alpha = alpha_buf[world, sib]
+            for b in range(m_act):
+                j = active_rows[world, b]
+                radial = wp.where(b == a, d0, 0.0) + wp.where(b == a_sib, d1, 0.0)
+                M_small[world, b, a] = radial - wp.where(_in_ring(row_type, ring, patches, world, parent, j), mu, 0.0)
+                M_small[world, b, a_sib] = (
+                    p0 * C_small[world, a, b]
+                    + p1 * C_small[world, a_sib, b]
+                    + wp.where(b == a, alpha * p0, 0.0)
+                    + wp.where(b == a_sib, alpha * p1, 0.0)
+                )
+        elif cls == ROW_SPIN_SLIDE:
+            kind = row_type[world, i]
+            tau = lam[world, i]
+            if kind == PGS_CONSTRAINT_TYPE_CONTACT_SPIN:
+                parent = row_parent[world, i]
+                slope = -wp.sign(tau) * wp.max(row_mu[world, i], 0.0)
+                for b in range(m_act):
+                    j = active_rows[world, b]
+                    M_small[world, b, a] = wp.where(b == a, 1.0, 0.0) + wp.where(j == parent, slope, 0.0)
+            else:
+                sign_radius = wp.sign(tau) * torsion_radius[world, i]
+                for b in range(m_act):
+                    j = active_rows[world, b]
+                    M_small[world, b, a] = spin_slide_entry(
+                        world, i, j, m, sign_radius, row_type, row_parent, row_mu, torsion_group, lam
+                    )
+
+    # Row equilibration preserves the unscaled min-norm solution u.
+    op_sq = float(0.0)
+    b_sq = float(0.0)
+    for i in range(m_act):
+        r_sq = float(0.0)
+        for j in range(m_act):
+            v = M_small[world, i, j]
+            r_sq += v * v
+        s = wp.sqrt(r_sq)
+        scale = s if s > 1.0e-20 else 1.0
+        row_scale[world, i] = scale
+        inv_s = 1.0 / scale
+        for j in range(m_act):
+            v = M_small[world, i, j] * inv_s
+            M_small[world, i, j] = v
+            op_sq += v * v
+        bi = lam_bar[world, active_rows[world, i]]
+        r_small[world, i] = bi
+        b_sq += (bi * inv_s) * (bi * inv_s)
+        perm_small[world, i] = i
+
+    op_norm = wp.sqrt(op_sq)
+    rank_tol = float(m_act) * 1.1920929e-7 * op_norm
+    for j in range(m_act):
+        c_sq = float(0.0)
+        for i in range(m_act):
+            v = M_small[world, i, j]
+            c_sq += v * v
+        col_norms[world, j] = c_sq
+        ref_norms[world, j] = c_sq
+
+    # Column-pivoted Householder QR: A_eq P = Q R.
+    rank = int(0)
+    for k in range(m_act):
+        pivot = k
+        best = col_norms[world, k]
+        for j in range(k + 1, m_act):
+            val = col_norms[world, j]
+            if val > best:
+                best = val
+                pivot = j
+        exact_sq = float(0.0)
+        for i in range(k, m_act):
+            v = M_small[world, i, pivot]
+            exact_sq += v * v
+        norm = wp.sqrt(exact_sq)
+        if not (norm > rank_tol):
+            break
+        if pivot != k:
+            for i in range(m_act):
+                tmp = M_small[world, i, k]
+                M_small[world, i, k] = M_small[world, i, pivot]
+                M_small[world, i, pivot] = tmp
+            tp = perm_small[world, k]
+            perm_small[world, k] = perm_small[world, pivot]
+            perm_small[world, pivot] = tp
+            cn = col_norms[world, k]
+            col_norms[world, k] = col_norms[world, pivot]
+            col_norms[world, pivot] = cn
+            rn = ref_norms[world, k]
+            ref_norms[world, k] = ref_norms[world, pivot]
+            ref_norms[world, pivot] = rn
+
+        head = M_small[world, k, k]
+        diag = -norm if head >= 0.0 else norm
+        denom = head - diag
+        tau = (diag - head) / diag
+        q_tau[world, k] = tau
+        M_small[world, k, k] = diag
+        inv_denom = 1.0 / denom
+        for i in range(k + 1, m_act):
+            M_small[world, i, k] = M_small[world, i, k] * inv_denom
+
+        for j in range(k + 1, m_act):
+            dot = M_small[world, k, j]
+            for i in range(k + 1, m_act):
+                dot += M_small[world, i, k] * M_small[world, i, j]
+            s = tau * dot
+            M_small[world, k, j] = M_small[world, k, j] - s
+            for i in range(k + 1, m_act):
+                M_small[world, i, j] = M_small[world, i, j] - s * M_small[world, i, k]
+            rkj = M_small[world, k, j]
+            sq = col_norms[world, j] - rkj * rkj
+            if sq <= 3.4526698e-4 * ref_norms[world, j]:
+                sq = float(0.0)
+                for i in range(k + 1, m_act):
+                    v = M_small[world, i, j]
+                    sq += v * v
+                ref_norms[world, j] = sq
+            col_norms[world, j] = sq
+        rank += 1
+
+    # Right orthogonal completion for minimum-norm solution when rank < m_act.
+    if rank < m_act:
+        for kk in range(rank):
+            k = rank - 1 - kk
+            tail_sq = float(0.0)
+            for j in range(rank, m_act):
+                v = M_small[world, k, j]
+                tail_sq += v * v
+            if tail_sq == 0.0:
+                rz_tau[world, k] = 0.0
+                continue
+            head = M_small[world, k, k]
+            norm = wp.sqrt(head * head + tail_sq)
+            diag = -norm if head >= 0.0 else norm
+            denom = head - diag
+            tau = (diag - head) / diag
+            rz_tau[world, k] = tau
+            M_small[world, k, k] = diag
+            inv_denom = 1.0 / denom
+            for j in range(rank, m_act):
+                M_small[world, k, j] = M_small[world, k, j] * inv_denom
+            for i in range(k):
+                dot = M_small[world, i, k]
+                for j in range(rank, m_act):
+                    dot += M_small[world, k, j] * M_small[world, i, j]
+                s = tau * dot
+                M_small[world, i, k] = M_small[world, i, k] - s
+                for j in range(rank, m_act):
+                    M_small[world, i, j] = M_small[world, i, j] - s * M_small[world, k, j]
+
+    _qr_apply_solve(M_small, perm_small, row_scale, q_tau, rz_tau, world, m_act, rank, r_small, u_small)
+
+    corrections = refinement
+    if error and regularization > 0.0:
+        corrections += 1
+    if corrections > 0:
+        for a in range(m_act):
+            r_small[world, a] = u_small[world, a]
+        for correction in range(corrections):
+            _apply_damping_transposed_compact(world, m_act, regularization, active_rows, row_class, diag_raw, lam, r_small)
+            _qr_apply_solve(M_small, perm_small, row_scale, q_tau, rz_tau, world, m_act, rank, r_small, z_small)
+            for a in range(m_act):
+                r_small[world, a] = z_small[world, a]
+            if correction < refinement:
+                for a in range(m_act):
+                    u_small[world, a] = u_small[world, a] + r_small[world, a]
+            else:
+                delta_sq = float(0.0)
+                u_sq = float(0.0)
+                for a in range(m_act):
+                    for b in range(m_act):
+                        c_ab = C_small[world, a, b]
+                        delta_sq += r_small[world, a] * c_ab * r_small[world, b]
+                        u_sq += u_small[world, a] * c_ab * u_small[world, b]
+                error[world] = wp.sqrt(wp.max(delta_sq, 0.0) / wp.max(u_sq, 1.0e-30))
+
+    failed = int(0)
+    if rank == 0 and b_sq > 1.0e-30:
+        failed = 1
+    for a in range(m_act):
+        ua = u_small[world, a]
+        if not wp.isfinite(ua):
+            failed = 1
+        u_full[world, active_rows[world, a]] = ua
+    singular_flag[world] = failed
+    rank_def_flag[world] = (m_act - rank) if failed == 0 else 0
+
+
+@wp.kernel
+def mf_compact_qr_solve_tiled(
+    row_count: wp.array[int],
+    row_type: wp.array2d[int],
+    row_parent: wp.array2d[int],
+    row_mu: wp.array2d[float],
+    diag_raw: wp.array2d[float],
+    lam: wp.array2d[float],
+    lam_bar: wp.array2d[float],
+    row_diag: wp.array2d[float],
+    row_w: wp.array2d[float],
+    regularize: int,
+    torsion: int,
+    torsion_group: wp.array2d[int],
+    torsion_radius: wp.array2d[float],
+    patches: int,
+    ring: wp.array2d[int],
+    regularization: float,
+    refinement: int,
+    row_class: wp.array2d[int],
+    alpha_buf: wp.array2d[float],
+    active_rows: wp.array2d[int],
+    row_to_active: wp.array2d[int],
+    active_count: wp.array[int],
+    unsupported_flag: wp.array[int],
+    C_small: wp.array3d[float],
+    M_small: wp.array3d[float],
+    perm_small: wp.array2d[int],
+    row_scale: wp.array2d[float],
+    q_tau: wp.array2d[float],
+    rz_tau: wp.array2d[float],
+    col_norms: wp.array2d[float],
+    ref_norms: wp.array2d[float],
+    u_small: wp.array2d[float],
+    z_small: wp.array2d[float],
+    r_small: wp.array2d[float],
+    # outputs
+    u_full: wp.array2d[float],
+    singular_flag: wp.array[int],
+    rank_def_flag: wp.array[int],
+    error: wp.array[float],
+):
+    """Warp-tiled column-pivoted Householder QR + min-norm RZ solve for m_act <= 64 (one warp per world)."""
+    world, lane = wp.tid()
+    m_act = active_count[world]
+    if m_act == 0 or m_act > COMPACT_MAX or unsupported_flag[world] > 0:
+        return
+    m = row_count[world]
+
+    for a in range(m_act):
+        i = active_rows[world, a]
+        cls = row_class[world, i]
+        if cls == ROW_ACTIVE:
+            reg = regularization * diag_raw[world, i] + regularized_compliance(world, i, regularize, row_type, row_w) * row_diag[world, i]
+            for b in range(lane, m_act, LANES):
+                M_small[world, b, a] = C_small[world, a, b] + wp.where(a == b, reg, 0.0)
+        elif cls == ROW_STICK or cls == ROW_SPIN_STICK:
+            reg = regularization * diag_raw[world, i]
+            for b in range(lane, m_act, LANES):
+                M_small[world, b, a] = C_small[world, a, b] + wp.where(a == b, reg, 0.0)
+        elif cls == ROW_SLIDE_RADIAL:
+            sib = i + 1
+            a_sib = a + 1
+            parent = row_parent[world, i]
+            mu = row_mu[world, i]
+            t0 = lam[world, i]
+            t1 = lam[world, sib]
+            rho = wp.sqrt(t0 * t0 + t1 * t1)
+            d0 = t0 / rho
+            d1 = t1 / rho
+            p0 = -d1
+            p1 = d0
+            alpha = alpha_buf[world, sib]
+            for b in range(lane, m_act, LANES):
+                j = active_rows[world, b]
+                radial = wp.where(b == a, d0, 0.0) + wp.where(b == a_sib, d1, 0.0)
+                M_small[world, b, a] = radial - wp.where(_in_ring(row_type, ring, patches, world, parent, j), mu, 0.0)
+                M_small[world, b, a_sib] = (
+                    p0 * C_small[world, a, b]
+                    + p1 * C_small[world, a_sib, b]
+                    + wp.where(b == a, alpha * p0, 0.0)
+                    + wp.where(b == a_sib, alpha * p1, 0.0)
+                )
+        elif cls == ROW_SPIN_SLIDE:
+            kind = row_type[world, i]
+            tau = lam[world, i]
+            if kind == PGS_CONSTRAINT_TYPE_CONTACT_SPIN:
+                parent = row_parent[world, i]
+                slope = -wp.sign(tau) * wp.max(row_mu[world, i], 0.0)
+                for b in range(lane, m_act, LANES):
+                    j = active_rows[world, b]
+                    M_small[world, b, a] = wp.where(b == a, 1.0, 0.0) + wp.where(j == parent, slope, 0.0)
+            else:
+                sign_radius = wp.sign(tau) * torsion_radius[world, i]
+                for b in range(lane, m_act, LANES):
+                    j = active_rows[world, b]
+                    M_small[world, b, a] = spin_slide_entry(
+                        world, i, j, m, sign_radius, row_type, row_parent, row_mu, torsion_group, lam
+                    )
+    _barrier()
+
+    # Row equilibration and initial RHS/permutation.
+    op_part = float(0.0)
+    b_part = float(0.0)
+    for i in range(lane, m_act, LANES):
+        r_sq = float(0.0)
+        for j in range(m_act):
+            v = M_small[world, i, j]
+            r_sq += v * v
+        s = wp.sqrt(r_sq)
+        scale = s if s > 1.0e-20 else 1.0
+        row_scale[world, i] = scale
+        inv_s = 1.0 / scale
+        for j in range(m_act):
+            v = M_small[world, i, j] * inv_s
+            M_small[world, i, j] = v
+            op_part += v * v
+        bi = lam_bar[world, active_rows[world, i]]
+        r_small[world, i] = bi
+        b_part += (bi * inv_s) * (bi * inv_s)
+        perm_small[world, i] = i
+    op_norm = wp.sqrt(wp.tile_extract(wp.tile_sum(wp.tile(op_part)), 0))
+    b_sq = wp.tile_extract(wp.tile_sum(wp.tile(b_part)), 0)
+    rank_tol = float(m_act) * 1.1920929e-7 * op_norm
+    _barrier()
+
+    for j in range(lane, m_act, LANES):
+        c_sq = float(0.0)
+        for i in range(m_act):
+            v = M_small[world, i, j]
+            c_sq += v * v
+        col_norms[world, j] = c_sq
+        ref_norms[world, j] = c_sq
+    _barrier()
+
+    rank = int(0)
+    for k in range(m_act):
+        best = float(-1.0)
+        best_col = k
+        for j in range(k + ((lane - k % LANES + LANES) % LANES), m_act, LANES):
+            val = col_norms[world, j]
+            if val > best:
+                best = val
+                best_col = j
+        winner = wp.tile_extract(wp.tile_argmax(wp.tile(best)), 0)
+        pivot = wp.tile_extract(wp.tile(best_col), winner)
+
+        exact_part = float(0.0)
+        for i in range(k + ((lane - k % LANES + LANES) % LANES), m_act, LANES):
+            v = M_small[world, i, pivot]
+            exact_part += v * v
+        norm = wp.sqrt(wp.tile_extract(wp.tile_sum(wp.tile(exact_part)), 0))
+        if not (norm > rank_tol):
+            break
+        if pivot != k:
+            for i in range(lane, m_act, LANES):
+                tmp = M_small[world, i, k]
+                M_small[world, i, k] = M_small[world, i, pivot]
+                M_small[world, i, pivot] = tmp
+            if lane == 0:
+                tp = perm_small[world, k]
+                perm_small[world, k] = perm_small[world, pivot]
+                perm_small[world, pivot] = tp
+                cn = col_norms[world, k]
+                col_norms[world, k] = col_norms[world, pivot]
+                col_norms[world, pivot] = cn
+                rn = ref_norms[world, k]
+                ref_norms[world, k] = ref_norms[world, pivot]
+                ref_norms[world, pivot] = rn
+            _barrier()
+
+        head = M_small[world, k, k]
+        diag = -norm if head >= 0.0 else norm
+        denom = head - diag
+        tau = (diag - head) / diag
+        inv_denom = 1.0 / denom
+        if lane == 0:
+            q_tau[world, k] = tau
+            M_small[world, k, k] = diag
+        for i in range(k + 1 + ((lane - (k + 1) % LANES + LANES) % LANES), m_act, LANES):
+            M_small[world, i, k] = M_small[world, i, k] * inv_denom
+        _barrier()
+
+        for j in range(k + 1 + ((lane - (k + 1) % LANES + LANES) % LANES), m_act, LANES):
+            dot = M_small[world, k, j]
+            for i in range(k + 1, m_act):
+                dot += M_small[world, i, k] * M_small[world, i, j]
+            s = tau * dot
+            M_small[world, k, j] = M_small[world, k, j] - s
+            for i in range(k + 1, m_act):
+                M_small[world, i, j] = M_small[world, i, j] - s * M_small[world, i, k]
+            rkj = M_small[world, k, j]
+            sq = col_norms[world, j] - rkj * rkj
+            if sq <= 3.4526698e-4 * ref_norms[world, j]:
+                sq = float(0.0)
+                for i in range(k + 1, m_act):
+                    v = M_small[world, i, j]
+                    sq += v * v
+                ref_norms[world, j] = sq
+            col_norms[world, j] = sq
+        _barrier()
+        rank += 1
+
+    if rank < m_act:
+        for kk in range(rank):
+            k = rank - 1 - kk
+            tail_part = float(0.0)
+            for j in range(rank + ((lane - rank % LANES + LANES) % LANES), m_act, LANES):
+                v = M_small[world, k, j]
+                tail_part += v * v
+            tail_sq = wp.tile_extract(wp.tile_sum(wp.tile(tail_part)), 0)
+            if tail_sq == 0.0:
+                if lane == 0:
+                    rz_tau[world, k] = 0.0
+                _barrier()
+                continue
+            head = M_small[world, k, k]
+            norm = wp.sqrt(head * head + tail_sq)
+            diag = -norm if head >= 0.0 else norm
+            denom = head - diag
+            tau = (diag - head) / diag
+            inv_denom = 1.0 / denom
+            if lane == 0:
+                rz_tau[world, k] = tau
+                M_small[world, k, k] = diag
+            for j in range(rank + ((lane - rank % LANES + LANES) % LANES), m_act, LANES):
+                M_small[world, k, j] = M_small[world, k, j] * inv_denom
+            _barrier()
+            for i in range(lane, k, LANES):
+                dot = M_small[world, i, k]
+                for j in range(rank, m_act):
+                    dot += M_small[world, k, j] * M_small[world, i, j]
+                s = tau * dot
+                M_small[world, i, k] = M_small[world, i, k] - s
+                for j in range(rank, m_act):
+                    M_small[world, i, j] = M_small[world, i, j] - s * M_small[world, k, j]
+            _barrier()
+
+    _qr_apply_solve_tiled(M_small, perm_small, row_scale, q_tau, rz_tau, world, lane, m_act, rank, r_small, u_small)
+
+    corrections = refinement
+    if error and regularization > 0.0:
+        corrections += 1
+    if corrections > 0:
+        for a in range(lane, m_act, LANES):
+            r_small[world, a] = u_small[world, a]
+        _barrier()
+        for correction in range(corrections):
+            if lane == 0:
+                _apply_damping_transposed_compact(world, m_act, regularization, active_rows, row_class, diag_raw, lam, r_small)
+            _barrier()
+            _qr_apply_solve_tiled(M_small, perm_small, row_scale, q_tau, rz_tau, world, lane, m_act, rank, r_small, z_small)
+            for a in range(lane, m_act, LANES):
+                r_small[world, a] = z_small[world, a]
+            _barrier()
+            if correction < refinement:
+                for a in range(lane, m_act, LANES):
+                    u_small[world, a] = u_small[world, a] + r_small[world, a]
+                _barrier()
+            else:
+                delta_sq = float(0.0)
+                u_sq = float(0.0)
+                for a in range(lane, m_act, LANES):
+                    for b in range(m_act):
+                        c_ab = C_small[world, a, b]
+                        delta_sq += r_small[world, a] * c_ab * r_small[world, b]
+                        u_sq += u_small[world, a] * c_ab * u_small[world, b]
+                delta_sq = wp.tile_extract(wp.tile_sum(wp.tile(delta_sq)), 0)
+                u_sq = wp.tile_extract(wp.tile_sum(wp.tile(u_sq)), 0)
+                if lane == 0:
+                    error[world] = wp.sqrt(wp.max(delta_sq, 0.0) / wp.max(u_sq, 1.0e-30))
+
+    bad_part = int(0)
+    if lane == 0 and rank == 0 and b_sq > 1.0e-30:
+        bad_part = 1
+    for a in range(lane, m_act, LANES):
+        ua = u_small[world, a]
+        if not wp.isfinite(ua):
+            bad_part = 1
+        u_full[world, active_rows[world, a]] = ua
+    failed = int(wp.tile_extract(wp.tile_sum(wp.tile(bad_part)), 0) > 0)
+    if lane == 0:
+        singular_flag[world] = failed
+        rank_def_flag[world] = (m_act - rank) if failed == 0 else 0
+
+
 @wp.kernel
 def mf_compact_lu_solve(
     row_count: wp.array[int],
@@ -1408,14 +2061,16 @@ def mf_compute_b_bar(
     u_full: wp.array2d[float],
     unsupported_flag: wp.array[int],
     singular_flag: wp.array[int],
+    rank_def_flag: wp.array[int],
     # outputs
     b_bar: wp.array2d[float],
     rhs_bar: wp.array2d[float],
     row_diag_bar: wp.array2d[float],
     status: wp.array[int],
+    rank_def_status: wp.array[int],
     error: wp.array[float],
 ):
-    """Compute b_bar = -B^T u, accumulate rhs_bar and row_diag_bar, poison unsupported/singular worlds."""
+    """Compute b_bar = -B^T u, accumulate rhs_bar and row_diag_bar, poison unsupported/failed worlds."""
     world = wp.tid()
     m = row_count[world]
     if m == 0:
@@ -1431,6 +2086,9 @@ def mf_compute_b_bar(
         wp.atomic_add(status, 0, unsup)
         wp.atomic_add(status, 1, sing)
         return
+    rdef = rank_def_flag[world]
+    if rdef > 0:
+        wp.atomic_add(rank_def_status, 0, rdef)
 
     for i in range(m):
         cls = row_class[world, i]
