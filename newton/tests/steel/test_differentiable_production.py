@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
 import unittest
 import warnings
 
@@ -31,6 +32,7 @@ from newton.tests.steel.test_differentiable_implicit import (
     _held_grasps,
     _sliding_boxes,
 )
+from newton.tests.steel.test_differentiable_rows import _build_speed_limited_box
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 _FRICTION_OPTIONS = {**_CONTACT_OPTIONS, "contact_friction_gap_max": None}
@@ -560,6 +562,45 @@ def test_production_velocity_limit_impulses_reproduce_forward(test, device):
     test.assertEqual(solver._differentiable_step.implicit_status.numpy().tolist(), [0, 0])
 
 
+def test_production_rigid_velocity_limits_are_gathered(test, device):
+    """Free-body speed-limit rows get the default step's impulses: no FORWARD_LAYOUT, and the clamp is in the adjoint.
+
+    The cube enters at 2 m/s along x against a 1 m/s limit, so the default step clamps x and leaves y and z free.
+    """
+    options = {"iterations": 16, "friction_anchor_beta": 0.0, "articulation_constraint_max": 32}
+    options["nesterov_momentum"] = False
+    qd = np.array([2.0, 0.0, 1.0, 0.0, 0.3, 0.0], np.float32)
+
+    def step(model, solver, joint_qd, tape=None):
+        states = [model.state(requires_grad=model.requires_grad) for _ in range(2)]
+        states[0].joint_qd.assign(joint_qd)
+        newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+        with tape or contextlib.nullcontext():
+            solver.step(states[0], states[1], model.control(), None, _DT)
+        return states
+
+    model = _build_speed_limited_box(device)
+    solver = _solver(model, options, _options())
+    tape = wp.Tape()
+    states = step(model, solver, qd, tape)
+    diagnostics = solver.differentiable_diagnostics(states[1])
+    test.assertEqual(int(diagnostics.flags.numpy()[0]) & steel.DifferentiableDiagnostics.FORWARD_LAYOUT, 0)
+    test.assertLess(float(diagnostics.forward_mismatch.numpy()[0]), 1.0e-3)
+    seed = np.array([1.0, 1.0, 1.0, 0.0, 0.0, 0.0], np.float32)
+    tape.backward(grads={states[1].joint_qd: wp.array(seed, dtype=float, device=device)})
+    gradient = states[0].joint_qd.grad.numpy()[:3]
+
+    reference = _build_speed_limited_box(device, requires_grad=False)
+    default = _solver(reference, options)
+    eps = 1.0e-2
+    for axis in range(3):
+        offset = np.zeros(6, np.float32)
+        offset[axis] = eps
+        plus, minus = (step(reference, default, qd + sign * offset)[1].joint_qd.numpy()[:3] for sign in (1.0, -1.0))
+        with test.subTest(axis=axis):
+            test.assertAlmostEqual(float(gradient[axis]), float(np.sum(plus - minus) / (2.0 * eps)), delta=0.02)
+
+
 def test_backward_keeps_barrier_flags(test, device):
     """The leaving pass rewrites only the adjoint bit; the barrier's fallback bit survives the backward."""
     model = _build_box_chain_on_plane(device)
@@ -636,6 +677,7 @@ for _device in get_test_devices():
         test_production_patch_gradient_matches_finite_difference,
         test_production_velocity_limit_impulses_reproduce_forward,
         test_implicit_refinement_removes_damping_bias,
+        test_production_rigid_velocity_limits_are_gathered,
     ):
         add_function_test(TestSteelDifferentiableProduction, _test.__name__, _test, devices=[_device])
     if _device.is_cuda:

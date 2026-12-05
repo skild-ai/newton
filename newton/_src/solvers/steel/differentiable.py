@@ -2127,6 +2127,7 @@ class DifferentiableStep:
         lam = c.impulses[solver._iterations]
         flags = b.diagnostics().flags if self.world_diagnostics else b.layout_flags()
         propagation_row_type = solver._propagation_row_type if solver._propagation_active else solver._row_type
+        velocity_limits = solver._enable_joint_velocity_limits or solver._has_rigid_body_velocity_limits
         wp.launch(
             _gather_internal_rows,
             dim=(worlds, rows),
@@ -2137,6 +2138,7 @@ class DifferentiableStep:
                 solver._row_type,
                 solver._impulses,
                 self.status.row_dropped_dense,
+                int(velocity_limits),
             ],
             outputs=[lam, flags],
             device=device,
@@ -2165,14 +2167,14 @@ class DifferentiableStep:
                 device=device,
                 record_tape=False,
             )
-        if solver._enable_joint_velocity_limits:
+        if velocity_limits:
             self._gather_velocity_limit_impulses(b, c, v_hat, rhs)
 
     def _gather_velocity_limit_impulses(
         self, b: _StepBuffers, c: _ContactBuffers, v_hat: wp.array, rhs: wp.array
     ) -> None:
-        """Joint velocity-limit rows: the default step's projection is stateless and keeps only its last visit's
-        impulse, so the accumulated impulses are solved from the velocity it applied, ``C_ll lambda_l = J_l
+        """Joint and rigid-body velocity-limit rows: the default step's projection is stateless and keeps only its
+        last visit's impulse, so the accumulated impulses are solved from the velocity it applied, ``C_ll lambda_l = J_l
         (qd_forward - v_hat - Y lambda_others)``. Rows its sweeps left inside the limit with a positive impulse are
         history; the implicit adjoint holds them constant (``freeze_stuck``)."""
         solver = self.solver
@@ -6941,10 +6943,15 @@ def _gather_internal_rows(
     forward_row_type: wp.array2d[int],
     forward_impulses: wp.array2d[float],
     dropped_rows: wp.array[int],
+    reconstructed_velocity_limits: int,
     impulses: wp.array2d[float],
     flags: wp.array[int],
 ):
-    """Joint rows sit at the same dense slots in both layouts: copy them, and flag type mismatches and drops."""
+    """Joint rows sit at the same dense slots in both layouts: copy them, and flag type mismatches and drops.
+
+    Velocity-limit rows whose impulses are reconstructed afterwards need no counterpart; the free bodies' sit
+    after the free-body contact rows, where the default step's dense family has none.
+    """
     world, row = wp.tid()
     if row == 0 and dropped_rows[world] > 0:
         wp.atomic_or(flags, world, _FORWARD_LAYOUT)
@@ -6959,7 +6966,8 @@ def _gather_internal_rows(
         impulses[world, row] = forward_impulses[world, row]
     else:
         impulses[world, row] = 0.0
-        wp.atomic_or(flags, world, _FORWARD_LAYOUT)
+        if kind != PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT or reconstructed_velocity_limits == 0:
+            wp.atomic_or(flags, world, _FORWARD_LAYOUT)
 
 
 @wp.kernel(enable_backward=False)
