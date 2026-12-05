@@ -394,6 +394,64 @@ def test_validation(test, device):
     test.assertTrue(any("steel:adhesion is ignored" in str(w.message) for w in caught))
 
 
+def test_variant_notify_avoids_option_expansion(test, device):
+    """Variant notify validates compact variant adhesion values without expanding per-body options on host."""
+    from newton._src.solvers.steel.contact_adhesion import _adhesion_values  # noqa: PLC0415
+
+    var_builders = []
+    empty_b = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    SolverSteel.register_custom_attributes(empty_b)
+    empty_b.add_body(mass=0.0, inertia=wp.mat33(0.0), label="empty")
+    var_builders.append(empty_b)
+    for k, adh in enumerate((0.0, 2.5, 0.0, 5.0)):
+        vb = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        SolverSteel.register_custom_attributes(vb)
+        b = vb.add_body(label=f"v{k}")
+        s = vb.add_shape_box(body=b, hx=0.04, hy=0.04, hz=0.04)
+        vb.custom_attributes["steel:adhesion"].values[s] = adh
+        var_builders.append(vb)
+
+    wb = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    SolverSteel.register_custom_attributes(wb)
+    b = wb.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.5), wp.quat_identity()), label="slot")
+    wb.add_body_variants(b, var_builders, initial=1)
+
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    SolverSteel.register_custom_attributes(builder)
+    builder.replicate(wb, 8)
+    model = builder.finalize(device=device)
+    solver = SolverSteel(model)
+
+    # Bit-for-bit value-set parity against the expanded per-body option table.
+    base_vals = model.steel.adhesion.numpy()
+    variant_arr = model._variant_shape_custom["steel:adhesion"][0].numpy()
+    _rows, options = model._variant_row_options()
+    expanded = np.concatenate((base_vals, variant_arr[options]))
+    compact = _adhesion_values(solver)
+    test.assertEqual(set(compact.tolist()), set(expanded.tolist()))
+    test.assertEqual(len(compact), model.shape_count + len(variant_arr))
+
+    # Selecting variants and notifying must not call _variant_row_options() on the host.
+    def _forbid_expand():
+        raise AssertionError("_variant_row_options must not be called during notify_model_changed")
+
+    orig = model._variant_row_options
+    model._variant_row_options = _forbid_expand
+    try:
+        sel = wp.array(np.array([2, 0, 4, 1, 3, 2, 0, 4], dtype=np.int32), dtype=wp.int32, device=device)
+        flags = model.select_body_variants(sel)
+        solver.notify_model_changed(flags)
+    finally:
+        model._variant_row_options = orig
+
+    # Invalid negative adhesion on a variant shape must still be rejected.
+    bad = variant_arr.copy()
+    bad[0] = -1.0
+    model._variant_shape_custom["steel:adhesion"][0].assign(bad)
+    with test.assertRaisesRegex(ValueError, "steel:adhesion"):
+        solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+
+
 class TestSteelAdhesion(unittest.TestCase):
     pass
 
@@ -410,6 +468,7 @@ for _fn in (
     test_mjcf_import,
     test_usd_import,
     test_validation,
+    test_variant_notify_avoids_option_expansion,
 ):
     add_function_test(TestSteelAdhesion, _fn.__name__, _fn, devices=devices)
 add_function_test(TestSteelAdhesion, "test_graph_capture", test_graph_capture, devices=get_cuda_test_devices())

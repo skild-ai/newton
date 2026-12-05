@@ -9,6 +9,7 @@ import inspect
 import re
 import typing
 import unittest
+import unittest.mock
 import warnings
 from pathlib import Path
 
@@ -1748,6 +1749,105 @@ add_function_test(
     TestSteelCfmOption,
     "test_cfm_scales_a_regularized_contact_penetration",
     test_cfm_scales_a_regularized_contact_penetration,
+    devices=get_test_devices(),
+)
+
+
+def test_eager_shape_notify_single_status_readback(test: unittest.TestCase, device):
+    """Eager shape notifications validate on device with at most one small status readback."""
+    vb0 = newton.ModelBuilder()
+    b0 = vb0.add_body(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01))
+    vb0.add_shape_box(body=b0, hx=0.05, hy=0.05, hz=0.05)
+
+    vb1 = newton.ModelBuilder()
+    b1 = vb1.add_body(mass=2.0, inertia=wp.mat33(np.eye(3) * 0.02))
+    vb1.add_shape_box(body=b1, hx=0.06, hy=0.04, hz=0.04)
+    vb1.add_shape_sphere(body=b1, radius=0.03)
+
+    world = newton.ModelBuilder()
+    SolverSteel.register_custom_attributes(world)
+    world.add_ground_plane()
+    slot = world.add_body(xform=wp.transform((0.0, 0.0, 0.2), wp.quat_identity()))
+    world.add_body_variants(slot, [vb0, vb1], initial=0)
+
+    builder = newton.ModelBuilder()
+    SolverSteel.register_custom_attributes(builder)
+    builder.replicate(world, 8)
+    model = builder.finalize(device=device)
+
+    is_cuda = wp.get_device(device).is_cuda
+    configs = ({}, {"free_rigid_torsional_friction": 0.01}) if is_cuda else ({},)
+    orig_numpy = wp.array.numpy
+    for solver_kwargs in configs:
+        solver = SolverSteel(model, iterations=4, **solver_kwargs)
+        sel = wp.array(np.ones(8, dtype=np.int32), dtype=wp.int32, device=device)
+        flags = model.select_body_variants(sel)
+
+        sync_sizes: list[int] = []
+
+        def _counting_numpy(arr, *args, _sizes=sync_sizes, **kwargs):
+            _sizes.append(int(arr.size))
+            return orig_numpy(arr, *args, **kwargs)
+
+        with unittest.mock.patch.object(wp.array, "numpy", _counting_numpy):
+            solver.notify_model_changed(flags)
+
+        test.assertLessEqual(len(sync_sizes), 1, f"Expected <=1 host sync, got {sync_sizes} ({solver_kwargs})")
+        test.assertTrue(
+            all(sz < model.shape_count for sz in sync_sizes),
+            f"Full-shape host copy detected: {sync_sizes} vs shape_count={model.shape_count}",
+        )
+
+    # Error & warning semantics remain intact on eager notifications.
+    solver_default = SolverSteel(model, iterations=4)
+    solver_torsion = SolverSteel(model, iterations=4, free_rigid_torsional_friction=0.01) if is_cuda else None
+
+    orig_mu = model.shape_material_mu.numpy().copy()
+    bad_mu = orig_mu.copy()
+    bad_mu[0] = np.inf
+    model.shape_material_mu.assign(bad_mu)
+    with test.assertRaisesRegex(ValueError, "shape_material_mu"):
+        solver_default.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+    model.shape_material_mu.assign(orig_mu)
+
+    orig_mode = model.shape_material_friction_mode.numpy().copy()
+    if solver_torsion is not None:
+        bad_mode = orig_mode.copy()
+        bad_mode[0] = 2  # Invalid ShapeFrictionMode (torsional bit without sliding bit)
+        model.shape_material_friction_mode.assign(bad_mode)
+        with test.assertRaisesRegex(ValueError, "ShapeFrictionMode"):
+            solver_torsion.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+
+    warn_mode = orig_mode.copy()
+    warn_mode[1] = int(newton.ShapeFrictionMode.SLIDING_ROLLING)
+    model.shape_material_friction_mode.assign(warn_mode)
+    with test.assertWarns(newton.NewtonWarning):
+        solver_default.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+    model.shape_material_friction_mode.assign(orig_mode)
+
+    orig_adh = model.steel.adhesion.numpy().copy()
+    bad_adh = orig_adh.copy()
+    bad_adh[0] = -1.0
+    model.steel.adhesion.assign(bad_adh)
+    with test.assertRaisesRegex(ValueError, "steel:adhesion"):
+        solver_default.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+
+    pos_adh = orig_adh.copy()
+    pos_adh[0] = 1.0
+    model.steel.adhesion.assign(pos_adh)
+    with test.assertWarns(newton.NewtonWarning):
+        solver_default.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+    model.steel.adhesion.assign(orig_adh)
+
+
+class TestSteelNotifyGpuValidation(unittest.TestCase):
+    """Eager shape notifications validate on device with a single compact status readback."""
+
+
+add_function_test(
+    TestSteelNotifyGpuValidation,
+    "test_eager_shape_notify_single_status_readback",
+    test_eager_shape_notify_single_status_readback,
     devices=get_test_devices(),
 )
 
