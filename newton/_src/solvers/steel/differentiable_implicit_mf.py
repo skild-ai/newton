@@ -45,6 +45,7 @@ from .kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
     PGS_CONSTRAINT_TYPE_CONTACT_SPIN,
     PGS_CONSTRAINT_TYPE_FRICTION,
+    PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
     PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT,
     PGS_CONSTRAINT_TYPE_MIMIC,
     PGS_CONSTRAINT_TYPE_TORSION,
@@ -1313,7 +1314,7 @@ def mf_forward_residual_sweep(
                 sib = i + 1
                 load = lam_in[world, parent]
                 if patches != 0:
-                    load = 0.0
+                    load = float(0.0)
                     for j in range(m):
                         if _in_ring(row_type, ring, patches, world, parent, j):
                             load += lam_in[world, j]
