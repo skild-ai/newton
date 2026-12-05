@@ -24,6 +24,7 @@ from ...sim import (
     BodyFlags,
     Contacts,
     Control,
+    JointTargetMode,
     JointType,
     Model,
     ModelBuilder,
@@ -1833,6 +1834,9 @@ class SolverSteel(SolverBase, CouplingInterface):
       damping response is unbounded, so under a large external load the drive reaction
       can exceed the limit. ``drive_mode="rows"`` instead solves one PGS row per driven DOF with the PhysX articulation force-drive
       update and clamps its impulse, which bounds the complete reaction.
+      Imported MJCF ``dampratio`` position drives are resolved at construction into zero
+      entries of :attr:`~newton.Model.joint_target_kd`, as :class:`~newton.solvers.SolverMuJoCo`
+      does, from the joint-space inertia at MuJoCo's ``qpos0`` with kinematic DOFs held fixed.
       :attr:`~newton.Model.joint_armature` is applied. Positive passive
       :attr:`~newton.Model.joint_damping` on PRISMATIC, REVOLUTE, BALL and D6 DOFs is
       integrated implicitly by adding ``dt * damping`` to the mass diagonal in either
@@ -3604,6 +3608,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._model_plan.prescribed_articulation, dtype=wp.int32, device=model.device
         )
         self._has_prescribed_response = bool(np.any(self._model_plan.prescribed_articulation != 0))
+        self._resolve_joint_target_dampratio()
         self._refresh_body_prescribed()
         # A body variant row can take a surface-velocity mesh after construction.
         self._has_surface_velocity = any(
@@ -4109,6 +4114,123 @@ class SolverSteel(SolverBase, CouplingInterface):
     def _contact_torsion_shape_radius(self) -> wp.array | None:
         """The model's per-shape torsion radius [m], or ``None`` when it is not registered."""
         return self._namespaced_attribute("min_torsional_patch_radius")
+
+    def _resolve_joint_target_dampratio(self) -> None:
+        """Write imported MJCF ``dampratio`` drives into zero entries of ``model.joint_target_kd``.
+
+        The MJCF importer keeps a position actuator's ``dampratio`` unresolved, as a positive
+        ``model.mujoco.actuator_biasprm[:, 2]``. Like MuJoCo's compiler and :class:`~newton.solvers.SolverMuJoCo`,
+        each driven DOF gets ``kd = 2 * dampratio * sqrt(ke / w)``, where ``w`` is the DOF's diagonal entry of the
+        inverse joint-space inertia (armature included) at MuJoCo's ``qpos0``, with kinematic DOFs held fixed. The
+        placeholder is then consumed (``biasprm[2] = -kd``), as SolverMuJoCo does, so a later solver built on
+        the same model keeps these gains and respects later ``joint_target_kd`` edits.
+        """
+        model = self.model
+        attrs = getattr(model, "mujoco", None)
+        row_count = int(model.custom_frequency_counts.get("mujoco:actuator", 0))
+        biasprm_array = getattr(attrs, "actuator_biasprm", None)
+        if row_count == 0 or biasprm_array is None:
+            return
+        biasprm = biasprm_array.numpy()
+        if not np.any(biasprm[:, 2] > 0.0):
+            return
+
+        from ..mujoco.solver_mujoco import SolverMuJoCo  # noqa: PLC0415
+
+        gainprm = attrs.actuator_gainprm.numpy()
+        ctrl_source = attrs.ctrl_source.numpy()
+        trntype = attrs.actuator_trntype.numpy()
+        trnid = attrs.actuator_trnid.numpy()
+        ctrl_type = attrs.ctrl_type.numpy() if getattr(attrs, "ctrl_type", None) is not None else None
+        joint_qd_start = model.joint_qd_start.numpy()
+        mode = model.joint_target_mode.numpy()
+        ke = model.joint_target_ke.numpy().astype(np.float64)
+        kd = model.joint_target_kd.numpy()
+        kinematic = self._kinematic_dof_mask_host
+
+        drives: list[tuple[int, int, float]] = []
+        for row in range(row_count):
+            ratio = float(biasprm[row, 2])
+            if (
+                ratio <= 0.0
+                or int(ctrl_source[row]) != int(SolverMuJoCo.CtrlSource.JOINT_TARGET)
+                or int(trntype[row]) != int(SolverMuJoCo.TrnType.JOINT)
+                or (ctrl_type is not None and int(ctrl_type[row]) == int(SolverMuJoCo.CtrlType.VELOCITY))
+                # Position-like actuators only (gain kp, bias -kp), as MuJoCo's compiler requires.
+                or abs(float(gainprm[row, 0]) + float(biasprm[row, 1])) > 1e-12 * max(1.0, abs(float(gainprm[row, 0])))
+            ):
+                continue
+            dof = int(trnid[row, 0])
+            if dof < 0 or dof >= model.joint_dof_count:
+                continue
+            drives.append((row, dof, ratio))
+        if not drives:
+            return
+
+        articulation_start = model.articulation_start.numpy()
+        tree_end = self._model_plan.articulation_joint_end
+        joint_articulation = model.joint_articulation.numpy()
+        joint_label = list(getattr(model, "joint_label", None) or ())
+        # MuJoCo's qpos0: each joint at its reference (zero coordinates, identity ball), free roots where they are.
+        # A free root's pose does not change the inertia its descendants' DOFs see.
+        joint_type = model.joint_type.numpy()
+        joint_q_start = model.joint_q_start.numpy()
+        q0 = model.joint_q.numpy().copy()
+        for joint in range(model.joint_count):
+            if joint_type[joint] in (JointType.FREE, JointType.DISTANCE):
+                continue
+            q = slice(int(joint_q_start[joint]), int(joint_q_start[joint + 1]))
+            q0[q] = (0.0, 0.0, 0.0, 1.0) if joint_type[joint] == JointType.BALL else 0.0
+        state = model.state()
+        eval_fk(model, wp.array(q0, dtype=float, device=model.device), model.joint_qd, state)
+        mass_matrix = eval_mass_matrix(model, state).numpy().astype(np.float64)
+        # Per articulation: its first DOF and the diagonal of the inverse inertia over dynamic DOFs.
+        inverse_weight: dict[int, tuple[int, np.ndarray]] = {}
+
+        for row, base_dof, ratio in drives:
+            joint = int(np.searchsorted(joint_qd_start, base_dof, side="right")) - 1
+            name = joint_label[joint] if joint < len(joint_label) else f"joint {joint}"
+            art = int(joint_articulation[joint])
+            if art < 0:
+                raise ValueError(f"SolverSteel: dampratio on {name} needs the joint in an articulation")
+            if art not in inverse_weight:
+                dof_start = int(joint_qd_start[int(articulation_start[art])])
+                dof_count = int(joint_qd_start[int(tree_end[art])]) - dof_start
+                dynamic = np.nonzero(kinematic[dof_start : dof_start + dof_count] == 0)[0]
+                w = np.full(dof_count, np.inf)
+                if dynamic.shape[0]:
+                    h = mass_matrix[art][np.ix_(dynamic, dynamic)]
+                    try:
+                        factor = np.linalg.cholesky(h)
+                    except np.linalg.LinAlgError:
+                        factor = None
+                    if factor is not None:
+                        w[dynamic] = np.sum(np.linalg.inv(factor) ** 2, axis=0)
+                    else:
+                        w[dynamic] = np.nan
+                inverse_weight[art] = (dof_start, w)
+            dof_start, w = inverse_weight[art]
+            # An MJCF hinge or slide drives one DOF, also inside a combined Newton joint; the
+            # importer drives every axis of a ball or free joint with the same gains.
+            dofs = [base_dof]
+            if joint_type[joint] in (JointType.BALL, JointType.FREE):
+                dofs = range(int(joint_qd_start[joint]), int(joint_qd_start[joint + 1]))
+            for dof in dofs:
+                if kinematic[dof] or mode[dof] != int(JointTargetMode.POSITION) or kd[dof] != 0.0:
+                    continue
+                weight = float(w[dof - dof_start])
+                if not np.isfinite(weight) or weight <= 0.0:
+                    raise ValueError(
+                        f"SolverSteel: dampratio on {name} is undefined, because its articulation's "
+                        "joint-space inertia at its reference pose is singular (a DOF that moves no mass or armature)"
+                    )
+                kd[dof] = 2.0 * ratio * np.sqrt(ke[dof] / weight)
+            # Consume the placeholder where SolverMuJoCo would resolve it, so both solvers agree.
+            if not kinematic[base_dof] and mode[base_dof] == int(JointTargetMode.POSITION):
+                biasprm[row, 2] = -float(kd[base_dof])
+
+        model.joint_target_kd.assign(kd)
+        biasprm_array.assign(biasprm)
 
     def _update_kinematic_state(self) -> None:
         """Refresh cached kinematic flags from the host copy of ``body_flags``."""
