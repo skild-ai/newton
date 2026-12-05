@@ -2846,6 +2846,7 @@ class TestSteelLocalInternalSolve(unittest.TestCase):
             0,
             wp.zeros((world_count, 1), dtype=wp.float32, device=device),
             wp.zeros((world_count, 1), dtype=wp.float32, device=device),
+            wp.zeros(world_count, dtype=wp.int32, device=device),
         ]
 
     def test_local_owner_classifier_rejects_unsupported_worlds(self):
@@ -3345,6 +3346,7 @@ class TestSteelLocalInternalSolve(unittest.TestCase):
                 0,
                 wp.zeros((1, max_constraints), dtype=wp.float32, device=device),
                 wp.zeros((1, max_constraints), dtype=wp.float32, device=device),
+                wp.zeros(1, dtype=wp.int32, device=device),
                 iterations,
                 1.0,
                 0,

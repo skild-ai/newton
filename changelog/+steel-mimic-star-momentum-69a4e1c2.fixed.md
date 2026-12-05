@@ -1,0 +1,1 @@
+Prevent Nesterov momentum divergence in `SolverSteel` when three or more mimic or joint-equality constraints share a degree of freedom by pairing forward and backward non-contact row sweeps per momentum step.

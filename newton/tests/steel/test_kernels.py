@@ -2376,6 +2376,7 @@ def test_velocity_limit_pass_visits_every_active_row(test, device):
                     zeros((worlds, 1)),
                     None,  # No momentum scratch.
                     None,  # No split-sweep velocity history.
+                    None,  # No per-world symmetric momentum flags.
                     1,
                     1.0,
                     0,
@@ -2594,6 +2595,7 @@ def _solve_momentum_chain(device, inverse_mass, v_in, iterations, free_body=Fals
             zeros((1, 1)),
             zeros((1, 2 * (rows + 1))),
             None,  # No split-sweep velocity history.
+            None,  # No per-world symmetric momentum flags.
             iterations,
             1.0,
             0,
