@@ -1,0 +1,1 @@
+Speed up `SolverSteel` CUDA matrix-free Gauss-Seidel sweeps by reusing prefetched dense friction-pair registers, unifying free-body endpoint lanes, avoiding redundant impulse writes, and eliminating Nesterov momentum stack spills; simulation results are unchanged. No migration is required.
