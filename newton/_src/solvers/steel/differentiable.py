@@ -5705,6 +5705,51 @@ def _body_xform(body: int, body_q: wp.array[wp.transform]) -> wp.transform:
 
 
 @wp.func
+def _box_face_normal_local(
+    body_id: int,
+    s: int,
+    contact_normal: wp.vec3,
+    body_q: wp.array[wp.transform],
+    shape_transform: wp.array[wp.transform],
+):
+    """Return (aligned, unit face normal in body frame) when contact_normal matches a box face."""
+    X = _body_xform(body_id, body_q)
+    S = shape_transform[s]
+    q_w = wp.mul(wp.transform_get_rotation(X), wp.transform_get_rotation(S))
+    n_box = wp.quat_rotate_inv(q_w, contact_normal)
+    ax = wp.abs(n_box[0])
+    ay = wp.abs(n_box[1])
+    az = wp.abs(n_box[2])
+    best = wp.max(ax, wp.max(ay, az))
+    if best <= 0.999:
+        return int(0), wp.vec3(0.0, 0.0, 0.0)
+    if ax >= ay and ax >= az:
+        n_face = wp.vec3(1.0 if n_box[0] >= 0.0 else -1.0, 0.0, 0.0)
+    elif ay >= az:
+        n_face = wp.vec3(0.0, 1.0 if n_box[1] >= 0.0 else -1.0, 0.0)
+    else:
+        n_face = wp.vec3(0.0, 0.0, 1.0 if n_box[2] >= 0.0 else -1.0)
+    return int(1), wp.quat_rotate(wp.transform_get_rotation(S), n_face)
+
+
+@wp.func
+def _box_point_boundary_score(
+    s: int,
+    p_body: wp.vec3,
+    shape_scale: wp.array[wp.vec3],
+    shape_transform: wp.array[wp.transform],
+) -> float:
+    """Normalized L1 distance from box center; larger means closer to a corner/edge."""
+    p_loc = wp.transform_point(wp.transform_inverse(shape_transform[s]), p_body)
+    hb = shape_scale[s]
+    return (
+        wp.abs(p_loc[0]) / wp.max(hb[0], 1.0e-6)
+        + wp.abs(p_loc[1]) / wp.max(hb[1], 1.0e-6)
+        + wp.abs(p_loc[2]) / wp.max(hb[2], 1.0e-6)
+    )
+
+
+@wp.func
 def _eval_analytic_contact_geom(
     kind: int,
     body_a: int,
@@ -5715,11 +5760,13 @@ def _eval_analytic_contact_geom(
     m1: float,
     seg0: wp.vec3,
     seg1: wp.vec3,
+    p0_ref_loc: wp.vec3,
+    p1_ref_loc: wp.vec3,
     body_q: wp.array[wp.transform],
     shape_scale: wp.array[wp.vec3],
     shape_transform: wp.array[wp.transform],
 ):
-    """Analytic (point0_loc, point1_loc, contact_normal) for sphere/capsule vs sphere/capsule/plane/box."""
+    """Analytic (point0_loc, point1_loc, contact_normal) for sphere/capsule and box-face contacts."""
     Xa = _body_xform(body_a, body_q)
     Xb = _body_xform(body_b, body_q)
     p0_out = wp.vec3(0.0, 0.0, 0.0)
@@ -5795,6 +5842,22 @@ def _eval_analytic_contact_geom(
             r1 = wp.max(shape_scale[s1][0] - m1, 0.0)
             p0_out = wp.transform_point(S0, c_loc)
             p1_out = seg1 - r1 * wp.quat_rotate_inv(wp.transform_get_rotation(Xb), n_out)
+    elif kind == 6:
+        # Box face on body_a (seg0 = unit face normal in body_a frame), material witness on body_b.
+        n_out = wp.quat_rotate(wp.transform_get_rotation(Xa), seg0)
+        p1_out = p1_ref_loc
+        p1_w = wp.transform_point(Xb, p1_out) + m1 * n_out
+        face_w = wp.transform_point(Xa, p0_ref_loc) - m0 * n_out
+        p0_w = p1_w - wp.dot(p1_w - face_w, n_out) * n_out + m0 * n_out
+        p0_out = wp.transform_point(wp.transform_inverse(Xa), p0_w)
+    elif kind == 7:
+        # Material witness on body_a, box face on body_b (seg1 = unit face normal in body_b frame).
+        n_out = wp.quat_rotate(wp.transform_get_rotation(Xb), seg1)
+        p0_out = p0_ref_loc
+        p0_w = wp.transform_point(Xa, p0_out) - m0 * n_out
+        face_w = wp.transform_point(Xb, p1_ref_loc) + m1 * n_out
+        p1_w = p0_w - wp.dot(p0_w - face_w, n_out) * n_out - m1 * n_out
+        p1_out = wp.transform_point(wp.transform_inverse(Xb), p1_w)
     return p0_out, p1_out, n_out
 
 
@@ -5851,14 +5914,45 @@ def _prepare_contact_geometry(
         kind = 4
     elif t0 == _GEO_BOX and round1:
         kind = 5
-    if kind == 0:
-        geom_kind[c] = 0
-        return
-
     body_a = shape_body[s0]
     body_b = shape_body[s1]
     seg0 = wp.vec3(0.0, 0.0, 0.0)
     seg1 = wp.vec3(0.0, 0.0, 0.0)
+    if kind == 0 and (t0 == _GEO_BOX or t1 == _GEO_BOX):
+        a0 = int(0)
+        a1 = int(0)
+        n_loc0 = wp.vec3(0.0, 0.0, 0.0)
+        n_loc1 = wp.vec3(0.0, 0.0, 0.0)
+        if t0 == _GEO_BOX:
+            a0, n_loc0 = _box_face_normal_local(body_a, s0, contact_normal[c], body_q, shape_transform)
+        if t1 == _GEO_BOX:
+            a1, n_loc1 = _box_face_normal_local(body_b, s1, contact_normal[c], body_q, shape_transform)
+        if a0 != 0 and a1 == 0:
+            kind = 6
+            seg0 = n_loc0
+        elif a1 != 0 and a0 == 0:
+            kind = 7
+            seg1 = n_loc1
+        elif a0 != 0 and a1 != 0:
+            if body_a < 0 and body_b >= 0:
+                kind = 6
+                seg0 = n_loc0
+            elif body_b < 0 and body_a >= 0:
+                kind = 7
+                seg1 = n_loc1
+            elif body_a >= 0 and body_b >= 0:
+                sc0 = _box_point_boundary_score(s0, point0[c], shape_scale, shape_transform)
+                sc1 = _box_point_boundary_score(s1, point1[c], shape_scale, shape_transform)
+                if sc0 < sc1 - 0.05:
+                    kind = 6
+                    seg0 = n_loc0
+                elif sc1 < sc0 - 0.05:
+                    kind = 7
+                    seg1 = n_loc1
+    if kind == 0:
+        geom_kind[c] = 0
+        return
+
     if round0:
         S0 = shape_transform[s0]
         c0 = wp.transform_get_translation(S0)
@@ -5892,7 +5986,20 @@ def _prepare_contact_geometry(
         seg1 = n_loc if wp.dot(n_w, contact_normal[c]) >= 0.0 else -n_loc
 
     p0_ref, p1_ref, n_ref = _eval_analytic_contact_geom(
-        kind, body_a, body_b, s0, s1, margin0[c], margin1[c], seg0, seg1, body_q, shape_scale, shape_transform
+        kind,
+        body_a,
+        body_b,
+        s0,
+        s1,
+        margin0[c],
+        margin1[c],
+        seg0,
+        seg1,
+        point0[c],
+        point1[c],
+        body_q,
+        shape_scale,
+        shape_transform,
     )
     if wp.dot(n_ref, contact_normal[c]) < 0.95:
         geom_kind[c] = 0
@@ -5947,6 +6054,8 @@ def _taped_contact_geometry_eval(
                 margin1[c],
                 geom_seg0[c],
                 geom_seg1[c],
+                point0[c],
+                point1[c],
                 body_q,
                 shape_scale,
                 shape_transform,

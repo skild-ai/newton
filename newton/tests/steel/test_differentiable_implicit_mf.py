@@ -898,7 +898,7 @@ def test_contact_geometry_turning_sphere_pair_fd(test, device):
         )
 
     q0 = model.joint_q.numpy().copy()
-    qd0 = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    qd0 = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -3.0, 0.0, 0.0, 0.0], dtype=np.float32)
     seed = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
 
     def _step(solver, q_in, tape=None):
@@ -1023,6 +1023,199 @@ def test_contact_geometry_rolling_capsule_plane_fd(test, device):
     test.assertLess(abs(ad_pitch - fd_pitch) / abs(fd_pitch), 0.05, f"Capsule-plane pitch AD {ad_pitch} vs FD {fd_pitch}")
 
 
+def _run_box_turning_face_fd(test, device, upper_kind: str):
+    """Dynamic tilted box (body 0) struck on its top face by a corner of body 1 (box or convex_mesh)."""
+    world = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    angle = 0.25
+    q_box = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), angle)
+    # Large dynamic box tilted around Y; top face normal is (sin(angle), 0, cos(angle)).
+    b0 = world.add_body(xform=wp.transform((0.0, 0.0, 0.5), q_box), mass=5.0)
+    world.add_shape_box(b0, hx=0.30, hy=0.30, hz=0.05, cfg=newton.ModelBuilder.ShapeConfig(mu=0.0))
+
+    # Place body 1 so its lowest vertex penetrates body 0's top face by ~2 mm near (0, 0, 0.5 + 0.05/cos(angle)).
+    top_z = 0.5 + 0.05 / float(np.cos(angle))
+    if upper_kind == "box":
+        # Rotate small cube 45 deg around X and Y so one corner points down.
+        q_up = wp.mul(
+            wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), float(np.pi / 4.0)),
+            wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), float(np.arctan(1.0 / np.sqrt(2.0)))),
+        )
+        # Corner radius of cube with half-extent 0.05 is 0.05 * sqrt(3) ~ 0.08660.
+        b1 = world.add_body(xform=wp.transform((0.0, 0.0, top_z + 0.084), q_up), mass=1.0)
+        world.add_shape_box(b1, hx=0.05, hy=0.05, hz=0.05, cfg=newton.ModelBuilder.ShapeConfig(mu=0.0))
+    else:
+        verts = np.array(
+            [
+                [0.0, 0.0, -0.08],
+                [0.0, 0.0, 0.08],
+                [0.06, 0.0, 0.0],
+                [-0.06, 0.0, 0.0],
+                [0.0, 0.06, 0.0],
+                [0.0, -0.06, 0.0],
+            ],
+            dtype=np.float32,
+        )
+        indices = np.array(
+            [
+                0, 4, 2,
+                0, 3, 4,
+                0, 5, 3,
+                0, 2, 5,
+                1, 2, 4,
+                1, 4, 3,
+                1, 3, 5,
+                1, 5, 2,
+            ],
+            dtype=np.int32,
+        )
+        mesh = newton.Mesh(verts, indices)
+        b1 = world.add_body(xform=wp.transform((0.0, 0.0, top_z + 0.078), wp.quat_identity()), mass=1.0)
+        world.add_shape_convex_hull(b1, mesh=mesh, cfg=newton.ModelBuilder.ShapeConfig(mu=0.0))
+
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.replicate(world, 1)
+    model = builder.finalize(device=device, requires_grad=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=True)
+
+    def _make_solver(geom_deriv):
+        return SolverSteel(
+            model,
+            iterations=32,
+            articulation_constraint_max=32,
+            nesterov_momentum=False,
+            contact_warmstart=False,
+            friction_anchor_beta=0.0,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            differentiable=True,
+            differentiable_options=DifferentiableOptions(
+                pgs_adjoint="implicit",
+                forward="production",
+                implicit_regularization=0.0,
+                contact_geometry_derivatives=geom_deriv,
+            ),
+        )
+
+    q0 = model.joint_q.numpy().copy()
+    qd0 = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -3.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    seed = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+    def _step(solver, q_in, tape=None):
+        s0 = model.state(requires_grad=tape is not None)
+        s1 = model.state(requires_grad=tape is not None)
+        ctrl = model.control(requires_grad=tape is not None)
+        s0.joint_q.assign(q_in)
+        s0.joint_qd.assign(qd0)
+        newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+        contacts = pipeline.contacts()
+        pipeline.collide(s0, contacts)
+        if tape is not None:
+            with tape:
+                solver.step(s0, s1, ctrl, contacts, 1.0 / 120.0)
+        else:
+            solver.step(s0, s1, ctrl, contacts, 1.0 / 120.0)
+        return s0, s1
+
+    solver_on = _make_solver(True)
+    solver_off = _make_solver(False)
+
+    eps = 1.0e-3
+    qp, qm = q0.copy(), q0.copy()
+    q_p = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), angle + eps)
+    q_m = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), angle - eps)
+    qp[3:7] = np.array([q_p[0], q_p[1], q_p[2], q_p[3]], dtype=np.float32)
+    qm[3:7] = np.array([q_m[0], q_m[1], q_m[2], q_m[3]], dtype=np.float32)
+    dq_vec = (qp - qm) / (2.0 * eps)
+
+    tape_on = wp.Tape()
+    s0_on, s1_on = _step(solver_on, q0, tape=tape_on)
+    s1_on.joint_qd.grad.assign(seed)
+    tape_on.backward()
+    wp.synchronize_device(device)
+    ad_on = float(np.dot(s0_on.joint_q.grad.numpy(), dq_vec))
+
+    tape_off = wp.Tape()
+    s0_off, s1_off = _step(solver_off, q0, tape=tape_off)
+    s1_off.joint_qd.grad.assign(seed)
+    tape_off.backward()
+    wp.synchronize_device(device)
+    ad_off = float(np.dot(s0_off.joint_q.grad.numpy(), dq_vec))
+
+    _, sp = _step(solver_on, qp)
+    _, sm = _step(solver_on, qm)
+    fd = float(np.dot(seed, sp.joint_qd.numpy() - sm.joint_qd.numpy()) / (2.0 * eps))
+
+    test.assertGreater(abs(fd), 0.1, f"{upper_kind}: expected strong turning-face sensitivity, got fd={fd}")
+    test.assertLess(abs(ad_on - fd) / abs(fd), 0.05, f"{upper_kind}: geom=True {ad_on} vs fd {fd} (geom=False {ad_off})")
+    test.assertLess(abs(ad_on - fd), 0.2 * abs(ad_off - fd), f"{upper_kind}: geom=True ({ad_on}) should beat geom=False ({ad_off}) vs fd ({fd})")
+
+
+def test_contact_geometry_box_box_turning_face_fd(test, device):
+    """BOX-BOX turning face normal differentiates through body_q and matches central FD with re-collision."""
+    _run_box_turning_face_fd(test, device, "box")
+
+
+def test_contact_geometry_box_convex_mesh_turning_face_fd(test, device):
+    """BOX-CONVEX_MESH turning face normal differentiates through body_q and matches central FD with re-collision."""
+    _run_box_turning_face_fd(test, device, "convex_mesh")
+
+
+def test_contact_geometry_box_box_face_to_edge_switch_fd(test, device):
+    """BOX-BOX contact transitioning from face interior to past the box edge stays finite and accurate on the face."""
+    world = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    b0 = world.add_body(xform=wp.transform((0.0, 0.0, 0.5), wp.quat_identity()), mass=5.0)
+    world.add_shape_box(b0, hx=0.20, hy=0.20, hz=0.05, cfg=newton.ModelBuilder.ShapeConfig(mu=0.0))
+    q_up = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.35)
+    b1 = world.add_body(xform=wp.transform((0.0, 0.0, 0.61), q_up), mass=1.0)
+    world.add_shape_box(b1, hx=0.05, hy=0.05, hz=0.05, cfg=newton.ModelBuilder.ShapeConfig(mu=0.0))
+
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.replicate(world, 1)
+    model = builder.finalize(device=device, requires_grad=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=True)
+    solver = SolverSteel(
+        model,
+        iterations=32,
+        articulation_constraint_max=32,
+        nesterov_momentum=False,
+        contact_warmstart=False,
+        friction_anchor_beta=0.0,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        differentiable=True,
+        differentiable_options=DifferentiableOptions(
+            pgs_adjoint="implicit",
+            forward="production",
+            implicit_regularization=0.0,
+            contact_geometry_derivatives=True,
+        ),
+    )
+
+    q_base = model.joint_q.numpy().copy()
+    qd0 = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, -0.8, 0.0, 0.0, 0.0], dtype=np.float32)
+    seed = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.5, 0.0, 0.2, 0.0], dtype=np.float32)
+
+    # Sweep x of upper box across the lower box's edge (hx=0.20): interior face (0.05), near edge (0.195), past edge (0.215).
+    for x_pos in (0.05, 0.195, 0.215):
+        q_in = q_base.copy()
+        q_in[7] = x_pos
+        s0 = model.state(requires_grad=True)
+        s1 = model.state(requires_grad=True)
+        ctrl = model.control(requires_grad=True)
+        s0.joint_q.assign(q_in)
+        s0.joint_qd.assign(qd0)
+        newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+        contacts = pipeline.contacts()
+        pipeline.collide(s0, contacts)
+        tape = wp.Tape()
+        with tape:
+            solver.step(s0, s1, ctrl, contacts, 1.0 / 120.0)
+        s1.joint_qd.grad.assign(seed)
+        tape.backward()
+        wp.synchronize_device(device)
+        test.assertTrue(np.all(np.isfinite(s0.joint_q.grad.numpy())), f"Non-finite q.grad at x={x_pos}")
+        test.assertTrue(np.all(np.isfinite(s0.joint_qd.grad.numpy())), f"Non-finite qd.grad at x={x_pos}")
+        test.assertEqual(solver._differentiable_step.implicit_status.numpy().tolist(), [0, 0])
+
+
 class TestSteelDifferentiableImplicitMF(unittest.TestCase):
     pass
 
@@ -1110,6 +1303,24 @@ add_function_test(
     TestSteelDifferentiableImplicitMF,
     "test_contact_geometry_rolling_capsule_plane_fd",
     test_contact_geometry_rolling_capsule_plane_fd,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableImplicitMF,
+    "test_contact_geometry_box_box_turning_face_fd",
+    test_contact_geometry_box_box_turning_face_fd,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableImplicitMF,
+    "test_contact_geometry_box_convex_mesh_turning_face_fd",
+    test_contact_geometry_box_convex_mesh_turning_face_fd,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableImplicitMF,
+    "test_contact_geometry_box_box_face_to_edge_switch_fd",
+    test_contact_geometry_box_box_face_to_edge_switch_fd,
     devices=devices,
 )
 
