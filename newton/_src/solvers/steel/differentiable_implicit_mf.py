@@ -985,6 +985,7 @@ def gmres_init_restart(
     active_rows: wp.array2d[int],
     active_count: wp.array[int],
     unsupported_flag: wp.array[int],
+    singular_flag: wp.array[int],
     b_vec: wp.array2d[float],
     y_au: wp.array2d[float],
     is_first: int,
@@ -996,7 +997,7 @@ def gmres_init_restart(
     """Initialize GMRES Arnoldi vector V[world, 0, :] = r / ||r|| where r = b - A u."""
     world = wp.tid()
     m_act = active_count[world]
-    if m_act <= COMPACT_MAX or unsupported_flag[world] > 0:
+    if m_act <= COMPACT_MAX or unsupported_flag[world] > 0 or singular_flag[world] > 0:
         converged[world] = 1
         return
     if is_first == 0 and converged[world] != 0:
@@ -1229,7 +1230,7 @@ def gmres_check_final_residual(
     """Verify final relative residual ||b - A u|| / ||b|| for m_act > 64; flag non-converged worlds as singular."""
     world = wp.tid()
     m_act = active_count[world]
-    if m_act <= COMPACT_MAX or unsupported_flag[world] > 0:
+    if m_act <= COMPACT_MAX or unsupported_flag[world] > 0 or singular_flag[world] > 0:
         return
     if converged[world] != 0:
         return
@@ -1285,6 +1286,7 @@ def gmres_copy_active_vec(
     active_rows: wp.array2d[int],
     active_count: wp.array[int],
     unsupported_flag: wp.array[int],
+    singular_flag: wp.array[int],
     src: wp.array2d[float],
     dst: wp.array2d[float],
     add_mode: int,
@@ -1292,7 +1294,7 @@ def gmres_copy_active_vec(
     """Copy or accumulate src into dst on active rows for worlds with m_act > 64."""
     world, a = wp.tid()
     m_act = active_count[world]
-    if m_act <= COMPACT_MAX or unsupported_flag[world] > 0 or a >= m_act:
+    if m_act <= COMPACT_MAX or unsupported_flag[world] > 0 or singular_flag[world] > 0 or a >= m_act:
         return
     i = active_rows[world, a]
     if add_mode != 0:

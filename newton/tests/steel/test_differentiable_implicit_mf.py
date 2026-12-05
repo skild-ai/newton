@@ -408,6 +408,85 @@ def test_matrix_free_gmres_refinement_and_error(test, device):
     test.assertTrue(np.all(np.isfinite(s0.joint_qd.grad.numpy())))
 
 
+def test_matrix_free_gmres_unconverged_correction_poisons_gradients(test, device):
+    """Non-converged GMRES correction solve flags the world unconverged and poisons gradients and error."""
+    from types import SimpleNamespace
+
+    from newton._src.solvers.steel.differentiable import DifferentiableStep
+    from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_MIMIC
+
+    n = 80
+    eps = 1e-6
+    rng = np.random.default_rng(7)
+    q_mat, _ = np.linalg.qr(rng.normal(size=(n, n)))
+    L = (q_mat @ np.diag(np.sqrt(np.geomspace(1e-6, 1.0, n)))).astype(np.float32)
+    C = L @ L.T
+
+    def _arr(x, dtype=wp.float32, grad=False):
+        return wp.array(np.asarray(x), dtype=dtype, device=device, requires_grad=grad)
+
+    def _zeros(shape, dtype=wp.float32, grad=False):
+        return wp.zeros(shape, dtype=dtype, device=device, requires_grad=grad)
+
+    step = DifferentiableStep.__new__(DifferentiableStep)
+    step.solver = SimpleNamespace(
+        model=SimpleNamespace(device=device),
+        _world_count=1,
+        _size_groups=[n],
+        _n_arts_by_size={n: 1},
+        _group_to_art={n: _arr([0], wp.int32)},
+        _art_to_world=_arr([0], wp.int32),
+        _iterations=1,
+        _regularization_enabled=False,
+        _contact_torsion_enabled=False,
+        _friction_anchors_enabled=False,
+    )
+    step.world_groups_by_size = {n: (_arr([0, 1], wp.int32), _arr([0], wp.int32))}
+    step._mf_implicit_scratch = None
+    step.implicit_regularization = eps
+    step.implicit_slide_tolerance = 1e-3
+    step.implicit_refinement = 0
+    step.world_diagnostics = True
+    step.production_forward = True
+    step._tiled_sweeps = False
+    step.implicit_status = _zeros(2, wp.int32)
+
+    lam = _arr(np.ones((1, n), dtype=np.float32), grad=True)
+    c = SimpleNamespace(
+        rows=n,
+        J={n: _arr(L[None], grad=True)},
+        Y={n: _arr(L[None], grad=True)},
+        diag=_arr(np.diag(C)[None], grad=True),
+        diag_raw=_arr(np.diag(C)[None]),
+        impulses=[None, lam],
+        row_type=_arr(np.full((1, n), PGS_CONSTRAINT_TYPE_MIMIC, dtype=np.int32), wp.int32),
+        row_parent=_zeros((1, n), wp.int32),
+        row_mu=_zeros((1, n)),
+        torsion_group=_zeros((1, n), wp.int32),
+        torsion_radius=_zeros((1, n)),
+        ring=_zeros((1, n), wp.int32),
+    )
+    rhs = _arr(-(C @ np.ones(n, dtype=np.float32))[None], grad=True)
+    count = _arr([n], wp.int32)
+    row_w = _zeros((1, n))
+    error = _zeros(1)
+    buf = SimpleNamespace(diagnostics=lambda: SimpleNamespace(implicit_error=error))
+
+    tape = wp.Tape()
+    with tape:
+        step._record_implicit_adjoint(buf, c, count, rhs, row_w)
+    seed = ((C + eps * np.diag(np.diag(C))) @ rng.normal(size=n)).astype(np.float32)
+    lam.grad.assign(seed[None])
+    tape.backward()
+    wp.synchronize_device(device)
+
+    status = step.implicit_status.numpy()
+    test.assertEqual(int(status[0]), 0)
+    test.assertGreater(int(status[1]), 0, f"Expected unconverged correction status > 0, got {status}")
+    test.assertTrue(np.isnan(error.numpy()[0]), f"Expected NaN implicit_error, got {error.numpy()[0]}")
+    test.assertTrue(np.all(np.isnan(rhs.grad.numpy())), "Expected NaN-poisoned rhs.grad on unconverged correction")
+
+
 class TestSteelDifferentiableImplicitMF(unittest.TestCase):
     pass
 
@@ -447,6 +526,12 @@ add_function_test(
     TestSteelDifferentiableImplicitMF,
     "test_matrix_free_gmres_refinement_and_error",
     test_matrix_free_gmres_refinement_and_error,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableImplicitMF,
+    "test_matrix_free_gmres_unconverged_correction_poisons_gradients",
+    test_matrix_free_gmres_unconverged_correction_poisons_gradients,
     devices=devices,
 )
 

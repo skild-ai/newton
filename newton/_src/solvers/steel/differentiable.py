@@ -2299,7 +2299,7 @@ class DifferentiableStep:
             if run_gmres:
                 K = int(implicit_mf.GMRES_K)
 
-                def _gmres_solve(rhs_vec: wp.array, sol_out: wp.array, check_fail: bool) -> None:
+                def _gmres_solve(rhs_vec: wp.array, sol_out: wp.array) -> None:
                     for restart in range(int(implicit_mf.GMRES_RESTARTS)):
                         if restart > 0:
                             _apply_mt_large(sol_out, scratch["y_tmp"])
@@ -2310,6 +2310,7 @@ class DifferentiableStep:
                                 scratch["active_rows"],
                                 scratch["active_count"],
                                 scratch["unsupported_flag"],
+                                scratch["singular_flag"],
                                 rhs_vec,
                                 scratch["y_tmp"],
                                 1 if restart == 0 else 0,
@@ -2475,24 +2476,23 @@ class DifferentiableStep:
                             outputs=[sol_out],
                             device=device,
                         )
-                    if check_fail:
-                        _apply_mt_large(sol_out, scratch["y_tmp"])
-                        wp.launch(
-                            implicit_mf.gmres_check_final_residual,
-                            dim=worlds,
-                            inputs=[
-                                scratch["active_rows"],
-                                scratch["active_count"],
-                                scratch["unsupported_flag"],
-                                rhs_vec,
-                                scratch["y_tmp"],
-                                scratch["b_norm_buf"],
-                            ],
-                            outputs=[scratch["converged"], scratch["singular_flag"]],
-                            device=device,
-                        )
+                    _apply_mt_large(sol_out, scratch["y_tmp"])
+                    wp.launch(
+                        implicit_mf.gmres_check_final_residual,
+                        dim=worlds,
+                        inputs=[
+                            scratch["active_rows"],
+                            scratch["active_count"],
+                            scratch["unsupported_flag"],
+                            rhs_vec,
+                            scratch["y_tmp"],
+                            scratch["b_norm_buf"],
+                        ],
+                        outputs=[scratch["converged"], scratch["singular_flag"]],
+                        device=device,
+                    )
 
-                _gmres_solve(lam.grad, scratch["u_full"], True)
+                _gmres_solve(lam.grad, scratch["u_full"])
 
                 corrections = self.implicit_refinement + (1 if error is not None else 0)
                 if corrections > 0:
@@ -2503,6 +2503,7 @@ class DifferentiableStep:
                             scratch["active_rows"],
                             scratch["active_count"],
                             scratch["unsupported_flag"],
+                            scratch["singular_flag"],
                             scratch["u_full"],
                             scratch["r_large"],
                             0,
@@ -2529,7 +2530,7 @@ class DifferentiableStep:
                             device=device,
                         )
                         scratch["delta_large"].zero_()
-                        _gmres_solve(scratch["w"], scratch["delta_large"], False)
+                        _gmres_solve(scratch["w"], scratch["delta_large"])
                         if correction < self.implicit_refinement:
                             wp.launch(
                                 implicit_mf.gmres_copy_active_vec,
@@ -2538,6 +2539,7 @@ class DifferentiableStep:
                                     scratch["active_rows"],
                                     scratch["active_count"],
                                     scratch["unsupported_flag"],
+                                    scratch["singular_flag"],
                                     scratch["delta_large"],
                                     scratch["u_full"],
                                     1,
@@ -2551,6 +2553,7 @@ class DifferentiableStep:
                                     scratch["active_rows"],
                                     scratch["active_count"],
                                     scratch["unsupported_flag"],
+                                    scratch["singular_flag"],
                                     scratch["delta_large"],
                                     scratch["r_large"],
                                     0,
