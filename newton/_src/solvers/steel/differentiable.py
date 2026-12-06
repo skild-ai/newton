@@ -5918,7 +5918,7 @@ def _prepare_contact_geometry(
     body_b = shape_body[s1]
     seg0 = wp.vec3(0.0, 0.0, 0.0)
     seg1 = wp.vec3(0.0, 0.0, 0.0)
-    if kind == 0 and (t0 == _GEO_BOX or t1 == _GEO_BOX):
+    if kind == 0 and (t0 == _GEO_BOX or t1 == _GEO_BOX) and t0 != _GEO_PLANE and t1 != _GEO_PLANE:
         a0 = int(0)
         a1 = int(0)
         n_loc0 = wp.vec3(0.0, 0.0, 0.0)
