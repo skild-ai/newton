@@ -2218,42 +2218,13 @@ def mf_forward_residual_gs_sweep(
     for i in range(m):
         kind = row_type[world, i]
         d = diag[world, i]
-        if d <= 0.0:
-            continue
-        if kind == PGS_CONSTRAINT_TYPE_CONTACT or kind == PGS_CONSTRAINT_TYPE_JOINT_LIMIT or kind == PGS_CONSTRAINT_TYPE_MIMIC:
-            wi = rhs[world, i]
-            for e in range(wg_start0[world], wg_start0[world + 1]):
-                g = wg_groups0[e]
-                for k in range(n_dofs0):
-                    wi += J0[g, i, k] * dv0[g, k]
-            if n_dofs1 > 0:
-                for e in range(wg_start1[world], wg_start1[world + 1]):
-                    g = wg_groups1[e]
-                    for k in range(n_dofs1):
-                        wi += J1[g, i, k] * dv1[g, k]
-            li = lam_out[world, i]
-            if kind == PGS_CONSTRAINT_TYPE_MIMIC:
-                target = li - wi / d
-            else:
-                comp = regularized_compliance(world, i, regularize, row_type, row_w) * d
-                target = wp.max(li - (wi + comp * li) / (d + comp), 0.0)
-            delta = target - li
-            lam_out[world, i] = target
-            dlam_out[world, i] = target - lam_in[world, i]
-            if delta != 0.0:
-                for e in range(wg_start0[world], wg_start0[world + 1]):
-                    g = wg_groups0[e]
-                    for k in range(n_dofs0):
-                        dv0[g, k] = dv0[g, k] + Y0[g, i, k] * delta
-                if n_dofs1 > 0:
-                    for e in range(wg_start1[world], wg_start1[world + 1]):
-                        g = wg_groups1[e]
-                        for k in range(n_dofs1):
-                            dv1[g, k] = dv1[g, k] + Y1[g, i, k] * delta
-        elif kind == PGS_CONSTRAINT_TYPE_FRICTION or kind == PGS_CONSTRAINT_TYPE_CONTACT_ROLLING:
+        if kind == PGS_CONSTRAINT_TYPE_FRICTION or kind == PGS_CONSTRAINT_TYPE_CONTACT_ROLLING:
             parent = row_parent[world, i]
             if i == pair_first_row(kind, parent) and i + 1 < m:
                 sib = i + 1
+                ds = diag[world, sib]
+                if d <= 0.0 and ds <= 0.0:
+                    continue
                 w0 = rhs[world, i]
                 w1 = rhs[world, sib]
                 for e in range(wg_start0[world], wg_start0[world + 1]):
@@ -2276,7 +2247,6 @@ def mf_forward_residual_gs_sweep(
                 radius = wp.max(row_mu[world, i] * load, 0.0)
                 l0 = lam_out[world, i]
                 l1 = lam_out[world, sib]
-                ds = diag[world, sib]
                 c01 = float(0.0)
                 for e in range(wg_start0[world], wg_start0[world + 1]):
                     g = wg_groups0[e]
@@ -2314,6 +2284,53 @@ def mf_forward_residual_gs_sweep(
                             g = wg_groups1[e]
                             for k in range(n_dofs1):
                                 dv1[g, k] = dv1[g, k] + Y1[g, i, k] * d0 + Y1[g, sib, k] * d1
+            continue
+        if d <= 0.0:
+            continue
+        if (
+            kind == PGS_CONSTRAINT_TYPE_CONTACT
+            or kind == PGS_CONSTRAINT_TYPE_JOINT_LIMIT
+            or kind == PGS_CONSTRAINT_TYPE_MIMIC
+            or kind == PGS_CONSTRAINT_TYPE_CONTACT_SPIN
+        ):
+            wi = rhs[world, i]
+            for e in range(wg_start0[world], wg_start0[world + 1]):
+                g = wg_groups0[e]
+                for k in range(n_dofs0):
+                    wi += J0[g, i, k] * dv0[g, k]
+            if n_dofs1 > 0:
+                for e in range(wg_start1[world], wg_start1[world + 1]):
+                    g = wg_groups1[e]
+                    for k in range(n_dofs1):
+                        wi += J1[g, i, k] * dv1[g, k]
+            li = lam_out[world, i]
+            if kind == PGS_CONSTRAINT_TYPE_MIMIC:
+                target = li - wi / d
+            elif kind == PGS_CONSTRAINT_TYPE_CONTACT_SPIN:
+                spin_load = lam_out[world, row_parent[world, i]]
+                if patches != 0:
+                    spin_load = float(0.0)
+                    for j in range(m):
+                        if _in_ring(row_type, ring, patches, world, row_parent[world, i], j):
+                            spin_load += lam_out[world, j]
+                spin_radius = wp.max(row_mu[world, i] * spin_load, 0.0)
+                target = wp.clamp(li - wi / d, -spin_radius, spin_radius)
+            else:
+                comp = regularized_compliance(world, i, regularize, row_type, row_w) * d
+                target = wp.max(li - (wi + comp * li) / (d + comp), 0.0)
+            delta = target - li
+            lam_out[world, i] = target
+            dlam_out[world, i] = target - lam_in[world, i]
+            if delta != 0.0:
+                for e in range(wg_start0[world], wg_start0[world + 1]):
+                    g = wg_groups0[e]
+                    for k in range(n_dofs0):
+                        dv0[g, k] = dv0[g, k] + Y0[g, i, k] * delta
+                if n_dofs1 > 0:
+                    for e in range(wg_start1[world], wg_start1[world + 1]):
+                        g = wg_groups1[e]
+                        for k in range(n_dofs1):
+                            dv1[g, k] = dv1[g, k] + Y1[g, i, k] * delta
 
 
 @wp.kernel

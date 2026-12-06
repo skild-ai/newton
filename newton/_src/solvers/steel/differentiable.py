@@ -2838,14 +2838,14 @@ class DifferentiableStep:
         solver = self.solver
         device = solver.model.device
         worlds, rows = solver._world_count, c.rows
-        if self._implicit_scratch is None:
+        if self._implicit_scratch is None or self._implicit_scratch[1].shape != (worlds, rows):
             self._implicit_scratch = (
                 wp.zeros((worlds, rows, rows), dtype=wp.float32, device=device),
                 wp.zeros((worlds, rows), dtype=wp.int32, device=device),
                 wp.zeros((worlds, rows), dtype=wp.int32, device=device),
                 *(wp.zeros((worlds, rows), dtype=wp.float32, device=device) for _ in range(3)),
             )
-        if self._barrier_scratch is None:
+        if self._barrier_scratch is None or self._barrier_scratch[3].shape != (worlds, rows):
             # The dense barrier matrices only hold systems up to barrier_max_slots.
             slots = max(self.barrier_max_slots, 1)
             self._barrier_scratch = (
