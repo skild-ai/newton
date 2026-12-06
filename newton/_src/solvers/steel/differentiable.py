@@ -583,7 +583,8 @@ class DifferentiableStep:
         # Cumulative [unsupported rows, singular pivots] seen by the implicit adjoint.
         self.implicit_status = wp.zeros(2, dtype=wp.int32, device=device)
         # Cumulative redundant/rank-deficient rows resolved via min-norm QR.
-        self.implicit_rank_deficient = wp.zeros(1, dtype=wp.int32, device=device)
+        # Cumulative [dropped_rank_sum, incompatible_rhs_worlds] for compact QR solves.
+        self.implicit_rank_deficient = wp.zeros(2, dtype=wp.int32, device=device)
         self.world_diagnostics = options.world_diagnostics
         self.contact_geometry_derivatives = options.contact_geometry_derivatives and options.pgs_adjoint == "implicit"
         self.zero_nonfinite_adjoints = options.zero_nonfinite_adjoints
@@ -5858,6 +5859,42 @@ def _eval_analytic_contact_geom(
         face_w = wp.transform_point(Xb, p1_ref_loc) + m1 * n_out
         p1_w = p0_w - wp.dot(p0_w - face_w, n_out) * n_out - m1 * n_out
         p1_out = wp.transform_point(wp.transform_inverse(Xb), p1_w)
+    elif kind == 8:
+        # Capsule 0 vs Sphere 1: differentiate closest point along capsule axis on-tape.
+        S0 = shape_transform[s0]
+        c0 = wp.transform_get_translation(S0)
+        ax0 = wp.quat_rotate(wp.transform_get_rotation(S0), wp.vec3(0.0, 0.0, 1.0))
+        hh0 = shape_scale[s0][1]
+        p1_w = wp.transform_point(Xb, seg1)
+        q0_a = wp.transform_point(wp.transform_inverse(Xa), p1_w)
+        p0_seg = c0 + wp.clamp(wp.dot(q0_a - c0, ax0), -hh0, hh0) * ax0
+        p0_w = wp.transform_point(Xa, p0_seg)
+        d = p1_w - p0_w
+        dist = wp.length(d)
+        if dist > 1.0e-6:
+            n_out = d / dist
+            r0 = wp.max(shape_scale[s0][0] - m0, 0.0)
+            r1 = wp.max(shape_scale[s1][0] - m1, 0.0)
+            p0_out = p0_seg + r0 * wp.quat_rotate_inv(wp.transform_get_rotation(Xa), n_out)
+            p1_out = seg1 - r1 * wp.quat_rotate_inv(wp.transform_get_rotation(Xb), n_out)
+    elif kind == 9:
+        # Sphere 0 vs Capsule 1: differentiate closest point along capsule axis on-tape.
+        S1 = shape_transform[s1]
+        c1 = wp.transform_get_translation(S1)
+        ax1 = wp.quat_rotate(wp.transform_get_rotation(S1), wp.vec3(0.0, 0.0, 1.0))
+        hh1 = shape_scale[s1][1]
+        p0_w = wp.transform_point(Xa, seg0)
+        q1_b = wp.transform_point(wp.transform_inverse(Xb), p0_w)
+        p1_seg = c1 + wp.clamp(wp.dot(q1_b - c1, ax1), -hh1, hh1) * ax1
+        p1_w = wp.transform_point(Xb, p1_seg)
+        d = p1_w - p0_w
+        dist = wp.length(d)
+        if dist > 1.0e-6:
+            n_out = d / dist
+            r0 = wp.max(shape_scale[s0][0] - m0, 0.0)
+            r1 = wp.max(shape_scale[s1][0] - m1, 0.0)
+            p0_out = seg0 + r0 * wp.quat_rotate_inv(wp.transform_get_rotation(Xa), n_out)
+            p1_out = p1_seg - r1 * wp.quat_rotate_inv(wp.transform_get_rotation(Xb), n_out)
     return p0_out, p1_out, n_out
 
 
@@ -5905,7 +5942,12 @@ def _prepare_contact_geometry(
     round1 = t1 == _GEO_SPHERE or t1 == _GEO_CAPSULE
     kind = int(0)
     if round0 and round1:
-        kind = 1
+        if t0 == _GEO_CAPSULE and t1 == _GEO_SPHERE:
+            kind = 8
+        elif t0 == _GEO_SPHERE and t1 == _GEO_CAPSULE:
+            kind = 9
+        else:
+            kind = 1
     elif round0 and t1 == _GEO_PLANE:
         kind = 2
     elif t0 == _GEO_PLANE and round1:
@@ -5959,7 +6001,11 @@ def _prepare_contact_geometry(
         if t0 == _GEO_CAPSULE:
             ax0 = wp.quat_rotate(wp.transform_get_rotation(S0), wp.vec3(0.0, 0.0, 1.0))
             hh0 = shape_scale[s0][1]
-            seg0 = c0 + wp.clamp(wp.dot(point0[c] - c0, ax0), -hh0, hh0) * ax0
+            proj0 = wp.dot(point0[c] - c0, ax0)
+            if (kind == 1 or kind == 4) and wp.abs(proj0) < hh0 - 1.0e-3:
+                geom_kind[c] = 0
+                return
+            seg0 = c0 + wp.clamp(proj0, -hh0, hh0) * ax0
         else:
             seg0 = c0
     elif t0 == _GEO_PLANE:
@@ -5975,7 +6021,11 @@ def _prepare_contact_geometry(
         if t1 == _GEO_CAPSULE:
             ax1 = wp.quat_rotate(wp.transform_get_rotation(S1), wp.vec3(0.0, 0.0, 1.0))
             hh1 = shape_scale[s1][1]
-            seg1 = c1 + wp.clamp(wp.dot(point1[c] - c1, ax1), -hh1, hh1) * ax1
+            proj1 = wp.dot(point1[c] - c1, ax1)
+            if (kind == 1 or kind == 5) and wp.abs(proj1) < hh1 - 1.0e-3:
+                geom_kind[c] = 0
+                return
+            seg1 = c1 + wp.clamp(proj1, -hh1, hh1) * ax1
         else:
             seg1 = c1
     elif t1 == _GEO_PLANE:

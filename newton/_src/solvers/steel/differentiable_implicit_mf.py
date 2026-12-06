@@ -491,6 +491,14 @@ def _qr_apply_solve(
         rhs[world, k] = rhs[world, k] - s
         for i in range(k + 1, m_act):
             rhs[world, i] = rhs[world, i] - s * M_small[world, i, k]
+    total_sq = float(0.0)
+    tail_sq = float(0.0)
+    for i in range(m_act):
+        ri = rhs[world, i]
+        total_sq += ri * ri
+        if i >= rank:
+            tail_sq += ri * ri
+    incompat_ratio = wp.sqrt(tail_sq / wp.max(total_sq, 1.0e-30))
     for i in range(rank, m_act):
         rhs[world, i] = 0.0
     for kk in range(rank):
@@ -513,6 +521,7 @@ def _qr_apply_solve(
                 rhs[world, j] = rhs[world, j] - s * M_small[world, k, j]
     for i in range(m_act):
         u_out[world, perm_small[world, i]] = rhs[world, i]
+    return incompat_ratio
 
 
 @wp.func
@@ -543,6 +552,16 @@ def _qr_apply_solve_tiled(
         for i in range(k + 1 + ((lane - (k + 1) % LANES + LANES) % LANES), m_act, LANES):
             rhs[world, i] = rhs[world, i] - s * M_small[world, i, k]
         _barrier()
+    total_part = float(0.0)
+    tail_part = float(0.0)
+    for i in range(lane, m_act, LANES):
+        ri = rhs[world, i]
+        total_part += ri * ri
+        if i >= rank:
+            tail_part += ri * ri
+    total_sq = wp.tile_extract(wp.tile_sum(wp.tile(total_part)), 0)
+    tail_sq = wp.tile_extract(wp.tile_sum(wp.tile(tail_part)), 0)
+    incompat_ratio = wp.sqrt(tail_sq / wp.max(total_sq, 1.0e-30))
     for i in range(rank + ((lane - rank % LANES + LANES) % LANES), m_act, LANES):
         rhs[world, i] = 0.0
     _barrier()
@@ -571,6 +590,7 @@ def _qr_apply_solve_tiled(
     for i in range(lane, m_act, LANES):
         u_out[world, perm_small[world, i]] = rhs[world, i]
     _barrier()
+    return incompat_ratio
 
 
 @wp.kernel
@@ -615,7 +635,11 @@ def mf_compact_qr_solve(
     rank_def_flag: wp.array[int],
     error: wp.array[float],
 ):
-    """Build M_AA^T, factor with column-pivoted Householder QR + min-norm RZ completion for m_act <= 64."""
+    """Build M_AA^T, factor with row-equilibrated column-pivoted QR + RZ min-norm for m_act <= 64.
+
+    Consistent RHS returns min-norm M_AA^{T+} b; incompatible RHS returns argmin_{||u||} ||D^{-1}(M_AA^T u - b)||
+    and sets bit 16 of rank_def_flag (counted in implicit_rank_deficient[1]) when ||Q_2^T D^{-1} b|| / ||D^{-1} b|| > 1e-3.
+    """
     world = wp.tid()
     m_act = active_count[world]
     if m_act == 0 or m_act > COMPACT_MAX or unsupported_flag[world] > 0:
@@ -796,7 +820,7 @@ def mf_compact_qr_solve(
                 for j in range(rank, m_act):
                     M_small[world, i, j] = M_small[world, i, j] - s * M_small[world, k, j]
 
-    _qr_apply_solve(M_small, perm_small, row_scale, q_tau, rz_tau, world, m_act, rank, r_small, u_small)
+    incompat = _qr_apply_solve(M_small, perm_small, row_scale, q_tau, rz_tau, world, m_act, rank, r_small, u_small)
 
     corrections = refinement
     if error and regularization > 0.0:
@@ -831,7 +855,8 @@ def mf_compact_qr_solve(
             failed = 1
         u_full[world, active_rows[world, a]] = ua
     singular_flag[world] = failed
-    rank_def_flag[world] = (m_act - rank) if failed == 0 else 0
+    incompat_bit = 65536 if (rank < m_act and incompat > 1.0e-3) else 0
+    rank_def_flag[world] = ((m_act - rank) | incompat_bit) if failed == 0 else 0
 
 
 @wp.kernel
@@ -876,7 +901,11 @@ def mf_compact_qr_solve_tiled(
     rank_def_flag: wp.array[int],
     error: wp.array[float],
 ):
-    """Warp-tiled column-pivoted Householder QR + min-norm RZ solve for m_act <= 64 (one warp per world)."""
+    """Warp-tiled row-equilibrated column-pivoted QR + RZ min-norm solve for m_act <= 64 (one warp per world).
+
+    Consistent RHS returns min-norm M_AA^{T+} b; incompatible RHS returns argmin_{||u||} ||D^{-1}(M_AA^T u - b)||
+    and sets bit 16 of rank_def_flag (counted in implicit_rank_deficient[1]) when ||Q_2^T D^{-1} b|| / ||D^{-1} b|| > 1e-3.
+    """
     world, lane = wp.tid()
     m_act = active_count[world]
     if m_act == 0 or m_act > COMPACT_MAX or unsupported_flag[world] > 0:
@@ -1072,7 +1101,7 @@ def mf_compact_qr_solve_tiled(
                     M_small[world, i, j] = M_small[world, i, j] - s * M_small[world, k, j]
             _barrier()
 
-    _qr_apply_solve_tiled(M_small, perm_small, row_scale, q_tau, rz_tau, world, lane, m_act, rank, r_small, u_small)
+    incompat = _qr_apply_solve_tiled(M_small, perm_small, row_scale, q_tau, rz_tau, world, lane, m_act, rank, r_small, u_small)
 
     corrections = refinement
     if error and regularization > 0.0:
@@ -1117,7 +1146,8 @@ def mf_compact_qr_solve_tiled(
     failed = int(wp.tile_extract(wp.tile_sum(wp.tile(bad_part)), 0) > 0)
     if lane == 0:
         singular_flag[world] = failed
-        rank_def_flag[world] = (m_act - rank) if failed == 0 else 0
+        incompat_bit = 65536 if (rank < m_act and incompat > 1.0e-3) else 0
+        rank_def_flag[world] = ((m_act - rank) | incompat_bit) if failed == 0 else 0
 
 
 @wp.kernel
@@ -2087,8 +2117,11 @@ def mf_compute_b_bar(
         wp.atomic_add(status, 1, sing)
         return
     rdef = rank_def_flag[world]
-    if rdef > 0:
-        wp.atomic_add(rank_def_status, 0, rdef)
+    dropped = rdef & 65535
+    if dropped > 0:
+        wp.atomic_add(rank_def_status, 0, dropped)
+    if (rdef & 65536) != 0:
+        wp.atomic_add(rank_def_status, 1, 1)
 
     for i in range(m):
         cls = row_class[world, i]
