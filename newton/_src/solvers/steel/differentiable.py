@@ -6002,7 +6002,7 @@ def _prepare_contact_geometry(
             ax0 = wp.quat_rotate(wp.transform_get_rotation(S0), wp.vec3(0.0, 0.0, 1.0))
             hh0 = shape_scale[s0][1]
             proj0 = wp.dot(point0[c] - c0, ax0)
-            if (kind == 1 or kind == 4) and wp.abs(proj0) < hh0 - 1.0e-3:
+            if (kind == 1 or kind == 4) and wp.abs(proj0) <= hh0 + 1.0e-4 * wp.max(shape_scale[s0][0], hh0):
                 geom_kind[c] = 0
                 return
             seg0 = c0 + wp.clamp(proj0, -hh0, hh0) * ax0
@@ -6022,7 +6022,7 @@ def _prepare_contact_geometry(
             ax1 = wp.quat_rotate(wp.transform_get_rotation(S1), wp.vec3(0.0, 0.0, 1.0))
             hh1 = shape_scale[s1][1]
             proj1 = wp.dot(point1[c] - c1, ax1)
-            if (kind == 1 or kind == 5) and wp.abs(proj1) < hh1 - 1.0e-3:
+            if (kind == 1 or kind == 5) and wp.abs(proj1) <= hh1 + 1.0e-4 * wp.max(shape_scale[s1][0], hh1):
                 geom_kind[c] = 0
                 return
             seg1 = c1 + wp.clamp(proj1, -hh1, hh1) * ax1

@@ -1549,7 +1549,7 @@ def test_matrix_free_qr_incompatible_rhs_and_near_threshold(test, device):
     def _zeros(shape, dtype=wp.float32, grad=False):
         return wp.zeros(shape, dtype=dtype, device=device, requires_grad=grad)
 
-    def _solve_case(L_mat, seed_vec):
+    def _solve_case(L_mat, seed_vec, tiled: bool):
         n = L_mat.shape[0]
         C_mat = L_mat @ L_mat.T
         step = DifferentiableStep.__new__(DifferentiableStep)
@@ -1572,7 +1572,7 @@ def test_matrix_free_qr_incompatible_rhs_and_near_threshold(test, device):
         step.implicit_refinement = 0
         step.world_diagnostics = False
         step.production_forward = True
-        step._tiled_sweeps = False
+        step._tiled_sweeps = tiled
         step.implicit_status = _zeros(2, wp.int32)
         step.implicit_rank_deficient = _zeros(2, wp.int32)
 
@@ -1602,33 +1602,107 @@ def test_matrix_free_qr_incompatible_rhs_and_near_threshold(test, device):
         lam.grad.assign(np.asarray(seed_vec, dtype=np.float32)[None])
         tape.backward()
         wp.synchronize_device(device)
+        test.assertEqual(step._tiled_sweeps, tiled)
         return -rhs.grad.numpy()[0].copy(), step.implicit_status.numpy().tolist(), step.implicit_rank_deficient.numpy().tolist()
 
-    # 1. Rank-1 matrix C = [[1, 2], [2, 4]]: compatible b=[1, 2] vs incompatible b=[1, 0].
-    L_rank1 = np.array([[1.0, 0.0], [2.0, 0.0]], dtype=np.float32)
-    u_compat, st_c, rd_c = _solve_case(L_rank1, [1.0, 2.0])
-    test.assertEqual(st_c, [0, 0])
-    test.assertEqual(rd_c, [1, 0])
-    np.testing.assert_allclose(u_compat, [0.2, 0.4], atol=1.0e-5)
+    tiled_modes = (False, True) if wp.get_device(device).is_cuda else (False,)
+    for tiled in tiled_modes:
+        # 1. Rank-1 matrix C = [[1, 2], [2, 4]]: compatible b=[1, 2] vs incompatible b=[1, 0].
+        L_rank1 = np.array([[1.0, 0.0], [2.0, 0.0]], dtype=np.float32)
+        u_compat, st_c, rd_c = _solve_case(L_rank1, [1.0, 2.0], tiled)
+        test.assertEqual(st_c, [0, 0])
+        test.assertEqual(rd_c, [1, 0])
+        np.testing.assert_allclose(u_compat, [0.2, 0.4], atol=1.0e-5)
 
-    u_incompat, st_i, rd_i = _solve_case(L_rank1, [1.0, 0.0])
-    test.assertEqual(st_i, [0, 0])
-    test.assertEqual(rd_i, [1, 1])
-    # Row-equilibrated weighted min-norm projection: D = diag(sqrt(5), 2*sqrt(5)).
-    np.testing.assert_allclose(u_incompat, [0.1, 0.2], atol=1.0e-5)
+        u_incompat, st_i, rd_i = _solve_case(L_rank1, [1.0, 0.0], tiled)
+        test.assertEqual(st_i, [0, 0])
+        test.assertEqual(rd_i, [1, 1])
+        # Row-equilibrated weighted min-norm projection: D = diag(sqrt(5), 2*sqrt(5)).
+        np.testing.assert_allclose(u_incompat, [0.1, 0.2], atol=1.0e-5)
 
-    # 2. Near-rank-threshold (rank_tol = m_act * eps_fp32 * ||A_eq||_F) after row equilibration.
-    L_above = np.array([[1.0, 0.0], [1.0, 1.0e-2]], dtype=np.float32)
-    u_above, st_a, rd_a = _solve_case(L_above, [1.0, 1.0])
-    test.assertEqual(st_a, [0, 0])
-    test.assertEqual(rd_a, [0, 0])
-    np.testing.assert_allclose(L_above @ (L_above.T @ u_above), [1.0, 1.0], rtol=1.0e-3, atol=1.0e-4)
+        # 2. Near-rank-threshold (rank_tol = m_act * eps_fp32 * ||A_eq||_F) after row equilibration.
+        L_above = np.array([[1.0, 0.0], [1.0, 1.0e-2]], dtype=np.float32)
+        u_above, st_a, rd_a = _solve_case(L_above, [1.0, 1.0], tiled)
+        test.assertEqual(st_a, [0, 0])
+        test.assertEqual(rd_a, [0, 0])
+        np.testing.assert_allclose(L_above @ (L_above.T @ u_above), [1.0, 1.0], rtol=1.0e-3, atol=1.0e-4)
 
-    L_below = np.array([[1.0, 0.0], [1.0, 2.0e-4]], dtype=np.float32)
-    u_below, st_b, rd_b = _solve_case(L_below, [1.0, 0.0])
-    test.assertEqual(st_b, [0, 0])
-    test.assertEqual(rd_b, [1, 1])
-    np.testing.assert_allclose(u_below, [0.25, 0.25], atol=1.0e-3)
+        L_below = np.array([[1.0, 0.0], [1.0, 2.0e-4]], dtype=np.float32)
+        u_below, st_b, rd_b = _solve_case(L_below, [1.0, 0.0], tiled)
+        test.assertEqual(st_b, [0, 0])
+        test.assertEqual(rd_b, [1, 1])
+        np.testing.assert_allclose(u_below, [0.25, 0.25], atol=1.0e-3)
+
+
+def test_contact_geometry_short_capsule_side_fd(test, device):
+    """Short perpendicular capsules (hh=0.0005 < 1mm) touching on their sides must fall back and match FD=0."""
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.add_shape_capsule(
+        -1,
+        xform=wp.transform((0.0, 0.0, 0.0), wp.quat_identity()),
+        radius=0.1,
+        half_height=0.0005,
+        cfg=newton.ModelBuilder.ShapeConfig(mu=0.0),
+    )
+    q_y = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), float(np.pi * 0.5))
+    b0 = builder.add_body(xform=wp.transform((0.19, 0.0, 0.0), q_y), mass=1.0)
+    builder.add_shape_capsule(b0, radius=0.1, half_height=0.0005, cfg=newton.ModelBuilder.ShapeConfig(mu=0.0))
+    model = builder.finalize(device=device, requires_grad=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=True)
+    solver = SolverSteel(
+        model,
+        iterations=32,
+        articulation_constraint_max=64,
+        nesterov_momentum=False,
+        contact_warmstart=False,
+        friction_anchor_beta=0.0,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        differentiable=True,
+        differentiable_options=DifferentiableOptions(
+            pgs_adjoint="implicit",
+            forward="production",
+            implicit_regularization=0.0,
+            contact_geometry_derivatives=True,
+            world_diagnostics=True,
+        ),
+    )
+
+    q_base = np.array([0.19, 0.0, 0.0, float(q_y[0]), float(q_y[1]), float(q_y[2]), float(q_y[3])], dtype=np.float32)
+    qd_base = np.array([-1.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    seed_qd = np.array([0.0, 0.0, 1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+    def _loss_at(z_val: float) -> float:
+        s0, s1 = model.state(requires_grad=False), model.state(requires_grad=False)
+        ctrl = model.control(requires_grad=False)
+        q = q_base.copy()
+        q[2] = z_val
+        s0.joint_q.assign(q)
+        s0.joint_qd.assign(qd_base)
+        newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+        contacts = pipeline.contacts()
+        pipeline.collide(s0, contacts)
+        solver.step(s0, s1, ctrl, contacts, 1.0 / 60.0)
+        return float(np.dot(s1.joint_qd.numpy(), seed_qd))
+
+    eps = 2.0e-4
+    fd_dz = (_loss_at(eps) - _loss_at(-eps)) / (2.0 * eps)
+
+    s0, s1 = model.state(requires_grad=True), model.state(requires_grad=True)
+    ctrl = model.control(requires_grad=True)
+    s0.joint_q.assign(q_base)
+    s0.joint_qd.assign(qd_base)
+    newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+    contacts = pipeline.contacts()
+    tape = wp.Tape()
+    with tape:
+        pipeline.collide(s0, contacts)
+        solver.step(s0, s1, ctrl, contacts, 1.0 / 60.0)
+    s1.joint_qd.grad.assign(seed_qd)
+    tape.backward()
+    wp.synchronize_device(device)
+    analytic_dz = float(s0.joint_q.grad.numpy()[2])
+    test.assertAlmostEqual(fd_dz, 0.0, delta=1.0e-3)
+    test.assertAlmostEqual(analytic_dz, fd_dz, delta=1.0e-3)
 
 
 class TestSteelDifferentiableImplicitMF(unittest.TestCase):
@@ -1766,6 +1840,12 @@ add_function_test(
     TestSteelDifferentiableImplicitMF,
     "test_matrix_free_qr_incompatible_rhs_and_near_threshold",
     test_matrix_free_qr_incompatible_rhs_and_near_threshold,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableImplicitMF,
+    "test_contact_geometry_short_capsule_side_fd",
+    test_contact_geometry_short_capsule_side_fd,
     devices=devices,
 )
 
