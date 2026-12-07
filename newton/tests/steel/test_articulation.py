@@ -5710,6 +5710,25 @@ def test_dense_direct_closure_solve_is_as_accurate_as_the_block_solve(test, devi
     test.assertLess(dense.mean() / block.mean(), 1.25)
 
 
+def _checked_sweep(test, original, solver, G, *args):
+    """Run ``original`` (``closure_direct_compact.launch_sweeps``) and require one tiled launch of ``ceil(W / G)`` warps.
+
+    The launch's ``dim`` is recorded from ``wp.launch_tiled`` itself, so a sweep that ignores the packing (one warp per
+    world, or another number of worlds per warp) fails here even when its results match.
+    """
+    dims = []
+    launch_tiled = wp.launch_tiled
+
+    def recorded(*a, **kw):
+        dims.append(list(kw["dim"] if "dim" in kw else a[1]))
+        return launch_tiled(*a, **kw)
+
+    with mock.patch.object(wp, "launch_tiled", recorded):
+        original(solver, *args)
+    W = solver._closure_direct_sparse.W
+    test.assertEqual(dims, [[-(-W // G)]], msg=f"G={G} sweep launch over {W} worlds")
+
+
 def _packed_sweeps(test, G, record=None):
     """A ``closure_direct_compact.launch_sweeps`` that runs every sweep unpacked and with ``G`` worlds per warp.
 
@@ -5721,7 +5740,6 @@ def _packed_sweeps(test, G, record=None):
     from newton._src.solvers.steel import closure_direct_compact  # noqa: PLC0415
 
     original = closure_direct_compact.launch_sweeps
-    launch_tiled = wp.launch_tiled
 
     def run(s, rhs, iterations, friction_start_iteration):
         buf = s._closure_direct_sparse
@@ -5733,15 +5751,7 @@ def _packed_sweeps(test, G, record=None):
                 getattr(s, k).assign(v)
             buf.status.assign(status)
             buf.compact_g = g
-            dims = []
-
-            def recorded(*args, dims=dims, **kwargs):
-                dims.append(list(kwargs["dim"] if "dim" in kwargs else args[1]))
-                return launch_tiled(*args, **kwargs)
-
-            with mock.patch.object(wp, "launch_tiled", recorded):
-                original(s, rhs, iterations, friction_start_iteration)
-            test.assertEqual(dims, [[-(-buf.W // g)]], msg=f"G={g} sweep launch over {buf.W} worlds")
+            _checked_sweep(test, original, s, g, rhs, iterations, friction_start_iteration)
             out[g] = {k: getattr(s, k).numpy().astype(np.float64) for k in before}
             out[g]["_v_out"] -= before["_v_out"]
             out[g]["status"] = buf.status.numpy()
@@ -5790,20 +5800,27 @@ def test_packed_contact_sweep_handles_partial_warps_and_uneven_contacts(test, de
     last warp holds two worlds. Each world's trajectory and last impulses equal the unpacked run's bitwise (each
     world's support fits its 8 lanes), and a packed run repeats bitwise (``RUN_TO_RUN``), also at 16 worlds per warp
     (2 lanes each), where the sums differ from the unpacked run's in rounding: the landing amplifies that to 0.11 mm
-    at its peak (step 109), and the four-bars come to rest within 3.3e-6 m of the unpacked run.
+    at its peak (step 109), and the four-bars come to rest within 3.3e-6 m of the unpacked run. Every sweep is one
+    launch of ``ceil(6 / G)`` warps: 6 unpacked, 2 at G = 4 and 1 at G = 16.
     """
     from newton._src.solvers.steel import closure_direct_compact  # noqa: PLC0415
 
     heights = [0.0, 0.15, 0.03, 0.3, 0.08, 0.2]
     overrides = {**_SPARSE_ELIM, "closure_direct_eps": 1.0e-3, "closure_direct_contact_sweeps": 4}
     counts = []
+    swept = []
     original = closure_direct_compact.launch_sweeps
 
-    def count(s, *args):
-        counts.append(s._constraint_count.numpy() - s._closure_direct_sparse.cbase.numpy())
-        original(s, *args)
+    def sweeps(G, rows=None):
+        def run(s, *args):
+            if rows is not None:
+                rows.append(s._constraint_count.numpy() - s._closure_direct_sparse.cbase.numpy())
+            _checked_sweep(test, original, s, G, *args)
+            swept.append(G)
 
-    with mock.patch.object(closure_direct_compact, "launch_sweeps", count):
+        return run
+
+    with mock.patch.object(closure_direct_compact, "launch_sweeps", sweeps(1, counts)):
         _, unpacked, unpacked_last = _four_bar_drop(device, overrides, 2, worlds=6, heights=heights)
     rows = np.maximum(np.asarray(counts), 0)
     # The test's premise: warp mates (worlds 0-3, 4-5 at G = 4) differ in contact count, and some have none.
@@ -5811,10 +5828,13 @@ def test_packed_contact_sweep_handles_partial_warps_and_uneven_contacts(test, de
     test.assertTrue(any(((m == 0).any(axis=1) & (m > 0).any(axis=1)).any() for m in mates))
     test.assertTrue(any(((m.min(axis=1) > 0) & (m.min(axis=1) != m.max(axis=1))).any() for m in mates))
     for G in (4, 16):
-        packed = [
-            _four_bar_drop(device, {**overrides, "closure_compact_worlds_per_warp": G}, 2, worlds=6, heights=heights)
-            for _ in range(2)
-        ]
+        with mock.patch.object(closure_direct_compact, "launch_sweeps", sweeps(G)):
+            packed = [
+                _four_bar_drop(
+                    device, {**overrides, "closure_compact_worlds_per_warp": G}, 2, worlds=6, heights=heights
+                )
+                for _ in range(2)
+            ]
         test.assertEqual(packed[0][0]._closure_direct_sparse.compact_g, G)
         others = {"repeat": packed[1][1:]}
         if G == 4:
@@ -5827,6 +5847,7 @@ def test_packed_contact_sweep_handles_partial_warps_and_uneven_contacts(test, de
         apart = np.linalg.norm(packed[0][1] - unpacked, axis=2)
         test.assertLess(apart.max(), 5.0e-4)
         test.assertLess(apart[-1].max(), 2.0e-5)
+    test.assertEqual(sorted(set(swept)), [1, 4, 16])
 
 
 def test_packed_contact_sweep_sizes_shared_memory_from_the_device(test, device):
