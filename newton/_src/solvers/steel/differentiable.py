@@ -5696,6 +5696,7 @@ _GEO_PLANE = wp.constant(1)
 _GEO_SPHERE = wp.constant(3)
 _GEO_CAPSULE = wp.constant(4)
 _GEO_BOX = wp.constant(7)
+_GEO_CONVEX_MESH = wp.constant(10)
 
 
 @wp.func
@@ -5960,7 +5961,10 @@ def _prepare_contact_geometry(
     body_b = shape_body[s1]
     seg0 = wp.vec3(0.0, 0.0, 0.0)
     seg1 = wp.vec3(0.0, 0.0, 0.0)
-    if kind == 0 and (t0 == _GEO_BOX or t1 == _GEO_BOX) and t0 != _GEO_PLANE and t1 != _GEO_PLANE:
+    box_pair = (t0 == _GEO_BOX and (t1 == _GEO_BOX or t1 == _GEO_CONVEX_MESH)) or (
+        t1 == _GEO_BOX and (t0 == _GEO_BOX or t0 == _GEO_CONVEX_MESH)
+    )
+    if kind == 0 and box_pair:
         a0 = int(0)
         a1 = int(0)
         n_loc0 = wp.vec3(0.0, 0.0, 0.0)
@@ -6001,7 +6005,10 @@ def _prepare_contact_geometry(
         if t0 == _GEO_CAPSULE:
             ax0 = wp.quat_rotate(wp.transform_get_rotation(S0), wp.vec3(0.0, 0.0, 1.0))
             hh0 = shape_scale[s0][1]
-            proj0 = wp.dot(point0[c] - c0, ax0)
+            Xa = _body_xform(body_a, body_q)
+            n_loc0 = wp.quat_rotate_inv(wp.transform_get_rotation(Xa), contact_normal[c])
+            p0_surf = point0[c] + margin0[c] * n_loc0
+            proj0 = wp.dot(p0_surf - c0, ax0)
             if (kind == 1 or kind == 4) and wp.abs(proj0) <= hh0 + 1.0e-4 * wp.max(shape_scale[s0][0], hh0):
                 geom_kind[c] = 0
                 return
@@ -6021,7 +6028,10 @@ def _prepare_contact_geometry(
         if t1 == _GEO_CAPSULE:
             ax1 = wp.quat_rotate(wp.transform_get_rotation(S1), wp.vec3(0.0, 0.0, 1.0))
             hh1 = shape_scale[s1][1]
-            proj1 = wp.dot(point1[c] - c1, ax1)
+            Xb = _body_xform(body_b, body_q)
+            n_loc1 = wp.quat_rotate_inv(wp.transform_get_rotation(Xb), contact_normal[c])
+            p1_surf = point1[c] - margin1[c] * n_loc1
+            proj1 = wp.dot(p1_surf - c1, ax1)
             if (kind == 1 or kind == 5) and wp.abs(proj1) <= hh1 + 1.0e-4 * wp.max(shape_scale[s1][0], hh1):
                 geom_kind[c] = 0
                 return

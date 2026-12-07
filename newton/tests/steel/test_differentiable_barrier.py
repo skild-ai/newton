@@ -390,7 +390,7 @@ def test_barrier_stick_slip_is_smooth(test, device):
 
 
 def test_barrier_redundant_supports_stay_finite(test, device):
-    """Two hinged boxes on eight corners: rank-deficient rows that make the unregularized hard adjoint singular."""
+    """Two hinged boxes on eight corners: rank-deficient rows stay finite for both barrier and QR-implicit adjoints."""
     model = _build_box_chain_on_plane(device)
     pipeline = newton.CollisionPipeline(model, rigid_contact_max=32)
     rng = np.random.default_rng(5)
@@ -421,9 +421,8 @@ def test_barrier_redundant_supports_stay_finite(test, device):
         results[adjoint] = (states[0].joint_qd.grad.numpy().copy(), solver)
     hard_grad, hard_solver = results["implicit"]
     barrier_grad, barrier_solver = results["barrier"]
-    test.assertTrue(
-        not np.all(np.isfinite(hard_grad)) or int(hard_solver._differentiable_step.implicit_status.numpy()[1]) > 0
-    )
+    test.assertTrue(np.all(np.isfinite(hard_grad)))
+    test.assertEqual(int(hard_solver._differentiable_step.implicit_status.numpy()[1]), 0)
     test.assertTrue(np.all(np.isfinite(barrier_grad)))
     test.assertLess(np.abs(barrier_grad).max(), 1.0e3)
     test.assertEqual(int(barrier_solver._differentiable_step.barrier_status.numpy()[2]), 0)
