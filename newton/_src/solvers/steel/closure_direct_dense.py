@@ -58,6 +58,11 @@ at small world counts on mechanisms without contacts. Measured on an RTX PRO 600
   faster from 4,096.
 
 Compiling the kernel takes about 10 s up to 600 entries, 85 s at 630 for a full factor and 190 s at 946.
+
+Because the choice depends on the world count, the same world can take the block solve in a batch of 2,048 worlds and
+this kernel in one of 4,096, and since the two differ in float32 summation order the runs part at rounding (rerunning
+one world of a large batch to debug it, for example). ``closure_direct_dense_max_dofs`` pins the choice for every
+world count.
 """
 
 DENSE_THREADS = 64
