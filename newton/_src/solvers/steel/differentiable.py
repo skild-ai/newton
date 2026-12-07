@@ -23,6 +23,7 @@ from ...geometry.utils import scan_with_total
 from ...sim import Contacts, Control, Model, State
 from ...sim.articulation import eval_fk
 from ...sim.enums import BodyFlags, JointType
+from . import differentiable_implicit_mf as implicit_mf
 from . import differentiable_rows_adjoint as rows_adjoint
 from .contact_angular_friction import free_rigid_friction_modes
 from .contact_torsion import _contact_groups, _flag_torsion_overflow, _group_budget, validate_torsion_step
@@ -475,10 +476,23 @@ class DifferentiableStep:
             self.crba_dofs[size] = wp.array(dofs.reshape(len(arts), size, size * 2), dtype=wp.int32, device=device)
             self.crba_gathers[size] = _crba_gathers(body, dofs, dof_start[arts], model.body_count, device)
         self.mass_update_mask = wp.ones(model.articulation_count, dtype=wp.int32, device=device)
-        # Ordered rows: each size group's articulations listed per world, for the fixed-order sums.
+        # Ordered rows / matrix-free implicit adjoint: each size group's articulations listed per world.
+        art_world = solver._art_to_world.numpy()
+        art_dofs = solver._articulation_H_rows.numpy()
+        valid_art = art_world >= 0
+        self._dofs_per_world = (
+            int(np.bincount(art_world[valid_art], weights=art_dofs[valid_art], minlength=solver._world_count).max())
+            if np.any(valid_art)
+            else 0
+        )
+        self._mimics_per_world = 0
+        if solver._mimic_count:
+            mimic_world = solver._mimic_world.numpy()
+            valid_m = mimic_world >= 0
+            if np.any(valid_m):
+                self._mimics_per_world = int(np.bincount(mimic_world[valid_m], minlength=solver._world_count).max())
         self.world_groups_by_size = {}
-        if solver._ordered_rows:
-            art_world = solver._art_to_world.numpy()
+        if solver._ordered_rows or options.pgs_adjoint == "implicit":
             for size in solver._size_groups:
                 group_world = art_world[solver._group_to_art[size].numpy()].astype(np.int64)
                 listed = np.flatnonzero(group_world >= 0)
@@ -491,6 +505,24 @@ class DifferentiableStep:
                 )
         # body_dof_chain[body, d]: DOF d of the body's articulation moves the body (its joint chain).
         body_art = solver._body_to_articulation.numpy()
+        self._free_bodies_per_world = 0
+        if solver._has_free_rigid_bodies and solver._free_rigid_body_count:
+            fb_world = art_world[body_art[solver._free_rigid_body_indices.numpy()]]
+            valid_fb = fb_world >= 0
+            if np.any(valid_fb):
+                self._free_bodies_per_world = int(np.bincount(fb_world[valid_fb], minlength=solver._world_count).max())
+        if solver._enable_joint_limits:
+            # Topology-based upper bound (2 sides per limitable DOF); remains valid under in-place limit edits.
+            q_idx = solver._joint_limit_q_index.numpy()
+            lim_counts = np.zeros(solver._world_count, dtype=np.int64)
+            for art in np.flatnonzero(valid_art):
+                w = int(art_world[art])
+                d0 = int(dof_start[art])
+                n_d = int(art_dofs[art])
+                lim_counts[w] += 2 * int(np.count_nonzero(q_idx[d0 : d0 + n_d] >= 0))
+            self._limit_rows_per_world = int(lim_counts.max()) if solver._world_count > 0 else 0
+        else:
+            self._limit_rows_per_world = 0
         max_size = max(solver._size_groups, default=1)
         chain = np.zeros((max(model.body_count, 1), max_size), dtype=np.int32)
         for body, body_joint in body_to_joint.items():
@@ -514,6 +546,10 @@ class DifferentiableStep:
         self.implicit_refinement = options.implicit_refinement
         self.implicit_slide_tolerance = 1.0e-3
         self._implicit_scratch = None
+        self._mf_implicit_scratch = None
+        self._y_tmp_scratch = {}
+        self._shared_Y = {}
+        self._shared_row_grad_pools = {}
         self._hinv_adjoint_scratch = {}
         self._torsion_gather_scratch = None
         self._solve_adjoint_scratch = {}
@@ -553,12 +589,71 @@ class DifferentiableStep:
         self.forward_residual_policy = options.forward_residual_policy
         self.forward_refine_sweeps = options.forward_refine_sweeps
         self.zero_unconverged = self.production_forward and options.forward_residual_policy != "flag"
+        self._matrix_free_implicit = self.pgs_adjoint == "implicit"
+        has_vlim = solver._enable_joint_velocity_limits or (
+            solver._has_free_rigid_bodies and solver._has_rigid_body_velocity_limits
+        )
+        self._skip_dense_C = (
+            self._matrix_free_implicit
+            and self.production_forward
+            and self.forward_residual_policy != "refine"
+            and len(solver._size_groups) <= 2
+            and not (self.world_diagnostics and (solver._contact_torsion_enabled or has_vlim))
+        )
         # Row-loss bookkeeping: the production forward reports the default step's own, so the adjoint's layout
         # (which also budgets free-body rows as articulated) writes to its own arrays.
         self.status = _RowStatus(solver, own=self.production_forward)
         if self.world_diagnostics:
             self._world_joints = _world_index(model.joint_world, model.joint_count, model.world_count, device)
             self._world_bodies = _world_index(model.body_world, model.body_count, model.world_count, device)
+
+    def _non_contact_max_rows(self) -> int:
+        solver = self.solver
+        total = 0
+        if solver._has_drive_rows:
+            total += self._dofs_per_world
+        if solver._mimic_count:
+            total += self._mimics_per_world
+        if solver._enable_joint_limits:
+            total += self._limit_rows_per_world
+        if solver._enable_joint_velocity_limits:
+            total += 2 * self._dofs_per_world
+        if solver._has_free_rigid_bodies and solver._has_rigid_body_velocity_limits:
+            total += 12 * self._free_bodies_per_world
+        return min(total, solver._articulation_constraint_max)
+
+    def _ensure_y_tmp_scratch(self, rows: int) -> dict[int, wp.array]:
+        scratch = self._y_tmp_scratch.get(rows)
+        if scratch is None:
+            solver = self.solver
+            device = solver.model.device
+            scratch = {
+                size: wp.zeros((solver._n_arts_by_size[size], rows, size), dtype=wp.float32, device=device)
+                for size in solver._size_groups
+            }
+            self._y_tmp_scratch[rows] = scratch
+        return scratch
+
+    def _ensure_shared_row_grad_pool(self, rows: int, num_2d: int) -> _SharedRowGradPool:
+        key = (rows, num_2d)
+        pool = self._shared_row_grad_pools.get(key)
+        if pool is None:
+            pool = _SharedRowGradPool(self.solver, rows, num_2d)
+            self._shared_row_grad_pools[key] = pool
+        return pool
+
+    def _ensure_shared_Y(self, rows: int, pool: _SharedRowGradPool) -> dict[int, wp.array]:
+        shared = self._shared_Y.get(rows)
+        if shared is None:
+            solver = self.solver
+            device = solver.model.device
+            shared = {}
+            for size in solver._size_groups:
+                arr = wp.zeros((solver._n_arts_by_size[size], rows, size), dtype=wp.float32, device=device)
+                arr.grad = pool.Y_grad[size]
+                shared[size] = arr
+            self._shared_Y[rows] = shared
+        return shared
 
     def _ordered(self, kernel: wp.Kernel) -> wp.Kernel:
         """The copy of ``kernel`` whose atomics, its adjoint's included, reduce in a fixed order under RUN_TO_RUN."""
@@ -929,14 +1024,7 @@ class DifferentiableStep:
                 device=device,
             )
             v_out = b.v_gyro
-        if (
-            contacts is not None
-            or solver._enable_joint_limits
-            or solver._enable_joint_velocity_limits
-            or solver._has_rigid_body_velocity_limits
-            or solver._has_drive_rows
-            or solver._mimic_count
-        ):
+        if contacts is not None or self._non_contact_max_rows() > 0:
             v_out = self._solve_dense_rows(b, state_in, control, contacts, v_out, dt)
         wp.launch(
             _taped_update_qdd_from_velocity,
@@ -1098,8 +1186,8 @@ class DifferentiableStep:
         model = solver.model
         device = model.device
         # Every contact row takes a dense slot, including free-body rows the default budgets as matrix-free.
-        max_rows = solver._articulation_constraint_max
         c = b.contact_buffers(contacts)
+        max_rows = c.max_rows
         if wp._src.context.runtime.tape is not None:
             # The step's intermediate adjoints start at zero, so a backward needs only the user arrays zeroed.
             c.gradients.zero()
@@ -1140,8 +1228,44 @@ class DifferentiableStep:
         c.propagation_slot_counter.zero_()
         c.propagation_first_rejected.fill_(_ROW_SLOT_UNBOUNDED)
         ordered = int(solver._ordered_rows)
-        for array in (c.C, c.diag, c.rhs, *c.C_chain, *c.diag_chain, *c.rhs_chain, *c.J.values(), *c.Y.values()):
-            array.zero_()
+        rows = c.rows
+        for size in solver._size_groups:
+            wp.launch(
+                implicit_mf.mf_zero_active_art_rows,
+                dim=(solver._n_arts_by_size[size], rows),
+                inputs=[c.prev_row_count, solver._group_to_art[size], solver._art_to_world, size],
+                outputs=[c.J[size]],
+                device=device,
+                record_tape=False,
+            )
+        if not self._skip_dense_C:
+            for mat in (c.C, *c.C_chain):
+                wp.launch(
+                    implicit_mf.mf_zero_active_mat_rows,
+                    dim=(solver._world_count, rows, rows),
+                    inputs=[c.prev_row_count],
+                    outputs=[mat],
+                    device=device,
+                    record_tape=False,
+                )
+            for vec in (c.diag, *c.diag_chain, c.rhs, *c.rhs_chain):
+                wp.launch(
+                    implicit_mf.mf_zero_active_world_rows,
+                    dim=(solver._world_count, rows),
+                    inputs=[c.prev_row_count],
+                    outputs=[vec],
+                    device=device,
+                    record_tape=False,
+                )
+        elif not ordered:
+            wp.launch(
+                implicit_mf.mf_zero_active_world_rows,
+                dim=(solver._world_count, rows),
+                inputs=[c.prev_row_count],
+                outputs=[c.rhs],
+                device=device,
+                record_tape=False,
+            )
         # The default reserves drive rows, then joint-limit rows, then velocity-limit rows, ahead of the contacts.
         drives = solver._has_drive_rows
         if drives:
@@ -1318,6 +1442,7 @@ class DifferentiableStep:
                     record_tape=False,
                 )
         rows = c.rows
+        y_tmp = self._ensure_y_tmp_scratch(rows)
         for size in solver._size_groups:
             n_arts = solver._n_arts_by_size[size]
             wp.launch(
@@ -1331,7 +1456,7 @@ class DifferentiableStep:
                     all_rows,
                     size,
                     rows,
-                    c.Y_tmp[size],
+                    y_tmp[size],
                 ],
                 outputs=[c.Y[size]],
                 device=device,
@@ -1341,6 +1466,20 @@ class DifferentiableStep:
         last = len(solver._size_groups) - 1
         for group, size in enumerate(solver._size_groups):
             n_arts = solver._n_arts_by_size[size]
+            if self._skip_dense_C:
+                world_group_start, world_groups = self.world_groups_by_size[size]
+                diag_in = c.diag_chain[group - 1] if group > 0 else None
+                diag_out = c.diag if group == last else c.diag_chain[group]
+                wp.launch(
+                    implicit_mf.delassus_diag_ordered,
+                    dim=(solver._world_count, rows),
+                    inputs=[c.J[size], c.Y[size], world_group_start, world_groups, all_rows, size, diag_in],
+                    outputs=[diag_out],
+                    device=device,
+                    record_tape=False,
+                )
+                self._record_delassus_diag_adjoint(c.J[size], c.Y[size], all_rows, size, diag_in, diag_out)
+                continue
             if solver._ordered_rows:
                 # A world's articulations add in a fixed order, so repeated steps are bitwise identical. Each size
                 # group adds onto the previous group's sums in a new array, so no launch reads what it writes.
@@ -1357,7 +1496,10 @@ class DifferentiableStep:
                     device=device,
                     record_tape=False,
                 )
-                self._record_delassus_adjoint(c.J[size], c.Y[size], all_rows, size, C_in, diag_in, C_out, diag_out)
+                if self._matrix_free_implicit:
+                    self._record_delassus_diag_adjoint(c.J[size], c.Y[size], all_rows, size, diag_in, diag_out)
+                else:
+                    self._record_delassus_adjoint(c.J[size], c.Y[size], all_rows, size, C_in, diag_in, C_out, diag_out)
                 continue
             wp.launch(
                 _delassus_dense,
@@ -1374,6 +1516,18 @@ class DifferentiableStep:
                 ],
                 outputs=[c.C, c.diag],
                 device=device,
+                record_tape=not self._matrix_free_implicit,
+            )
+            if self._matrix_free_implicit:
+                self._record_delassus_diag_adjoint(c.J[size], c.Y[size], all_rows, size, None, c.diag)
+        if self._matrix_free_implicit:
+            wp.launch(
+                implicit_mf.copy_row_array,
+                dim=(solver._world_count, rows),
+                inputs=[all_rows, c.diag],
+                outputs=[c.diag_raw],
+                device=device,
+                record_tape=False,
             )
         wp.launch(
             _taped_finalize_world_diag_cfm,
@@ -1490,7 +1644,8 @@ class DifferentiableStep:
         )
 
         # Fixed-iteration PGS; iteration k reads impulses[k] and writes impulses[k + 1] once.
-        c.impulses[0].zero_()
+        if not self.production_forward:
+            c.impulses[0].zero_()
         friction_start = solver._friction_start_iteration(solver._iterations)
         torsion = solver._contact_torsion_enabled
         velocity_limits = solver._enable_joint_velocity_limits or solver._has_rigid_body_velocity_limits
@@ -1622,6 +1777,34 @@ class DifferentiableStep:
             )
             if ordered:
                 self._record_apply_impulses_adjoint(c.Y[size], c.impulses[-1], all_rows, size, v_hat, c.v_out)
+        wp.copy(c.prev_row_count, all_rows)
+        pool = c.shared_row_grad_pool
+        tape = wp._src.context.runtime.tape
+        if pool is not None and tape is not None:
+
+            def _prepare_row_backward():
+                pool.zero_active(solver)
+                wp.copy(pool.prev_row_count, all_rows)
+                for size in solver._size_groups:
+                    wp.launch(
+                        _hinv_jt_dense,
+                        dim=(solver._n_arts_by_size[size], rows),
+                        inputs=[
+                            b.L[size],
+                            c.J[size],
+                            solver._group_to_art[size],
+                            solver._art_to_world,
+                            all_rows,
+                            size,
+                            rows,
+                            y_tmp[size],
+                        ],
+                        outputs=[c.Y[size]],
+                        device=device,
+                        record_tape=False,
+                    )
+
+            tape.record_func(_prepare_row_backward, [])
         return c.v_out
 
     def _record_project_tau_adjoint(self, inputs: list, tau: wp.array) -> None:
@@ -1933,34 +2116,303 @@ class DifferentiableStep:
         if drives:
             raise NotImplementedError(f"pgs_adjoint={self.pgs_adjoint!r} requires no PhysX drive rows")
 
-    def _record_implicit_adjoint(
-        self, b: _StepBuffers, c: _ContactBuffers, all_rows: wp.array, rhs: wp.array, row_w: wp.array
-    ) -> None:
-        """Record the implicit PGS adjoint on the active tape; the sweeps themselves stay off the tape."""
+    def _record_delassus_diag_adjoint(self, J, Y, row_count, size, diag_in, diag_out) -> None:
+        """Record the atomic-free adjoint of diagonal-only Delassus diag = diag_in + diag(J Y^T)."""
         tape = wp._src.context.runtime.tape
         if tape is None:
             return
         solver = self.solver
-        worlds, rows = solver._world_count, c.rows
-        if self._implicit_scratch is None:
-            device = solver.model.device
-            self._implicit_scratch = (
-                wp.zeros((worlds, rows, rows), dtype=wp.float32, device=device),
-                wp.zeros((worlds, rows), dtype=wp.int32, device=device),
-                wp.zeros((worlds, rows), dtype=wp.int32, device=device),
-                *(wp.zeros((worlds, rows), dtype=wp.float32, device=device) for _ in range(3)),
+        device = solver.model.device
+        group_to_art, art_to_world = solver._group_to_art[size], solver._art_to_world
+
+        def backward():
+            wp.launch(
+                implicit_mf.delassus_diag_adjoint_jy,
+                dim=J.shape,
+                inputs=[J, Y, group_to_art, art_to_world, row_count, size, diag_out.grad],
+                outputs=[J.grad, Y.grad],
+                device=device,
             )
-        M, row_class, perm, u, z, r = self._implicit_scratch
+            if diag_in is not None:
+                wp.launch(
+                    implicit_mf.diag_chain_adjoint,
+                    dim=diag_out.shape,
+                    inputs=[row_count, diag_out.grad],
+                    outputs=[diag_in.grad],
+                    device=device,
+                )
+
+        arrays = [J, Y, diag_out] if diag_in is None else [J, Y, diag_in, diag_out]
+        tape.record_func(backward, arrays)
+
+    def _ensure_mf_implicit_scratch(self, rows: int) -> dict:
+        """Allocate solver-level scratch for the matrix-free + compact-LU implicit adjoint (no (B, m, m))."""
+        if self._mf_implicit_scratch is not None and self._mf_implicit_scratch["rows"] == rows:
+            return self._mf_implicit_scratch
+        solver = self.solver
+        device = solver.model.device
+        worlds = solver._world_count
+        compact_m = min(rows, int(implicit_mf.COMPACT_MAX))
+        art_vec = {size: wp.zeros((solver._n_arts_by_size[size], size), dtype=wp.float32, device=device) for size in solver._size_groups}
+        art_vec2 = {size: wp.zeros((solver._n_arts_by_size[size], size), dtype=wp.float32, device=device) for size in solver._size_groups}
+        scratch = {
+            "rows": rows,
+            "compact_m": compact_m,
+            "w": wp.zeros((worlds, rows), dtype=wp.float32, device=device),
+            "row_class": wp.zeros((worlds, rows), dtype=wp.int32, device=device),
+            "alpha_buf": wp.zeros((worlds, rows), dtype=wp.float32, device=device),
+            "active_rows": wp.zeros((worlds, rows), dtype=wp.int32, device=device),
+            "row_to_active": wp.zeros((worlds, rows), dtype=wp.int32, device=device),
+            "active_count": wp.zeros(worlds, dtype=wp.int32, device=device),
+            "unsupported_flag": wp.zeros(worlds, dtype=wp.int32, device=device),
+            "singular_flag": wp.zeros(worlds, dtype=wp.int32, device=device),
+            "u_full": wp.zeros((worlds, rows), dtype=wp.float32, device=device),
+            "b_bar": wp.zeros((worlds, rows), dtype=wp.float32, device=device),
+            "C_small": wp.zeros((worlds, compact_m, compact_m), dtype=wp.float32, device=device),
+            "M_small": wp.zeros((worlds, compact_m, compact_m), dtype=wp.float32, device=device),
+            "perm_small": wp.zeros((worlds, compact_m), dtype=wp.int32, device=device),
+            "u_small": wp.zeros((worlds, compact_m), dtype=wp.float32, device=device),
+            "z_small": wp.zeros((worlds, compact_m), dtype=wp.float32, device=device),
+            "r_small": wp.zeros((worlds, compact_m), dtype=wp.float32, device=device),
+            "art_vec": art_vec,
+            "art_vec2": art_vec2,
+        }
+        if rows > int(implicit_mf.COMPACT_MAX):
+            K = int(implicit_mf.GMRES_K)
+            scratch.update(
+                {
+                    "V": wp.zeros((worlds, K + 1, rows), dtype=wp.float32, device=device),
+                    "H": wp.zeros((worlds, K + 1, K), dtype=wp.float32, device=device),
+                    "g_rhs": wp.zeros((worlds, K + 1), dtype=wp.float32, device=device),
+                    "y_coeff": wp.zeros((worlds, K), dtype=wp.float32, device=device),
+                    "beta_buf": wp.zeros(worlds, dtype=wp.float32, device=device),
+                    "b_norm_buf": wp.zeros(worlds, dtype=wp.float32, device=device),
+                    "converged": wp.zeros(worlds, dtype=wp.int32, device=device),
+                    "x_tmp": wp.zeros((worlds, rows), dtype=wp.float32, device=device),
+                    "z_tmp": wp.zeros((worlds, rows), dtype=wp.float32, device=device),
+                    "q_tmp": wp.zeros((worlds, rows), dtype=wp.float32, device=device),
+                    "y_tmp": wp.zeros((worlds, rows), dtype=wp.float32, device=device),
+                    "r_large": wp.zeros((worlds, rows), dtype=wp.float32, device=device),
+                    "delta_large": wp.zeros((worlds, rows), dtype=wp.float32, device=device),
+                }
+            )
+        self._mf_implicit_scratch = scratch
+        return scratch
+
+    def _mf_matvec_C_add(self, c: _ContactBuffers, all_rows: wp.array, vec: wp.array, out_row: wp.array, scratch: dict) -> None:
+        """out_row += C vec = sum_g J_g (Y_g^T vec), matrix-free in O(m * n_dofs)."""
+        solver = self.solver
+        device = solver.model.device
+        worlds, rows = solver._world_count, c.rows
+        for size in solver._size_groups:
+            n_arts = solver._n_arts_by_size[size]
+            art_vec = scratch["art_vec"][size]
+            world_group_start, world_groups = self.world_groups_by_size[size]
+            wp.launch(
+                implicit_mf.mf_art_dot_rows,
+                dim=(n_arts, size),
+                inputs=[c.Y[size], vec, solver._group_to_art[size], solver._art_to_world, all_rows, 0, scratch["active_count"]],
+                outputs=[art_vec],
+                device=device,
+                record_tape=False,
+            )
+            wp.launch(
+                implicit_mf.mf_row_dot_art_add,
+                dim=(worlds, rows),
+                inputs=[
+                    c.J[size],
+                    art_vec,
+                    world_group_start,
+                    world_groups,
+                    all_rows,
+                    size,
+                    0,
+                    scratch["active_count"],
+                    scratch["row_to_active"],
+                ],
+                outputs=[out_row],
+                device=device,
+                record_tape=False,
+            )
+
+    def _record_implicit_adjoint(
+        self, b: _StepBuffers, c: _ContactBuffers, all_rows: wp.array, rhs: wp.array, row_w: wp.array
+    ) -> None:
+        """Record the matrix-free, active-set-compacted implicit PGS adjoint on the active tape."""
+        tape = wp._src.context.runtime.tape
+        if tape is None:
+            return
+        solver = self.solver
+        device = solver.model.device
+        worlds, rows = solver._world_count, c.rows
+        scratch = self._ensure_mf_implicit_scratch(rows)
         lam = c.impulses[-1]
         regularization, tolerance = self.implicit_regularization, self.implicit_slide_tolerance
         error = b.diagnostics().implicit_error if self.world_diagnostics else None
+        regularize = int(solver._regularization_enabled)
+        torsion = int(solver._contact_torsion_enabled)
+        patches = int(solver._friction_anchors_enabled)
+        freeze_stuck = int(self.production_forward)
+        compact_m = scratch["compact_m"]
+
+        def _apply_mt_large(x_in: wp.array, y_out: wp.array) -> None:
+            """y_out = (M_AA)^T x_in on worlds with m_act > COMPACT_MAX, matrix-free."""
+            wp.launch(
+                implicit_mf.gmres_form_q_and_zero_y,
+                dim=(worlds, rows),
+                inputs=[
+                    all_rows,
+                    scratch["row_class"],
+                    lam,
+                    scratch["active_count"],
+                    scratch["unsupported_flag"],
+                    scratch["converged"],
+                    x_in,
+                ],
+                outputs=[scratch["q_tmp"], y_out],
+                device=device,
+            )
+            for size in solver._size_groups:
+                n_arts = solver._n_arts_by_size[size]
+                art_vec = scratch["art_vec"][size]
+                world_group_start, world_groups = self.world_groups_by_size[size]
+                wp.launch(
+                    implicit_mf.mf_art_dot_rows,
+                    dim=(n_arts, size),
+                    inputs=[
+                        c.J[size],
+                        scratch["q_tmp"],
+                        solver._group_to_art[size],
+                        solver._art_to_world,
+                        all_rows,
+                        1,
+                        scratch["active_count"],
+                    ],
+                    outputs=[art_vec],
+                    device=device,
+                )
+                wp.launch(
+                    implicit_mf.mf_row_dot_art_add,
+                    dim=(worlds, rows),
+                    inputs=[
+                        c.Y[size],
+                        art_vec,
+                        world_group_start,
+                        world_groups,
+                        all_rows,
+                        size,
+                        1,
+                        scratch["active_count"],
+                        scratch["row_to_active"],
+                    ],
+                    outputs=[y_out],
+                    device=device,
+                )
+            wp.launch(
+                implicit_mf.gmres_add_sparse_mt,
+                dim=worlds,
+                inputs=[
+                    all_rows,
+                    c.row_type,
+                    c.row_parent,
+                    c.row_mu,
+                    c.diag_raw,
+                    c.diag,
+                    row_w,
+                    regularize,
+                    regularization,
+                    torsion,
+                    c.torsion_group,
+                    c.torsion_radius,
+                    patches,
+                    c.ring,
+                    lam,
+                    scratch["row_class"],
+                    scratch["alpha_buf"],
+                    scratch["active_rows"],
+                    scratch["row_to_active"],
+                    scratch["active_count"],
+                    scratch["unsupported_flag"],
+                    scratch["converged"],
+                    x_in,
+                ],
+                outputs=[y_out],
+                device=device,
+            )
 
         def backward():
-            tiled = self._tiled_sweeps and wp.get_device(solver.model.device).is_cuda
+            tiled = self._tiled_sweeps and wp.get_device(device).is_cuda
             if error is not None:
                 error.zero_()
+
+            # 1. Matrix-free w = rhs + C lam.
             wp.launch(
-                pgs_implicit_adjoint_tiled if tiled else pgs_implicit_adjoint,
+                implicit_mf.copy_row_array,
+                dim=(worlds, rows),
+                inputs=[all_rows, rhs],
+                outputs=[scratch["w"]],
+                device=device,
+            )
+            self._mf_matvec_C_add(c, all_rows, lam, scratch["w"], scratch)
+
+            # 2. Classify rows and compact active set.
+            wp.launch(
+                implicit_mf.mf_classify_and_compact,
+                dim=worlds,
+                inputs=[
+                    all_rows,
+                    c.row_type,
+                    c.row_parent,
+                    c.row_mu,
+                    c.diag_raw,
+                    rhs,
+                    scratch["w"],
+                    lam,
+                    torsion,
+                    c.torsion_group,
+                    c.torsion_radius,
+                    patches,
+                    c.ring,
+                    regularization,
+                    tolerance,
+                    freeze_stuck,
+                ],
+                outputs=[
+                    scratch["row_class"],
+                    scratch["alpha_buf"],
+                    scratch["active_rows"],
+                    scratch["row_to_active"],
+                    scratch["active_count"],
+                    scratch["unsupported_flag"],
+                    scratch["singular_flag"],
+                ],
+                device=device,
+            )
+
+            scratch["u_full"].zero_()
+
+            # 3A. Compact direct LU for worlds with 1 <= m_act <= COMPACT_MAX (64).
+            for g_idx, size in enumerate(solver._size_groups):
+                world_group_start, world_groups = self.world_groups_by_size[size]
+                wp.launch(
+                    implicit_mf.mf_compact_accum_C,
+                    dim=(worlds, compact_m, compact_m),
+                    inputs=[
+                        c.J[size],
+                        c.Y[size],
+                        world_group_start,
+                        world_groups,
+                        scratch["active_count"],
+                        scratch["unsupported_flag"],
+                        scratch["active_rows"],
+                        size,
+                        1 if g_idx == 0 else 0,
+                    ],
+                    outputs=[scratch["C_small"]],
+                    device=device,
+                )
+            wp.launch(
+                implicit_mf.mf_compact_lu_solve_tiled if tiled else implicit_mf.mf_compact_lu_solve,
                 dim=(worlds, TILE_LANES) if tiled else worlds,
                 block_dim=TILE_LANES if tiled else 256,
                 inputs=[
@@ -1968,30 +2420,383 @@ class DifferentiableStep:
                     c.row_type,
                     c.row_parent,
                     c.row_mu,
-                    c.C,
-                    rhs,
+                    c.diag_raw,
                     lam,
                     lam.grad,
-                    *self._row_law_inputs(c, row_w),
-                    int(solver._friction_anchors_enabled),
+                    c.diag,
+                    row_w,
+                    regularize,
+                    torsion,
+                    c.torsion_group,
+                    c.torsion_radius,
+                    patches,
                     c.ring,
                     regularization,
-                    tolerance,
-                    int(self.production_forward),
                     self.implicit_refinement,
-                    None,
-                    M,
-                    row_class,
-                    perm,
-                    u,
-                    z,
-                    r,
+                    scratch["row_class"],
+                    scratch["alpha_buf"],
+                    scratch["active_rows"],
+                    scratch["row_to_active"],
+                    scratch["active_count"],
+                    scratch["unsupported_flag"],
+                    scratch["C_small"],
+                    scratch["M_small"],
+                    scratch["perm_small"],
+                    scratch["u_small"],
+                    scratch["z_small"],
+                    scratch["r_small"],
                 ],
-                outputs=[c.C.grad, rhs.grad, c.diag.grad, self.implicit_status, error],
-                device=solver.model.device,
+                outputs=[scratch["u_full"], scratch["singular_flag"], error],
+                device=device,
             )
 
-        tape.record_func(backward, [c.C, rhs, lam, c.diag])
+            # 3B. Matrix-free preconditioned GMRES for worlds with m_act > COMPACT_MAX.
+            run_gmres = rows > int(implicit_mf.COMPACT_MAX)
+            if run_gmres and not wp.get_device(device).is_capturing:
+                run_gmres = int(scratch["active_count"].numpy().max()) > int(implicit_mf.COMPACT_MAX)
+            if run_gmres:
+                K = int(implicit_mf.GMRES_K)
+
+                def _gmres_solve(rhs_vec: wp.array, sol_out: wp.array) -> None:
+                    for restart in range(int(implicit_mf.GMRES_RESTARTS)):
+                        if restart > 0:
+                            _apply_mt_large(sol_out, scratch["y_tmp"])
+                        wp.launch(
+                            implicit_mf.gmres_init_restart,
+                            dim=worlds,
+                            inputs=[
+                                scratch["active_rows"],
+                                scratch["active_count"],
+                                scratch["unsupported_flag"],
+                                scratch["singular_flag"],
+                                rhs_vec,
+                                scratch["y_tmp"],
+                                1 if restart == 0 else 0,
+                            ],
+                            outputs=[scratch["V"], scratch["beta_buf"], scratch["b_norm_buf"], scratch["converged"]],
+                            device=device,
+                        )
+                        for k in range(K):
+                            wp.launch(
+                                implicit_mf.gmres_vk_precond_to_q,
+                                dim=(worlds, rows),
+                                inputs=[
+                                    all_rows,
+                                    c.row_type,
+                                    scratch["row_class"],
+                                    c.diag_raw,
+                                    c.diag,
+                                    row_w,
+                                    regularize,
+                                    regularization,
+                                    lam,
+                                    scratch["alpha_buf"],
+                                    scratch["active_count"],
+                                    scratch["unsupported_flag"],
+                                    scratch["converged"],
+                                    scratch["V"],
+                                    k,
+                                ],
+                                outputs=[scratch["z_tmp"], scratch["q_tmp"], scratch["y_tmp"]],
+                                device=device,
+                            )
+                            for size in solver._size_groups:
+                                n_arts = solver._n_arts_by_size[size]
+                                art_vec = scratch["art_vec"][size]
+                                world_group_start, world_groups = self.world_groups_by_size[size]
+                                wp.launch(
+                                    implicit_mf.mf_art_dot_rows,
+                                    dim=(n_arts, size),
+                                    inputs=[
+                                        c.J[size],
+                                        scratch["q_tmp"],
+                                        solver._group_to_art[size],
+                                        solver._art_to_world,
+                                        all_rows,
+                                        1,
+                                        scratch["active_count"],
+                                    ],
+                                    outputs=[art_vec],
+                                    device=device,
+                                )
+                                wp.launch(
+                                    implicit_mf.mf_row_dot_art_add,
+                                    dim=(worlds, rows),
+                                    inputs=[
+                                        c.Y[size],
+                                        art_vec,
+                                        world_group_start,
+                                        world_groups,
+                                        all_rows,
+                                        size,
+                                        1,
+                                        scratch["active_count"],
+                                        scratch["row_to_active"],
+                                    ],
+                                    outputs=[scratch["y_tmp"]],
+                                    device=device,
+                                )
+                            wp.launch(
+                                implicit_mf.gmres_add_sparse_mt,
+                                dim=worlds,
+                                inputs=[
+                                    all_rows,
+                                    c.row_type,
+                                    c.row_parent,
+                                    c.row_mu,
+                                    c.diag_raw,
+                                    c.diag,
+                                    row_w,
+                                    regularize,
+                                    regularization,
+                                    torsion,
+                                    c.torsion_group,
+                                    c.torsion_radius,
+                                    patches,
+                                    c.ring,
+                                    lam,
+                                    scratch["row_class"],
+                                    scratch["alpha_buf"],
+                                    scratch["active_rows"],
+                                    scratch["row_to_active"],
+                                    scratch["active_count"],
+                                    scratch["unsupported_flag"],
+                                    scratch["converged"],
+                                    scratch["z_tmp"],
+                                ],
+                                outputs=[scratch["y_tmp"]],
+                                device=device,
+                            )
+                            wp.launch(
+                                implicit_mf.gmres_arnoldi_step_tiled if tiled else implicit_mf.gmres_arnoldi_step,
+                                dim=(worlds, TILE_LANES) if tiled else worlds,
+                                block_dim=TILE_LANES if tiled else 256,
+                                inputs=[
+                                    scratch["active_rows"],
+                                    scratch["active_count"],
+                                    scratch["unsupported_flag"],
+                                    scratch["converged"],
+                                    k,
+                                ],
+                                outputs=[scratch["y_tmp"], scratch["V"], scratch["H"]],
+                                device=device,
+                            )
+                        wp.launch(
+                            implicit_mf.gmres_solve_hessenberg_and_combine,
+                            dim=worlds,
+                            inputs=[
+                                scratch["active_rows"],
+                                scratch["active_count"],
+                                scratch["unsupported_flag"],
+                                scratch["converged"],
+                                K,
+                                scratch["beta_buf"],
+                                scratch["H"],
+                                scratch["V"],
+                                scratch["g_rhs"],
+                                scratch["y_coeff"],
+                            ],
+                            outputs=[scratch["x_tmp"]],
+                            device=device,
+                        )
+                        wp.launch(
+                            implicit_mf.gmres_apply_precond,
+                            dim=(worlds, rows),
+                            inputs=[
+                                all_rows,
+                                c.row_type,
+                                scratch["row_class"],
+                                c.diag_raw,
+                                c.diag,
+                                row_w,
+                                regularize,
+                                regularization,
+                                lam,
+                                scratch["alpha_buf"],
+                                scratch["active_count"],
+                                scratch["unsupported_flag"],
+                                scratch["converged"],
+                                scratch["x_tmp"],
+                            ],
+                            outputs=[scratch["z_tmp"]],
+                            device=device,
+                        )
+                        wp.launch(
+                            implicit_mf.gmres_add_update,
+                            dim=(worlds, rows),
+                            inputs=[
+                                scratch["active_rows"],
+                                scratch["active_count"],
+                                scratch["unsupported_flag"],
+                                scratch["converged"],
+                                scratch["z_tmp"],
+                            ],
+                            outputs=[sol_out],
+                            device=device,
+                        )
+                    _apply_mt_large(sol_out, scratch["y_tmp"])
+                    wp.launch(
+                        implicit_mf.gmres_check_final_residual,
+                        dim=worlds,
+                        inputs=[
+                            scratch["active_rows"],
+                            scratch["active_count"],
+                            scratch["unsupported_flag"],
+                            rhs_vec,
+                            scratch["y_tmp"],
+                            scratch["b_norm_buf"],
+                        ],
+                        outputs=[scratch["converged"], scratch["singular_flag"]],
+                        device=device,
+                    )
+
+                _gmres_solve(lam.grad, scratch["u_full"])
+
+                corrections = self.implicit_refinement + (1 if error is not None else 0)
+                if corrections > 0:
+                    wp.launch(
+                        implicit_mf.gmres_copy_active_vec,
+                        dim=(worlds, rows),
+                        inputs=[
+                            scratch["active_rows"],
+                            scratch["active_count"],
+                            scratch["unsupported_flag"],
+                            scratch["singular_flag"],
+                            scratch["u_full"],
+                            scratch["r_large"],
+                            0,
+                        ],
+                        device=device,
+                    )
+                    for correction in range(corrections):
+                        scratch["w"].zero_()
+                        wp.launch(
+                            implicit_mf.gmres_apply_damping_transposed,
+                            dim=worlds,
+                            inputs=[
+                                scratch["active_rows"],
+                                scratch["active_count"],
+                                scratch["unsupported_flag"],
+                                scratch["singular_flag"],
+                                regularization,
+                                scratch["row_class"],
+                                c.diag_raw,
+                                lam,
+                                scratch["r_large"],
+                            ],
+                            outputs=[scratch["w"]],
+                            device=device,
+                        )
+                        scratch["delta_large"].zero_()
+                        _gmres_solve(scratch["w"], scratch["delta_large"])
+                        if correction < self.implicit_refinement:
+                            wp.launch(
+                                implicit_mf.gmres_copy_active_vec,
+                                dim=(worlds, rows),
+                                inputs=[
+                                    scratch["active_rows"],
+                                    scratch["active_count"],
+                                    scratch["unsupported_flag"],
+                                    scratch["singular_flag"],
+                                    scratch["delta_large"],
+                                    scratch["u_full"],
+                                    1,
+                                ],
+                                device=device,
+                            )
+                            wp.launch(
+                                implicit_mf.gmres_copy_active_vec,
+                                dim=(worlds, rows),
+                                inputs=[
+                                    scratch["active_rows"],
+                                    scratch["active_count"],
+                                    scratch["unsupported_flag"],
+                                    scratch["singular_flag"],
+                                    scratch["delta_large"],
+                                    scratch["r_large"],
+                                    0,
+                                ],
+                                device=device,
+                            )
+                        else:
+                            scratch["x_tmp"].zero_()
+                            self._mf_matvec_C_add(c, all_rows, scratch["delta_large"], scratch["x_tmp"], scratch)
+                            scratch["z_tmp"].zero_()
+                            self._mf_matvec_C_add(c, all_rows, scratch["u_full"], scratch["z_tmp"], scratch)
+                            wp.launch(
+                                implicit_mf.gmres_compute_c_norm_error,
+                                dim=worlds,
+                                inputs=[
+                                    scratch["active_rows"],
+                                    scratch["active_count"],
+                                    scratch["unsupported_flag"],
+                                    scratch["singular_flag"],
+                                    scratch["delta_large"],
+                                    scratch["x_tmp"],
+                                    scratch["u_full"],
+                                    scratch["z_tmp"],
+                                ],
+                                outputs=[error],
+                                device=device,
+                            )
+
+            # 4. Compute b_bar = -B^T u, accumulate rhs.grad & diag.grad.
+            wp.launch(
+                implicit_mf.mf_compute_b_bar,
+                dim=worlds,
+                inputs=[
+                    all_rows,
+                    c.row_type,
+                    row_w,
+                    regularize,
+                    lam,
+                    scratch["row_class"],
+                    scratch["u_full"],
+                    scratch["unsupported_flag"],
+                    scratch["singular_flag"],
+                ],
+                outputs=[scratch["b_bar"], rhs.grad, c.diag.grad, self.implicit_status, error],
+                device=device,
+            )
+
+            # 5. Rank-1 C_bar = b_bar lam^T scatter directly into J.grad and Y.grad.
+            for size in solver._size_groups:
+                n_arts = solver._n_arts_by_size[size]
+                q_Y = scratch["art_vec"][size]
+                q_J = scratch["art_vec2"][size]
+                wp.launch(
+                    implicit_mf.mf_rank1_reduce,
+                    dim=(n_arts, size),
+                    inputs=[
+                        c.J[size],
+                        c.Y[size],
+                        lam,
+                        scratch["b_bar"],
+                        solver._group_to_art[size],
+                        solver._art_to_world,
+                        all_rows,
+                    ],
+                    outputs=[q_Y, q_J],
+                    device=device,
+                )
+                wp.launch(
+                    implicit_mf.mf_rank1_scatter,
+                    dim=(n_arts, rows, size),
+                    inputs=[
+                        lam,
+                        scratch["b_bar"],
+                        q_Y,
+                        q_J,
+                        solver._group_to_art[size],
+                        solver._art_to_world,
+                        all_rows,
+                        size,
+                    ],
+                    outputs=[c.J[size].grad, c.Y[size].grad],
+                    device=device,
+                )
+
+        tape.record_func(backward, [*c.J.values(), *c.Y.values(), rhs, lam, c.diag])
 
     def _row_law_inputs(self, c: _ContactBuffers, row_w: wp.array) -> list:
         """diag, row_w, regularize, torsion, torsion_group, torsion_radius of the adjoint kernels."""
@@ -2015,14 +2820,14 @@ class DifferentiableStep:
         solver = self.solver
         device = solver.model.device
         worlds, rows = solver._world_count, c.rows
-        if self._implicit_scratch is None:
+        if self._implicit_scratch is None or self._implicit_scratch[1].shape != (worlds, rows):
             self._implicit_scratch = (
                 wp.zeros((worlds, rows, rows), dtype=wp.float32, device=device),
                 wp.zeros((worlds, rows), dtype=wp.int32, device=device),
                 wp.zeros((worlds, rows), dtype=wp.int32, device=device),
                 *(wp.zeros((worlds, rows), dtype=wp.float32, device=device) for _ in range(3)),
             )
-        if self._barrier_scratch is None:
+        if self._barrier_scratch is None or self._barrier_scratch[3].shape != (worlds, rows):
             # The dense barrier matrices only hold systems up to barrier_max_slots.
             slots = max(self.barrier_max_slots, 1)
             self._barrier_scratch = (
@@ -2160,7 +2965,7 @@ class DifferentiableStep:
         """Copy the default step's solved rows into this layout's final impulses; unmapped rows set FORWARD_LAYOUT."""
         solver = self.solver
         device = solver.model.device
-        worlds, rows = solver._world_count, solver._articulation_constraint_max
+        worlds, rows = solver._world_count, c.max_rows
         lam = c.impulses[-1]
         flags = b.diagnostics().flags if self.world_diagnostics else b.layout_flags()
         propagation_row_type = solver._propagation_row_type if solver._propagation_active else solver._row_type
@@ -2216,9 +3021,9 @@ class DifferentiableStep:
         history; the implicit adjoint holds them constant (``freeze_stuck``)."""
         solver = self.solver
         device = solver.model.device
-        worlds, rows = solver._world_count, solver._articulation_constraint_max
+        worlds, rows = solver._world_count, c.max_rows
         lam = c.impulses[-1]
-        if self._velocity_limit_scratch is None:
+        if self._velocity_limit_scratch is None or self._velocity_limit_scratch[1].shape != (worlds, rows):
             dofs = solver.model.joint_dof_count
             self._velocity_limit_scratch = (
                 wp.zeros(dofs, dtype=wp.float32, device=device),
@@ -2298,6 +3103,80 @@ class DifferentiableStep:
                 device=device,
                 record_tape=False,
             )
+        if self._skip_dense_C:
+            scratch = self._ensure_mf_implicit_scratch(c.rows)
+            compact_m = scratch["compact_m"]
+            wp.launch(
+                implicit_mf.mf_collect_vlim_rows,
+                dim=worlds,
+                inputs=[c.row_count, c.row_type, c.diag_raw],
+                outputs=[scratch["active_rows"], scratch["active_count"], scratch["unsupported_flag"]],
+                device=device,
+                record_tape=False,
+            )
+            for g_idx, size in enumerate(solver._size_groups):
+                world_group_start, world_groups = self.world_groups_by_size[size]
+                wp.launch(
+                    implicit_mf.mf_compact_accum_C,
+                    dim=(worlds, compact_m, compact_m),
+                    inputs=[
+                        c.J[size],
+                        c.Y[size],
+                        world_group_start,
+                        world_groups,
+                        scratch["active_count"],
+                        scratch["unsupported_flag"],
+                        scratch["active_rows"],
+                        size,
+                        1 if g_idx == 0 else 0,
+                    ],
+                    outputs=[scratch["C_small"]],
+                    device=device,
+                    record_tape=False,
+                )
+            wp.launch(
+                implicit_mf.mf_solve_vlim_compact,
+                dim=worlds,
+                inputs=[scratch["active_count"], scratch["active_rows"], scratch["C_small"], w],
+                outputs=[lam],
+                device=device,
+                record_tape=False,
+            )
+            if c.rows > int(implicit_mf.COMPACT_MAX) and 1 <= len(solver._size_groups) <= 2:
+                s0 = solver._size_groups[0]
+                wg_s0, wg_g0 = self.world_groups_by_size[s0]
+                if len(solver._size_groups) == 2:
+                    s1 = solver._size_groups[1]
+                    wg_s1, wg_g1 = self.world_groups_by_size[s1]
+                    j1, y1, dv1, n1 = c.J[s1], c.Y[s1], scratch["art_vec"][s1], s1
+                else:
+                    wg_s1, wg_g1, j1, y1, dv1, n1 = wg_s0, wg_g0, c.J[s0], c.Y[s0], scratch["art_vec"][s0], 0
+                wp.launch(
+                    implicit_mf.mf_solve_vlim_large,
+                    dim=worlds,
+                    inputs=[
+                        scratch["active_count"],
+                        scratch["active_rows"],
+                        c.diag_raw,
+                        w,
+                        c.J[s0],
+                        c.Y[s0],
+                        wg_s0,
+                        wg_g0,
+                        s0,
+                        scratch["art_vec"][s0],
+                        j1,
+                        y1,
+                        wg_s1,
+                        wg_g1,
+                        n1,
+                        dv1,
+                    ],
+                    outputs=[lam],
+                    device=device,
+                    record_tape=False,
+                )
+            return
         wp.launch(
             _solve_velocity_limit_impulses,
             dim=worlds,
@@ -2311,14 +3190,100 @@ class DifferentiableStep:
         """Measure one further plain sweep at the gathered impulses; flag, or refine, unconverged worlds."""
         solver = self.solver
         device = solver.model.device
-        worlds, rows = solver._world_count, solver._articulation_constraint_max
+        worlds, rows = solver._world_count, c.max_rows
         diagnostics = b.diagnostics()
         lam = c.impulses[-1]
         # Patch friction rows bound their pair by the region's pooled normal load, as the solve does.
         patches = solver._friction_anchors_enabled and b.contacts is not None
         torsion = solver._contact_torsion_enabled
-        velocity_limits = solver._enable_joint_velocity_limits or solver._has_rigid_body_velocity_limits
-        if self._guard_scratch is None:
+        velocity_limits = solver._enable_joint_velocity_limits or (
+            solver._has_free_rigid_bodies and solver._has_rigid_body_velocity_limits
+        )
+        if self._skip_dense_C and not torsion and not velocity_limits and len(solver._size_groups) == 0:
+            diagnostics.forward_residual.zero_()
+            return
+        if self._skip_dense_C and not torsion and not velocity_limits and 1 <= len(solver._size_groups) <= 2:
+            scratch = self._ensure_mf_implicit_scratch(c.rows)
+            for size in solver._size_groups:
+                n_arts = solver._n_arts_by_size[size]
+                wp.launch(
+                    implicit_mf.mf_art_dot_rows,
+                    dim=(n_arts, size),
+                    inputs=[
+                        c.Y[size],
+                        lam,
+                        solver._group_to_art[size],
+                        solver._art_to_world,
+                        c.row_count,
+                        0,
+                        scratch["active_count"],
+                    ],
+                    outputs=[scratch["art_vec"][size]],
+                    device=device,
+                    record_tape=False,
+                )
+            s0 = solver._size_groups[0]
+            wg_s0, wg_g0 = self.world_groups_by_size[s0]
+            if len(solver._size_groups) == 2:
+                s1 = solver._size_groups[1]
+                wg_s1, wg_g1 = self.world_groups_by_size[s1]
+                j1, y1, dv1, n1 = c.J[s1], c.Y[s1], scratch["art_vec"][s1], s1
+            else:
+                wg_s1, wg_g1, j1, y1, dv1, n1 = wg_s0, wg_g0, c.J[s0], c.Y[s0], scratch["art_vec"][s0], 0
+            wp.launch(
+                implicit_mf.mf_forward_residual_gs_sweep,
+                dim=worlds,
+                inputs=[
+                    c.row_count,
+                    c.diag,
+                    rhs,
+                    c.row_type,
+                    c.row_parent,
+                    c.row_mu,
+                    row_w,
+                    int(solver._regularization_enabled),
+                    int(patches),
+                    c.ring,
+                    lam,
+                    c.J[s0],
+                    c.Y[s0],
+                    wg_s0,
+                    wg_g0,
+                    s0,
+                    scratch["art_vec"][s0],
+                    j1,
+                    y1,
+                    wg_s1,
+                    wg_g1,
+                    n1,
+                    dv1,
+                ],
+                outputs=[scratch["w"], scratch["b_bar"]],
+                device=device,
+                record_tape=False,
+            )
+            scratch["u_full"].zero_()
+            self._mf_matvec_C_add(c, c.row_count, scratch["b_bar"], scratch["u_full"], scratch)
+            diagnostics.forward_residual.zero_()
+            wp.launch(
+                implicit_mf.mf_max_abs_residual,
+                dim=(worlds, c.rows),
+                inputs=[c.row_count, scratch["u_full"]],
+                outputs=[diagnostics.forward_residual],
+                device=device,
+                record_tape=False,
+            )
+            wp.launch(
+                _flag_unconverged_worlds,
+                dim=worlds,
+                inputs=[diagnostics.forward_residual, self.forward_residual_tolerance],
+                outputs=[diagnostics.flags],
+                device=device,
+                record_tape=False,
+            )
+            return
+
+        if self._guard_scratch is None or self._guard_scratch[0].shape != (worlds, rows):
             # first, second, residuals, pair load, torsion input and outputs (6), velocity-limit input and residuals.
             self._guard_scratch = tuple(wp.zeros((worlds, rows), dtype=wp.float32, device=device) for _ in range(12))
         first, second, residuals, pair_load = self._guard_scratch[:4]
@@ -2492,7 +3457,7 @@ class DifferentiableStep:
                     solver._mimic_equality,
                     solver._equality_enabled,
                     solver._mimic_world,
-                    solver._articulation_constraint_max,
+                    c.max_rows,
                 ],
                 outputs=[
                     solver._mimic_slot,
@@ -2554,7 +3519,7 @@ class DifferentiableStep:
                     model.joint_target_ke,
                     model.joint_target_kd,
                     solver._art_to_world,
-                    solver._articulation_constraint_max,
+                    c.max_rows,
                 ],
                 outputs=[c.drive_slot, c.slot_counter, mode, solver._row_cursor],
                 device=model.device,
@@ -2625,7 +3590,7 @@ class DifferentiableStep:
                         v_hat,
                         solver._joint_limit_activation_speed_scale,
                         dt,
-                        solver._articulation_constraint_max,
+                        c.max_rows,
                         size,
                         mode,
                     ],
@@ -2670,7 +3635,7 @@ class DifferentiableStep:
                     c.drive_slot,
                     int(solver._velocity_limits_fused),
                     solver._art_to_world,
-                    solver._articulation_constraint_max,
+                    c.max_rows,
                     solver._constraint_art_active,
                 ],
                 outputs=[
@@ -3124,7 +4089,7 @@ class DifferentiableStep:
                     v_hat,
                     solver._free_root_anchor,
                     solver._velocity_limit_activation_fraction,
-                    solver._articulation_constraint_max,
+                    c.max_rows,
                     solver._constraint_art_active,
                 ],
                 outputs=[
@@ -3167,7 +4132,7 @@ class DifferentiableStep:
         wp.launch(
             _clamp_row_count,
             dim=solver._world_count,
-            inputs=[solver._articulation_constraint_max],
+            inputs=[c.max_rows],
             outputs=[c.row_count, self.status.row_dropped_dense],
             device=model.device,
             record_tape=False,
@@ -3794,11 +4759,24 @@ class _StepBuffers:
         return self.observables
 
     def contact_buffers(self, contacts: Contacts | None) -> _ContactBuffers:
-        capacity = 1 if contacts is None else contacts.rigid_contact_max
-        if self.contacts is None or self.contacts.capacity != capacity:
-            owner = self.owner
-            band = owner.backward_contact_band is not None
-            self.contacts = _ContactBuffers(owner.solver, capacity, band, owner.band_rows, owner.stored_sweeps)
+        has_contacts = contacts is not None
+        capacity = 1 if not has_contacts else contacts.rigid_contact_max
+        owner = self.owner
+        max_rows = owner.solver._articulation_constraint_max if has_contacts else max(owner._non_contact_max_rows(), 1)
+        band = owner.backward_contact_band is not None and has_contacts
+        band_rows = owner.band_rows if has_contacts else 0
+        if self.contacts is None or self.contacts.capacity != capacity or self.contacts.rows != max_rows + band_rows:
+            self.contacts = _ContactBuffers(
+                owner.solver,
+                capacity,
+                band,
+                band_rows,
+                owner.stored_sweeps,
+                max_rows=max_rows,
+                skip_dense_C=owner._skip_dense_C,
+                c_requires_grad=not owner._matrix_free_implicit,
+                owner=owner if (owner.production_forward and owner._skip_dense_C) else None,
+            )
         return self.contacts
 
 
@@ -3817,18 +4795,38 @@ class _ContactRoute:
 class _ContactBuffers:
     """One step's contact snapshot, frozen topology, dense rows and stored PGS iterates."""
 
-    def __init__(self, solver: SolverSteel, capacity: int, band: bool, band_rows: int, sweeps: int):
+    def __init__(
+        self,
+        solver: SolverSteel,
+        capacity: int,
+        band: bool,
+        band_rows: int,
+        sweeps: int,
+        *,
+        max_rows: int | None = None,
+        skip_dense_C: bool = False,
+        c_requires_grad: bool = True,
+        owner: DifferentiableStep | None = None,
+    ):
         """``sweeps`` is the number of PGS sweeps whose iterates are stored; ``impulses[-1]`` holds the final ones."""
         device = solver.model.device
         self.capacity = capacity
         # Forward rows, then the backward-only band rows of each world.
-        worlds, rows = solver._world_count, solver._articulation_constraint_max + band_rows
+        self.max_rows = solver._articulation_constraint_max if max_rows is None else max_rows
+        worlds, rows = solver._world_count, self.max_rows + band_rows
         self.rows = rows
+        self.prev_row_count = wp.zeros(worlds, dtype=wp.int32, device=device)
 
         self.gradients = _GradientPool(device)
+        row_2d_arrays: list[wp.array] = []
+        share_rows = owner is not None
 
         def zeros(shape, dtype=wp.float32, requires_grad=True):
             if requires_grad:
+                if share_rows and shape == (worlds, rows) and dtype == wp.float32:
+                    arr = wp.zeros(shape, dtype=dtype, device=device)
+                    row_2d_arrays.append(arr)
+                    return arr
                 return self.gradients.array(shape, dtype)
             return wp.zeros(shape, dtype=dtype, device=device)
 
@@ -3878,15 +4876,17 @@ class _ContactBuffers:
         # Ordered rows: the bias before J v_hat, and each size group's partial sums but the last.
         ordered = solver._ordered_rows
         partial_groups = len(solver._size_groups) - 1 if ordered else 0
+        diag_chain_groups = len(solver._size_groups) - 1 if (ordered or skip_dense_C) else 0
         self.rhs_bias = zeros((worlds, rows) if ordered else (1, 1))
         self.rhs_chain = [zeros((worlds, rows)) for _ in range(partial_groups)]
-        self.C_chain = [zeros((worlds, rows, rows)) for _ in range(partial_groups)]
-        self.diag_chain = [zeros((worlds, rows)) for _ in range(partial_groups)]
+        self.C_chain = [] if skip_dense_C else [zeros((worlds, rows, rows), requires_grad=c_requires_grad) for _ in range(partial_groups)]
+        self.diag_chain = [zeros((worlds, rows)) for _ in range(diag_chain_groups)]
         self.rhs_restituted = zeros((worlds, rows))
         self.row_rebound_velocity = zeros((worlds, rows))
         self.row_max_depenetration = zeros((worlds, rows))
         self.diag = zeros((worlds, rows))
-        self.C = zeros((worlds, rows, rows))
+        self.diag_raw = zeros((worlds, rows), wp.float32, False)
+        self.C = zeros((1, 1, 1), wp.float32, False) if skip_dense_C else zeros((worlds, rows, rows), requires_grad=c_requires_grad)
         self.impulses = [zeros((worlds, rows)) for _ in range(sweeps + 1)]
         # Contact torsion: the spin rows of each sweep read the contact rows' impulses after their own sweep.
         torsion_iterations = sweeps if solver._contact_torsion_enabled else 0
@@ -3948,13 +4948,71 @@ class _ContactBuffers:
         self.velocity_limit_residuals = [zeros((worlds, rows)) for _ in range(limit_iterations)]
         self.residuals = [zeros((worlds, rows)) for _ in range(sweeps)]
         self.v_out = zeros(solver.model.joint_dof_count)
-        self.J, self.Y, self.Y_tmp = {}, {}, {}
-        for size in solver._size_groups:
-            n_arts = solver._n_arts_by_size[size]
-            self.J[size] = zeros((n_arts, rows, size))
-            self.Y[size] = zeros((n_arts, rows, size))
-            self.Y_tmp[size] = zeros((n_arts, rows, size), requires_grad=False)
+        self.J, self.Y = {}, {}
+        if share_rows:
+            pool = owner._ensure_shared_row_grad_pool(rows, len(row_2d_arrays))
+            for idx, arr in enumerate(row_2d_arrays):
+                arr.grad = pool.bank_2d[idx]
+            for size in solver._size_groups:
+                n_arts = solver._n_arts_by_size[size]
+                arr = wp.zeros((n_arts, rows, size), dtype=wp.float32, device=device)
+                arr.grad = pool.J_grad[size]
+                self.J[size] = arr
+            self.Y = owner._ensure_shared_Y(rows, pool)
+            self.shared_row_grad_pool = pool
+        else:
+            for size in solver._size_groups:
+                n_arts = solver._n_arts_by_size[size]
+                self.J[size] = zeros((n_arts, rows, size))
+                self.Y[size] = zeros((n_arts, rows, size))
+            self.shared_row_grad_pool = None
         self.gradients.allocate()
+
+
+class _SharedRowGradPool:
+    """One shared row-gradient pool across steps, zeroed per step only for active rows."""
+
+    def __init__(self, solver: SolverSteel, rows: int, num_2d: int):
+        device = solver.model.device
+        worlds = solver._world_count
+        self.rows = rows
+        self.num_2d = num_2d
+        self.prev_row_count = wp.zeros(worlds, dtype=wp.int32, device=device)
+        self.bank_2d = wp.zeros((max(num_2d, 1), worlds, rows), dtype=wp.float32, device=device)
+        self.J_grad = {
+            size: wp.zeros((solver._n_arts_by_size[size], rows, size), dtype=wp.float32, device=device)
+            for size in solver._size_groups
+        }
+        self.Y_grad = {
+            size: wp.zeros((solver._n_arts_by_size[size], rows, size), dtype=wp.float32, device=device)
+            for size in solver._size_groups
+        }
+
+    def zero_active(self, solver: SolverSteel) -> None:
+        device = solver.model.device
+        if self.num_2d > 0:
+            wp.launch(
+                implicit_mf.mf_zero_active_row_bank,
+                dim=(solver._world_count, self.rows),
+                inputs=[self.prev_row_count, self.bank_2d, self.num_2d],
+                device=device,
+                record_tape=False,
+            )
+        for size in solver._size_groups:
+            wp.launch(
+                implicit_mf.mf_zero_active_art_rows_pair,
+                dim=(solver._n_arts_by_size[size], self.rows),
+                inputs=[
+                    self.prev_row_count,
+                    solver._group_to_art[size],
+                    solver._art_to_world,
+                    size,
+                    self.J_grad[size],
+                    self.Y_grad[size],
+                ],
+                device=device,
+                record_tape=False,
+            )
 
 
 class _GradientPool:
