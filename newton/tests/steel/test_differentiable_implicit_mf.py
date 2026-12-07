@@ -1360,7 +1360,7 @@ def test_contact_geometry_capsule_capsule_endcap_fd(test, device):
     world = newton.ModelBuilder(up_axis=newton.Axis.Z)
     b0 = world.add_body(xform=wp.transform((0.0, 0.0, 0.3), wp.quat_identity()), mass=5.0)
     world.add_shape_capsule(b0, radius=0.1, half_height=0.2, cfg=newton.ModelBuilder.ShapeConfig(mu=0.0))
-    b1 = world.add_body(xform=wp.transform((0.06, 0.0, 0.89), wp.quat_identity()), mass=1.0)
+    b1 = world.add_body(xform=wp.transform((0.06, 0.0, 0.88), wp.quat_identity()), mass=1.0)
     world.add_shape_capsule(b1, radius=0.1, half_height=0.2, cfg=newton.ModelBuilder.ShapeConfig(mu=0.0))
 
     builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
