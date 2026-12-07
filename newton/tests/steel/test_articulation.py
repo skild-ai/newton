@@ -4899,6 +4899,125 @@ def test_closure_rows_do_not_depend_on_the_launch_shape(test, device):
             np.testing.assert_array_equal(qd, reference[1])
 
 
+def _two_ladders_with_a_weld(device):
+    """Three copies of a 3-unit and a 2-unit closure ladder, the small one welded between its tips (BALL, REVOLUTE and
+    FIXED closures in two articulation size groups)."""
+    template = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    _add_closure_ladder(template, units=3)
+    tips = _add_closure_ladder(template, units=2)
+    template.add_joint_fixed(
+        tips[0][1],
+        tips[1][1],
+        parent_xform=wp.transform(wp.vec3(0.2, 0.0, 0.3), wp.quat_identity()),
+        child_xform=wp.transform(wp.vec3(0.2, 0.0, 0.0), wp.quat_identity()),
+    )
+    builder = newton.ModelBuilder()
+    builder.replicate(template, 3, spacing=(1.0, 0.0, 0.0))
+    return builder.finalize(device=device)
+
+
+def _step_ladders(model, solver, steps=6):
+    """Step ``model`` from a seeded random velocity; return the final ``joint_q`` and ``joint_qd``."""
+    state, out = model.state(), model.state()
+    state.joint_qd.assign(np.random.default_rng(5).uniform(-0.5, 0.5, model.joint_dof_count).astype(np.float32))
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    control = model.control()
+    for _ in range(steps):
+        solver.step(state, out, control, None, 1.0 / 120.0)
+        state, out = out, state
+    return state.joint_q.numpy(), state.joint_qd.numpy()
+
+
+def test_sparse_direct_closure_rows_do_not_depend_on_their_packing(test, device):
+    """Closures packed several per warp in the sparse direct row builder step bitwise like one closure per warp.
+
+    Each closure gets the next power of two of its support size in lanes, and its shuffle reductions stay within those
+    lanes. The lanes a closure gives up held zeros, so the reductions add the same terms in the same order.
+    """
+    from newton._src.solvers.steel import closure_direct_sparse  # noqa: PLC0415
+
+    # The sparse direct solve takes one articulation per world: one ladder, welded between two units' tips.
+    template = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    tips = _add_closure_ladder(template, units=3)
+    template.add_joint_fixed(
+        tips[0][1],
+        tips[1][1],
+        parent_xform=wp.transform(wp.vec3(0.2, 0.0, 0.3), wp.quat_identity()),
+        child_xform=wp.transform(wp.vec3(0.2, 0.0, 0.0), wp.quat_identity()),
+    )
+    builder = newton.ModelBuilder()
+    builder.replicate(template, 5, spacing=(1.0, 0.0, 0.0))
+    model = builder.finalize(device=device)
+
+    def run(basis, packed):
+        closure_direct_sparse.get_ds_rows_kernel.cache_clear()
+        lanes = closure_direct_sparse.rows_lanes if packed else (lambda KJ: 32)
+        try:
+            with mock.patch.object(closure_direct_sparse, "rows_lanes", lanes):
+                with kernel_overrides(_SPARSE_DIRECT):
+                    solver = SolverSteel(
+                        model,
+                        iterations=8,
+                        update_mass_matrix_interval=1,
+                        articulation_constraint_max=64,
+                        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+                        closure_row_basis=basis,
+                    )
+                test.assertTrue(solver._closure_ds_active)
+                if packed:
+                    test.assertLess(lanes(solver._closure_direct_sparse.KJ), 32, "the closures must share warps")
+                return _step_ladders(model, solver)
+        finally:
+            closure_direct_sparse.get_ds_rows_kernel.cache_clear()
+
+    for basis in ("eig", "world"):
+        with test.subTest(closure_row_basis=basis):
+            reference = run(basis, packed=False)
+            test.assertTrue(np.all(np.isfinite(reference[1])))
+            q, qd = run(basis, packed=True)
+            np.testing.assert_array_equal(q, reference[0])
+            np.testing.assert_array_equal(qd, reference[1])
+
+
+def test_closure_rebasis_on_the_support_matches_the_full_walk(test, device):
+    """The eigenbasis rebasis of the dense closure rows on each closure's support DOFs steps bitwise like a pass over
+    every DOF of the articulation.
+
+    Off the support every row entry is zero, and so is a DOF's entry on both ancestor walks when both take the
+    anchors' midpoint; skipping them adds the same nonzero terms in the same order.
+    """
+    model = _two_ladders_with_a_weld(device)
+
+    def make():
+        return SolverSteel(
+            model,
+            iterations=8,
+            update_mass_matrix_interval=1,
+            articulation_constraint_max=64,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        )
+
+    support = make()
+    test.assertFalse(support._closure_ds_active)
+    reference = _step_ladders(model, support)
+    test.assertTrue(np.all(np.isfinite(reference[1])))
+    sup_len = support._connect_sup_len.numpy()
+    shared = support._connect_sup_dof.numpy() & 1
+    test.assertTrue(np.all(support._connect_at_midpoint.numpy() == 1))
+    test.assertGreater(int(shared.sum()), 0, "the closures must have DOFs on both ancestor walks")
+
+    # Every DOF of the closure's articulation, none marked shared: the full walk.
+    full = make()
+    n_dofs = np.asarray(full._model_plan.articulation_dof_count)[full._connect_art.numpy()]
+    test.assertTrue(np.all(sup_len < n_dofs), "the support must be smaller than the articulation")
+    full._connect_sup_off = wp.array(np.cumsum(n_dofs) - n_dofs, dtype=wp.int32, device=device)
+    full._connect_sup_len = wp.array(n_dofs, dtype=wp.int32, device=device)
+    full._connect_sup_dof = wp.array(np.concatenate([2 * np.arange(n) for n in n_dofs]), dtype=wp.int32, device=device)
+    q, qd = _step_ladders(model, full)
+    np.testing.assert_array_equal(q, reference[0])
+    np.testing.assert_array_equal(qd, reference[1])
+
+
 def _quat_mul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     """Product of two xyzw quaternions."""
     return np.concatenate([a[3] * b[:3] + b[3] * a[:3] + np.cross(a[:3], b[:3]), [a[3] * b[3] - a[:3] @ b[:3]]])
@@ -6289,6 +6408,8 @@ for _name in (
     "test_world_parent_closure_rows_are_translation_invariant",
     "test_second_root_closure_rows_are_translation_invariant",
     "test_closure_rows_do_not_depend_on_the_launch_shape",
+    "test_sparse_direct_closure_rows_do_not_depend_on_their_packing",
+    "test_closure_rebasis_on_the_support_matches_the_full_walk",
 ):
     add_function_test(TestSteelRevoluteLoop, _name, globals()[_name], devices=get_cuda_test_devices())
 
