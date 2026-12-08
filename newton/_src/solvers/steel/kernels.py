@@ -5333,8 +5333,8 @@ def populate_connect_J_for_size(
     joint-space speed of ``baumgarte * phi / (dt |J|)``. ``CONNECT_PHI_MAX`` saturates the
     finite normalized error of every closure row (point, hinge and weld rows alike), which bounds
     the row's position correction (the Baumgarte bias, or the spring term of the implicit direct
-    bias); ``J``, the target velocity and the force mapping are unchanged. A non-finite error
-    passes through unclamped.
+    bias); ``J``, the target velocity and the force mapping are unchanged. On a row that is not
+    degenerate, a non-finite normalized error passes through the clamp unchanged.
 
     The gap and lever arms are measured from the articulation's reference point
     ``articulation_ref_t`` (see :func:`eval_body_relative_poses`), not from world positions.
