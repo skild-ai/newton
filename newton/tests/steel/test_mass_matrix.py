@@ -18,7 +18,12 @@ from newton._src.solvers.steel.friction_patches import _GEOMETRY_FIELDS
 from newton._src.solvers.steel.kernels import accumulate_group_diag_worlds, compute_composite_inertia
 from newton._src.solvers.steel.solver_steel import _get_composite_inertia_warp_kernel, _get_hinv_jt_kernel
 from newton.solvers import SolverSteel
-from newton.tests.steel._fixtures import _build_four_bar, _build_mixed_response_model, _loop_anchor_gap
+from newton.tests.steel._fixtures import (
+    _build_four_bar,
+    _build_mixed_response_model,
+    _loop_anchor_gap,
+    allows_ignored_joint_limits,
+)
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
 
 
@@ -217,6 +222,7 @@ _DENSE_LOOP_KERNELS = {
 }
 
 
+@allows_ignored_joint_limits
 def test_fixed_base_sibling_branches_detect_diagonal_mass_topology(test, device):
     """Detect independent fixed-base branches, and keep coupled topologies off the diagonal path."""
     solver = SolverSteel(_build_fixed_base_star_model(device), articulation_constraint_max=16)
@@ -235,6 +241,7 @@ def test_fixed_base_sibling_branches_detect_diagonal_mass_topology(test, device)
     test.assertEqual(ball._diagonal_mass_sizes, frozenset())
 
 
+@allows_ignored_joint_limits
 def test_fixed_base_sibling_branches_use_diagonal_mass_path(test, device):
     """Match the dense reference while selecting independent branch solves."""
     model = _build_fixed_base_star_model(device)
@@ -295,6 +302,7 @@ def test_diagonal_mass_rows_match_dense_and_sparse_factors(test, device):
             test.assertGreater(float(np.abs(unarmed[5][1] - runs[0][5][1]).max()), 1.0e-6)
 
 
+@allows_ignored_joint_limits
 def test_sleeping_diagonal_dynamics_skip_is_exact(test, device):
     """Skip the diagonal-mass dynamics of sleeping stars without changing any published state.
 
@@ -1586,8 +1594,8 @@ def test_articulated_body_solve_matches_cholesky_on_a_four_bar(test, device):
     builder.replicate(_build_four_bar(tip_limits=(-0.2, 0.2)), 2)
     builder.joint_target_q[0] = 0.6
     model = builder.finalize(device=device)
-    _, expected = _run_mass_solve(model, "cholesky", 120, 1.0 / 240.0)
-    solver, result = _run_mass_solve(model, "articulated_body", 120, 1.0 / 240.0)
+    _, expected = _run_mass_solve(model, "cholesky", 120, 1.0 / 240.0, enable_joint_limits=True)
+    solver, result = _run_mass_solve(model, "articulated_body", 120, 1.0 / 240.0, enable_joint_limits=True)
     test.assertTrue(solver._articulated_body_sizes)
     np.testing.assert_allclose(result.joint_q.numpy(), expected.joint_q.numpy(), rtol=0.0, atol=2.0e-4)
     test.assertLess(_loop_anchor_gap(model, result), 1.0e-3)

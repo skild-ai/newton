@@ -33,6 +33,7 @@ from newton.tests.steel._fixtures import (
     _set_box_velocities,
     _trajectory,
     _tree,
+    allows_ignored_joint_limits,
     set_torsion_radius,
     steel_mode_options,
 )
@@ -1272,6 +1273,7 @@ _SEQUENCES = {
 }
 
 
+@allows_ignored_joint_limits
 def test_double_buffer_capture_sequences_match_single_buffer(test, device):
     """Match the single-buffer trajectory bitwise across capture, replay, eager and reset sequences."""
     model = _scene(device)
@@ -1381,6 +1383,7 @@ def test_reset_after_an_eager_error_steps_like_a_fresh_solver(test, device):
             np.testing.assert_array_equal(got, want)
 
 
+@allows_ignored_joint_limits
 def test_flags_are_ignored_where_they_do_not_apply(test, device):
     """Keep one stream and one buffer set on CPU, with sparse factors and with one size group."""
     if wp.get_device(device).is_cpu:
@@ -2147,6 +2150,7 @@ def _row_phase_rollout(model, *, reference=None, capture=False, **options):
     return solver, prebuilt, np.asarray(trace)
 
 
+@allows_ignored_joint_limits
 def test_compiled_row_phase_matches_runtime_phase(test, device, **options):
     """Kernels with the row phase compiled in reproduce the runtime-phase kernel bit for bit."""
     model = _build_chains_on_boxes(device)
@@ -2224,6 +2228,7 @@ def test_pair_cache_matches_the_uncached_solve(test, device, torsion_radius=0.0,
     np.testing.assert_array_equal(cached.view(np.uint32), uncached.view(np.uint32))
 
 
+@allows_ignored_joint_limits
 def test_pair_cache_selection(test, device):
     """Select the pair cache only for the fixed-normal pair solve outside phased and propagation, all worlds resident."""
     shape = {"shared_metadata": False, "has_drive_rows": True, "fuse_vel_limits": False}

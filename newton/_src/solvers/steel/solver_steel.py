@@ -1948,7 +1948,8 @@ class SolverSteel(SolverBase, CouplingInterface):
       closures inside the articulation move with it. A kinematic root gets no rows and is not
       moved. Any other
       DISTANCE joint raises :class:`NotImplementedError` when limits are enabled, whatever its
-      current bounds, since bounds are read every step. Joint limits are not enforced by default. Joint velocity limits
+      current bounds, since bounds are read every step. Joint limits are ignored by default, with a construction
+      warning when a tree DOF has a finite limit. Joint velocity limits
       (:attr:`~newton.Model.joint_velocity_limit`) are enforced as rows when
       ``enable_joint_velocity_limits`` is set.
     - Experimental dry joint friction: with ``enable_joint_friction=True``,
@@ -2635,10 +2636,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             enable_joint_limits: Enforce :attr:`~newton.Model.joint_limit_lower` and
                 :attr:`~newton.Model.joint_limit_upper` of PRISMATIC, REVOLUTE and D6 DOFs, and the
                 anchor-distance bounds of root DISTANCE joints, as unilateral rows. When ``False``
-                (the default), no joint-limit rows are created, joint position limits are not
-                enforced, and limits use no
-                ``articulation_constraint_max`` capacity. The default matches the Steel
-                reference implementation this solver is ported from.
+                (the default), all of these limits are ignored and use no
+                ``articulation_constraint_max`` capacity, and the constructor warns if a tree
+                PRISMATIC, REVOLUTE or D6 DOF has a limit below ``MAXVAL`` in magnitude. The default
+                matches the Steel reference implementation this solver is ported from.
             joint_limit_activation_gap: Distance from a finite position limit [m or rad] at
                 which its row is created, when ``enable_joint_limits`` is set. ``inf`` creates
                 the rows of every finite limit each step; a smaller gap creates a row only when
@@ -3772,6 +3773,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._body_rel_t = wp.zeros(model.body_count, dtype=wp.vec3, device=model.device)
             self._articulation_ref_t = wp.zeros(model.articulation_count, dtype=wp.vec3, device=model.device)
         self._build_joint_limit_gap(model)
+        self._warn_ignored_joint_limits(model)
         self._build_distance_limit_plan(model)
         self._build_distance_limit_projection(model)
         if self._requested_dense_max_constraints is None:
@@ -5407,6 +5409,25 @@ class SolverSteel(SolverBase, CouplingInterface):
             for art in self._group_to_art[size].numpy():
                 start = int(dof_start[art])
                 rows[int(art_to_world[art])] += int(np.sum(per_dof[start : start + size]))
+
+    def _warn_ignored_joint_limits(self, model) -> None:
+        """Warn once at construction if ``enable_joint_limits`` is off and a tree joint DOF has a finite limit."""
+        if self._enable_joint_limits or not model.joint_count:
+            return
+        limit_joint = np.isin(
+            model.joint_type.numpy(), (int(JointType.PRISMATIC), int(JointType.REVOLUTE), int(JointType.D6))
+        ) & (model.joint_articulation.numpy() >= 0)
+        limit_dof = np.repeat(limit_joint, np.diff(model.joint_qd_start.numpy()))
+        # Bounds at or beyond the builder's unlimited default MAXVAL get no row when limits are enabled.
+        finite = (np.abs(model.joint_limit_lower.numpy()) < MAXVAL) | (np.abs(model.joint_limit_upper.numpy()) < MAXVAL)
+        limited = int(np.count_nonzero(limit_dof & finite))
+        if limited:
+            warnings.warn(
+                f"SolverSteel ignores the finite position limits of {limited} joint DOF(s) because "
+                "enable_joint_limits is False. Pass enable_joint_limits=True to enforce them.",
+                NewtonWarning,
+                stacklevel=3,
+            )
 
     def _warn_persistent_row_capacity(self, model) -> None:
         """Warn once at construction if every step is certain to exceed ``articulation_constraint_max``."""

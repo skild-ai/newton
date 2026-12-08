@@ -29,7 +29,7 @@ from newton._src.solvers.steel.kernels import (
 )
 from newton._src.solvers.steel.solver_steel import _STATIC_SHARED_MEMORY_BYTES, _mfgs_block_shared_bytes
 from newton.solvers import SolverSteel
-from newton.tests.steel._fixtures import printf_capture_is_reliable, steel_mode_options
+from newton.tests.steel._fixtures import IGNORED_JOINT_LIMITS_WARNING, printf_capture_is_reliable, steel_mode_options
 from newton.tests.unittest_utils import StdOutCapture, add_function_test, get_cuda_test_devices, get_test_devices
 
 
@@ -367,7 +367,8 @@ def test_auto_capacity_counts_joint_rows(test, device):
         builder.add_articulation(joints)
         return builder.finalize(device=device)
 
-    test.assertEqual(SolverSteel(chain(8)).articulation_constraint_max, 32)
+    with test.assertWarnsRegex(newton.NewtonWarning, IGNORED_JOINT_LIMITS_WARNING):
+        test.assertEqual(SolverSteel(chain(8)).articulation_constraint_max, 32)
     test.assertEqual(SolverSteel(chain(40), enable_joint_limits=True).articulation_constraint_max, 80)
     test.assertEqual(
         SolverSteel(chain(40), enable_joint_limits=True, drive_mode="rows").articulation_constraint_max, 120
@@ -376,7 +377,8 @@ def test_auto_capacity_counts_joint_rows(test, device):
     with kernel_overrides({"mass_solve": "articulated_body"}):
         test.assertEqual(SolverSteel(chain(300), enable_joint_limits=True).articulation_constraint_max, 600)
     # A velocity-limited DOF can take a lower and an upper row.
-    test.assertEqual(SolverSteel(chain(40), enable_joint_velocity_limits=True).articulation_constraint_max, 80)
+    with test.assertWarnsRegex(newton.NewtonWarning, IGNORED_JOINT_LIMITS_WARNING):
+        test.assertEqual(SolverSteel(chain(40), enable_joint_velocity_limits=True).articulation_constraint_max, 80)
 
 
 def test_auto_capacity_counts_dense_self_contacts_under_propagation(test, device):

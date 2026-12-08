@@ -9,6 +9,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton.tests.steel._fixtures import allows_ignored_joint_limits
 from newton.tests.test_contact_reduction_body_pairs import (
     DT,
     _cylinder_foot,
@@ -236,6 +237,7 @@ class TestSteelBodyPairReductionConformance(unittest.TestCase):
             build, lambda m: _undamped(newton.solvers.SolverSteel(m, friction_anchor_beta=0.0)), tol=2e-3, w_tol=0.15
         )
 
+    @allows_ignored_joint_limits
     def test_steel_contact_mode_conformance(self):
         """Settle identically on/off in every Steel contact mode.
 

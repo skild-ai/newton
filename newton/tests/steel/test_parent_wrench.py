@@ -20,6 +20,7 @@ from newton.tests.steel._fixtures import (
     _build_carried_load,
     _build_four_bar,
     _parent_wrench_scene,
+    allows_ignored_joint_limits,
     printf_capture_is_reliable,
     set_torsion_radius,
 )
@@ -401,6 +402,7 @@ def test_parent_wrench_reports_a_commanded_push(test, device):
             np.testing.assert_allclose(wrench[ids["grip"], :3], [0.0, 0.0, -(push + M_CARRIAGE * G)], atol=2.0e-3)
 
 
+@allows_ignored_joint_limits
 def test_parent_wrench_carries_a_pinched_load(test, device):
     """Friction-held payload weight reaches the flange; the squeeze stays inside the gripper subtree."""
     model, ids = _gripper_scene(device, pinch=True)
