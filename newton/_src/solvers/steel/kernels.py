@@ -6104,7 +6104,8 @@ def rebasis_connect_rows_for_size(
     and the relative floor use only the DOFs that respond (not kinematic): a direction the closure can move only
     through a kinematic DOF is a null row too. A row is inert when ``|J|^2 <= 1e-8`` or when the norm of its
     responding part is at most ``rel_tol`` times the largest of its group. Rows are normalized by their full norm,
-    as :func:`populate_connect_J_for_size` normalizes them. ``connect_row_dir`` keeps each row's direction for the
+    as :func:`populate_connect_J_for_size` normalizes them, and a live row's finite normalized ``phi`` is clamped to
+    ``CONNECT_PHI_MAX`` (a non-finite one passes through). ``connect_row_dir`` keeps each row's direction for the
     force report.
 
     The rows are read and written only on the closure's support: the sorted local DOFs of the two bodies' ancestor
@@ -6204,7 +6205,9 @@ def rebasis_connect_rows_for_size(
             p_i = float(0.0)
             t_i = float(0.0)
             if inv[i] > 0.0:
-                p_i = wp.clamp(phi[i] * inv[i], -CONNECT_PHI_MAX, CONNECT_PHI_MAX)
+                p_i = phi[i] * inv[i]
+                if wp.isfinite(p_i):
+                    p_i = wp.clamp(p_i, -CONNECT_PHI_MAX, CONNECT_PHI_MAX)
                 t_i = tgt[i] * inv[i]
             world_phi[world, s0 + i] = p_i
             world_target_velocity[world, s0 + i] = t_i
@@ -6294,7 +6297,9 @@ def rebasis_connect_rows_for_size(
             p_i = float(0.0)
             t_i = float(0.0)
             if hinv[i] > 0.0:
-                p_i = wp.clamp((ci * p3 + si * p4) * hinv[i], -CONNECT_PHI_MAX, CONNECT_PHI_MAX)
+                p_i = (ci * p3 + si * p4) * hinv[i]
+                if wp.isfinite(p_i):
+                    p_i = wp.clamp(p_i, -CONNECT_PHI_MAX, CONNECT_PHI_MAX)
                 t_i = (ci * t3 + si * t4) * hinv[i]
             world_phi[world, s3 + i] = p_i
             world_target_velocity[world, s3 + i] = t_i

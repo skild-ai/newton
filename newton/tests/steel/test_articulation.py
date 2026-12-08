@@ -167,36 +167,49 @@ def test_open_closure_at_a_singular_pose_closes(test, device, overrides=None, de
 def test_nan_world_anchor_reaches_the_state(test, device, overrides=None, dense=None):
     """Carry a NaN in a world-parent closure anchor into the state, where finiteness checks see it.
 
-    The closure error is clamped only when finite, so the NaN does not turn into a finite pull.
+    The closure error is clamped only when finite, so the NaN does not turn into a finite pull. A BALL closure's NaN
+    anchor position reaches its point rows; a REVOLUTE closure's NaN child anchor rotation reaches only its hinge rows.
     """
-    b = newton.ModelBuilder()
-    links = [b.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01)) for _ in range(2)]
-    joints = [
-        b.add_joint_revolute(
-            -1 if i == 0 else links[0],
-            link,
-            axis=(0.0, 1.0, 0.0) if i == 0 else (1.0, 0.0, 0.0),
-            parent_xform=wp.transform((0.0, 0.0, 1.5) if i == 0 else (0.0, 0.0, -0.1), wp.quat_identity()),
-            child_xform=wp.transform((0.0, 0.0, 0.1), wp.quat_identity()),
-        )
-        for i, link in enumerate(links)
-    ]
-    b.add_articulation(joints)
-    b.add_joint_ball(
-        -1,
-        links[1],
-        parent_xform=wp.transform((float("nan"), 0.0, 1.2), wp.quat_identity()),
-        child_xform=wp.transform((0.0, 0.0, -0.1), wp.quat_identity()),
-    )
-    model = b.finalize(device=device)
-    with kernel_overrides(overrides or {}):
-        solver = SolverSteel(model)
-    if overrides is not None:
-        test.assertEqual(solver._closure_direct_sparse.dense, dense)
-    state_0, state_1 = model.state(), model.state()
-    newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
-    solver.step(state_0, state_1, model.control(), None, DT)
-    test.assertFalse(np.isfinite(state_1.body_qd.numpy()).all())
+    nan = float("nan")
+    for closure, basis in itertools.product(("ball", "revolute"), ("eig", "world")):
+        with test.subTest(closure=closure, closure_row_basis=basis):
+            b = newton.ModelBuilder()
+            links = [b.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01)) for _ in range(2)]
+            joints = [
+                b.add_joint_revolute(
+                    -1 if i == 0 else links[0],
+                    link,
+                    axis=(0.0, 1.0, 0.0) if i == 0 else (1.0, 0.0, 0.0),
+                    parent_xform=wp.transform((0.0, 0.0, 1.5) if i == 0 else (0.0, 0.0, -0.1), wp.quat_identity()),
+                    child_xform=wp.transform((0.0, 0.0, 0.1), wp.quat_identity()),
+                )
+                for i, link in enumerate(links)
+            ]
+            b.add_articulation(joints)
+            if closure == "ball":
+                b.add_joint_ball(
+                    -1,
+                    links[1],
+                    parent_xform=wp.transform((nan, 0.0, 1.2), wp.quat_identity()),
+                    child_xform=wp.transform((0.0, 0.0, -0.1), wp.quat_identity()),
+                )
+            else:
+                b.add_joint_revolute(
+                    -1,
+                    links[1],
+                    axis=(0.0, 0.0, 1.0),
+                    parent_xform=wp.transform((0.0, 0.0, 1.2), wp.quat_identity()),
+                    child_xform=wp.transform((0.0, 0.0, -0.1), wp.quat(nan, 0.0, 0.0, 1.0)),
+                )
+            model = b.finalize(device=device)
+            with kernel_overrides(overrides or {}):
+                solver = SolverSteel(model, closure_row_basis=basis)
+            if overrides is not None:
+                test.assertEqual(solver._closure_direct_sparse.dense, dense)
+            state_0, state_1 = model.state(), model.state()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+            solver.step(state_0, state_1, model.control(), None, DT)
+            test.assertFalse(np.isfinite(state_1.body_qd.numpy()).all())
 
 
 def test_rocker_follows_crank(test, device):
