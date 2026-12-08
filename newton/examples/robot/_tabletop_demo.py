@@ -100,7 +100,7 @@ class TabletopDemo:
         deterministic = args.contact_response == "immediate"
         self.pipeline = newton.CollisionPipeline(
             self.model,
-            deterministic=deterministic,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN if deterministic else wp.DeterministicMode.NOT_GUARANTEED,
             broad_phase="sap",
             rigid_contact_max=16384,
             body_pair_reduction=newton.CollisionPipeline.BodyPairReductionConfig(cell_size=0.06),

@@ -25,10 +25,10 @@ from newton._src.solvers.steel.kernels import (
     apply_world_contact_restitution,
     compute_mf_effective_mass_and_rhs,
     compute_mf_velocity_rhs,
-    compute_world_contact_bias,
     populate_world_J_for_compact_size,
     populate_world_J_for_size,
     prepare_world_contact_rows,
+    prepare_world_dense_rows,
 )
 from newton.solvers import SolverBase, SolverSteel
 from newton.tests.steel._fixtures import (
@@ -253,20 +253,29 @@ def _dense_speculative_rhs(device, scale: float) -> float:
     """Return the dense positive-gap right-hand side for a requested speculative scale."""
     rhs = wp.zeros((1, 1), dtype=wp.float32, device=device)
     wp.launch(
-        compute_world_contact_bias,
+        prepare_world_dense_rows,
         dim=1,
         inputs=[
             wp.array([1], dtype=wp.int32, device=device),
+            1,
             wp.array([[1.0]], dtype=wp.float32, device=device),
             wp.array([[PGS_CONSTRAINT_TYPE_CONTACT]], dtype=wp.int32, device=device),
             wp.zeros((1, 1), dtype=wp.float32, device=device),
+            wp.full((1, 1), wp.inf, dtype=wp.float32, device=device),
+            0.0,
             0.2,
             0.2,
             scale,
             1.0,
             0.5,
+            0,
         ],
-        outputs=[rhs, wp.zeros((1, 1), dtype=wp.float32, device=device)],
+        outputs=[
+            wp.zeros((1, 1), dtype=wp.float32, device=device),
+            rhs,
+            wp.ones((1, 1), dtype=wp.float32, device=device),
+            wp.zeros((1, 1), dtype=wp.float32, device=device),
+        ],
         device=device,
     )
     return float(rhs.numpy()[0, 0])
@@ -325,10 +334,29 @@ def _dense_restitution_rhs(device, scale: float) -> float:
     rhs = wp.zeros((1, 1), dtype=wp.float32, device=device)
     row_w = wp.ones((1, 1), dtype=wp.float32, device=device)
     wp.launch(
-        compute_world_contact_bias,
+        prepare_world_dense_rows,
         dim=1,
-        inputs=[wp.array([1], dtype=wp.int32, device=device), phi, row_type, target, 0.2, 0.2, scale, 1.0, 0.5],
-        outputs=[rhs, row_w],
+        inputs=[
+            wp.array([1], dtype=wp.int32, device=device),
+            1,
+            phi,
+            row_type,
+            target,
+            wp.full((1, 1), wp.inf, dtype=wp.float32, device=device),
+            0.0,
+            0.2,
+            0.2,
+            scale,
+            1.0,
+            0.5,
+            0,
+        ],
+        outputs=[
+            wp.zeros((1, 1), dtype=wp.float32, device=device),
+            rhs,
+            row_w,
+            wp.zeros((1, 1), dtype=wp.float32, device=device),
+        ],
         device=device,
     )
     wp.launch(
@@ -1804,7 +1832,7 @@ def test_contact_f_of_compliant_hydroelastic_rows(test, device):
         pipeline = newton.CollisionPipeline(
             model,
             rigid_contact_max=512,
-            deterministic=True,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
             sdf_hydroelastic_config=HydroelasticSDF.Config(
                 reduce_contacts=True, moment_matching=True, anchor_contact=True, buffer_fraction=1.0
             ),
@@ -4356,7 +4384,7 @@ def _momentum_solves(model, kick=None, reference_iterations=8000, **options):
     """
     dt = 1.0 / 60.0
     control = model.control()
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     state, output = model.state(), model.state()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state)
@@ -4460,6 +4488,7 @@ def test_nesterov_momentum_on_articulated_rows(test, device):
         "_local_internal_fast_path",
         "_paired_factor_coordinates",
         "_sparse_diagonal_contact_solve",
+        "_sparse_mass_matrix_active",
         "_sparse_mass_matrix_size",
     ):
         test.assertEqual(getattr(plain_solver, name), getattr(accelerated_solver, name), name)
@@ -4537,7 +4566,7 @@ def test_nesterov_momentum_skips_velocity_limit_rows(test, device):
     builder.add_shape_box(box, hx=0.05, hy=0.05, hz=0.05, cfg=newton.ModelBuilder.ShapeConfig(density=4000.0))
     builder.joint_qd[:9] = [0.2, -0.2, 0.2, 0.0, 0.0, -0.8, 2.0, 0.0, 0.0]
     model = builder.finalize(device=device)
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     state, start, output = model.state(), model.state(), model.state()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state)

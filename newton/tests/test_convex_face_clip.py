@@ -125,7 +125,9 @@ def _build(device, support, vertices, indices, rotation, penetration, offset_xy=
 def _world_contacts(model, convex_face_clip):
     """Return world contact points on the hull, normals and signed distances, sorted by position."""
     state = model.state()
-    pipeline = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=True, convex_face_clip=convex_face_clip)
+    pipeline = newton.CollisionPipeline(
+        model, broad_phase="nxn", deterministic=wp.DeterministicMode.RUN_TO_RUN, convex_face_clip=convex_face_clip
+    )
     contacts = pipeline.contacts()
     pipeline.collide(state, contacts)
     count = int(contacts.rigid_contact_count.numpy()[0])
@@ -153,7 +155,9 @@ def _world_contacts(model, convex_face_clip):
 
 def _raw_contacts(model, convex_face_clip):
     state = model.state()
-    pipeline = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=True, convex_face_clip=convex_face_clip)
+    pipeline = newton.CollisionPipeline(
+        model, broad_phase="nxn", deterministic=wp.DeterministicMode.RUN_TO_RUN, convex_face_clip=convex_face_clip
+    )
     contacts = pipeline.contacts()
     pipeline.collide(state, contacts)
     return _contact_arrays(contacts)
@@ -326,7 +330,9 @@ def test_face_clip_deterministic(test, device):
     model = _build(device, "box", vertices, indices, _quat_from_euler_deg(20.0, 0.0, 10.0), penetration=2.0e-4)
     fresh = _raw_contacts(model, True)
     state = model.state()
-    pipeline = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=True, convex_face_clip=True)
+    pipeline = newton.CollisionPipeline(
+        model, broad_phase="nxn", deterministic=wp.DeterministicMode.RUN_TO_RUN, convex_face_clip=True
+    )
     contacts = pipeline.contacts()
     for _ in range(3):
         pipeline.collide(state, contacts)
@@ -370,7 +376,9 @@ def test_rounded_hull_settles(test, device):
             cfg=newton.ModelBuilder.ShapeConfig(density=1000.0, mu=0.5, gap=0.002),
         )
         model = builder.finalize(device=device)
-        pipeline = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=True, convex_face_clip=True)
+        pipeline = newton.CollisionPipeline(
+            model, broad_phase="nxn", deterministic=wp.DeterministicMode.RUN_TO_RUN, convex_face_clip=True
+        )
         contacts = pipeline.contacts()
         solver = newton.solvers.SolverSteel(model, iterations=32, contact_regularization=0.01)
         state_0, state_1, control = model.state(), model.state(), model.control()

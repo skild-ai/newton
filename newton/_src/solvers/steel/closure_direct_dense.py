@@ -7,9 +7,12 @@
 in shared memory. For a mechanism of a few DOFs (a landing four-bar: 9 DOFs, 3 closure rows) that block is mostly
 idle: its levels are a single narrow supernode each, its barriers dominate, and one block per world caps the worlds
 resident per SM. This module solves the same system with a few threads per world (``closure_dd_lanes``, default
-:data:`DENSE_LANES`), each holding ``K`` in registers as a packed dense lower triangle, and every loop over DOFs,
-supports and ancestors is unrolled at code generation from the group's static plan (closure supports, ancestor
-layout, elimination order), so no index is computed at run time.
+:data:`DENSE_LANES`), each holding the factor of ``K`` in registers, and every loop over DOFs, supports and ancestors
+is unrolled at code generation from the group's static plan (closure supports, ancestor layout, elimination order),
+so no index is computed at run time. Only the entries of the factor's static fill pattern are stored and touched
+(:func:`factor_pattern`): the other entries of the lower triangle are exact zeros of the factor, so skipping them
+changes no output bit, while it shrinks the kernel's registers, arithmetic and source (the 55-DOF Strandbeest's
+factor has 460 of the triangle's 1,540 entries).
 
 The kernel writes exactly what the sparse solve writes, so the rest of the step is unchanged: the closure rows scaled
 by ``sqrt(w)`` in place (``Jw``), ``qrow``, ``swrow``, ``kdiag``, the velocity, the closure impulses, the status
@@ -18,8 +21,10 @@ counters (pivot-shift refactors, pivots still at the floor, rows of other types 
 elimination order (``plan.perm``) and the same pivot floor and shift, so the two paths differ only by float32
 summation order.
 
-Selected by :class:`~newton._src.solvers.steel.closure_direct_sparse.DirectSparseBuffers` when the articulation has
-at most ``closure_direct_dense_max_dofs`` DOFs (default :data:`DENSE_MAX_DOFS`); 0 keeps the sparse block solve.
+Selected by :class:`~newton._src.solvers.steel.closure_direct_sparse.DirectSparseBuffers` (:func:`dense_chosen`):
+by default from the size of the factor and the world count (:data:`DENSE_WORLDS_BY_ENTRIES`), or for every
+articulation of at most ``closure_direct_dense_max_dofs`` DOFs when that override is set (0 keeps the sparse block
+solve).
 """
 
 from __future__ import annotations
@@ -33,15 +38,31 @@ from .kernels import PGS_CONSTRAINT_TYPE_CONTACT, PGS_CONSTRAINT_TYPE_FRICTION
 
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 
-DENSE_MAX_DOFS = 24
-"""Default largest articulation [DOFs] solved by the dense kernel.
+DENSE_MAX_DOFS = 64
+"""Largest articulation [DOFs] the dense kernel takes by default; 0 keeps the sparse block solve everywhere."""
 
-Up to 23 DOFs the dense kernel steps as fast as the block solve or faster at every world count measured (1 to 65,536
-worlds, RTX PRO 6000 Blackwell). Past that it depends on the mechanism: on folded scissor linkages of 25 to 31 DOFs
-without contacts it is 3% to 20% slower at 1 and 1,024 worlds and faster only from 8,192, while on closure ladders
-with ground contacts it is 1.4x to 2.1x faster at every count up to 30 DOFs. Its fully unrolled source also grows as
-``D^3``: compiling it takes about 7 s at 23 DOFs, 11 s at 25 and 33 s at 31. Raising the limit to 32 is safe; it
-trades compile time and small-world speed for large-world speed.
+DENSE_WORLDS_BY_ENTRIES = ((300, 1), (600, 4096), (1024, 16384))
+"""Default choice of the dense kernel: ``(entries, worlds)`` pairs, from the smallest factor up.
+
+The dense kernel takes an articulation whose factor has at most ``entries`` entries in its fill pattern
+(:func:`factor_pattern`) once the group has at least ``worlds`` worlds. Each thread keeps those entries in registers,
+so past 300 (a full 24-DOF triangle) the kernel spills and runs fewer worlds per SM, and the block solve stays faster
+at small world counts on mechanisms without contacts. Measured on an RTX PRO 6000 Blackwell, mean ms per step:
+
+- Folded scissor linkages (free root, no contacts, a full factor): 325 and 435 entries (25 and 29 DOFs) are up to
+  16% slower than the block solve at 1 and 1,024 worlds and 8% to 36% faster from 4,096; 630 and 946 entries (35 and
+  43 DOFs) are slower up to 4,096 worlds and 10% to 16% faster from 16,384; 1,326 entries (51 DOFs) compile for about
+  500 s.
+- Closure ladders on the ground (elim contacts, 20 to 60 DOFs, 108 to 576 entries) and the Strandbeest walker
+  (55 DOFs, 460 entries): within 3% of the block solve or faster at every count from 1 to 65,536 worlds, 1.3x to 2.3x
+  faster from 4,096.
+
+Compiling the kernel takes about 10 s up to 600 entries, 85 s at 630 for a full factor and 190 s at 946.
+
+Because the choice depends on the world count, the same world can take the block solve in a batch of 2,048 worlds and
+this kernel in one of 4,096, and since the two differ in float32 summation order the runs part at rounding (rerunning
+one world of a large batch to debug it, for example). ``closure_direct_dense_max_dofs`` pins the choice for every
+world count.
 """
 
 DENSE_THREADS = 64
@@ -50,10 +71,34 @@ DENSE_THREADS = 64
 DENSE_LANES = 4
 """Default threads per world of the dense kernel: each factors the world's ``K`` and they split its contact rows."""
 
+DENSE_LANES_LARGE = (2, 100, 16384)
+"""``(lanes, entries, worlds)``: groups of at least ``worlds`` worlds whose factor has at least ``entries`` entries take
+``lanes`` threads per world by default. Each lane holds the whole factor, so fewer lanes keep more worlds resident;
+at 16,384 and 65,536 worlds 2 lanes are as fast as 4 or up to 35% faster from 100 entries up, and up to 1.3% slower
+below (the 45-entry landing four-bar)."""
 
-def dense_supported(buf, max_dofs: int) -> bool:
-    """Whether the dense kernel covers ``buf``'s articulation: at most ``max_dofs`` DOFs and no per-world timing."""
-    return 0 < buf.D <= max_dofs and not buf.timing_enabled
+
+def dense_chosen(D: int, entries: int, worlds: int, max_dofs: int | None = None) -> bool:
+    """Whether the dense kernel takes an articulation by default (no per-world timing).
+
+    Args:
+        D: The articulation's DOF count.
+        entries: Entries of its factor's fill pattern (:func:`factor_pattern`).
+        worlds: Worlds in the group.
+        max_dofs: The ``closure_direct_dense_max_dofs`` override; when set, every articulation of at most that many
+            DOFs takes the dense kernel.
+    """
+    if max_dofs is not None:
+        return 0 < D <= max_dofs
+    if not 0 < D <= DENSE_MAX_DOFS:
+        return False
+    return any(entries <= e and worlds >= w for e, w in DENSE_WORLDS_BY_ENTRIES)
+
+
+def dense_lanes(entries: int, worlds: int) -> int:
+    """Default threads per world of the dense kernel (:data:`DENSE_LANES`, :data:`DENSE_LANES_LARGE`)."""
+    lanes, min_entries, min_worlds = DENSE_LANES_LARGE
+    return lanes if entries >= min_entries and worlds >= min_worlds else DENSE_LANES
 
 
 def plan_key(buf) -> tuple:
@@ -91,22 +136,78 @@ def _kp(i: int, j: int) -> int:
     return i * (i + 1) // 2 + j
 
 
+def factor_pattern(key: tuple) -> list[list[int]]:
+    """Rows that can be nonzero in each column of the Cholesky factor of ``P K P^T`` (diagonal first, then ascending).
+
+    ``K = H + J^T W J`` couples a DOF with its ancestors (``H``) and the DOFs of each closure's support with each other
+    (``J^T W J``). The symbolic elimination of that graph in the plan's order gives the factor's fill pattern; every
+    entry outside it is an exact zero of the numeric factor.
+
+    Args:
+        key: The group's static plan, see :func:`plan_key`.
+
+    Returns:
+        For each column ``j`` of the factor (in the eliminated order), its row indices: ``j`` first, then the rows
+        below the diagonal that can be nonzero, ascending.
+    """
+    D, _NA, _KL, _KJ, _MAXR, _M_D, _rows, supports, paths, perm, *_ = key
+    iperm = [0] * D
+    for i, d in enumerate(perm):
+        iperm[d] = i
+    adj = [set() for _ in range(D)]
+    for d in range(D):
+        for a in paths[d][1:]:
+            adj[iperm[d]].add(iperm[a])
+            adj[iperm[a]].add(iperm[d])
+    for sup in supports:
+        for a in sup:
+            for b in sup:
+                if a != b:
+                    adj[iperm[a]].add(iperm[b])
+    cols = []
+    for k in range(D):
+        below = sorted(x for x in adj[k] if x > k)
+        cols.append([k, *below])
+        for a in below:  # eliminating k connects its remaining neighbours with each other
+            adj[a].update(below)
+            adj[a].discard(a)
+    return cols
+
+
 @cache
-def get_dd_solve_kernel(key: tuple, CF: int, G: int = 1) -> wp.Kernel:
+def get_dd_solve_kernel(key: tuple, CF: int, G: int = 1, pattern: bool = True) -> wp.Kernel:
     """Dense solve kernel for the group described by ``key`` (see :func:`plan_key`), ``G`` threads per world.
 
     The ``G`` threads of a world (consecutive lanes of one warp) all build and factor ``K`` (identical arithmetic,
-    so identical factors) and split its contact rows; the first of them writes everything else.
+    so identical factors) and split its contact rows; the first of them writes everything else. With ``pattern``
+    (the default) the factor holds only the entries of :func:`factor_pattern`; without it, the whole packed lower
+    triangle, which gives the same outputs bit for bit and serves as the reference in tests.
     """
     D, NA, KL, KJ, MAXR, M_D, rows_local, supports, paths, perm, CMODE, C, KS, KZ, SIDES = key
     iperm = [0] * D
     for i, d in enumerate(perm):
         iperm[d] = i
-    NK = D * (D + 1) // 2
     CONTACT = int(PGS_CONSTRAINT_TYPE_CONTACT)
     FRICTION = int(PGS_CONSTRAINT_TYPE_FRICTION)
     support_dofs = sorted({d for s in supports for d in s})
     L = []  # output lines
+    # Storage of the factor: the packed lower triangle, or only the entries of its fill pattern (column by column).
+    if pattern:
+        slot = {}
+        for j, col in enumerate(factor_pattern(key)):
+            for i in col:
+                slot[(i, j)] = len(slot)
+    else:
+        slot = {(i, j): _kp(i, j) for i in range(D) for j in range(i + 1)}
+    NK = len(slot)
+
+    def kp(i: int, j: int) -> int:
+        """Storage index of entry (i, j) of the factor."""
+        return slot[(i, j) if i >= j else (j, i)]
+
+    def nz(i: int, j: int) -> bool:
+        """Whether entry (i, j) of the factor can be nonzero."""
+        return ((i, j) if i >= j else (j, i)) in slot
 
     def emit(s: str = "") -> None:
         L.append(s)
@@ -114,11 +215,11 @@ def get_dd_solve_kernel(key: tuple, CF: int, G: int = 1) -> wp.Kernel:
     def tri(x: str) -> None:
         """In-place forward and backward solves with the packed factor ``K`` (inverse diagonal ``id``)."""
         for i in range(D):
-            terms = "".join(f" - K[{_kp(i, k)}] * {x}[{k}]" for k in range(i))
-            emit(f"    {x}[{i}] = ({x}[{i}]{terms}) / K[{_kp(i, i)}];")
+            terms = "".join(f" - K[{kp(i, k)}] * {x}[{k}]" for k in range(i) if nz(i, k))
+            emit(f"    {x}[{i}] = ({x}[{i}]{terms}) / K[{kp(i, i)}];")
         for i in range(D - 1, -1, -1):
-            terms = "".join(f" - K[{_kp(k, i)}] * {x}[{k}]" for k in range(i + 1, D))
-            emit(f"    {x}[{i}] = ({x}[{i}]{terms}) / K[{_kp(i, i)}];")
+            terms = "".join(f" - K[{kp(k, i)}] * {x}[{k}]" for k in range(i + 1, D) if nz(k, i))
+            emit(f"    {x}[{i}] = ({x}[{i}]{terms}) / K[{kp(i, i)}];")
 
     emit("#if defined(__CUDA_ARCH__)")
     emit(f"    const int sub = tid % {G};")
@@ -199,9 +300,9 @@ def get_dd_solve_kernel(key: tuple, CF: int, G: int = 1) -> wp.Kernel:
     for d in range(D):
         for s, a in enumerate(paths[d]):
             i, j = iperm[d], iperm[a]
-            h_entries.append((_kp(i, j), d * NA + s, i, j))
+            h_entries.append((kp(i, j), d * NA + s, i, j))
     h_set = {e[0] for e in h_entries}
-    emit("    // 2. P K P^T = P (H + sum_r (sqrt(w_r) J_r)^T (sqrt(w_r) J_r)) P^T, packed; 3. its Cholesky factor.")
+    emit("    // 2. P K P^T = P (H + sum_r (sqrt(w_r) J_r)^T (sqrt(w_r) J_r)) P^T, pattern only; 3. its factor.")
     emit("    bool shifted = false;")
     emit("    #pragma unroll 1")
     emit("    for (int pass = 0; pass < 2; pass++) {")
@@ -220,29 +321,31 @@ def get_dd_solve_kernel(key: tuple, CF: int, G: int = 1) -> wp.Kernel:
         for a, da in enumerate(sup):
             for b in range(a + 1):
                 terms = " + ".join(f"J{kl}_{r}_{a} * J{kl}_{r}_{b}" for r in range(rows_local[kl]))
-                emit(f"        K[{_kp(iperm[da], iperm[sup[b]])}] += ({terms});")
+                emit(f"        K[{kp(iperm[da], iperm[sup[b]])}] += ({terms});")
     emit("        if (pass == 0) {")
     for i in range(D):
-        emit(f"            dk[{i}] = K[{_kp(i, i)}]; if (writer) dKp[{i}] = dk[{i}];")
+        emit(f"            dk[{i}] = K[{kp(i, i)}]; if (writer) dKp[{i}] = dk[{i}];")
     emit("        } else {")
     for i in range(D):
-        emit(f"            K[{_kp(i, i)}] += pivot_shift * dk[{i}];")
+        emit(f"            K[{kp(i, i)}] += pivot_shift * dk[{i}];")
     emit("        }")
     emit("        bool fail = false;")
     for j in range(D):
-        sq = "".join(f" - K[{_kp(j, k)}] * K[{_kp(j, k)}]" for k in range(j))
+        sq = "".join(f" - K[{kp(j, k)}] * K[{kp(j, k)}]" for k in range(j) if nz(j, k))
         emit("        {")
-        emit(f"            float piv = K[{_kp(j, j)}]{sq};")
+        emit(f"            float piv = K[{kp(j, j)}]{sq};")
         emit(f"            const float kj = dk[{j}];")
         emit("            if (!(piv > pivot_floor * kj)) {")
         emit("                if (pass) { if (writer) atomicAdd(&status.data[2], 1); } else fail = true;")
         emit("                piv = kj > 0.0f ? kj : 1.0f;")
         emit("            }")
         emit("            const float dg = sqrtf(piv);")
-        emit(f"            K[{_kp(j, j)}] = dg; id[{j}] = 1.0f / dg;")
+        emit(f"            K[{kp(j, j)}] = dg; id[{j}] = 1.0f / dg;")
         for i in range(j + 1, D):
-            terms = "".join(f" - K[{_kp(i, k)}] * K[{_kp(j, k)}]" for k in range(j))
-            emit(f"            K[{_kp(i, j)}] = (K[{_kp(i, j)}]{terms}) * id[{j}];")
+            if not nz(i, j):
+                continue
+            terms = "".join(f" - K[{kp(i, k)}] * K[{kp(j, k)}]" for k in range(j) if nz(i, k) and nz(j, k))
+            emit(f"            K[{kp(i, j)}] = (K[{kp(i, j)}]{terms}) * id[{j}];")
         emit("        }")
     emit("        if (pass == 1) { shifted = true; break; }")
     emit("        if (!fail) break;")
@@ -428,7 +531,7 @@ def get_dd_solve_kernel(key: tuple, CF: int, G: int = 1) -> wp.Kernel:
         )
 
     digest = abs(hash(key)) % (1 << 40)
-    name = f"closure_dd_solve_{D}_{KL}_{MAXR}_c{CMODE}_g{G}_{digest:x}"
+    name = f"closure_dd_solve_{D}_{KL}_{MAXR}_c{CMODE}_g{G}{'' if pattern else '_full'}_{digest:x}"
     dd_solve.__name__ = name
     dd_solve.__qualname__ = name
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(dd_solve)
@@ -441,7 +544,7 @@ def launch_solve(solver, rhs: wp.array, iterations: int, dt: float, spring_k: fl
     buf = solver._closure_direct_sparse
     if buf.dense_key is None:
         buf.dense_key = plan_key(buf)
-    kernel = get_dd_solve_kernel(buf.dense_key, CLOSURE_FLOATS, buf.dense_lanes)
+    kernel = get_dd_solve_kernel(buf.dense_key, CLOSURE_FLOATS, buf.dense_lanes, buf.dense_pattern)
     wp.launch(
         kernel,
         dim=buf.W * buf.dense_lanes,

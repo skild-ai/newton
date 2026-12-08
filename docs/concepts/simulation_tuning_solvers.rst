@@ -423,18 +423,21 @@ repository examples spend tuning effort, not a shared solver API.
        the closure along (the normal of a tilted planar loop, an unturned hinge
        normal of a Sarrus linkage) stays an inert row instead of a near copy of
        a live one; ``"world"`` keeps the rows of earlier releases. On CUDA,
-       branched articulations of one shared
-       topology select sparse mass factors automatically from the model's
-       structure when contacts use hard point friction or persistent friction
-       patches and the configuration meets the conditions in the
+       branched articulations with up to 128 DOFs—including batches that mix
+       multiple articulation sizes or topologies—select sparse mass factors
+       automatically from the model's structure when every articulated topology
+       qualifies, contacts use hard point friction or persistent friction
+       patches, and the configuration meets the conditions in the
        :class:`~newton.solvers.SolverSteel` docstring, not from a performance
        estimate (depending on the topology and the world count they can be
-       faster or markedly slower); warm-started contacts
+       faster or markedly slower); any serial-chain, diagonal, or >128-DOF
+       articulation, warm-started contacts
        (``contact_warmstart=True``), a finite ``contact_friction_gap_max``,
        and shapes with a positive restitution coefficient
        keep the dense factors;
        ``parallel_tree`` traverses independent tree branches in parallel and is
-       worth measuring on broad trees such as hands. The opt-in
+       worth measuring on broad trees such as hands and on articulations with
+       many loop closures, whose spanning tree it traverses. The opt-in
        ``reuse_kinematics`` (off by default) carries the kinematics a step
        publishes into the next step on CUDA when none of the restrictions in
        the option's docstring apply (gradients, joint velocity limits, sleeping,
@@ -453,7 +456,7 @@ repository examples spend tuning effort, not a shared solver API.
        joint) stay awake at any speed, even when the spring is unloaded. With
        the default contact order the residual motion of a resting stack can
        keep it awake; a deterministic contact order
-       (``CollisionPipeline(deterministic=True)``) may reduce that motion, and
+       (``CollisionPipeline(deterministic=wp.DeterministicMode.RUN_TO_RUN)``) may reduce that motion, and
        when angular motion is the limiting condition a larger
        ``sleep_angular_threshold``, such as 0.3 rad/s, lets islands sleep with
        more residual motion. It also puts to sleep bodies that genuinely turn

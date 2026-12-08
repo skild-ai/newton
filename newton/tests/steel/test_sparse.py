@@ -38,10 +38,10 @@ from newton._src.solvers.steel.solver_steel import (
     _get_pgs_solve_sparse_diagonal_kernel,
 )
 from newton._src.solvers.steel.sparse_contact import (
+    _get_build_sparse_joint_limit_rows_kernel,
     _get_sparse_contact_response_kernel,
     apply_sparse_factor_velocity,
     apply_sparse_free_velocity,
-    build_sparse_joint_limit_rows,
 )
 from newton._src.solvers.steel.sparse_mass_matrix import (
     _get_crba_sparse_factor_kernel,
@@ -138,8 +138,8 @@ def _fixture(device="cpu", joint_dof_count=(3, 2, 1, 0)):
         "group": array([0], int),
         "start": array([0], int),
         "origin": array([[0.3, -0.4, 0.7]], wp.vec3),
-        "sparse_mask": array(plan.joint_ancestor_mask, wp.uint64),
-        "physical_mask": array(physical_masks, wp.uint32 if dofs <= 32 else wp.uint64),
+        "sparse_mask": array(plan.joint_ancestor_mask_words, wp.uint64),
+        "physical_mask": array(physical_masks, wp.uint32 if dofs <= 32 else wp.uint64) if dofs <= 64 else None,
         "motion": array(rng.normal(size=(dofs, 6)), wp.spatial_vector),
         "shape_body": array([1, 2, 3, -1], int),
         "body_q": array([wp.transform(wp.vec3(*p), wp.quat_identity()) for p in rng.normal(size=(4, 3))], wp.transform),
@@ -151,25 +151,37 @@ def _fixture(device="cpu", joint_dof_count=(3, 2, 1, 0)):
 class TestSparseContacts(unittest.TestCase):
     def test_mixed_contact_response_matches_independent_mass_oracle(self):
         """Match physical mixed responses with arbitrary offsets and wide ancestry support."""
-        for counts in ((1, 1, 1, 0), (3, 2, 1, 0), (6, 19, 18, 0), (6, 29, 29, 0)):
-            with self.subTest(joint_dof_count=counts):
-                self._check_mixed_contact_response("cpu", 1, counts)
+        for counts, use_int16 in (
+            ((1, 1, 1, 0), False),
+            ((3, 2, 1, 0), False),
+            ((3, 2, 1, 0), True),
+            ((6, 19, 18, 0), False),
+            ((6, 29, 29, 0), False),
+            ((6, 33, 32, 0), True),
+        ):
+            with self.subTest(joint_dof_count=counts, use_int16=use_int16):
+                self._check_mixed_contact_response("cpu", 1, counts, use_int16_dof=use_int16)
 
     @unittest.skipUnless(wp.is_cuda_available(), "cooperative contact construction requires CUDA")
     def test_mixed_contact_response_cuda(self):
-        """Preserve mixed responses across partial warps, group widths and grid strides."""
+        """Preserve mixed responses across partial warps, group widths, 2-word masks and int16 DOFs."""
         for lanes in (8, 16, 32):
             counts_to_check = (
                 ((1, 1, 1, 0), (3, 2, 1, 0), (6, 19, 18, 0), (6, 29, 29, 0))
                 if lanes == 8
-                else ((3, 2, 1, 0), (6, 29, 29, 0))
+                else ((3, 2, 1, 0), (6, 29, 29, 0), (6, 33, 32, 0))
             )
             for counts in counts_to_check:
                 for workers in (1, 2, 7) if lanes == 8 else (2,):
-                    with self.subTest(joint_dof_count=counts, workers=workers, lanes=lanes):
-                        self._check_mixed_contact_response("cuda:0", workers, counts, lanes=lanes)
+                    use_int16 = sum(counts) > 64 or (lanes == 8 and counts == (3, 2, 1, 0) and workers == 2)
+                    with self.subTest(joint_dof_count=counts, workers=workers, lanes=lanes, use_int16=use_int16):
+                        self._check_mixed_contact_response(
+                            "cuda:0", workers, counts, lanes=lanes, use_int16_dof=use_int16
+                        )
 
-    def _check_mixed_contact_response(self, device, workers, joint_dof_count=(3, 2, 1, 0), *, lanes=8):
+    def _check_mixed_contact_response(
+        self, device, workers, joint_dof_count=(3, 2, 1, 0), *, lanes=8, use_int16_dof=False
+    ):
         """Match robot/robot, robot/object, object/object, ground and self-contact at distinct offsets."""
 
         def array(value, dtype=float):
@@ -180,7 +192,7 @@ class TestSparseContacts(unittest.TestCase):
 
         f = _fixture(device, joint_dof_count)
         p, indices = f["plan"], f["indices"]
-        dofs = p.dof_count
+        dofs, mw = p.dof_count, p.mask_words
         rng = np.random.default_rng(500)
         art_a = np.array([1, 0, 0, 2, 1, 1, 3, 3], dtype=np.int32)
         art_b = np.array([0, 1, 2, -1, 1, 3, 1, -1], dtype=np.int32)
@@ -212,15 +224,22 @@ class TestSparseContacts(unittest.TestCase):
             wp.transform(wp.vec3(*position), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), float(angle)))
             for position, angle in zip(rng.normal(size=(10, 3)), np.linspace(-0.6, 0.8, 10), strict=True)
         ]
-        masks = np.concatenate((p.joint_ancestor_mask, np.array([63, 63], dtype=np.uint64), p.joint_ancestor_mask))
+        free_mask = np.zeros((2, mw), dtype=np.uint64)
+        free_mask[:, 0] = 63
+        masks_words = np.concatenate((p.joint_ancestor_mask_words, free_mask, p.joint_ancestor_mask_words), axis=0)
         # Every dense contact owns a normal row and two friction rows.
         row_count = 3 * contact_count
         row_shape = (1, row_count, max(2 * dofs, 12))
-        row_dof, row_factor = full(row_shape, -9, int), full(row_shape, -9.0)
+        dof_dtype = wp.int16 if use_int16_dof else int
+        row_dof, row_factor = full(row_shape, -9, dof_dtype), full(row_shape, -9.0)
         row_free_response = full(row_shape, -9.0)
+        row_free_count = full(row_shape[:2], 255, wp.uint8)
         incident, diagonal = full(row_shape[:2], -9.0), full(row_shape[:2], -9.0)
+        art_linv_offset = np.where(articulated, group * p.nonzero_count, 0).astype(np.int64)
         wp.launch(
-            _get_sparse_contact_response_kernel(dofs, lanes_per_contact=lanes),
+            _get_sparse_contact_response_kernel(
+                dofs, mask_words=mw, multi_topology=False, lanes_per_contact=lanes, use_int16_dof=use_int16_dof
+            ),
             dim=workers * lanes,
             inputs=[
                 array([contact_count], int),
@@ -244,20 +263,25 @@ class TestSparseContacts(unittest.TestCase):
                 array(offset, int),
                 array(start, int),
                 array(origin, wp.vec3),
-                array(masks, wp.uint64),
+                array(masks_words, wp.uint64),
                 array(motion, wp.spatial_vector),
                 array([*range(len(transforms)), -1], int),
                 array(transforms, wp.transform),
                 0,
                 0,
                 _point_friction_patches(device),
+                array(np.where(articulated, 0, -1), int),
+                array([dofs], int),
+                array([0], int),
+                array([0], int),
+                array(art_linv_offset, wp.int64),
                 indices.permutation,
                 indices.row_offsets,
-                array(articulated_inverse[:, p.entry_rows, p.columns]),
+                array(articulated_inverse[:, p.entry_rows, p.columns].reshape(-1)),
                 array(free_inverse),
                 array(velocity),
             ],
-            outputs=[row_dof, row_factor, row_free_response, incident, diagonal],
+            outputs=[row_dof, row_factor, row_free_response, row_free_count, incident, diagonal],
             block_dim=128,
             device=device,
         )
@@ -287,7 +311,7 @@ class TestSparseContacts(unittest.TestCase):
                 position = np.asarray(wp.transform_point(transforms[body], wp.vec3(*point)))
                 permutation = p.permutation if articulated[art] else np.arange(6)
                 for node, physical in enumerate(permutation):
-                    if not (int(masks[body]) & (1 << node)):
+                    if not (int(masks_words[body, node >> 6]) & (1 << (node & 63))):
                         continue
                     axis = motion[start[art] + physical]
                     point_velocity = axis[:3] + np.cross(axis[3:], position - origin[art])
@@ -295,13 +319,17 @@ class TestSparseContacts(unittest.TestCase):
                         jacobian[3 * contact + k, offset[art] + physical] += sign * (direction @ point_velocity)
         actual = np.zeros((row_count, world_dofs))
         actual_response = np.zeros_like(actual)
-        for row, support in enumerate(row_dof.numpy()[0]):
+        free_counts = row_free_count.numpy()[0]
+        for row, support in enumerate(row_dof.numpy()[0].astype(np.int32)):
             valid = support >= 0
             self.assertEqual(np.unique(support[valid]).size, np.count_nonzero(valid))
             actual[row, support[valid]] = row_factor.numpy()[0, row, valid]
+            expected_free = int(np.count_nonzero(free_coordinates[support[valid]]))
+            self.assertEqual(int(free_counts[row]), expected_free)
             for entry, coordinate in enumerate(support):
                 if coordinate < 0:
                     continue
+                self.assertEqual(entry < int(free_counts[row]), bool(free_coordinates[coordinate]))
                 actual_response[row, coordinate] = (
                     row_free_response.numpy()[0, row, entry]
                     if free_coordinates[coordinate]
@@ -419,7 +447,7 @@ class TestSparseContacts(unittest.TestCase):
             device=device,
         )
         wp.launch(
-            _get_sparse_contact_response_kernel(6, lanes_per_contact=lanes),
+            _get_sparse_contact_response_kernel(6, mask_words=1, multi_topology=False, lanes_per_contact=lanes),
             dim=workers * lanes,
             inputs=[
                 f["count"],
@@ -443,13 +471,18 @@ class TestSparseContacts(unittest.TestCase):
                 f["body_q"],
                 *anchors,
                 patches,
+                array([0], int),
+                array([6], int),
+                array([0], int),
+                array([0], int),
+                array([0], wp.int64),
                 indices.permutation,
                 indices.row_offsets,
-                f["packed"],
+                f["packed"].reshape((-1,)),
                 array(np.eye(6)[None]),
                 f["velocity"],
             ],
-            outputs=[row_dof, row_factor, full((1, 9, 12), -9.0), incident, diagonal],
+            outputs=[row_dof, row_factor, full((1, 9, 12), -9.0), full((1, 9), 255, wp.uint8), incident, diagonal],
             block_dim=128,
             device=device,
         )
@@ -470,15 +503,17 @@ class TestSparseContacts(unittest.TestCase):
         f = _fixture()
         plan, indices = f["plan"], f["indices"]
         expected_rows = [(0, 1.0, -0.02), (1, -1.0, 0.01), (3, -1.0, -0.2), (4, 1.0, 0.0), (4, -1.0, 0.0)]
-        for capacity in (6, 3):
-            with self.subTest(capacity=capacity):
+        for capacity, use_int16 in ((6, False), (3, False), (6, True)):
+            with self.subTest(capacity=capacity, use_int16=use_int16):
                 count = _array([1], int)
                 row_type, parent = [_full((1, capacity), -9, int) for _ in range(2)]
                 mu, phi, target, incident, diagonal = [_full((1, capacity), -9.0) for _ in range(5)]
-                dof = _full((1, capacity, 6), -9, int)
+                dof_dtype = wp.int16 if use_int16 else int
+                dof = _full((1, capacity, 6), -9, dof_dtype)
                 factor = _full((1, capacity, 6), -9.0)
+                free_count = _full((1, capacity), 255, wp.uint8)
                 wp.launch(
-                    build_sparse_joint_limit_rows,
+                    _get_build_sparse_joint_limit_rows_kernel(mask_words=1, use_int16_dof=use_int16),
                     dim=32,
                     inputs=[
                         f["group"],
@@ -492,7 +527,7 @@ class TestSparseContacts(unittest.TestCase):
                         _array([0.02] * 6),
                         0.0,
                         0.01,
-                        indices.ancestor_mask,
+                        indices.ancestor_mask_words,
                         indices.inverse_permutation,
                         indices.lookup,
                         f["packed"],
@@ -507,6 +542,7 @@ class TestSparseContacts(unittest.TestCase):
                         target,
                         dof,
                         factor,
+                        free_count,
                         incident,
                         diagonal,
                         ROW_SLOTS_ATOMIC,
@@ -520,19 +556,21 @@ class TestSparseContacts(unittest.TestCase):
                 for row, (physical, sign, gap) in enumerate(expected_rows[: capacity - 1], 1):
                     expected = sign * f["inverse"][:, plan.inverse_permutation[physical]]
                     actual = np.zeros(6)
-                    active = dof.numpy()[0, row] >= 0
-                    actual[dof.numpy()[0, row, active]] = factor.numpy()[0, row, active]
+                    row_dofs = dof.numpy()[0, row].astype(np.int32)
+                    active = row_dofs >= 0
+                    actual[row_dofs[active]] = factor.numpy()[0, row, active]
                     np.testing.assert_allclose(actual, expected, atol=1.0e-7)
                     self.assertEqual(row_type.numpy()[0, row], PGS_CONSTRAINT_TYPE_JOINT_LIMIT)
                     self.assertEqual(parent.numpy()[0, row], -1)
+                    self.assertEqual(int(free_count.numpy()[0, row]), 0)
                     self.assertAlmostEqual(float(phi.numpy()[0, row]), gap, places=6)
                     self.assertAlmostEqual(
                         float(incident.numpy()[0, row]), sign * f["velocity"].numpy()[physical], places=6
                     )
                     self.assertAlmostEqual(float(diagonal.numpy()[0, row]), float(expected @ expected), places=6)
 
-    def _check_joint_limit_parallel_scan(self, device, capacity):
-        plan = _SparseMassMatrixPlan.build([-1, 0, 0], [2, 31, 31])
+    def _check_joint_limit_parallel_scan(self, device, capacity, *, counts=(2, 31, 31), use_int16_dof=False):
+        plan = _SparseMassMatrixPlan.build([-1, 0, 0], list(counts))
         dofs, worlds = plan.dof_count, 3
         rng = np.random.default_rng(923)
         lower_factor = np.zeros((dofs, dofs))
@@ -550,7 +588,7 @@ class TestSparseContacts(unittest.TestCase):
         # Articulation zero has no active rows. The others cross warp and 64-bit mask boundaries.
         position[1, [0, 15, 32]] = -1.0
         position[1, [16, 47]] = 1.0
-        lower[1, [31, 63]] = upper[1, [31, 63]] = 0.0
+        lower[1, [31, dofs - 1]] = upper[1, [31, dofs - 1]] = 0.0
         lower[2] = upper[2] = 0.0
         q_index[2 * dofs + 5] = -1
         lower[2, 7] = -np.inf
@@ -569,11 +607,14 @@ class TestSparseContacts(unittest.TestCase):
         counter = array(initial_count, int)
         row_type, parent = [full((worlds, capacity), -9, int) for _ in range(2)]
         mu, phi, target, incident, diagonal = [full((worlds, capacity), -9.0) for _ in range(5)]
-        row_dof = full((worlds, capacity, 34), -9, int)
-        row_factor = full((worlds, capacity, 34), -9.0)
-        outputs = [counter, row_type, parent, mu, phi, target, row_dof, row_factor, incident, diagonal]
+        max_support = counts[0] + max(counts[1:]) + 1
+        dof_dtype = wp.int16 if use_int16_dof else int
+        row_dof = full((worlds, capacity, max_support), -9, dof_dtype)
+        row_factor = full((worlds, capacity, max_support), -9.0)
+        row_free_count = full((worlds, capacity), 255, wp.uint8)
+        outputs = [counter, row_type, parent, mu, phi, target, row_dof, row_factor, row_free_count, incident, diagonal]
         wp.launch(
-            build_sparse_joint_limit_rows,
+            _get_build_sparse_joint_limit_rows_kernel(mask_words=plan.mask_words, use_int16_dof=use_int16_dof),
             dim=worlds * 32,
             inputs=[
                 array(group_to_art, int),
@@ -587,7 +628,7 @@ class TestSparseContacts(unittest.TestCase):
                 array(np.full(position.size, 0.01)),
                 0.0,
                 0.01,
-                indices.ancestor_mask,
+                indices.ancestor_mask_words,
                 indices.inverse_permutation,
                 indices.lookup,
                 array(packed),
@@ -612,11 +653,14 @@ class TestSparseContacts(unittest.TestCase):
                     if np.isfinite(bound) and active:
                         expected.append((local_dof, 1.0 if side == 0 else -1.0, q - bound))
             self.assertEqual(actual[0][world], first + len(expected))
-            for output in actual[1:]:
-                np.testing.assert_array_equal(output[world, :first], -9)
-                np.testing.assert_array_equal(output[world, first + len(expected) :], -9)
+            for idx, output in enumerate(actual[1:], start=1):
+                sentinel = 255 if idx == 8 else -9
+                np.testing.assert_array_equal(output[world, :first], sentinel)
+                np.testing.assert_array_equal(output[world, first + len(expected) :], sentinel)
             for row, (local_dof, sign, gap) in enumerate(expected[: capacity - first], first):
-                support = np.flatnonzero([int(plan.ancestor_mask[local_dof]) & (1 << bit) for bit in range(dofs)])
+                support = np.flatnonzero(
+                    [int(plan.ancestor_mask_words[local_dof, bit >> 6]) & (1 << (bit & 63)) for bit in range(dofs)]
+                )
                 np.testing.assert_array_equal(actual[6][world, row, : len(support)], support)
                 np.testing.assert_array_equal(actual[6][world, row, len(support) :], -1)
                 np.testing.assert_array_equal(actual[7][world, row, len(support) :], 0.0)
@@ -627,21 +671,24 @@ class TestSparseContacts(unittest.TestCase):
                 self.assertEqual(actual[3][world, row], 0.0)
                 self.assertAlmostEqual(actual[4][world, row], sign * gap, places=7)
                 self.assertEqual(actual[5][world, row], 0.0)
-                self.assertAlmostEqual(actual[8][world, row], sign * velocity[start[art] + local_dof], places=7)
-                self.assertAlmostEqual(actual[9][world, row], expected_factor @ expected_factor, places=6)
+                self.assertEqual(int(actual[8][world, row]), 0)
+                self.assertAlmostEqual(actual[9][world, row], sign * velocity[start[art] + local_dof], places=7)
+                self.assertAlmostEqual(actual[10][world, row], expected_factor @ expected_factor, places=6)
 
     def test_joint_limit_parallel_scan_cpu(self):
-        """Retain ordered rows, full overflow demand and zero-row worlds across 64 DOFs."""
-        for capacity in (8, 140):
-            with self.subTest(capacity=capacity):
-                self._check_joint_limit_parallel_scan("cpu", capacity)
+        """Retain ordered rows, full overflow demand and zero-row worlds across 64 and >64 DOFs."""
+        cases = ((8, (2, 31, 31), False), (140, (2, 31, 31), False), (160, (5, 33, 33), True))
+        for capacity, counts, use_int16 in cases:
+            with self.subTest(capacity=capacity, counts=counts, use_int16=use_int16):
+                self._check_joint_limit_parallel_scan("cpu", capacity, counts=counts, use_int16_dof=use_int16)
 
     @unittest.skipUnless(wp.is_cuda_available(), "cooperative limit construction requires CUDA")
     def test_joint_limit_parallel_scan_cuda(self):
-        """Match cooperative ballot ordering and responses to the scalar CPU oracle."""
-        for capacity in (8, 140):
-            with self.subTest(capacity=capacity):
-                self._check_joint_limit_parallel_scan("cuda:0", capacity)
+        """Match cooperative ballot ordering and responses across 1-word and 2-word masks."""
+        cases = ((8, (2, 31, 31), False), (140, (2, 31, 31), False), (160, (5, 33, 33), True))
+        for capacity, counts, use_int16 in cases:
+            with self.subTest(capacity=capacity, counts=counts, use_int16=use_int16):
+                self._check_joint_limit_parallel_scan("cuda:0", capacity, counts=counts, use_int16_dof=use_int16)
 
     def test_decode_factor_velocity(self):
         """Decode accumulated factor impulses into the original physical DOF order."""
@@ -657,7 +704,9 @@ class TestSparseContacts(unittest.TestCase):
                 _array([0], int),
                 f["start"],
                 f["indices"].permutation,
-                f["indices"].lookup,
+                f["indices"].column_offsets,
+                f["indices"].column_entries,
+                f["indices"].entry_rows,
                 f["packed"],
                 _array(delta[None]),
                 f["velocity"],
@@ -1274,7 +1323,7 @@ class TestSparseMassMatrix(unittest.TestCase):
         for joint in range(6):
             support = plan.endpoint_support(joint)
             mask = sum(1 << int(i) for i in support)
-            self.assertEqual(int(plan.joint_ancestor_mask[joint]), mask)
+            self.assertEqual(int(plan.joint_ancestor_mask_words[joint, 0]), mask)
         rng = np.random.default_rng(54)
         lower = np.zeros((9, 9))
         lower[plan.entry_rows, plan.columns] = rng.normal(size=plan.nonzero_count)
@@ -1293,14 +1342,17 @@ class TestSparseMassMatrix(unittest.TestCase):
             ([-2], [1]),
             ([-1], [-1]),
             ([-1], [1.5]),
-            ([-1], [65]),
-            ([-1, 0], [40, 40]),
+            ([-1], [129]),
+            ([-1, 0], [70, 70]),
             ([-1], [0]),
             ([-1], []),
             ([], []),
         ]:
             with self.subTest(parents=parents, counts=counts), self.assertRaises(ValueError):
                 _SparseMassMatrixPlan.build(parents, counts)
+        plan65 = _SparseMassMatrixPlan.build([-1, 0], [6, 59])
+        self.assertEqual(plan65.dof_count, 65)
+        self.assertEqual(plan65.mask_words, 2)
 
     def _factor(self, parents, counts, *, fused_drive=True, mask=None, armature=0.4, device="cpu"):
         plan = _SparseMassMatrixPlan.build(parents, counts)
@@ -1427,8 +1479,8 @@ class TestSparseMassMatrix(unittest.TestCase):
         """Preserve the highest mask bit and fixed-root endpoint support."""
         plan = _SparseMassMatrixPlan.build([-1, 0], [0, 64])
         self.assertEqual(plan.endpoint_support(0).size, 0)
-        self.assertEqual(int(plan.joint_ancestor_mask[1]), (1 << 64) - 1)
-        self.assertEqual(int(plan.ancestor_mask[0]), (1 << 64) - 1)
+        self.assertEqual(int(plan.joint_ancestor_mask_words[1, 0]), (1 << 64) - 1)
+        self.assertEqual(int(plan.ancestor_mask_words[0, 0]), (1 << 64) - 1)
         with self.assertRaises(ValueError):
             plan.endpoint_support(2)
 
@@ -1738,7 +1790,7 @@ class TestSteelSparsePGS(unittest.TestCase):
                 array([[0], [0]], int),
                 array([[-1], [-1]], int),
                 array([[0.0], [0.0]]),
-                array(np.ones((2, 6)), int),
+                array(np.zeros((2, 1), dtype=np.uint8), wp.uint8),
                 array(np.arange(12).reshape(2, 6), int),
                 array(velocity.reshape(-1)),
                 array([2, 2], int),
@@ -1805,7 +1857,7 @@ class TestSteelSparsePGS(unittest.TestCase):
                 array([[0], [0]], int),
                 array([[-1], [-1]], int),
                 array([[0.0], [0.0]]),
-                array(np.ones((2, 6)), int),
+                array(np.zeros((2, 1), dtype=np.uint8), wp.uint8),
                 array(np.arange(12).reshape(2, 6), int),
                 array(velocity.reshape(-1)),
                 array([rows_per_world, 0], int),
@@ -1894,6 +1946,7 @@ class TestSteelSparsePGS(unittest.TestCase):
         row_dof = np.full((worlds, capacity, support), -1, dtype=np.int32)
         row_factor = np.zeros((worlds, capacity, support), dtype=np.float32)
         row_free_response = np.zeros((worlds, capacity, 12), dtype=np.float32)
+        row_free_count = np.zeros((worlds, capacity), dtype=np.uint8)
         for row in range(8):
             indices = np.flatnonzero(
                 np.any(z[1:4] != 0, axis=0)
@@ -1907,6 +1960,7 @@ class TestSteelSparsePGS(unittest.TestCase):
             row_factor[:, row, : len(indices)] = z[row, indices]
             free_indices = indices[indices >= 9]
             row_free_response[:, row, : len(free_indices)] = r[row, free_indices]
+            row_free_count[:, row] = len(free_indices)
         mf_z, mf_r = np.zeros((6, 12)), np.zeros((6, 12))
         mf_z[:3], mf_r[:3] = z[8:11, 9:21], r[8:11, 9:21]
         mf_z[3:, :6], mf_r[3:, :6] = z[11:, 15:21], r[11:, 15:21]
@@ -1939,7 +1993,7 @@ class TestSteelSparsePGS(unittest.TestCase):
                 padded(types[:8], dtype=np.int32),
                 padded(parents[:8], dtype=np.int32),
                 padded(mu[:8]),
-                array(np.tile(np.arange(21) >= 9, (worlds, 1)), int),
+                array(row_free_count, wp.uint8),
                 array(np.arange(worlds * 21).reshape(worlds, 21), int),
                 array(np.tile(initial, worlds)),
                 array([6, 0, 6] if include_mf else [0, 0, 0], int),
@@ -2000,11 +2054,11 @@ class TestSteelSparsePGS(unittest.TestCase):
 
     @unittest.skipUnless(wp.is_cuda_available(), "sparse PGS requires CUDA")
     def test_cuda_sparse_sweeps_match_reference(self):
-        """Match relaxed serial sweeps, including padding and zero-row worlds."""
+        """Match relaxed serial sweeps across padding, zero-row worlds, int16 DOFs and worlds_per_block."""
         device = wp.get_device("cuda:0")
-        for dofs, support in ((43, 18), (75, 39)):
+        for dofs, support, wpb, use_int16 in ((43, 18, 2, False), (75, 39, 2, False), (43, 18, 4, True)):
             for seeded, omega in product((False, True), _SWEEP_CASES):
-                with self.subTest(dofs=dofs, support=support, seeded=seeded, omega=omega):
+                with self.subTest(dofs=dofs, support=support, wpb=wpb, use_int16=use_int16, seeded=seeded, omega=omega):
                     _, indices, rows, initial, bias, types, parents, mu, impulses, _, _, incident, diag = _problem(
                         dofs, support, seeded
                     )
@@ -2020,8 +2074,9 @@ class TestSteelSparsePGS(unittest.TestCase):
                         impulses,
                         omega=omega,
                     )
-                    worlds, capacity = 3, 10
-                    row_dof = np.full((worlds, capacity, support), -1, dtype=np.int32)
+                    worlds, capacity = (5 if wpb == 4 else 3), 10
+                    dof_np = np.int16 if use_int16 else np.int32
+                    row_dof = np.full((worlds, capacity, support), -1, dtype=dof_np)
                     row_dof[:, :8] = indices
                     row_dof[:, 0, 1:] = -1
                     row_factor = np.zeros((worlds, capacity, support), dtype=np.float32)
@@ -2034,13 +2089,16 @@ class TestSteelSparsePGS(unittest.TestCase):
 
                     actual_impulses = padded(impulses)
                     delta = wp.full((worlds, dofs), float("nan"), device=device)
-                    kernel = _get_pgs_solve_sparse_kernel(capacity, dofs, support)
+                    kernel = _get_pgs_solve_sparse_kernel(
+                        capacity, dofs, support, use_int16_dof=use_int16, worlds_per_block=wpb
+                    )
+                    counts = [8, 0, 8, 8, 8][:worlds]
                     wp.launch_tiled(
                         kernel,
-                        dim=[2],
+                        dim=[(worlds + wpb - 1) // wpb],
                         inputs=[
                             worlds,
-                            wp.array([8, 0, 8], dtype=int, device=device),
+                            wp.array(counts, dtype=int, device=device),
                             padded(bias),
                             padded(diag),
                             actual_impulses,
@@ -2051,7 +2109,7 @@ class TestSteelSparsePGS(unittest.TestCase):
                             padded(types, np.int32),
                             padded(parents, np.int32),
                             padded(mu),
-                            wp.zeros((worlds, dofs), dtype=int, device=device),
+                            wp.zeros((worlds, capacity), dtype=wp.uint8, device=device),
                             wp.array(np.arange(worlds * dofs).reshape(worlds, dofs), dtype=int, device=device),
                             wp.zeros(worlds * dofs, device=device),
                             wp.zeros(worlds, dtype=int, device=device),
@@ -2066,13 +2124,13 @@ class TestSteelSparsePGS(unittest.TestCase):
                             omega,
                         ],
                         outputs=[delta],
-                        block_dim=64,
+                        block_dim=32 * wpb,
                         device=device,
                     )
                     actual = delta.numpy()
                     result_impulses = actual_impulses.numpy()
                     np.testing.assert_array_equal(actual[1], 0.0)
-                    for world in (0, 2):
+                    for world in (w for w in range(worlds) if w != 1):
                         np.testing.assert_allclose(actual[world], expected, atol=2.0e-5, rtol=2.0e-4)
                         np.testing.assert_allclose(
                             result_impulses[world, :8], expected_impulses, atol=2.0e-5, rtol=2.0e-4
@@ -2226,9 +2284,13 @@ def _case(
     prescribed=False,
     heterogeneous=False,
     boxes=False,
+    deterministic=None,
     **overrides,
 ):
-    """Allocate a stable input state for eager and captured cache reuse."""
+    """Allocate a stable input state for eager and captured cache reuse.
+
+    ``deterministic`` fixes the contact order and the solver's row order, for tests that compare two builds row by row.
+    """
     model = _build_model(
         free_count=free_count,
         free_first=free_first,
@@ -2240,6 +2302,7 @@ def _case(
     solver = _make_solver(
         model,
         sparse,
+        deterministic=deterministic,
         **(
             {"articulation_constraint_max": 96 if robot_count > 1 else 64, "free_body_constraint_max": 64}
             if free_count or robot_count > 1
@@ -2249,7 +2312,7 @@ def _case(
     )
     state, out = model.state(), model.state()
     newton.eval_fk(model, state.joint_q, state.joint_qd, state)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=128 if free_count else 64)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=128 if free_count else 64, deterministic=deterministic)
     return model, solver, state, out, model.control(), pipeline, pipeline.contacts()
 
 
@@ -2269,7 +2332,15 @@ class TestSteelSparseSolver(unittest.TestCase):
         """Keep the sparse owner and change its finite-budget solution only after extrapolation starts."""
 
         def solve(iterations, momentum):
-            case = _case(True, free_count=1, boxes=True, iterations=iterations, nesterov_momentum=momentum)
+            # Two separate builds compare impulse rows, so their contacts and rows must come in the same order.
+            case = _case(
+                True,
+                free_count=1,
+                boxes=True,
+                deterministic=wp.DeterministicMode.RUN_TO_RUN,
+                iterations=iterations,
+                nesterov_momentum=momentum,
+            )
             self.assertEqual(case[1]._sparse_mass_matrix_size, 9)
             _step(case)
             return case[1]._impulses.numpy(), case[2].joint_qd.numpy()
@@ -2454,7 +2525,7 @@ class TestSteelSparseSolver(unittest.TestCase):
     def _order_multi_articulation_rows(self, case):
         """Give this fixture identical semantic row order without changing production allocation."""
         _, solver, _, _, _, _, contacts = case
-        sparse = solver._sparse_mass_matrix_size is not None
+        sparse = solver._sparse_mass_matrix_active
         names = [
             "rhs",
             "diag",
@@ -2465,7 +2536,12 @@ class TestSteelSparseSolver(unittest.TestCase):
             "phi",
             "target_velocity",
         ]
-        names += ["_sparse_row_dof", "_sparse_row_factor", "_sparse_row_incident"] if sparse else ["J_world", "Y_world"]
+        if sparse:
+            names += ["_sparse_row_dof", "_sparse_row_factor", "_sparse_row_free_count", "_sparse_row_incident"]
+            if solver._has_free_rigid_bodies:
+                names.append("_sparse_row_free_response")
+        else:
+            names += ["J_world", "Y_world"]
         arrays = {name: getattr(solver, f"_{name}" if not name.startswith("_") else name).numpy() for name in names}
         worlds, slots = (getattr(solver, name).numpy() for name in ("_contact_world", "_contact_slot"))
         shape_a, shape_b = contacts.rigid_contact_shape0.numpy(), contacts.rigid_contact_shape1.numpy()
@@ -3820,6 +3896,376 @@ class TestSteelLocalOwners(unittest.TestCase):
         self.assertTrue(solvers[0.0]._local_internal_fast_path)
         self.assertTrue(solvers[0.01]._contact_torsion_enabled)
         self.assertFalse(solvers[0.01]._local_internal_fast_path)
+
+
+class TestSteelSparseScaling(unittest.TestCase):
+    """Regression tests for >64-DOF sparse mass matrix, heterogeneous topologies, lifecycle and fallbacks."""
+
+    @staticmethod
+    def _build_branched_tree(
+        num_branches: int,
+        links_per_branch: int,
+        *,
+        armature: float = 0.01,
+        limit: float = 0.5,
+        active_limit_offset: float = 0.0,
+        xy_offset: tuple[float, float] = (0.0, 0.0),
+    ) -> newton.ModelBuilder:
+        """Build a branched tree with consistent joint frames whose tips start ~2-3 mm above z=0.
+
+        When ``active_limit_offset`` is nonzero, each branch tilts joint 0 slightly upward
+        (``-active_limit_offset``) and counter-tilts joint 1 (``+active_limit_offset``), plus
+        tilts the leaf joint in place, violating both lower and upper limits on word-0 and
+        word-1 DOFs while keeping every capsule strictly above ``z = 0``.
+        """
+        b = newton.ModelBuilder()
+        ox, oy = xy_offset
+        r0, step_r, step_z = 0.11, 0.08, -0.02
+        # Capsule half-extent along Z is radius (0.020) + half_height (0.025) = 0.045 m; tips start at z_bottom = 2 mm.
+        z_root = 0.047 + abs(step_z) * links_per_branch
+        root = b.add_link(xform=wp.transform(wp.vec3(ox, oy, z_root), wp.quat_identity()))
+        b.add_shape_box(root, hx=0.05, hy=0.05, hz=0.03)
+        joints = [b.add_joint_free(root)]
+        for bi in range(num_branches):
+            ang = 2.0 * np.pi * bi / max(num_branches, 1)
+            dx, dy = float(np.cos(ang)), float(np.sin(ang))
+            parent = root
+            px, py, pz = ox, oy, z_root
+            for li in range(links_per_branch):
+                dr = r0 if li == 0 else step_r
+                px += dx * dr
+                py += dy * dr
+                pz += step_z
+                body = b.add_link(xform=wp.transform(wp.vec3(px, py, pz), wp.quat_identity()))
+                b.add_shape_capsule(body, radius=0.02, half_height=0.025)
+                joints.append(
+                    b.add_joint_revolute(
+                        parent=parent,
+                        child=body,
+                        parent_xform=wp.transform(wp.vec3(dx * dr, dy * dr, step_z), wp.quat_identity()),
+                        child_xform=wp.transform_identity(),
+                        axis=wp.vec3(-dy, dx, 0.0),
+                        limit_lower=-limit,
+                        limit_upper=limit,
+                        armature=armature,
+                    )
+                )
+                parent = body
+        b.add_articulation(joints)
+        if active_limit_offset != 0.0:
+            # Joint 0 is the 7-coord free joint; each branch owns links_per_branch revolute coords starting at 7.
+            for bi in range(num_branches):
+                base = 7 + bi * links_per_branch
+                b.joint_q[base] = -active_limit_offset
+                if links_per_branch >= 2:
+                    b.joint_q[base + 1] = active_limit_offset
+                if links_per_branch >= 3:
+                    b.joint_q[base + links_per_branch - 1] = -active_limit_offset
+        return b
+
+    @staticmethod
+    def _build_serial_chain(num_links: int, *, armature: float = 0.01) -> newton.ModelBuilder:
+        b = newton.ModelBuilder()
+        z_root = 0.06 + 0.06 * num_links
+        root = b.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, z_root), wp.quat_identity()))
+        b.add_shape_box(root, hx=0.05, hy=0.05, hz=0.05)
+        joints = [b.add_joint_free(root)]
+        parent = root
+        pz = z_root
+        for _ in range(num_links):
+            pz -= 0.06
+            body = b.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, pz), wp.quat_identity()))
+            b.add_shape_capsule(body, radius=0.02, half_height=0.025)
+            joints.append(
+                b.add_joint_revolute(
+                    parent=parent,
+                    child=body,
+                    parent_xform=wp.transform(wp.vec3(0.0, 0.0, -0.06), wp.quat_identity()),
+                    child_xform=wp.transform_identity(),
+                    axis=newton.Axis.Y,
+                    armature=armature,
+                )
+            )
+            parent = body
+        b.add_articulation(joints)
+        return b
+
+    def _assert_sparse_matches_dense(
+        self,
+        model: newton.Model,
+        *,
+        expected_sizes: set[int],
+        expected_topo_count: int,
+        expected_mask_words: int = 1,
+        enable_joint_limits: bool = False,
+        articulation_constraint_max: int = 256,
+        steps: int = 8,
+        require_contacts_every_world: bool = True,
+        require_limits_every_world: bool = False,
+        require_free_contact_rows: bool = False,
+    ) -> tuple[SolverSteel, SolverSteel]:
+        """Verify sparse solver activates with expected topology metadata and matches dense parity."""
+        common = {
+            "articulated_contact_response": "immediate",
+            "articulation_constraint_max": articulation_constraint_max,
+            "iterations": 12,
+            "enable_joint_limits": enable_joint_limits,
+            "nesterov_momentum": False,
+            "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+        }
+        sparse_solver = SolverSteel(model, **common)
+        with kernel_overrides({"sparse_mass_matrix": False}):
+            dense_solver = SolverSteel(model, **common)
+
+        self.assertTrue(sparse_solver._sparse_mass_matrix_active)
+        self.assertEqual(len(sparse_solver._sparse_topology_groups), expected_topo_count)
+        self.assertEqual({g["size"] for g in sparse_solver._sparse_topology_groups}, expected_sizes)
+        self.assertEqual(sparse_solver._sparse_body_dof_mask_words.shape[1], expected_mask_words)
+        if expected_topo_count == 1:
+            self.assertEqual(sparse_solver._sparse_mass_matrix_size, next(iter(expected_sizes)))
+        else:
+            self.assertIsNone(sparse_solver._sparse_mass_matrix_size)
+        self.assertFalse(dense_solver._sparse_mass_matrix_active)
+        self.assertIsNone(dense_solver._sparse_mass_matrix_size)
+
+        pipeline = newton.CollisionPipeline(model)
+        contacts = pipeline.contacts()
+        s_sp, s_sp_out = model.state(), model.state()
+        s_dn, s_dn_out = model.state(), model.state()
+        newton.eval_fk(model, s_sp.joint_q, s_sp.joint_qd, s_sp)
+        newton.eval_fk(model, s_dn.joint_q, s_dn.joint_qd, s_dn)
+        # Every capsule half-extent is 0.045 m; verify no body starts buried underground.
+        self.assertGreaterEqual(float(np.min(s_sp.body_q.numpy()[:, 2])), 0.044)
+        ctrl = model.control()
+
+        saw_contact = np.zeros(model.world_count, dtype=bool)
+        saw_limit = np.zeros(model.world_count, dtype=bool)
+        saw_free_row = False
+        for _ in range(steps):
+            pipeline.collide(s_sp, contacts)
+            sparse_solver.step(s_sp, s_sp_out, ctrl, contacts, 1.0 / 240.0)
+            dense_solver.step(s_dn, s_dn_out, ctrl, contacts, 1.0 / 240.0)
+            counts = sparse_solver._constraint_count.numpy()
+            types = sparse_solver._row_type.numpy()
+            free_counts = sparse_solver._sparse_row_free_count.numpy()
+            for w, cnt in enumerate(counts):
+                if cnt > 0:
+                    w_types = types[w, :cnt]
+                    if np.any(w_types == PGS_CONSTRAINT_TYPE_CONTACT):
+                        saw_contact[w] = True
+                    if np.any(w_types == PGS_CONSTRAINT_TYPE_JOINT_LIMIT):
+                        saw_limit[w] = True
+                    if np.any(free_counts[w, :cnt] > 0):
+                        saw_free_row = True
+            s_sp, s_sp_out = s_sp_out, s_sp
+            s_dn, s_dn_out = s_dn_out, s_dn
+
+        sparse_solver.check_constraint_capacity()
+        dense_solver.check_constraint_capacity()
+
+        expected_art_count = sum(g["art_count"] for g in sparse_solver._sparse_topology_groups)
+        status = sparse_solver._sparse_mass_matrix_status.numpy()
+        self.assertEqual(status.shape, (expected_art_count,))
+        np.testing.assert_array_equal(status, 0)
+        if require_contacts_every_world:
+            self.assertTrue(np.all(saw_contact), f"Expected ground contacts in every world, got {saw_contact}")
+        if require_limits_every_world:
+            self.assertTrue(np.all(saw_limit), f"Expected joint-limit rows in every world, got {saw_limit}")
+        if require_free_contact_rows:
+            self.assertTrue(saw_free_row, "Expected articulated-to-free contact rows with row_free_count > 0")
+
+        # Float32 Cholesky vs sparse L^-1 accumulation differs by O(1e-5..1e-4) in q and O(1e-3) in qd over 8 steps.
+        np.testing.assert_allclose(s_sp.joint_q.numpy(), s_dn.joint_q.numpy(), rtol=5.0e-4, atol=5.0e-4)
+        np.testing.assert_allclose(s_sp.joint_qd.numpy(), s_dn.joint_qd.numpy(), rtol=3.0e-3, atol=3.0e-3)
+        return sparse_solver, dense_solver
+
+    @unittest.skipUnless(wp.is_cuda_available(), "sparse mass-matrix CUDA regression requires CUDA")
+    def test_sparse_mass_matrix_exceeds_64_dofs_matches_dense(self):
+        """Activate sparse mass matrix above 64 DOFs (mask_words == 2) with binding contacts and limits."""
+        wb = self._build_branched_tree(5, 13, limit=0.01, active_limit_offset=0.015)  # 6 + 65 = 71 DOFs
+        scene = newton.ModelBuilder()
+        scene.add_ground_plane()
+        for w in range(4):
+            scene.add_world(wb, xform=wp.transform(wp.vec3(w * 3.0, 0.0, 0.0), wp.quat_identity()))
+        model = scene.finalize(device="cuda:0")
+        self._assert_sparse_matches_dense(
+            model,
+            expected_sizes={71},
+            expected_topo_count=1,
+            expected_mask_words=2,
+            enable_joint_limits=True,
+            articulation_constraint_max=1024,
+            require_limits_every_world=True,
+        )
+
+    @unittest.skipUnless(wp.is_cuda_available(), "sparse mass-matrix CUDA regression requires CUDA")
+    def test_sparse_mass_matrix_heterogeneous_sizes_matches_dense(self):
+        """Activate sparse mass matrix across heterogeneous articulation DOF sizes (26 + 22 DOFs)."""
+        wb_a = self._build_branched_tree(4, 5, armature=0.01)  # 26 DOFs
+        wb_b = self._build_branched_tree(4, 4, armature=0.02)  # 22 DOFs
+        scene = newton.ModelBuilder()
+        scene.add_ground_plane()
+        for w in range(4):
+            wb = wb_a if w % 2 == 0 else wb_b
+            scene.add_world(wb, xform=wp.transform(wp.vec3(w * 2.5, 0.0, 0.0), wp.quat_identity()))
+        model = scene.finalize(device="cuda:0")
+        self._assert_sparse_matches_dense(model, expected_sizes={22, 26}, expected_topo_count=2)
+
+    @unittest.skipUnless(wp.is_cuda_available(), "sparse mass-matrix CUDA regression requires CUDA")
+    def test_sparse_mass_matrix_same_size_distinct_topologies_matches_dense(self):
+        """Activate sparse mass matrix when two distinct topologies share the same DOF count."""
+        wb_a = self._build_branched_tree(4, 2, armature=0.01)  # 6 + 8 = 14 DOFs (4 branches x 2)
+        wb_b = self._build_branched_tree(2, 4, armature=0.03)  # 6 + 8 = 14 DOFs (2 branches x 4)
+        scene = newton.ModelBuilder()
+        scene.add_ground_plane()
+        for w in range(4):
+            wb = wb_a if w % 2 == 0 else wb_b
+            scene.add_world(wb, xform=wp.transform(wp.vec3(w * 2.5, 0.0, 0.0), wp.quat_identity()))
+        model = scene.finalize(device="cuda:0")
+        self._assert_sparse_matches_dense(model, expected_sizes={14}, expected_topo_count=2)
+
+    @unittest.skipUnless(wp.is_cuda_available(), "sparse mass-matrix CUDA regression requires CUDA")
+    def test_sparse_mass_matrix_mixed_mask_widths_with_joint_limits(self):
+        """Mix a >64-DOF (mask_words=2) and <=64-DOF (mask_words=1) topology with active contacts and limits."""
+        wb_big = self._build_branched_tree(5, 13, armature=0.01, limit=0.01, active_limit_offset=0.015)  # 71 DOFs
+        wb_small = self._build_branched_tree(4, 5, armature=0.02, limit=0.01, active_limit_offset=0.015)  # 26 DOFs
+        scene = newton.ModelBuilder()
+        scene.add_ground_plane()
+        for w in range(4):
+            wb = wb_big if w % 2 == 0 else wb_small
+            scene.add_world(wb, xform=wp.transform(wp.vec3(w * 3.0, 0.0, 0.0), wp.quat_identity()))
+        model = scene.finalize(device="cuda:0")
+        self._assert_sparse_matches_dense(
+            model,
+            expected_sizes={26, 71},
+            expected_topo_count=2,
+            expected_mask_words=2,
+            enable_joint_limits=True,
+            articulation_constraint_max=1024,
+            require_limits_every_world=True,
+        )
+
+    @unittest.skipUnless(wp.is_cuda_available(), "sparse mass-matrix CUDA regression requires CUDA")
+    def test_sparse_mass_matrix_multi_topology_same_world_and_free_bodies(self):
+        """Mix two distinct topologies in the same world alongside a free rigid body contacting an articulation."""
+        wb_a = self._build_branched_tree(4, 3, armature=0.01, xy_offset=(0.0, 0.0))  # 18 DOFs
+        wb_b = self._build_branched_tree(3, 3, armature=0.02, xy_offset=(0.57, 0.0))  # 15 DOFs
+        world = newton.ModelBuilder()
+        world.add_builder(wb_a)
+        world.add_builder(wb_b)
+        # Place a free box resting directly on tree A's root (root top is at z = 0.047 + 0.06 + 0.03 = 0.137).
+        box = world.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.175), wp.quat_identity()))
+        world.add_shape_box(box, hx=0.04, hy=0.04, hz=0.04)
+        scene = newton.ModelBuilder()
+        scene.add_ground_plane()
+        for w in range(2):
+            scene.add_world(world, xform=wp.transform(wp.vec3(w * 3.0, 0.0, 0.0), wp.quat_identity()))
+        model = scene.finalize(device="cuda:0")
+        self._assert_sparse_matches_dense(
+            model,
+            expected_sizes={15, 18},
+            expected_topo_count=2,
+            articulation_constraint_max=384,
+            require_free_contact_rows=True,
+        )
+
+    @unittest.skipUnless(wp.is_cuda_available(), "sparse mass-matrix CUDA regression requires CUDA")
+    def test_sparse_mass_matrix_multi_topology_lifecycle(self):
+        """Exercise enable_sleeping=True, same-size separate-R armature refresh, graph capture and reset."""
+        wb_a = self._build_branched_tree(4, 2, armature=0.01)  # 14 DOFs (4 branches x 2)
+        wb_b = self._build_branched_tree(2, 4, armature=0.02)  # 14 DOFs (2 branches x 4)
+        scene = newton.ModelBuilder()
+        scene.add_ground_plane()
+        scene.add_world(wb_a, xform=wp.transform(wp.vec3(0.0, 0.0, 0.0), wp.quat_identity()))
+        scene.add_world(wb_b, xform=wp.transform(wp.vec3(2.5, 0.0, 0.0), wp.quat_identity()))
+        model = scene.finalize(device="cuda:0")
+
+        common = {
+            "articulated_contact_response": "immediate",
+            "iterations": 12,
+            "enable_joint_limits": False,
+            "enable_sleeping": True,
+            "nesterov_momentum": False,
+            "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+        }
+        sparse_solver = SolverSteel(model, **common)
+        with kernel_overrides({"sparse_mass_matrix": False}):
+            dense_solver = SolverSteel(model, **common)
+        self.assertTrue(sparse_solver._sparse_mass_matrix_active)
+        self.assertEqual(len(sparse_solver._sparse_topology_groups), 2)
+        self.assertTrue(all(g["R"] is not sparse_solver._R_by_size[14] for g in sparse_solver._sparse_topology_groups))
+
+        pipeline = newton.CollisionPipeline(model)
+        contacts = pipeline.contacts()
+        s_sp, s_sp_out = model.state(), model.state()
+        s_dn, s_dn_out = model.state(), model.state()
+        newton.eval_fk(model, s_sp.joint_q, s_sp.joint_qd, s_sp)
+        newton.eval_fk(model, s_dn.joint_q, s_dn.joint_qd, s_dn)
+        ctrl = model.control()
+
+        # 1. Step, then mutate per-topology armature and notify_model_changed (exercises separate-R refresh).
+        for _ in range(4):
+            pipeline.collide(s_sp, contacts)
+            sparse_solver.step(s_sp, s_sp_out, ctrl, contacts, 1.0 / 240.0)
+            dense_solver.step(s_dn, s_dn_out, ctrl, contacts, 1.0 / 240.0)
+            s_sp, s_sp_out = s_sp_out, s_sp
+            s_dn, s_dn_out = s_dn_out, s_dn
+        arm = model.joint_armature.numpy().copy()
+        arm[:14] = 0.05
+        arm[14:] = 0.12
+        model.joint_armature.assign(arm)
+        sparse_solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_PROPERTIES)
+        dense_solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_PROPERTIES)
+
+        # 2. Step inside a CUDA graph capture for the sparse solver and compare with eager dense.
+        pipeline.collide(s_sp, contacts)
+        with wp.ScopedCapture() as capture:
+            sparse_solver.step(s_sp, s_sp_out, ctrl, contacts, 1.0 / 240.0)
+        wp.capture_launch(capture.graph)
+        dense_solver.step(s_dn, s_dn_out, ctrl, contacts, 1.0 / 240.0)
+        s_sp, s_sp_out = s_sp_out, s_sp
+        s_dn, s_dn_out = s_dn_out, s_dn
+        sparse_solver.check_constraint_capacity()
+        dense_solver.check_constraint_capacity()
+        np.testing.assert_allclose(s_sp.joint_q.numpy(), s_dn.joint_q.numpy(), rtol=5.0e-4, atol=5.0e-4)
+        np.testing.assert_allclose(s_sp.joint_qd.numpy(), s_dn.joint_qd.numpy(), rtol=3.0e-3, atol=3.0e-3)
+
+        # 3. Reset both solvers and verify parity continues cleanly.
+        sparse_solver.reset(s_sp)
+        dense_solver.reset(s_dn)
+        pipeline.collide(s_sp, contacts)
+        sparse_solver.step(s_sp, s_sp_out, ctrl, contacts, 1.0 / 240.0)
+        dense_solver.step(s_dn, s_dn_out, ctrl, contacts, 1.0 / 240.0)
+        sparse_solver.check_constraint_capacity()
+        dense_solver.check_constraint_capacity()
+        np.testing.assert_allclose(s_sp_out.joint_q.numpy(), s_dn_out.joint_q.numpy(), rtol=5.0e-4, atol=5.0e-4)
+        np.testing.assert_allclose(s_sp_out.joint_qd.numpy(), s_dn_out.joint_qd.numpy(), rtol=3.0e-3, atol=3.0e-3)
+
+    @unittest.skipUnless(wp.is_cuda_available(), "sparse mass-matrix CUDA regression requires CUDA")
+    def test_sparse_mass_matrix_scaling_fallbacks(self):
+        """Fall back cleanly to dense for >128-DOF trees or batches containing a serial chain."""
+        # Case 1: 131-DOF tree (6 + 5 * 25 = 131 > 128) must fall back to dense via _MAX_SPARSE_DOFS.
+        wb_over = self._build_branched_tree(5, 25)
+        scene_over = newton.ModelBuilder()
+        scene_over.add_ground_plane()
+        scene_over.add_world(wb_over)
+        model_over = scene_over.finalize(device="cuda:0")
+        with kernel_overrides({"trisolve_kernel": "loop"}):
+            solver_over = SolverSteel(model_over)
+        self.assertFalse(solver_over._sparse_mass_matrix_active)
+        self.assertIsNone(solver_over._sparse_mass_matrix_size)
+
+        # Case 2: Mixed batch with a branched tree + serial chain must fall back to dense for the whole batch.
+        wb_tree = self._build_branched_tree(4, 3)  # 18 DOFs branched
+        wb_chain = self._build_serial_chain(6)  # 12 DOFs serial chain
+        scene_mixed = newton.ModelBuilder()
+        scene_mixed.add_ground_plane()
+        scene_mixed.add_world(wb_tree, xform=wp.transform(wp.vec3(0.0, 0.0, 0.0), wp.quat_identity()))
+        scene_mixed.add_world(wb_chain, xform=wp.transform(wp.vec3(2.5, 0.0, 0.0), wp.quat_identity()))
+        model_mixed = scene_mixed.finalize(device="cuda:0")
+        solver_mixed = SolverSteel(model_mixed)
+        self.assertFalse(solver_mixed._sparse_mass_matrix_active)
+        self.assertIsNone(solver_mixed._sparse_mass_matrix_size)
 
 
 if __name__ == "__main__":

@@ -39,7 +39,7 @@ _COLLISION_EDGE_DEPRECATION_MSG = (
 
 if TYPE_CHECKING:
     from ..actuators.actuator import Actuator
-    from ..actuators.batteries import BatteryBase
+    from ..actuators.power_supplies import PowerSupplyBase
     from ..geometry.optix import OptixShapes
     from ..utils.heightfield import HeightfieldData
 
@@ -413,6 +413,8 @@ class Model:
         """Attribute frequency follows the number of actuators (see :attr:`~newton.Model.actuator_count`)."""
         CAMERA = 27
         """Attribute frequency follows the number of model cameras (see :attr:`~newton.Model.camera_count`)."""
+        POINT_SET = 28
+        """Experimental frequency for recorded deformable point sets (see :attr:`~newton.Model.point_set_count`)."""
 
     @dataclass(frozen=True)
     class AttributeSpec:
@@ -502,6 +504,9 @@ class Model:
         "tendon_world": AttributeSpec(AttributeFrequency.TENDON, references=AttributeFrequency.WORLD),
         "tendon_start": AttributeSpec(
             AttributeFrequency.TENDON, references=AttributeFrequency.TENDON_GUIDE, compaction_policy="start"
+        ),
+        "tendon_segment_start": AttributeSpec(
+            AttributeFrequency.TENDON, references=AttributeFrequency.TENDON_SEGMENT, compaction_policy="start"
         ),
         "tendon_guide_body": AttributeSpec(AttributeFrequency.TENDON_GUIDE, references=AttributeFrequency.BODY),
         "tendon_guide_type": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
@@ -894,6 +899,14 @@ class Model:
         "volume_tet_end": AttributeSpec(
             AttributeFrequency.VOLUME, references=AttributeFrequency.TETRAHEDRON, compaction_policy="end"
         ),
+        "point_set_label": AttributeSpec(AttributeFrequency.POINT_SET),
+        "point_set_world": AttributeSpec(AttributeFrequency.POINT_SET, references=AttributeFrequency.WORLD),
+        "point_set_particle_start": AttributeSpec(
+            AttributeFrequency.POINT_SET, references=AttributeFrequency.PARTICLE, compaction_policy="range_start"
+        ),
+        "point_set_particle_end": AttributeSpec(
+            AttributeFrequency.POINT_SET, references=AttributeFrequency.PARTICLE, compaction_policy="end"
+        ),
     }
 
     _ATTRIBUTE_FREQUENCY_COUNT_ATTRS: ClassVar[dict[AttributeFrequency, str]] = {
@@ -922,6 +935,7 @@ class Model:
         AttributeFrequency.CURVE: "curve_count",
         AttributeFrequency.SURFACE: "surface_count",
         AttributeFrequency.VOLUME: "volume_count",
+        AttributeFrequency.POINT_SET: "point_set_count",
     }
 
     class AttributeNamespace:
@@ -1358,6 +1372,8 @@ class Model:
         """Total number of tendon segments (= tendon_guide_count - tendon_count)."""
         self.tendon_start: wp.array[wp.int32] | None = None
         """Start index into guide arrays for each tendon, shape [tendon_count + 1], int."""
+        self.tendon_segment_start: wp.array[wp.int32] | None = None
+        """Start offsets into segment arrays, shape (tendon_count + 1,); the final offset is tendon_segment_count."""
         self.tendon_guide_body: wp.array[wp.int32] | None = None
         """Body index for each tendon guide, shape [tendon_guide_count], int."""
         self.tendon_guide_type: wp.array[wp.int32] | None = None
@@ -1852,6 +1868,19 @@ class Model:
         self.volume_tet_end: wp.array[wp.int32] | None = None
         """Experimental exclusive end of each volume's tetrahedron range, shape [volume_count]."""
 
+        self.point_set_label: list[str] = []
+        """Experimental labels of particle-only deformable objects, shape [point_set_count].
+
+        Copied from :attr:`ModelBuilder.point_set_label` at finalization.
+        Treat this list as read-only; edit labels on the builder.
+        """
+        self.point_set_world: wp.array[wp.int32] | None = None
+        """Experimental world indices for :attr:`point_set_label`, shape [point_set_count]. -1 means global."""
+        self.point_set_particle_start: wp.array[wp.int32] | None = None
+        """Experimental inclusive start of each point set's particle range, shape [point_set_count]."""
+        self.point_set_particle_end: wp.array[wp.int32] | None = None
+        """Experimental exclusive end of each point set's particle range, shape [point_set_count]."""
+
         self.soft_contact_ke: float = 1.0e3
         """Stiffness of soft contacts [N/m] (used by :class:`~newton.solvers.SolverSemiImplicit` and :class:`~newton.solvers.SolverFeatherstone`)."""
         self.soft_contact_kd: float = 10.0
@@ -1909,6 +1938,8 @@ class Model:
         """Experimental number of recorded triangle-surface deformable objects."""
         self.volume_count: int = 0
         """Experimental number of recorded tetrahedral deformable objects."""
+        self.point_set_count: int = 0
+        """Experimental number of recorded particle-only deformable objects."""
         self.joint_dof_count: int = 0
         """Total number of velocity degrees of freedom of all joints. Equals the number of joint axes."""
         self.joint_coord_count: int = 0
@@ -1960,8 +1991,8 @@ class Model:
         """List of actuator instances for this model."""
         self.actuator_count: int = 0
         """Total number of actuators added with :meth:`ModelBuilder.add_actuator() <newton.ModelBuilder.add_actuator>`."""
-        self.batteries: list[BatteryBase] = []
-        """List of battery instances for this model."""
+        self.power_supplies: list[PowerSupplyBase] = []
+        """List of power supply instances for this model."""
 
     @property
     def shape_contact_pairs(self) -> wp.array[wp.vec2i] | None:
@@ -2638,28 +2669,28 @@ class Model:
         if shapes.accel is not None:
             shapes.accel.refit()
 
-    def _variant_row_options(self) -> tuple[np.ndarray, np.ndarray]:
-        """Each variant row with each variant shape it can hold, on the host."""
+    def _variant_set_options(self) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """Per variant set: its bodies' first rows, and each option's row offset and variant shape, on the host.
+
+        Every body of a set can hold each option at its first row plus the option's offset.
+        """
         table = self._variant_row_shape.numpy()
         table_start = self._variant_row_shape_start.numpy()
         body_set = self._body_variant_set
         rows = self._body_variant_rows.numpy()
         first = self._body_variant_first.numpy()
         counts = self._body_variant_count.numpy()
-        row_shapes, variant_shapes = [], []
-        for k in np.unique(body_set[body_set >= 0]).tolist():
-            bodies = np.flatnonzero(body_set == k)
-            body = bodies[0]
-            # Row offset and variant shape of every option of the set, shared by its bodies.
+        bodies = np.flatnonzero(body_set >= 0)
+        bodies = bodies[np.argsort(body_set[bodies], kind="stable")]
+        set_starts = np.flatnonzero(np.diff(body_set[bodies]))
+        set_options = []
+        for set_bodies in np.split(bodies, set_starts + 1) if len(bodies) else ():
+            body = set_bodies[0]
             entries = table[table_start[first[body]] : table_start[first[body] + counts[body]]]
             held = entries >= 0
-            options = entries[held]
             offsets = (np.arange(len(entries)) % rows[body, 1])[held]
-            row_shapes.append((rows[bodies, 0][:, None] + offsets[None]).ravel())
-            variant_shapes.append(np.tile(options, len(bodies)))
-        if not row_shapes:
-            return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
-        return np.concatenate(row_shapes), np.concatenate(variant_shapes)
+            set_options.append((rows[set_bodies, 0].astype(np.int64), offsets, entries[held]))
+        return set_options
 
     def _shape_option_flags(self) -> np.ndarray:
         """Shape flags with each variant row's replaced by the flags it was finalized with.
@@ -3266,8 +3297,8 @@ class Model:
                 Use a Model.AttributeFrequency enum for built-in domains or a
                 string for custom frequencies. Existing built-in strings such as
                 ``"body"`` and ``"world"`` are also supported. Use enums for
-                ``CURVE``, ``SURFACE``, and ``VOLUME``; their string names refer
-                to custom frequencies.
+                ``CURVE``, ``SURFACE``, ``VOLUME``, and ``POINT_SET``; their string
+                names refer to custom frequencies.
             notify_flags: :class:`~newton.ModelFlags` announcing an edit of a model-assigned
                 attribute, or ``None`` when no flag covers it. See :meth:`get_attribute_notify_flags`.
 

@@ -38,9 +38,20 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     steps of flat 6- and 8-unit scissors land 12-17% off a 256-iteration serial sweep instead of 1-3%), while
     worlds whose factor never meets the floor run the unshifted arithmetic. Where that mode's accuracy matters,
     use the serial sweep.
-    Articulations of at most ``closure_direct_dense_max_dofs`` DOFs (default 24; 0 disables it) take a
-    dense variant instead (``closure_direct_dense.py``): ``closure_dd_lanes`` threads per world (default 4)
-    each factor ``K`` in registers and split the contact rows, ``closure_dd_threads`` per block (default 64).
+    Small factors take a dense variant instead (``closure_direct_dense.py``): ``closure_dd_lanes`` threads per
+    world (default 4; 2 from 16,384 worlds for factors of at least 100 entries) each hold the factor of ``K`` in
+    registers, only the entries of its fill pattern, and split the contact rows, ``closure_dd_threads`` per block
+    (default 64). By default it takes articulations of up to 64 DOFs whose factor has at most 300 entries (a full
+    24-DOF triangle), at most 600 from 4,096 worlds and at most 1,024 from 16,384 worlds;
+    ``closure_direct_dense_max_dofs`` instead gives it every articulation of at most that many DOFs (0: the block
+    solve everywhere). The two paths agree to float32 rounding, not bitwise, and the default choice depends on the
+    world count: the same world can take the block solve in a batch of 2,048 worlds and the dense kernel in one of
+    4,096, and the two runs part at rounding. To rerun one world of a large batch on the same path, set
+    ``closure_direct_dense_max_dofs`` (with ``closure_direct_contacts="elim"``, also
+    ``closure_compact_worlds_per_warp``, whose default also depends on the world count). The dense kernel is
+    generated for each mechanism and compiled on its first step, then loaded from Warp's kernel cache: about 10 s up
+    to 600 entries, but about 190 s for a full 946-entry factor (a 43-DOF folded scissor), which the default takes
+    from 16,384 worlds.
     ``closure_direct_contacts="elim"`` adds contact rows to it: their responses come from the
     closure factor and ``closure_direct_contact_sweeps`` (default 16) sweeps solve them
     (``closure_ds_contact_warps`` and ``closure_ds_contact_rows_per_warp`` shape the response phase).
