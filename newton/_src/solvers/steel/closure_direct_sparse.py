@@ -186,13 +186,19 @@ class DirectSparseBuffers:
                 last_dof[j] = pd
         if int((joint_of >= 0).sum()) != D or np.any(parent >= np.arange(D)):
             raise NotImplementedError("closure_direct_factor='sparse': unexpected DOF layout")
+        # Every world runs world 0's static plan: check every articulation of the group (joint tree and DOFs per
+        # joint), not a sample; a world left out would be solved with another tree's factor.
         rel = (ancestor_of[j0:j1] - j0).astype(np.int64)
-        sample = g2a if W <= 64 else g2a[np.linspace(0, W - 1, 64).astype(int)]
-        for art in sample:
-            ja, jb = int(art_start[art]), int(joint_end[art])
-            other = (ancestor_of[ja:jb] - ja).astype(np.int64)
-            if jb - ja != len(rel) or not np.array_equal(np.where(other < 0, -1, other), np.where(rel < 0, -1, rel)):
-                raise NotImplementedError("closure_direct_factor='sparse' needs identical articulations")
+        ja = art_start[g2a].astype(np.int64)
+        if np.any(joint_end[g2a].astype(np.int64) - ja != j1 - j0):
+            raise NotImplementedError("closure_direct_factor='sparse' needs identical articulations")
+        tree_joints = ja[:, None] + np.arange(j1 - j0, dtype=np.int64)[None, :]
+        other = ancestor_of[tree_joints] - ja[:, None]
+        dofs_per_joint = qd_start[tree_joints + 1] - qd_start[tree_joints]
+        if not np.array_equal(np.where(other < 0, -1, other), np.broadcast_to(np.where(rel < 0, -1, rel), other.shape)):
+            raise NotImplementedError("closure_direct_factor='sparse' needs identical articulations")
+        if np.any(dofs_per_joint != dofs_per_joint[:1]):
+            raise NotImplementedError("closure_direct_factor='sparse' needs identical articulations")
 
         # Closures: contiguous per world, the same local list in every world.
         nk = solver._connect_count
@@ -236,8 +242,20 @@ class DirectSparseBuffers:
             return sup, side, mid, int(rows_np[k])
 
         locs = [local_closure(k) for k in range(KL)]
-        check_worlds = [W - 1] if W <= 1 else sorted({1, W // 2, W - 1})
-        for w in check_worlds:
+        # Every world's closures against world 0's. With identical trees a closure's support is fixed by its end
+        # bodies' local joints, its parent being prescribed and the kinematic DOFs on its paths, so compare those for
+        # all closures at once; only worlds whose kinematic DOFs differ from world 0's are compared closure by closure.
+        c_j0 = art_start[c_art].astype(np.int64)
+        local_p = np.where(body_p < 0, -1, body_to_joint[np.maximum(body_p, 0)].astype(np.int64) - c_j0)
+        local_c = body_to_joint[body_c].astype(np.int64) - c_j0
+        signature = np.stack(
+            [prescribed.astype(np.int64), np.where(prescribed != 0, -2, local_p), local_c, rows_np.astype(np.int64)],
+            axis=1,
+        ).reshape(W, KL, 4)
+        if np.any(signature != signature[:1]):
+            raise NotImplementedError("closure_direct_factor='sparse': closures differ between worlds")
+        kin_local = kin_mask[dof_start[g2a].astype(np.int64)[:, None] + np.arange(D, dtype=np.int64)[None, :]] != 0
+        for w in np.flatnonzero(np.any(kin_local != kin_local[:1], axis=1)):
             for kl in range(KL):
                 k = int(world_closure_start[w]) + kl
                 if local_closure(k) != locs[kl]:
@@ -266,7 +284,7 @@ class DirectSparseBuffers:
                 mim_kl[k] = KL + len(per_world.setdefault(w, []))
                 per_world[w].append((int(mim_local0[k]), int(mim_local1[k])))
             ref = per_world[0]
-            for w in check_worlds:
+            for w in range(W):
                 if per_world[w] != ref:
                     raise NotImplementedError("closure_direct_factor='sparse': mimic rows differ between worlds")
             # Leader on the follower's root path: one side, at its depth; else a second side.

@@ -6533,6 +6533,85 @@ def test_sparse_direct_contact_elim_rejects_unsupported_options_at_construction(
             SolverSteel(model, iterations=2, articulation_constraint_max=256, **options)
 
 
+def test_sparse_direct_solve_rejects_world_layouts_it_cannot_factor(test, device):
+    """The direct solve factors every world with world 0's static plan, so a world whose mechanism has another joint
+    tree, other closures or other mimic rows is rejected at construction, also when it lies outside the 64
+    articulations and the worlds 1, W / 2 and W - 1 the checks used to sample (world 2 of 200 ran on world 0's plan
+    and landed 0.4 m off the serial sweep). Here world 2 of 100 differs."""
+
+    def four_bar(builder, tree="std", closure="std", mimic="std"):
+        # The landing four-bar's links; tree "alt" hangs crank 1 from the coupler and closes it to the base (same
+        # 9 DOFs), closure "alt" closes the coupler to the base (same 3 rows), mimic "alt" swaps the mimic row's
+        # follower and leader (same row count); mimic None adds no mimic row.
+        def at(x, z):
+            return wp.transform(wp.vec3(x, 0.0, z), wp.quat_identity())
+
+        base = builder.add_link(mass=1.0, inertia=wp.mat33(np.diag([0.002, 0.014, 0.014])))
+        crank0 = builder.add_link(mass=0.2, inertia=wp.mat33(np.eye(3) * 1.0e-3))
+        crank1 = builder.add_link(mass=0.2, inertia=wp.mat33(np.eye(3) * 1.0e-3))
+        coupler = builder.add_link(mass=0.3, inertia=wp.mat33(np.eye(3) * 2.0e-3))
+        hinge = {"axis": wp.vec3(0.0, 1.0, 0.0)}
+        joints = [
+            builder.add_joint_free(base, parent_xform=at(0.0, 0.3)),
+            builder.add_joint_revolute(base, crank0, parent_xform=at(-0.15, 0.0), child_xform=at(0.0, 0.1), **hinge),
+            builder.add_joint_revolute(
+                crank0, coupler, parent_xform=at(0.0, -0.1), child_xform=at(-0.15, 0.0), **hinge
+            ),
+        ]
+        if tree == "std":
+            joints.append(
+                builder.add_joint_revolute(base, crank1, parent_xform=at(0.15, 0.0), child_xform=at(0.0, 0.1), **hinge)
+            )
+            loop = (coupler, crank1, at(0.15, 0.0), at(0.0, -0.1))
+        else:
+            joints.append(
+                builder.add_joint_revolute(
+                    coupler, crank1, parent_xform=at(0.15, 0.0), child_xform=at(0.0, -0.1), **hinge
+                )
+            )
+            loop = (base, crank1, at(0.15, 0.0), at(0.0, 0.1))
+        if closure == "alt":
+            loop = (base, coupler, at(0.15, -0.2), at(0.15, 0.0))
+        builder.add_articulation(joints)
+        builder.add_joint_ball(loop[0], loop[1], parent_xform=loop[2], child_xform=loop[3])
+        if mimic is not None:
+            # The parallelogram keeps both cranks at the same angle, so either one can follow the other.
+            follower, leader = (joints[3], joints[1]) if mimic == "std" else (joints[1], joints[3])
+            builder.set_joint_mimic(follower, leader)
+
+    def build(worlds, fill):
+        builder = newton.ModelBuilder()
+        for w in range(worlds):
+            world = newton.ModelBuilder()
+            fill(world, w)
+            builder.add_world(world, xform=wp.transform(wp.vec3(2.0 * w, 0.0, 0.0), wp.quat_identity()))
+        return builder.finalize(device=device)
+
+    plain, elim = _SPARSE_DIRECT, _SPARSE_ELIM
+    factored = {"closure_direct_mimic": "factor"}
+    no_mimic = ((plain, "off"), (elim, "elim"))
+    with_mimic = ((elim, "elim"), ({**elim, **factored}, "elim, mimic factor"), ({**plain, **factored}, "mimic factor"))
+    cases = (
+        ("tree", lambda b, w: four_bar(b, tree="alt" if w == 2 else "std", mimic=None), no_mimic, "identical"),
+        ("closures", lambda b, w: four_bar(b, closure="alt" if w == 2 else "std", mimic=None), no_mimic, "closures"),
+        ("mimic rows", lambda b, w: four_bar(b, mimic="alt" if w == 2 else "std"), with_mimic, "mimic rows differ"),
+    )
+    for name, fill, modes, message in cases:
+        model = build(100, fill)
+        for overrides, mode in modes:
+            with (
+                test.subTest(case=name, mode=mode),
+                kernel_overrides(overrides),
+                test.assertRaisesRegex(NotImplementedError, message),
+            ):
+                SolverSteel(model, iterations=2, articulation_constraint_max=64)
+    # The 100 identical worlds the failing ones are built from are accepted.
+    model = build(100, lambda b, w: four_bar(b))
+    for overrides, mode in with_mimic:
+        with test.subTest(case="identical", mode=mode), kernel_overrides(overrides):
+            SolverSteel(model, iterations=2, articulation_constraint_max=64)
+
+
 def test_dense_direct_closure_solve_matches_the_block_solve(test, device):
     """The dense per-thread closure solve writes what the sparse block solve writes, to float32 rounding.
 
@@ -6993,6 +7072,7 @@ for _name in (
     "test_sparse_direct_contact_responses_match_float64",
     "test_sparse_direct_contact_elim_is_translation_invariant",
     "test_sparse_direct_contact_elim_rejects_unsupported_options_at_construction",
+    "test_sparse_direct_solve_rejects_world_layouts_it_cannot_factor",
     "test_dense_direct_closure_solve_matches_the_block_solve",
     "test_dense_direct_closure_solve_is_as_accurate_as_the_block_solve",
     "test_dense_direct_closure_solve_stores_only_the_fill_pattern",
