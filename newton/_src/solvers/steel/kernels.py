@@ -5596,6 +5596,7 @@ def populate_physx_drive_J_for_size(
 @wp.kernel
 def compute_physx_pgs_drive_desc(
     world_constraint_count: wp.array[int],
+    max_constraints: int,
     world_row_type: wp.array2d[int],
     world_diag: wp.array2d[float],
     world_target_velocity: wp.array2d[float],
@@ -5610,7 +5611,7 @@ def compute_physx_pgs_drive_desc(
     world_drive_impulse_multiplier: wp.array2d[float],
     world_drive_max_impulse: wp.array2d[float],
 ):
-    """Precompute the force-drive impulse update of every drive row.
+    """Precompute the force-drive impulse update of every drive row (one thread per ``(world, row)``).
 
     With stiffness ``ke``, damping ``kd``, unit response ``r = J H^-1 J^T`` (the row
     diagonal), ``a = dt * (dt * ke + kd)`` and ``x = 1 / (1 + a * r)``, the solve updates
@@ -5622,34 +5623,37 @@ def compute_physx_pgs_drive_desc(
     finite. This is the PGS force-drive update of PhysX articulations (zero elapsed
     time, no accumulated position delta).
     """
-    world = wp.tid()
-    for i in range(world_constraint_count[world]):
-        if world_row_type[world, i] != PGS_CONSTRAINT_TYPE_JOINT_TARGET:
-            world_drive_target_vel_bias[world, i] = 0.0
-            world_drive_vel_multiplier[world, i] = 0.0
-            world_drive_impulse_multiplier[world, i] = 0.0
-            world_drive_max_impulse[world, i] = 0.0
-            continue
+    tid = wp.tid()
+    world = tid // max_constraints
+    i = tid - world * max_constraints
+    if i >= world_constraint_count[world]:
+        return
+    if world_row_type[world, i] != PGS_CONSTRAINT_TYPE_JOINT_TARGET:
+        world_drive_target_vel_bias[world, i] = 0.0
+        world_drive_vel_multiplier[world, i] = 0.0
+        world_drive_impulse_multiplier[world, i] = 0.0
+        world_drive_max_impulse[world, i] = 0.0
+        return
 
-        stiffness = world_drive_stiffness[world, i]
-        damping = world_drive_damping[world, i]
-        unit_response = world_diag[world, i]
+    stiffness = world_drive_stiffness[world, i]
+    damping = world_drive_damping[world, i]
+    unit_response = world_diag[world, i]
 
-        a = dt * (dt * stiffness + damping)
-        b = dt * (damping * world_target_velocity[world, i])
-        x = float(0.0)
-        if unit_response > 0.0:
-            x = 1.0 / (1.0 + a * unit_response)
+    a = dt * (dt * stiffness + damping)
+    b = dt * (damping * world_target_velocity[world, i])
+    x = float(0.0)
+    if unit_response > 0.0:
+        x = 1.0 / (1.0 + a * unit_response)
 
-        world_drive_target_vel_bias[world, i] = x * b + stiffness * x * dt * world_drive_geom_error[world, i]
-        world_drive_vel_multiplier[world, i] = -x * a
-        world_drive_impulse_multiplier[world, i] = 1.0 - x
+    world_drive_target_vel_bias[world, i] = x * b + stiffness * x * dt * world_drive_geom_error[world, i]
+    world_drive_vel_multiplier[world, i] = -x * a
+    world_drive_impulse_multiplier[world, i] = 1.0 - x
 
-        max_force = world_drive_max_force[world, i]
-        max_impulse = float(1.0e20)
-        if max_force > 0.0 and wp.isfinite(max_force):
-            max_impulse = max_force * dt
-        world_drive_max_impulse[world, i] = max_impulse
+    max_force = world_drive_max_force[world, i]
+    max_impulse = float(1.0e20)
+    if max_force > 0.0 and wp.isfinite(max_force):
+        max_impulse = max_force * dt
+    world_drive_max_impulse[world, i] = max_impulse
 
 
 # =============================================================================
@@ -7415,91 +7419,6 @@ def update_body_qd_from_featherstone(
 
 
 @wp.kernel
-def compute_world_contact_bias(
-    world_constraint_count: wp.array[int],
-    world_phi: wp.array2d[float],
-    world_row_type: wp.array2d[int],
-    world_target_velocity: wp.array2d[float],
-    pgs_beta: float,
-    friction_anchor_beta: float,
-    contact_speculative_scale: float,
-    contact_w: float,
-    dt: float,
-    # outputs
-    world_rhs: wp.array2d[float],
-    world_row_w: wp.array2d[float],
-):
-    """Compute the bias of each dense row; the solve adds ``J v`` every iteration.
-
-    ``rhs = -target_velocity + bias``. Penetrating contacts and violated joint limits
-    get the Baumgarte term ``beta * phi / dt``; separated contacts may close
-    ``contact_speculative_scale`` times their gap during the step, and limits within
-    their activation gap the remaining gap. Mimic and connect rows get the Baumgarte
-    term for either sign of ``phi``. Friction rows of persistent patches get
-    ``friction_anchor_beta * phi / dt`` from the anchor displacement ``phi`` (zero for
-    point friction). Velocity-limit rows have no position bias.
-
-    ``world_row_w`` receives the regularization weight of each row: ``contact_w`` for
-    penetrating contacts and 1 otherwise. It is written only when regularization is on
-    (``contact_w < 1``).
-    """
-    world = wp.tid()
-    inv_dt = 1.0 / dt
-    for i in range(world_constraint_count[world]):
-        phi = world_phi[world, i]
-        row_type = world_row_type[world, i]
-        rhs = -world_target_velocity[world, i]
-        row_w = float(1.0)
-        if row_type == PGS_CONSTRAINT_TYPE_CONTACT:
-            if phi <= 0.0:
-                rhs += pgs_beta * phi * inv_dt
-                row_w = contact_w
-            else:
-                rhs += contact_speculative_scale * phi * inv_dt
-        elif row_type == PGS_CONSTRAINT_TYPE_FRICTION:
-            rhs += friction_anchor_beta * phi * inv_dt
-        elif row_type == PGS_CONSTRAINT_TYPE_JOINT_LIMIT:
-            if phi < 0.0:
-                rhs += pgs_beta * phi * inv_dt
-            else:
-                rhs += phi * inv_dt
-        elif row_type == PGS_CONSTRAINT_TYPE_MIMIC or row_type == PGS_CONSTRAINT_TYPE_CONNECT:
-            # Equality rows correct the violation in both directions.
-            rhs += pgs_beta * phi * inv_dt
-        world_rhs[world, i] = rhs
-        if contact_w < 1.0:
-            world_row_w[world, i] = row_w
-
-
-@wp.kernel
-def bound_world_contact_depenetration_bias(
-    world_constraint_count: wp.array[int],
-    max_constraints: int,
-    world_phi: wp.array2d[float],
-    world_row_type: wp.array2d[int],
-    world_target_velocity: wp.array2d[float],
-    world_row_max_depenetration_velocity: wp.array2d[float],
-    pgs_beta: float,
-    dt: float,
-    # in/out
-    world_rhs: wp.array2d[float],
-):
-    """Bound the Baumgarte term of each penetrating dense contact by the row's maximum depenetration velocity.
-
-    Must run right after :func:`compute_world_contact_bias`.
-    """
-    tid = wp.tid()
-    world = tid // max_constraints
-    i = tid - world * max_constraints
-    if i >= world_constraint_count[world] or world_row_type[world, i] != PGS_CONSTRAINT_TYPE_CONTACT:
-        return
-    phi = world_phi[world, i]
-    bound = world_row_max_depenetration_velocity[world, i]
-    if phi <= 0.0 and pgs_beta * phi * (1.0 / dt) < -bound:
-        world_rhs[world, i] = -world_target_velocity[world, i] - bound
-
-
-@wp.kernel
 def apply_world_contact_restitution(
     world_constraint_count: wp.array[int],
     max_constraints: int,
@@ -7609,25 +7528,79 @@ def compute_world_contact_velocity_bias(
 
 
 @wp.kernel
-def prepare_world_impulses(
+def prepare_world_dense_rows(
     world_constraint_count: wp.array[int],
     max_constraints: int,
+    world_phi: wp.array2d[float],
+    world_row_type: wp.array2d[int],
+    world_target_velocity: wp.array2d[float],
+    world_row_max_depenetration_velocity: wp.array2d[float],
+    pgs_cfm: float,
+    pgs_beta: float,
+    friction_anchor_beta: float,
+    contact_speculative_scale: float,
+    contact_w: float,
+    dt: float,
     warmstart: int,
     # in/out
+    world_diag: wp.array2d[float],
+    world_rhs: wp.array2d[float],
+    world_row_w: wp.array2d[float],
     world_impulses: wp.array2d[float],
 ):
-    """Cold-start the dense rows of each world before the contact warm-start gather.
+    """Coalesced per-row dense preparation: CFM diagonal, bounded bias, weight and impulse reset.
 
-    Cold solves clear the active rows only. Warm-started solves clear the whole
-    capacity: only contact and friction rows carry an identity across steps, so every
-    other row starts cold and no stale impulse survives a change of the row layout.
+    - Adds ``pgs_cfm`` to ``world_diag`` on every active row except drive rows (``JOINT_TARGET``).
+    - Computes ``rhs = -target_velocity + bias`` (penetrating contacts and violated joint limits
+      get ``pgs_beta * phi / dt``, with penetrating contacts bounded by
+      ``world_row_max_depenetration_velocity``; separated contacts get
+      ``contact_speculative_scale * phi / dt``; positive-gap limits get ``phi / dt``; friction
+      rows get ``friction_anchor_beta * phi / dt``; mimic and connect rows get
+      ``pgs_beta * phi / dt``; other row types carry no position bias).
+    - Writes regularization weight ``world_row_w`` (``contact_w`` for penetrating contacts, ``1``
+      otherwise) only when ``contact_w < 1``.
+    - Cold-starts active impulses (and inactive slots as well when ``warmstart != 0`` so no stale
+      impulse survives a change of row layout).
     """
-    world = wp.tid()
-    clear_count = max_constraints
-    if warmstart == 0:
-        clear_count = world_constraint_count[world]
-    for i in range(clear_count):
-        world_impulses[world, i] = 0.0
+    tid = wp.tid()
+    world = tid // max_constraints
+    i = tid - world * max_constraints
+    if i >= world_constraint_count[world]:
+        if warmstart != 0:
+            world_impulses[world, i] = 0.0
+        return
+    world_impulses[world, i] = 0.0
+    row_type = world_row_type[world, i]
+    if row_type != PGS_CONSTRAINT_TYPE_JOINT_TARGET:
+        world_diag[world, i] += pgs_cfm
+    inv_dt = 1.0 / dt
+    phi = world_phi[world, i]
+    target_vel = world_target_velocity[world, i]
+    rhs = -target_vel
+    row_w = float(1.0)
+    if row_type == PGS_CONSTRAINT_TYPE_CONTACT:
+        if phi <= 0.0:
+            bias = pgs_beta * phi * inv_dt
+            bound = world_row_max_depenetration_velocity[world, i]
+            if bias < -bound:
+                rhs = -target_vel - bound
+            else:
+                rhs += bias
+            row_w = contact_w
+        else:
+            rhs += contact_speculative_scale * phi * inv_dt
+    elif row_type == PGS_CONSTRAINT_TYPE_FRICTION:
+        rhs += friction_anchor_beta * phi * inv_dt
+    elif row_type == PGS_CONSTRAINT_TYPE_JOINT_LIMIT:
+        if phi < 0.0:
+            rhs += pgs_beta * phi * inv_dt
+        else:
+            rhs += phi * inv_dt
+    elif row_type == PGS_CONSTRAINT_TYPE_MIMIC or row_type == PGS_CONSTRAINT_TYPE_CONNECT:
+        rhs += pgs_beta * phi * inv_dt
+    world_rhs[world, i] = rhs
+    if contact_w < 1.0:
+        world_row_w[world, i] = row_w
 
 
 # =============================================================================
@@ -9131,14 +9104,16 @@ def compute_mf_body_Hinv(
     body_flags: wp.array[wp.int32],
     articulation_dof_start: wp.array[int],
     joint_armature: wp.array[float],
+    free_root_anchor: wp.array[wp.quat],
     # outputs
     mf_body_Hinv: wp.array[wp.spatial_matrix],
 ):
-    """Compute H^-1 = inverse(body_I_s + diag(armature)) for free rigid bodies.
+    """Compute H^-1 = inverse(S' body_I_s S + diag(armature)) for free rigid bodies.
 
-    For root free joints, H = body_I_s in articulation-local coordinates, plus the free
-    joint's armature on the diagonal as in the articulated mass matrix. This remains a
-    full 6x6 matrix for bodies with non-zero CoM offsets.
+    For root free joints, H = body_I_s in articulation-local coordinates (rotated into the
+    FREE-joint parent-anchor frame when non-identity), plus the free joint's armature on
+    the diagonal as in the articulated mass matrix. This remains a full 6x6 matrix for
+    bodies with non-zero CoM offsets.
     """
     b = free_rigid_body_indices[wp.tid()]
     art = body_to_articulation[b]
@@ -9150,7 +9125,7 @@ def compute_mf_body_Hinv(
         mf_body_Hinv[b] = wp.spatial_matrix(0.0)
         return
 
-    H = body_I_s[b]
+    H = _spatial_matrix_world_to_anchor(body_I_s[b], free_root_anchor[art])
     dof_start = articulation_dof_start[art]
     for k in range(6):
         H[k, k] = H[k, k] + joint_armature[dof_start + k]
@@ -9185,37 +9160,6 @@ def rotate_mf_rows_to_free_root_anchor(
     body_b = mf_body_b[world, row]
     if body_b >= 0:
         _rotate_row_to_anchor(mf_J_b, world, row, free_root_anchor[body_to_articulation[body_b]])
-
-
-@wp.kernel
-def rotate_mf_body_Hinv_to_free_root_anchor(
-    free_rigid_body_indices: wp.array[int],
-    body_I_s: wp.array[wp.spatial_matrix],
-    body_to_articulation: wp.array[int],
-    body_flags: wp.array[wp.int32],
-    articulation_dof_start: wp.array[int],
-    joint_armature: wp.array[float],
-    free_root_anchor: wp.array[wp.quat],
-    # in-out
-    mf_body_Hinv: wp.array[wp.spatial_matrix],
-):
-    """Recompute H^-1 = inverse(S' body_I_s S + diag(armature)) for free rigid bodies with a rotated anchor.
-
-    S = diag(R, R) for the anchor rotation R. World-aligned anchors and kinematic bodies keep
-    :func:`compute_mf_body_Hinv`'s result.
-    """
-    b = free_rigid_body_indices[wp.tid()]
-    art = body_to_articulation[b]
-    if art < 0:
-        return
-    anchor = free_root_anchor[art]
-    if _is_identity_rotation(anchor) or (body_flags[b] & BodyFlags.KINEMATIC) != 0:
-        return
-    H = _spatial_matrix_world_to_anchor(body_I_s[b], anchor)
-    dof_start = articulation_dof_start[art]
-    for k in range(6):
-        H[k, k] = H[k, k] + joint_armature[dof_start + k]
-    mf_body_Hinv[b] = spatial_matrix_block_inverse(H)
 
 
 @wp.kernel
@@ -9471,26 +9415,6 @@ def compute_mf_world_dof_offsets(
         mf_dof_b[world, c] = articulation_world_dof_offset[body_to_articulation[bb]]
     else:
         mf_dof_b[world, c] = -1
-
-
-@wp.kernel
-def finalize_world_diag_cfm(
-    world_constraint_count: wp.array[int],
-    world_row_type: wp.array2d[int],
-    pgs_cfm: float,
-    # in/out
-    world_diag: wp.array2d[float],
-):
-    """Add constraint force mixing to the diagonal of every dense row except drive rows.
-
-    A drive row's diagonal is its unit response ``J H^-1 J^T``: the force-drive update
-    and the fused velocity clamp divide by the exact response, and the drive is already
-    regularized by its own stiffness and damping.
-    """
-    world = wp.tid()
-    for i in range(world_constraint_count[world]):
-        if world_row_type[world, i] != PGS_CONSTRAINT_TYPE_JOINT_TARGET:
-            world_diag[world, i] += pgs_cfm
 
 
 # =============================================================================

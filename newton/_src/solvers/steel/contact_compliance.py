@@ -279,7 +279,7 @@ def prepare_rows(solver, contacts, dt):
         outputs=[solver._row_mu, status],
         device=device,
     )
-    if solver._has_free_rigid_bodies:
+    if solver._mf_rows_possible:
         wp.launch(
             _weight_friction_rows,
             dim=solver._mf_row_mu.shape,

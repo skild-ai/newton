@@ -78,7 +78,7 @@ class _Run:
             model,
             contact_matching=contact_matching,
             contact_matching_body_frame=body_frame_matching,
-            deterministic=deterministic,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN if deterministic else wp.DeterministicMode.NOT_GUARANTEED,
         )
         self.contacts = self.pipeline.contacts()
         self.state, self.next = model.state(), model.state()
@@ -425,24 +425,24 @@ def test_variant_notify_avoids_option_expansion(test, device):
     # Bit-for-bit value-set parity against the expanded per-body option table.
     base_vals = model.steel.adhesion.numpy()
     variant_arr = model._variant_shape_custom["steel:adhesion"][0].numpy()
-    _rows, options = model._variant_row_options()
+    options = np.concatenate([options for _rows, _offsets, options in model._variant_set_options()])
     expanded = np.concatenate((base_vals, variant_arr[options]))
     compact = _adhesion_values(solver)
     test.assertEqual(set(compact.tolist()), set(expanded.tolist()))
     test.assertEqual(len(compact), model.shape_count + len(variant_arr))
 
-    # Selecting variants and notifying must not call _variant_row_options() on the host.
+    # Selecting variants and notifying must not read the variant options on the host.
     def _forbid_expand():
-        raise AssertionError("_variant_row_options must not be called during notify_model_changed")
+        raise AssertionError("_variant_set_options must not be called during notify_model_changed")
 
-    orig = model._variant_row_options
-    model._variant_row_options = _forbid_expand
+    orig = model._variant_set_options
+    model._variant_set_options = _forbid_expand
     try:
         sel = wp.array(np.array([2, 0, 4, 1, 3, 2, 0, 4], dtype=np.int32), dtype=wp.int32, device=device)
         flags = model.select_body_variants(sel)
         solver.notify_model_changed(flags)
     finally:
-        model._variant_row_options = orig
+        model._variant_set_options = orig
 
     # Invalid negative adhesion on a variant shape must still be rejected.
     bad = variant_arr.copy()

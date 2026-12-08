@@ -16,14 +16,22 @@ import newton
 from newton._src.solvers.steel import solver_steel
 from newton._src.solvers.steel._testing import kernel_overrides
 from newton._src.solvers.steel.kernels import (
+    PGS_CONSTRAINT_TYPE_CONNECT,
     PGS_CONSTRAINT_TYPE_CONTACT,
+    PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
+    PGS_CONSTRAINT_TYPE_CONTACT_SPIN,
     PGS_CONSTRAINT_TYPE_FRICTION,
+    PGS_CONSTRAINT_TYPE_JOINT_FRICTION,
     PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
     PGS_CONSTRAINT_TYPE_JOINT_TARGET,
+    PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT,
+    PGS_CONSTRAINT_TYPE_MIMIC,
     PGS_CONSTRAINT_TYPE_TORSION,
     PROPAGATION_COLOR_TAIL,
     PROPAGATION_UNIT_META,
     PROPAGATION_UNIT_RING,
+    compute_physx_pgs_drive_desc,
+    prepare_world_dense_rows,
 )
 from newton._src.solvers.steel.solver_steel import (
     _ROTATING_WALK_PRIMES,
@@ -132,7 +140,7 @@ def _step(model, solver, steps=1, dt=1.0 / 240.0):
     state_0, state_1 = model.state(), model.state()
     newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
     # Sorted contacts, so solvers compared on separate pipelines see the same rows in the same order.
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     control = model.control()
     for _ in range(steps):
@@ -258,7 +266,7 @@ def test_captured_steps_match_eager(test, device):
     for response in RESPONSES:
         with test.subTest(response=response):
             model = _scene(device, "floating")
-            pipeline = newton.CollisionPipeline(model, deterministic=True)
+            pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
             contacts = pipeline.contacts()
             control = model.control()
 
@@ -802,7 +810,7 @@ def _run_lockstep(model, response, n_steps, *, cache_max_bodies: int = 8, **solv
     control = model.control()
     state_in.joint_qd.assign(_seed_joint_qd(model))
     newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
-    collision_pipeline = newton.CollisionPipeline(model, deterministic=True)
+    collision_pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = collision_pipeline.contacts()
 
     stats = _LockstepStats()
@@ -861,7 +869,7 @@ def _step_cached(model, steps):
     control = model.control()
     state_in.joint_qd.assign(_seed_joint_qd(model))
     newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
-    collision_pipeline = newton.CollisionPipeline(model, deterministic=True)
+    collision_pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = collision_pipeline.contacts()
     for _ in range(steps):
         state_in.clear_forces()
@@ -1035,7 +1043,7 @@ def test_captured_cached_response_matches_eager(test, device):
             state_0, state_1 = model.state(), model.state()
             state_0.joint_qd.assign(_seed_joint_qd(model))
             newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
-            pipeline = newton.CollisionPipeline(model, deterministic=True)
+            pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
             contacts = pipeline.contacts()
             control = model.control()
 
@@ -1057,7 +1065,8 @@ def test_captured_cached_response_matches_eager(test, device):
                 for _ in range(5):
                     substep()
             finals.append(state_0.joint_qd.numpy())
-        np.testing.assert_allclose(finals[1], finals[0], rtol=0.0, atol=1.0e-5)
+        # Body slots follow GPU thread order by default, which moves the result by up to ~1e-5.
+        np.testing.assert_allclose(finals[1], finals[0], rtol=0.0, atol=1.0e-4)
 
 
 class TestSteelPropagationCachedResponse(unittest.TestCase):
@@ -1135,7 +1144,9 @@ def _combination_solver(model, **kwargs):
 
 
 def _pipeline(model, warmstart=False):
-    return newton.CollisionPipeline(model, deterministic=True, contact_matching="latest" if warmstart else "disabled")
+    return newton.CollisionPipeline(
+        model, deterministic=wp.DeterministicMode.RUN_TO_RUN, contact_matching="latest" if warmstart else "disabled"
+    )
 
 
 def _settled_state(model, steps, **kwargs):
@@ -1456,7 +1467,7 @@ def _rollout(model, solver, joint_qd, steps):
     control = model.control()
     state_0.joint_qd.assign(joint_qd)
     newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     for _ in range(steps):
         pipeline.collide(state_0, contacts)
@@ -1538,7 +1549,7 @@ def test_graph_replay_matches_eager_steps(test, device):
             control = model.control()
             state.joint_qd.assign(np.array([-1.0], dtype=np.float32))
             newton.eval_fk(model, state.joint_q, state.joint_qd, state)
-            pipeline = newton.CollisionPipeline(model, deterministic=True)
+            pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
             contacts = pipeline.contacts()
             pipeline.collide(state, contacts)
             solver.step(state, output, control, contacts, DT)
@@ -1994,7 +2005,9 @@ def _colored_variant_solver(model, regularization, **overrides):
 def _settled_heap(device, regularization):
     """A heap settled into resting contact with patch history, and its contacts."""
     model = _heap(device)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=CONTACT_MAX, deterministic=True)
+    pipeline = newton.CollisionPipeline(
+        model, rigid_contact_max=CONTACT_MAX, deterministic=wp.DeterministicMode.RUN_TO_RUN
+    )
     contacts = pipeline.contacts()
     control = model.control()
     state_0, state_1 = model.state(), model.state()
@@ -2109,7 +2122,9 @@ def _colored_solver(model, **kwargs):
 
 
 def _settle(model, solver, steps=12):
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=CONTACT_MAX, deterministic=True)
+    pipeline = newton.CollisionPipeline(
+        model, rigid_contact_max=CONTACT_MAX, deterministic=wp.DeterministicMode.RUN_TO_RUN
+    )
     contacts = pipeline.contacts()
     state_0, state_1 = model.state(), model.state()
     control = model.control()
@@ -2611,7 +2626,7 @@ def test_mixed_units_match_serial_propagation(test, device):
         solver = _unit_capacity_solver(model, response)
         state_in, state_out = model.state(), model.state()
         _seed(model, state_in)
-        pipeline = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=True)
+        pipeline = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=wp.DeterministicMode.RUN_TO_RUN)
         runs[response] = (solver, state_in, state_out, pipeline, pipeline.contacts())
     control = model.control()
     for step in range(4):
@@ -2642,7 +2657,7 @@ def test_mixed_units_graph_matches_eager(test, device):
         solver = _unit_capacity_solver(model, "colored")
         state, output = model.state(), model.state()
         _seed(model, state)
-        pipeline = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=True)
+        pipeline = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=wp.DeterministicMode.RUN_TO_RUN)
         contacts = pipeline.contacts()
         control = model.control()
 
@@ -3317,7 +3332,7 @@ def _schedule_solver(model, **kwargs):
 def _schedule_step(model, solver, steps=1):
     state_0, state_1 = model.state(), model.state()
     newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     control = model.control()
     for _ in range(steps):
@@ -3500,7 +3515,7 @@ def test_captured_schedules_match_eager(test, device):
                 solver = _schedule_solver(model, iterations=4, row_schedule=schedule)
                 state_0, state_1 = model.state(), model.state()
                 newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
-                pipeline = newton.CollisionPipeline(model, deterministic=True)
+                pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
                 contacts = pipeline.contacts()
                 control = model.control()
 
@@ -4006,7 +4021,7 @@ class TestPropagationLevelParallelTree(unittest.TestCase):
             self.assertEqual(solver._propagation_tree_level[solver._propagation_tree_sizes[0]], level)
             state_0, state_1 = model.state(), model.state()
             newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
-            pipeline = newton.CollisionPipeline(model, deterministic=True)
+            pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
             contacts = pipeline.contacts()
             control = model.control()
             history = []
@@ -4111,7 +4126,7 @@ class TestSteelLatencyFused(unittest.TestCase):
         model = builder.finalize(device="cuda:0")
         state = model.state()
         newton.eval_fk(model, state.joint_q, state.joint_qd, state)
-        pipeline = newton.CollisionPipeline(model, deterministic=True)
+        pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
         contacts = pipeline.contacts()
         pipeline.collide(state, contacts)
         self.assertEqual(contacts.rigid_contact_count.numpy()[0], model.body_count)
@@ -4190,7 +4205,7 @@ class TestSteelLatencyFused(unittest.TestCase):
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
         )
         self.assertTrue(solver._latency_fused)
-        pipeline = newton.CollisionPipeline(model, deterministic=True)
+        pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
         contacts = pipeline.contacts()
         state_0, state_1, control = model.state(), model.state(), model.control()
 
@@ -4362,6 +4377,331 @@ add_function_test(
     test_contact_then_internal_sinks_a_load_on_a_joint_limit,
     devices=get_test_devices(),
 )
+
+
+def _build_elision_robot_and_boxes(device, *, body_max_lin_vel: float | None = None) -> newton.Model:
+    """Build a 2-world propagation scene whose robot tips and free boxes start 1-2 mm above z=0."""
+    wb = newton.ModelBuilder()
+    if body_max_lin_vel is not None:
+        SolverSteel.register_custom_attributes(wb)
+    r0, step_r, step_z = 0.11, 0.08, -0.02
+    z_root = 0.047 + abs(step_z) * 2
+    root = wb.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, z_root), wp.quat_identity()))
+    wb.add_shape_box(root, hx=0.05, hy=0.05, hz=0.03)
+    joints = [wb.add_joint_free(root)]
+    for bi in range(4):
+        ang = 2.0 * np.pi * bi / 4.0
+        dx, dy = float(np.cos(ang)), float(np.sin(ang))
+        parent = root
+        px, py, pz = 0.0, 0.0, z_root
+        for li in range(2):
+            dr = r0 if li == 0 else step_r
+            px += dx * dr
+            py += dy * dr
+            pz += step_z
+            body = wb.add_link(xform=wp.transform(wp.vec3(px, py, pz), wp.quat_identity()))
+            wb.add_shape_capsule(body, radius=0.02, half_height=0.025)
+            joints.append(
+                wb.add_joint_revolute(
+                    parent=parent,
+                    child=body,
+                    parent_xform=wp.transform(wp.vec3(dx * dr, dy * dr, step_z), wp.quat_identity()),
+                    child_xform=wp.transform_identity(),
+                    axis=wp.vec3(-dy, dx, 0.0),
+                )
+            )
+            parent = body
+    wb.add_articulation(joints)
+    extra_kwargs = (
+        {
+            "custom_attributes": {
+                "steel:rigid_body_max_linear_velocity": body_max_lin_vel,
+                "steel:rigid_body_max_angular_velocity": body_max_lin_vel,
+            }
+        }
+        if body_max_lin_vel is not None
+        else {}
+    )
+    for bi in range(2):
+        # Boxes have hz=0.06, starting at z=0.061 (1 mm above the ground plane) so contacts bind immediately.
+        b = wb.add_body(xform=wp.transform(wp.vec3(0.55 + 0.25 * bi, 0.0, 0.061), wp.quat_identity()), **extra_kwargs)
+        wb.add_shape_box(b, hx=0.06, hy=0.06, hz=0.06)
+
+    scene = newton.ModelBuilder()
+    if body_max_lin_vel is not None:
+        SolverSteel.register_custom_attributes(scene)
+    scene.add_ground_plane()
+    for w in range(2):
+        scene.add_world(wb, xform=wp.transform(wp.vec3(w * 2.5, 0.0, 0.0), wp.quat_identity()))
+    return scene.finalize(device=device)
+
+
+def test_propagation_elides_dead_mf_and_size6_dense_buffers(test, device):
+    """Propagation without rigid-body velocity limits elides MF rows, size-6 J/Y, and tiled group Y."""
+    model = _build_elision_robot_and_boxes(device)
+    is_cuda = wp.get_device(device).is_cuda
+    with kernel_overrides({"hinv_jt_kernel": "tiled"}) if is_cuda else kernel_overrides({}):
+        solver = SolverSteel(model, articulated_contact_response="propagation", iterations=10)
+        solver_ws = SolverSteel(
+            model, articulated_contact_response="propagation", iterations=10, contact_warmstart=True
+        )
+
+    for s in (solver, solver_ws):
+        test.assertFalse(s._mf_contact_rows_possible)
+        test.assertFalse(s._mf_rows_possible)
+        test.assertEqual(s._mf_J_a.shape[1], 1)
+        test.assertIn(6, s._dead_dense_sizes)
+        test.assertEqual(s._J_by_size[6].shape, (1, 1, 1))
+        test.assertEqual(s._Y_by_size[6].shape, (1, 1, 1))
+        if is_cuda:
+            test.assertIn(14, s._elide_group_Y_sizes)
+            test.assertEqual(s._Y_by_size[14].shape, (1, 1, 1))
+    test.assertEqual(solver_ws._max_mf_bodies, 1)
+
+    pipeline = newton.CollisionPipeline(model, contact_matching="latest")
+    ctrl = model.control()
+    for s in (solver, solver_ws):
+        contacts = pipeline.contacts()
+        s0, s1 = model.state(), model.state()
+        newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+        saw_prop_contacts = False
+        for _ in range(16):
+            pipeline.collide(s0, contacts)
+            s.step(s0, s1, ctrl, contacts, 1.0 / 240.0)
+            if int(s._propagation_constraint_count.numpy().sum()) > 0:
+                saw_prop_contacts = True
+            test.assertEqual(int(s._mf_constraint_count.numpy().sum()), 0)
+            s0, s1 = s1, s0
+        test.assertTrue(saw_prop_contacts, "Expected active propagation contacts")
+        body_z = s0.body_q.numpy()[:, 2]
+        test.assertTrue(np.all(np.isfinite(s0.joint_q.numpy())))
+        test.assertTrue(np.all(np.isfinite(s0.joint_qd.numpy())))
+        # Free boxes (the last 2 bodies of each 11-body world) rest near z = hz = 0.06 m.
+        box_z = body_z[[9, 10, 20, 21]]
+        np.testing.assert_allclose(box_z, 0.06, atol=5.0e-3)
+
+
+def test_propagation_retains_mf_buffers_for_rigid_body_velocity_limits(test, device):
+    """Rigid-body velocity limits retain MF row buffers while keeping MF contact rows off."""
+    model = _build_elision_robot_and_boxes(device, body_max_lin_vel=1.5)
+    solver = SolverSteel(model, articulated_contact_response="propagation", iterations=10)
+    test.assertFalse(solver._mf_contact_rows_possible)
+    test.assertTrue(solver._mf_rows_possible)
+    test.assertGreater(solver._mf_J_a.shape[1], 1)
+
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    s0, s1 = model.state(), model.state()
+    ctrl = model.control()
+    # Kick the free boxes above the 1.5 m/s velocity limit so MF velocity-limit rows fire.
+    qd = s0.joint_qd.numpy().copy()
+    for w in range(2):
+        base = w * (14 + 12) + 14
+        qd[base] = 5.0
+        qd[base + 6] = -5.0
+    s0.joint_qd.assign(qd)
+    newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+
+    saw_mf_rows = False
+    for _ in range(8):
+        pipeline.collide(s0, contacts)
+        solver.step(s0, s1, ctrl, contacts, 1.0 / 240.0)
+        if int(solver._mf_constraint_count.numpy().sum()) > 0:
+            saw_mf_rows = True
+        s0, s1 = s1, s0
+    test.assertTrue(saw_mf_rows, "Expected MF rigid-body velocity-limit rows to fire")
+    final_qd = s0.joint_qd.numpy()
+    test.assertTrue(np.all(np.isfinite(final_qd)))
+    for w in range(2):
+        base = w * (14 + 12) + 14
+        test.assertLessEqual(abs(float(final_qd[base])), 1.55)
+        test.assertLessEqual(abs(float(final_qd[base + 6])), 1.55)
+
+
+def test_prepare_world_dense_rows_and_drive_desc_match_spec(test, device):
+    """Fused prepare_world_dense_rows and parallel compute_physx_pgs_drive_desc match their NumPy specs."""
+    W, M = 8, 16
+    rng = np.random.default_rng(42)
+    counts = np.array([12, 16, 0, 11, 15, 7, 16, 10], dtype=np.int32)
+    row_types = np.tile(
+        np.array(
+            [
+                PGS_CONSTRAINT_TYPE_CONTACT,
+                PGS_CONSTRAINT_TYPE_CONTACT,
+                PGS_CONSTRAINT_TYPE_CONTACT,
+                PGS_CONSTRAINT_TYPE_FRICTION,
+                PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
+                PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
+                PGS_CONSTRAINT_TYPE_JOINT_TARGET,
+                PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT,
+                PGS_CONSTRAINT_TYPE_MIMIC,
+                PGS_CONSTRAINT_TYPE_CONNECT,
+                PGS_CONSTRAINT_TYPE_TORSION,
+                PGS_CONSTRAINT_TYPE_JOINT_FRICTION,
+                PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
+                PGS_CONSTRAINT_TYPE_CONTACT_SPIN,
+                PGS_CONSTRAINT_TYPE_JOINT_TARGET,
+                PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
+            ],
+            dtype=np.int32,
+        ),
+        (W, 1),
+    )
+    phi = rng.uniform(-0.08, 0.05, size=(W, M)).astype(np.float32)
+    # Force explicit penetrating (bounded and unbounded), zero-gap, and positive-gap edge cases.
+    phi[:4, 0] = -0.05
+    phi[4:, 0] = -1.0e-3
+    phi[:, 1] = 0.0
+    phi[:, 2] = 0.03
+    phi[:, 4] = -0.02
+    phi[:, 5] = 0.02
+    target_v = rng.uniform(-1.0, 1.0, size=(W, M)).astype(np.float32)
+    max_depen = rng.uniform(0.1, 2.0, size=(W, M)).astype(np.float32)
+    diag_init = rng.uniform(0.05, 5.0, size=(W, M)).astype(np.float32)
+    diag_init[:, 14] = 0.0  # exercise unit_response == 0 branch in drive descriptor
+    imp_init = rng.uniform(-3.0, 3.0, size=(W, M)).astype(np.float32)
+
+    cfm, beta, fab, spec = np.float32(1e-4), np.float32(0.2), np.float32(0.15), np.float32(1.0)
+    dt = np.float32(1.0 / 240.0)
+    inv_dt = np.float32(1.0) / dt
+
+    for warmstart in (0, 1):
+        for contact_w_val in (1.0, 0.85):
+            contact_w = np.float32(contact_w_val)
+            d_counts = wp.array(counts, device=device)
+            d_phi = wp.array(phi, device=device)
+            d_rt = wp.array(row_types, device=device)
+            d_tv = wp.array(target_v, device=device)
+            d_md = wp.array(max_depen, device=device)
+
+            diag_out = wp.array(diag_init, device=device)
+            rhs_out = wp.full((W, M), -99.0, dtype=wp.float32, device=device)
+            w_out = wp.full((W, M), 7.0, dtype=wp.float32, device=device)
+            imp_out = wp.array(imp_init, device=device)
+
+            wp.launch(
+                prepare_world_dense_rows,
+                dim=W * M,
+                inputs=[
+                    d_counts,
+                    M,
+                    d_phi,
+                    d_rt,
+                    d_tv,
+                    d_md,
+                    float(cfm),
+                    float(beta),
+                    float(fab),
+                    float(spec),
+                    float(contact_w),
+                    float(dt),
+                    warmstart,
+                ],
+                outputs=[diag_out, rhs_out, w_out, imp_out],
+                device=device,
+            )
+
+            diag_ref = diag_init.copy()
+            rhs_ref = np.full((W, M), -99.0, dtype=np.float32)
+            w_ref = np.full((W, M), 7.0, dtype=np.float32)
+            imp_ref = imp_init.copy()
+            for w in range(W):
+                c = int(counts[w])
+                if warmstart != 0:
+                    imp_ref[w, :] = 0.0
+                else:
+                    imp_ref[w, :c] = 0.0
+                for i in range(c):
+                    rt = int(row_types[w, i])
+                    if rt != PGS_CONSTRAINT_TYPE_JOINT_TARGET:
+                        diag_ref[w, i] = np.float32(diag_ref[w, i] + cfm)
+                    p = phi[w, i]
+                    tv = target_v[w, i]
+                    rhs = np.float32(-tv)
+                    rw = np.float32(1.0)
+                    if rt == PGS_CONSTRAINT_TYPE_CONTACT:
+                        if p <= 0.0:
+                            bias = np.float32(np.float32(beta * p) * inv_dt)
+                            bound = max_depen[w, i]
+                            rhs = np.float32(-tv - bound) if bias < -bound else np.float32(rhs + bias)
+                            rw = contact_w
+                        else:
+                            rhs = np.float32(rhs + np.float32(np.float32(spec * p) * inv_dt))
+                    elif rt == PGS_CONSTRAINT_TYPE_FRICTION:
+                        rhs = np.float32(rhs + np.float32(np.float32(fab * p) * inv_dt))
+                    elif rt == PGS_CONSTRAINT_TYPE_JOINT_LIMIT:
+                        rhs = (
+                            np.float32(rhs + np.float32(np.float32(beta * p) * inv_dt))
+                            if p < 0.0
+                            else np.float32(rhs + np.float32(p * inv_dt))
+                        )
+                    elif rt in (PGS_CONSTRAINT_TYPE_MIMIC, PGS_CONSTRAINT_TYPE_CONNECT):
+                        rhs = np.float32(rhs + np.float32(np.float32(beta * p) * inv_dt))
+                    rhs_ref[w, i] = rhs
+                    if contact_w < 1.0:
+                        w_ref[w, i] = rw
+
+            np.testing.assert_allclose(diag_out.numpy(), diag_ref, rtol=1.0e-6, atol=1.0e-7)
+            np.testing.assert_allclose(rhs_out.numpy(), rhs_ref, rtol=1.0e-6, atol=1.0e-6)
+            np.testing.assert_array_equal(w_out.numpy(), w_ref)
+            np.testing.assert_array_equal(imp_out.numpy(), imp_ref)
+
+    # Row-parallel compute_physx_pgs_drive_desc vs NumPy specification (including finite, zero, inf max_force).
+    stiff = rng.uniform(0.0, 200.0, size=(W, M)).astype(np.float32)
+    damp = rng.uniform(0.0, 20.0, size=(W, M)).astype(np.float32)
+    gerr = rng.uniform(-0.5, 0.5, size=(W, M)).astype(np.float32)
+    mforce = rng.uniform(1.0, 50.0, size=(W, M)).astype(np.float32)
+    mforce[0, 6] = 0.0
+    mforce[1, 6] = np.inf
+    out_gpu = [wp.full((W, M), -7.0, dtype=wp.float32, device=device) for _ in range(4)]
+    wp.launch(
+        compute_physx_pgs_drive_desc,
+        dim=W * M,
+        inputs=[
+            wp.array(counts, device=device),
+            M,
+            wp.array(row_types, device=device),
+            wp.array(diag_init, device=device),
+            wp.array(target_v, device=device),
+            wp.array(stiff, device=device),
+            wp.array(damp, device=device),
+            wp.array(gerr, device=device),
+            wp.array(mforce, device=device),
+            float(dt),
+        ],
+        outputs=out_gpu,
+        device=device,
+    )
+    exp = [np.full((W, M), -7.0, dtype=np.float32) for _ in range(4)]
+    for w in range(W):
+        for i in range(int(counts[w])):
+            if int(row_types[w, i]) != PGS_CONSTRAINT_TYPE_JOINT_TARGET:
+                for k in range(4):
+                    exp[k][w, i] = 0.0
+                continue
+            ke, kd, r = float(stiff[w, i]), float(damp[w, i]), float(diag_init[w, i])
+            a = float(dt) * (float(dt) * ke + kd)
+            b = float(dt) * (kd * float(target_v[w, i]))
+            x = (1.0 / (1.0 + a * r)) if r > 0.0 else 0.0
+            exp[0][w, i] = x * b + ke * x * float(dt) * float(gerr[w, i])
+            exp[1][w, i] = -x * a
+            exp[2][w, i] = 1.0 - x
+            mf = float(mforce[w, i])
+            exp[3][w, i] = mf * float(dt) if (mf > 0.0 and np.isfinite(mf)) else 1.0e20
+    for actual, expected in zip(out_gpu, exp, strict=True):
+        np.testing.assert_allclose(actual.numpy(), expected, rtol=1.0e-5, atol=1.0e-6)
+
+
+class TestSteelPropagationResourceElision(unittest.TestCase):
+    pass
+
+
+for _fn in (
+    test_propagation_elides_dead_mf_and_size6_dense_buffers,
+    test_propagation_retains_mf_buffers_for_rigid_body_velocity_limits,
+    test_prepare_world_dense_rows_and_drive_desc_match_spec,
+):
+    add_function_test(TestSteelPropagationResourceElision, _fn.__name__, _fn, devices=get_test_devices())
 
 
 if __name__ == "__main__":

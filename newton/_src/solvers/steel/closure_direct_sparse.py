@@ -387,20 +387,33 @@ class DirectSparseBuffers:
         self.timing_enabled = bool(solver._kernel_overrides.get("closure_ds_timing", False))
         self.timing = wp.zeros(max(W * 4, 160) if self.timing_enabled else 1, dtype=wp.int64, device=device)
         # Small mechanisms: a few threads per world with a dense factor in registers (closure_direct_dense.py), same
-        # outputs. ``closure_direct_dense_max_dofs`` sets the largest articulation it takes (0: always the block solve).
+        # outputs. By default the size of that factor and the world count choose it; ``closure_direct_dense_max_dofs``
+        # instead gives it every articulation of at most that many DOFs (0: always the block solve).
         from . import closure_direct_dense  # noqa: PLC0415
 
-        dense_max = int(
-            solver._kernel_overrides.get("closure_direct_dense_max_dofs", closure_direct_dense.DENSE_MAX_DOFS)
-        )
-        self.dense = closure_direct_dense.dense_supported(self, dense_max)
+        dense_max = solver._kernel_overrides.get("closure_direct_dense_max_dofs")
+        dense_max = None if dense_max is None else int(dense_max)
+        self.dense = False
+        self.dense_key = None
+        self.dense_entries = 0
+        if not self.timing_enabled and 0 < D <= max(closure_direct_dense.DENSE_MAX_DOFS, dense_max or 0):
+            # the dense kernel's static plan, read on the host here rather than inside a graph capture
+            self.dense_key = closure_direct_dense.plan_key(self)
+            self.dense_entries = sum(len(c) for c in closure_direct_dense.factor_pattern(self.dense_key))
+            self.dense = closure_direct_dense.dense_chosen(D, self.dense_entries, W, dense_max)
+        if not self.dense:
+            self.dense_key = None
         self.dense_threads = int(solver._kernel_overrides.get("closure_dd_threads", closure_direct_dense.DENSE_THREADS))
         if self.dense_threads < 32 or self.dense_threads > 1024 or self.dense_threads % 32:
             raise ValueError("closure_dd_threads must be a multiple of 32 between 32 and 1024")
-        self.dense_lanes = int(solver._kernel_overrides.get("closure_dd_lanes", closure_direct_dense.DENSE_LANES))
+        self.dense_lanes = int(
+            solver._kernel_overrides.get("closure_dd_lanes", closure_direct_dense.dense_lanes(self.dense_entries, W))
+        )
         if self.dense_lanes not in (1, 2, 4, 8, 16, 32):
             raise ValueError("closure_dd_lanes must be one of 1, 2, 4, 8, 16, 32")
-        self.dense_key = None
+        # The dense kernel stores only the factor's fill pattern; False stores the whole triangle (same outputs bit
+        # for bit), the reference the tests compare it with.
+        self.dense_pattern = True
         self.info = {
             "n": D,
             "nnz": p.nnz,
@@ -422,8 +435,6 @@ class DirectSparseBuffers:
             "compact_worlds_per_warp": self.compact_g,
             "dense": self.dense,
         }
-        if self.dense:  # the dense kernel's static plan, read on the host here rather than inside a graph capture
-            self.dense_key = closure_direct_dense.plan_key(self)
 
 
 # ---------------------------------------------------------------------------------------------------------------

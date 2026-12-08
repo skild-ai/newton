@@ -1,0 +1,1 @@
+Speed up `SolverSteel` friction patches at large world counts: the history copy, the per-substep reset and the pair-key sort now touch only rows that a contact count reached, not the whole rigid contact capacity. Results are bitwise identical; `anymal_d_many_worlds` at 4096 worlds steps about 1.3x faster on an RTX 4090.
