@@ -20,7 +20,6 @@ from newton.tests.steel._fixtures import (
     _build_carried_load,
     _build_four_bar,
     _parent_wrench_scene,
-    allows_ignored_joint_limits,
     printf_capture_is_reliable,
     set_torsion_radius,
 )
@@ -333,9 +332,9 @@ def _settled_wrench(test, model, ids, configuration, steps, *, joint_f=None, cap
     set_torsion_radius(model, options.pop("torsion_radius", 0.0))
     if options.get("contact_shared_anchor"):
         with test.assertWarnsRegex(NewtonWarning, "Patch friction selects"):
-            solver = SolverSteel(model, **options)
+            solver = SolverSteel(model, enable_joint_limits=False, **options)
     else:
-        solver = SolverSteel(model, **options)
+        solver = SolverSteel(model, enable_joint_limits=False, **options)
     solver._rigid_body_angular_damping.zero_()
     pipeline = newton.CollisionPipeline(model, rigid_contact_max=256, contact_matching="sticky")
     observables = solver.observables(FLAGS)
@@ -402,7 +401,6 @@ def test_parent_wrench_reports_a_commanded_push(test, device):
             np.testing.assert_allclose(wrench[ids["grip"], :3], [0.0, 0.0, -(push + M_CARRIAGE * G)], atol=2.0e-3)
 
 
-@allows_ignored_joint_limits
 def test_parent_wrench_carries_a_pinched_load(test, device):
     """Friction-held payload weight reaches the flange; the squeeze stays inside the gripper subtree."""
     model, ids = _gripper_scene(device, pinch=True)

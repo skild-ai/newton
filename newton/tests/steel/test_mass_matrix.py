@@ -18,12 +18,7 @@ from newton._src.solvers.steel.friction_patches import _GEOMETRY_FIELDS
 from newton._src.solvers.steel.kernels import accumulate_group_diag_worlds, compute_composite_inertia
 from newton._src.solvers.steel.solver_steel import _get_composite_inertia_warp_kernel, _get_hinv_jt_kernel
 from newton.solvers import SolverSteel
-from newton.tests.steel._fixtures import (
-    _build_four_bar,
-    _build_mixed_response_model,
-    _loop_anchor_gap,
-    allows_ignored_joint_limits,
-)
+from newton.tests.steel._fixtures import _build_four_bar, _build_mixed_response_model, _loop_anchor_gap
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
 
 
@@ -222,37 +217,44 @@ _DENSE_LOOP_KERNELS = {
 }
 
 
-@allows_ignored_joint_limits
 def test_fixed_base_sibling_branches_detect_diagonal_mass_topology(test, device):
     """Detect independent fixed-base branches, and keep coupled topologies off the diagonal path."""
-    solver = SolverSteel(_build_fixed_base_star_model(device), articulation_constraint_max=16)
+    solver = SolverSteel(
+        _build_fixed_base_star_model(device), enable_joint_limits=False, articulation_constraint_max=16
+    )
     test.assertEqual(solver._diagonal_mass_sizes, frozenset((16,)))
     test.assertTrue(solver._execution_plan.use_diagonal_mass(16))
     test.assertIsNone(solver._sparse_mass_matrix_size)
     # A serial chain couples every DOF, and pinned kernels disable the selection.
-    chain = SolverSteel(_build_chain_model(device, num_links=3), articulation_constraint_max=16)
+    chain = SolverSteel(
+        _build_chain_model(device, num_links=3), enable_joint_limits=False, articulation_constraint_max=16
+    )
     test.assertEqual(chain._diagonal_mass_sizes, frozenset())
     pinned = _star_solver(
-        _build_fixed_base_star_model(device), {"cholesky_kernel": "loop"}, articulation_constraint_max=16
+        _build_fixed_base_star_model(device),
+        {"cholesky_kernel": "loop"},
+        enable_joint_limits=False,
+        articulation_constraint_max=16,
     )
     test.assertEqual(pinned._diagonal_mass_sizes, frozenset())
     # The DOFs of one multi-DOF joint are coupled.
-    ball = SolverSteel(_build_fixed_base_star_model(device, num_branches=4, ball_branch=True))
+    ball = SolverSteel(
+        _build_fixed_base_star_model(device, num_branches=4, ball_branch=True), enable_joint_limits=False
+    )
     test.assertEqual(ball._diagonal_mass_sizes, frozenset())
 
 
-@allows_ignored_joint_limits
 def test_fixed_base_sibling_branches_use_diagonal_mass_path(test, device):
     """Match the dense reference while selecting independent branch solves."""
     model = _build_fixed_base_star_model(device)
-    optimized = SolverSteel(model, articulation_constraint_max=16)
+    optimized = SolverSteel(model, enable_joint_limits=False, articulation_constraint_max=16)
     test.assertEqual(optimized._diagonal_mass_sizes, frozenset((16,)))
     test.assertTrue(optimized._execution_plan.use_diagonal_mass(16))
     test.assertIsNone(optimized._cholesky_kernels_by_size[16])
     test.assertIsNone(optimized._triangular_solve_kernels_by_size[16])
     test.assertIsNone(optimized._hinv_jt_kernels_by_size[16])
 
-    reference = _star_solver(model, _DENSE_LOOP_KERNELS, articulation_constraint_max=16)
+    reference = _star_solver(model, _DENSE_LOOP_KERNELS, enable_joint_limits=False, articulation_constraint_max=16)
     test.assertFalse(reference._execution_plan.use_diagonal_mass(16))
     test.assertIsNone(reference._sparse_mass_matrix_size)
 
@@ -302,7 +304,6 @@ def test_diagonal_mass_rows_match_dense_and_sparse_factors(test, device):
             test.assertGreater(float(np.abs(unarmed[5][1] - runs[0][5][1]).max()), 1.0e-6)
 
 
-@allows_ignored_joint_limits
 def test_sleeping_diagonal_dynamics_skip_is_exact(test, device):
     """Skip the diagonal-mass dynamics of sleeping stars without changing any published state.
 
@@ -312,7 +313,13 @@ def test_sleeping_diagonal_dynamics_skip_is_exact(test, device):
     runs = []
     for skip in (False, True):
         model = _build_fixed_base_star_model(device, num_branches=3, ground=True)
-        solver = SolverSteel(model, enable_sleeping=True, sleep_quiet_time=0.05, articulation_constraint_max=64)
+        solver = SolverSteel(
+            model,
+            enable_joint_limits=False,
+            enable_sleeping=True,
+            sleep_quiet_time=0.05,
+            articulation_constraint_max=64,
+        )
         test.assertTrue(solver._execution_plan.use_diagonal_mass(3))
         solver._sleeping.skip_dynamics = skip
         pipeline = newton.CollisionPipeline(model)

@@ -53,7 +53,6 @@ from newton.solvers import SolverSteel
 from newton.tests.steel._fixtures import (
     _build_mixed_response_model,
     _build_sparse_contact_friction_model,
-    allows_ignored_joint_limits,
     set_torsion_radius,
 )
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
@@ -1205,7 +1204,6 @@ def test_sparse_diagonal_contact_compliance_matches_general_owner(test, device):
     np.testing.assert_allclose(joint_qd, results["general"][2], rtol=0.0, atol=1.0e-6)
 
 
-@allows_ignored_joint_limits
 def test_sparse_diagonal_is_selected_only_where_supported(test, device):
     """Keep the general sweep without streams, on CPU, with a free body or with options it does not solve."""
     model = _build_sparse_diagonal_pair_model(device=device)
@@ -2747,15 +2745,18 @@ class TestSteelSparseSolver(unittest.TestCase):
         self.assert_states_close(eager[2], graph[2])
         self.assert_sparse_state(graph)
 
-    @allows_ignored_joint_limits
     def test_default_selects_sparse_factors_for_branched_articulations(self):
         """Select sparse factors for branched trees with point friction and keep dense factors for chains."""
         point = {"friction_anchor_beta": 0.0}
-        self.assertEqual(SolverSteel(_build_model(), **point)._sparse_mass_matrix_size, 9)
-        self.assertEqual(SolverSteel(_build_model(free_count=1), **point)._sparse_mass_matrix_size, 9)
-        self.assertIsNone(SolverSteel(_build_chain("cuda:0"), **point)._sparse_mass_matrix_size)
+        self.assertEqual(SolverSteel(_build_model(), enable_joint_limits=False, **point)._sparse_mass_matrix_size, 9)
+        self.assertEqual(
+            SolverSteel(_build_model(free_count=1), enable_joint_limits=False, **point)._sparse_mass_matrix_size, 9
+        )
+        self.assertIsNone(
+            SolverSteel(_build_chain("cuda:0"), enable_joint_limits=False, **point)._sparse_mass_matrix_size
+        )
         # Persistent friction patches, the default friction, take the sparse factors too.
-        self.assertEqual(SolverSteel(_build_model())._sparse_mass_matrix_size, 9)
+        self.assertEqual(SolverSteel(_build_model(), enable_joint_limits=False)._sparse_mass_matrix_size, 9)
 
     def test_sparse_rows_past_the_32_bit_index_range_keep_dense_factors(self):
         """Keep dense factors when the sparse contact rows of all worlds would pass their 32-bit indices."""
@@ -4102,7 +4103,6 @@ class TestSteelSparseScaling(unittest.TestCase):
         )
 
     @unittest.skipUnless(wp.is_cuda_available(), "sparse mass-matrix CUDA regression requires CUDA")
-    @allows_ignored_joint_limits
     def test_sparse_mass_matrix_heterogeneous_sizes_matches_dense(self):
         """Activate sparse mass matrix across heterogeneous articulation DOF sizes (26 + 22 DOFs)."""
         wb_a = self._build_branched_tree(4, 5, armature=0.01)  # 26 DOFs
@@ -4116,7 +4116,6 @@ class TestSteelSparseScaling(unittest.TestCase):
         self._assert_sparse_matches_dense(model, expected_sizes={22, 26}, expected_topo_count=2)
 
     @unittest.skipUnless(wp.is_cuda_available(), "sparse mass-matrix CUDA regression requires CUDA")
-    @allows_ignored_joint_limits
     def test_sparse_mass_matrix_same_size_distinct_topologies_matches_dense(self):
         """Activate sparse mass matrix when two distinct topologies share the same DOF count."""
         wb_a = self._build_branched_tree(4, 2, armature=0.01)  # 6 + 8 = 14 DOFs (4 branches x 2)
@@ -4151,7 +4150,6 @@ class TestSteelSparseScaling(unittest.TestCase):
         )
 
     @unittest.skipUnless(wp.is_cuda_available(), "sparse mass-matrix CUDA regression requires CUDA")
-    @allows_ignored_joint_limits
     def test_sparse_mass_matrix_multi_topology_same_world_and_free_bodies(self):
         """Mix two distinct topologies in the same world alongside a free rigid body contacting an articulation."""
         wb_a = self._build_branched_tree(4, 3, armature=0.01, xy_offset=(0.0, 0.0))  # 18 DOFs
@@ -4176,7 +4174,6 @@ class TestSteelSparseScaling(unittest.TestCase):
         )
 
     @unittest.skipUnless(wp.is_cuda_available(), "sparse mass-matrix CUDA regression requires CUDA")
-    @allows_ignored_joint_limits
     def test_sparse_mass_matrix_multi_topology_lifecycle(self):
         """Exercise enable_sleeping=True, same-size separate-R armature refresh, graph capture and reset."""
         wb_a = self._build_branched_tree(4, 2, armature=0.01)  # 14 DOFs (4 branches x 2)
@@ -4249,7 +4246,6 @@ class TestSteelSparseScaling(unittest.TestCase):
         np.testing.assert_allclose(s_sp_out.joint_qd.numpy(), s_dn_out.joint_qd.numpy(), rtol=3.0e-3, atol=3.0e-3)
 
     @unittest.skipUnless(wp.is_cuda_available(), "sparse mass-matrix CUDA regression requires CUDA")
-    @allows_ignored_joint_limits
     def test_sparse_mass_matrix_scaling_fallbacks(self):
         """Fall back cleanly to dense for >128-DOF trees or batches containing a serial chain."""
         # Case 1: 131-DOF tree (6 + 5 * 25 = 131 > 128) must fall back to dense via _MAX_SPARSE_DOFS.
@@ -4259,7 +4255,7 @@ class TestSteelSparseScaling(unittest.TestCase):
         scene_over.add_world(wb_over)
         model_over = scene_over.finalize(device="cuda:0")
         with kernel_overrides({"trisolve_kernel": "loop"}):
-            solver_over = SolverSteel(model_over)
+            solver_over = SolverSteel(model_over, enable_joint_limits=False)
         self.assertFalse(solver_over._sparse_mass_matrix_active)
         self.assertIsNone(solver_over._sparse_mass_matrix_size)
 
@@ -4271,7 +4267,7 @@ class TestSteelSparseScaling(unittest.TestCase):
         scene_mixed.add_world(wb_tree, xform=wp.transform(wp.vec3(0.0, 0.0, 0.0), wp.quat_identity()))
         scene_mixed.add_world(wb_chain, xform=wp.transform(wp.vec3(2.5, 0.0, 0.0), wp.quat_identity()))
         model_mixed = scene_mixed.finalize(device="cuda:0")
-        solver_mixed = SolverSteel(model_mixed)
+        solver_mixed = SolverSteel(model_mixed, enable_joint_limits=False)
         self.assertFalse(solver_mixed._sparse_mass_matrix_active)
         self.assertIsNone(solver_mixed._sparse_mass_matrix_size)
 

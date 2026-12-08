@@ -53,7 +53,6 @@ from newton.tests.steel._fixtures import (
     _poison,
     _run_stage1,
     _solver,
-    allows_ignored_joint_limits,
     set_torsion_radius,
     steel_mode_options,
 )
@@ -1140,7 +1139,12 @@ def _combination_scene(device, restitution=0.0, mimic=False):
 
 
 def _combination_solver(model, **kwargs):
-    options = {"articulation_constraint_max": 128, "free_body_constraint_max": 128, "friction_anchor_beta": 0.0}
+    options = {
+        "enable_joint_limits": False,
+        "articulation_constraint_max": 128,
+        "free_body_constraint_max": 128,
+        "friction_anchor_beta": 0.0,
+    }
     options.update(kwargs)
     return SolverSteel(model, **options)
 
@@ -1191,7 +1195,6 @@ CASES = {
 }
 
 
-@allows_ignored_joint_limits
 def test_options_match_the_immediate_response_at_convergence(test, device):
     """Converge each option to the immediate response's step from the same state, in both responses."""
     for name, options in CASES.items():
@@ -1236,7 +1239,6 @@ def test_restitution_rebounds_on_propagation_rows(test, device):
             np.testing.assert_allclose(after[3], reference[3], rtol=0.0, atol=1.0e-2)
 
 
-@allows_ignored_joint_limits
 def test_regularization_weights_reach_the_propagation_rows(test, device):
     """Write the regularization weight of penetrating propagation contact rows.
 
@@ -1266,7 +1268,6 @@ def test_regularization_weights_reach_the_propagation_rows(test, device):
             np.testing.assert_allclose(weights[checked], (1.0 / (1.0 + d / d_split))[checked], rtol=1.0e-4)
 
 
-@allows_ignored_joint_limits
 def test_warm_start_seeds_the_propagation_rows(test, device):
     """Carry the propagation impulses of resting contacts into the next step."""
     model = _combination_scene(device)
@@ -1293,7 +1294,6 @@ def test_warm_start_seeds_the_propagation_rows(test, device):
             np.testing.assert_allclose(seeded.sum(axis=1), solved.sum(axis=1), rtol=0.1)
 
 
-@allows_ignored_joint_limits
 def test_mimic_rows_hold_with_propagation(test, device):
     """Keep a mimic follower on its leader with the propagation responses."""
     for response in RESPONSES:
@@ -1563,7 +1563,6 @@ def test_graph_replay_matches_eager_steps(test, device):
             test.assertEqual(int(solver._propagation_joint_split.numpy().max()), 3)
 
 
-@allows_ignored_joint_limits
 def test_linkage_gripper_holds_lifted_box(test, device):
     """Hold a box through a lift with pads whose mobility is their own passive linkage."""
     model, palm, box = _linkage_gripper_model(device)
@@ -1576,6 +1575,7 @@ def test_linkage_gripper_holds_lifted_box(test, device):
         with test.subTest(response=response):
             solver = SolverSteel(
                 model,
+                enable_joint_limits=False,
                 **_response(response),
                 iterations=64,
                 friction_anchor_beta=0.0,
@@ -3147,18 +3147,17 @@ def test_serial_selection_skips_tree_setup(test, device):
         np.testing.assert_array_equal(getattr(states[0], name).numpy(), getattr(states[1], name).numpy())
 
 
-@allows_ignored_joint_limits
 def test_explicit_parallel_preserves_eligibility_fallback(test, device):
     """Build a plan for branched trees and fall back to serial traversal for an unbranched chain."""
     model = _build_fingers(device, articulations=1)
     with patch.object(_SteelTreePlan, "build", wraps=_SteelTreePlan.build) as build:
-        solver = SolverSteel(model, parallel_tree=True)
+        solver = SolverSteel(model, enable_joint_limits=False, parallel_tree=True)
     build.assert_called_once()
     test.assertIsNotNone(solver._tree_plan)
     test.assertTrue(any(group.lanes > 1 for group in solver._tree_plan.groups))
     test.assertEqual(len(solver._tree_net_wrenches), len(solver._tree_plan.groups))
     model = _build_model(device, chain=True)[0]
-    solver = SolverSteel(model, parallel_tree=True)
+    solver = SolverSteel(model, enable_joint_limits=False, parallel_tree=True)
     test.assertIsNone(solver._tree_plan)
     test.assertEqual(solver._tree_net_wrenches, ())
 
@@ -3766,26 +3765,31 @@ def _schedule_step(model, solver, steps=1):
     return state_0
 
 
-@allows_ignored_joint_limits
 def test_schedule_validation(test, device):
     """Accept the three schedules and reject unknown names and unsupported combinations."""
     model = _schedule_scene(device)
     for schedule in SCHEDULES:
-        test.assertEqual(SolverSteel(model, row_schedule=schedule).row_schedule, schedule)
+        test.assertEqual(SolverSteel(model, enable_joint_limits=False, row_schedule=schedule).row_schedule, schedule)
     with test.assertRaisesRegex(ValueError, "row_schedule"):
-        SolverSteel(model, row_schedule="bad")
+        SolverSteel(model, enable_joint_limits=False, row_schedule="bad")
     for schedule in SCHEDULES[1:]:
         with test.subTest(schedule=schedule):
             set_torsion_radius(model, 0.01)
             with test.assertRaisesRegex(NotImplementedError, "contact torsion.*row_schedule='interleaved'"):
-                SolverSteel(model, row_schedule=schedule)
+                SolverSteel(model, enable_joint_limits=False, row_schedule=schedule)
             set_torsion_radius(model, 0.0)
             with test.assertRaisesRegex(NotImplementedError, "contact_compliance.*row_schedule='interleaved'"):
-                SolverSteel(model, row_schedule=schedule, contact_compliance=True, friction_anchor_beta=0.0)
+                SolverSteel(
+                    model,
+                    enable_joint_limits=False,
+                    row_schedule=schedule,
+                    contact_compliance=True,
+                    friction_anchor_beta=0.0,
+                )
     for response in RESPONSES:
         for schedule in SCHEDULES[1:]:
             with test.subTest(response=response, schedule=schedule):
-                solver = SolverSteel(model, row_schedule=schedule, **_response(response))
+                solver = SolverSteel(model, enable_joint_limits=False, row_schedule=schedule, **_response(response))
                 test.assertEqual(solver.row_schedule, schedule)
 
 
@@ -4531,14 +4535,13 @@ class TestSteelLatencyFused(unittest.TestCase):
         """Match the per-pass launches with trees (a limited arm, a ball chain) and free boxes in every block role."""
         self._check_fused_matches(_build_latency_scene("cuda:0"), iterations=8, enable_joint_limits=True)
 
-    @allows_ignored_joint_limits
     def test_fused_momentum_build_failure_is_reported(self):
         """An accelerated fused solve reports its compilation error on the selected path."""
         model = _build_latency_scene("cuda:0")
         with patch.object(solver_steel.latency_fused, "get_fused_iteration_kernel") as build:
             build.return_value.module.load.side_effect = RuntimeError("fused kernel load failed")
             with self.assertRaisesRegex(RuntimeError, "could not compile Nesterov momentum"):
-                SolverSteel(model, **steel_mode_options("colored"), nesterov_momentum=True)
+                SolverSteel(model, **steel_mode_options("colored"), enable_joint_limits=False, nesterov_momentum=True)
         build.assert_called_once()
 
     def test_fused_momentum_reduces_normal_velocity_residual(self):
@@ -4664,10 +4667,9 @@ class TestSteelLatencyFused(unittest.TestCase):
             np.testing.assert_array_equal(a.view(np.uint32), replayed[k].view(np.uint32), err_msg=k)
         self.assertGreater(np.abs(eager["body_qd"]).max(), 0.0)
 
-    @allows_ignored_joint_limits
     def test_fused_loop_arguments_fit_4kb(self):
         """The fused loop's parameters fit the 4 KB that some drivers can capture into a CUDA graph."""
-        solver = SolverSteel(_build_latency_scene("cuda:0"), **steel_mode_options("colored"))
+        solver = SolverSteel(_build_latency_scene("cuda:0"), enable_joint_limits=False, **steel_mode_options("colored"))
         self.assertTrue(solver._latency_fused)
         self.assertLessEqual(_kernel_param_bytes(solver._latency_fused_kernel), 4096)
 

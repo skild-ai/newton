@@ -20,13 +20,7 @@ from newton._src.solvers.steel._testing import kernel_overrides
 from newton._src.solvers.steel.friction_patches import _FLOOD_MIN_CONTACTS
 from newton._src.solvers.steel.sleeping import _SleepState
 from newton.solvers import SolverBase, SolverSteel
-from newton.tests.steel._fixtures import (
-    PROFILE,
-    _advance,
-    _articulations,
-    _parent_wrench_scene,
-    allows_ignored_joint_limits,
-)
+from newton.tests.steel._fixtures import PROFILE, _advance, _articulations, _parent_wrench_scene
 from newton.tests.unittest_utils import (
     add_function_test,
     capture_with_cuda_driver,
@@ -618,7 +612,6 @@ def _compare(
     test.assertFalse(runs[1].solver._dynamics_art_active.numpy()[:3].any())
 
 
-@allows_ignored_joint_limits
 def test_eager_trajectories_match(test, device):
     """Settle, sleep, force-wake and resettle identically with and without skipped dynamics."""
     for interval in (1, 3):
@@ -629,7 +622,6 @@ def test_eager_trajectories_match(test, device):
                 _compare(test, device, interval=interval, velocity_limits=velocity_limits, graph=False, **horizon)
 
 
-@allows_ignored_joint_limits
 def test_alternate_kernel_paths_match(test, device):
     """Cover tiled triangular solves, cooperative tree traversal and sparse mass factors."""
     for options in (
@@ -642,7 +634,6 @@ def test_alternate_kernel_paths_match(test, device):
             _compare(test, device, interval=3, velocity_limits=False, graph=False, **options)
 
 
-@allows_ignored_joint_limits
 def test_graph_trajectories_match(test, device):
     """Replay captured steps identically with and without skipped dynamics."""
     for interval in (1, 2):
@@ -650,7 +641,6 @@ def test_graph_trajectories_match(test, device):
             _compare(test, device, interval=interval, velocity_limits=True, graph=True)
 
 
-@allows_ignored_joint_limits
 def test_transient_divergence_is_reported(test, device):
     """Report the step of a published mismatch that is gone again one step later."""
     advance = _Run.advance
@@ -691,6 +681,7 @@ class _Run:
                 self.model,
                 **{
                     **PROFILE,
+                    "enable_joint_limits": False,
                     "deterministic": wp.DeterministicMode.RUN_TO_RUN,
                     "update_mass_matrix_interval": interval,
                     "enable_joint_velocity_limits": velocity_limits,

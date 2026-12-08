@@ -3,7 +3,6 @@
 
 """Scenes, solver settings and helpers shared by the SolverSteel test modules."""
 
-import functools
 import sys
 import warnings
 from types import SimpleNamespace
@@ -35,18 +34,6 @@ def steel_mode_options(mode: str) -> dict[str, str]:
 
 
 IGNORED_JOINT_LIMITS_WARNING = "SolverSteel ignores the finite position limits"
-
-
-def allows_ignored_joint_limits(test_func):
-    """Silence the ignored-limits warning in a test whose scenes keep finite limits with ``enable_joint_limits`` off."""
-
-    @functools.wraps(test_func)
-    def wrapper(*args, **kwargs):
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", message=IGNORED_JOINT_LIMITS_WARNING, category=newton.NewtonWarning)
-            return test_func(*args, **kwargs)
-
-    return wrapper
 
 
 def printf_capture_is_reliable() -> bool:
@@ -587,6 +574,7 @@ def _build_v_jaws(tilt_deg: float, geometry: str = "box", device=None):
 # Few iterations and a soft normal law leave the velocity-only point friction rows
 # under-converged, so the tilted pinch leaks drift unless anchors correct it.
 _SQUEEZE_SOLVER = {
+    "enable_joint_limits": False,
     "iterations": 8,
     "velocity_iterations": 0,
     "baumgarte": 0.05,

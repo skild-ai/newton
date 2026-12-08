@@ -41,7 +41,6 @@ from newton.tests.steel._fixtures import (
     COLORED_VARIANTS,
     _build_v_jaws,
     _patch_fixture,
-    allows_ignored_joint_limits,
     fixture,
     select_colored_variant,
     set_torsion_radius,
@@ -164,7 +163,6 @@ def _run_mesh_incline(model, seconds: float, dt: float, iterations: int):
 
 @unittest.skipUnless(wp.is_cuda_available(), "SolverSteel requires CUDA")
 class TestSteelFrictionAnchors(unittest.TestCase):
-    @allows_ignored_joint_limits
     def test_explicit_opt_out_keeps_friction_rows_velocity_only(self):
         """Preserve velocity-only rows and omit anchor state with ``friction_anchor_beta=0``."""
         model, _jaws, _box = _build_v_jaws(5.0)
@@ -187,7 +185,6 @@ class TestSteelFrictionAnchors(unittest.TestCase):
         self.assertGreater(int(friction.sum()), 0)
         self.assertEqual(float(np.abs(solver._phi.numpy()[friction]).max()), 0.0)
 
-    @allows_ignored_joint_limits
     def test_anchors_do_not_require_contact_matching(self):
         """Keep patch history owned by the solver, independently of collision matching."""
         model, _jaws, _box = _build_v_jaws(5.0)
@@ -241,7 +238,6 @@ class TestSteelFrictionAnchors(unittest.TestCase):
         shift = np.linalg.norm(state.body_q.numpy()[:, :3] - start, axis=1)
         self.assertLess(shift.max(), 0.005)
 
-    @allows_ignored_joint_limits
     def test_anchors_stop_tangential_drift_of_a_held_box(self):
         """Bound tangential drift in a tilted pinch while leaving flat-jaw behavior unaffected."""
         for momentum in (False, True):
@@ -282,7 +278,6 @@ class TestSteelFrictionAnchors(unittest.TestCase):
         self.assertLess(abs(flat_on), 5.0e-5, f"anchored flat pinch drifted {flat_on:.2e} m")
         self.assertLess(abs(flat_off), 0.25 * abs(drift_off))
 
-    @allows_ignored_joint_limits
     def test_anchors_hold_a_pinched_box_at_a_coarse_timestep(self):
         """Hold the tilted pinch at 60 Hz without re-anchoring below the Baumgarte equilibrium separation."""
         dt = 1.0 / 60.0
@@ -352,7 +347,6 @@ class TestSteelFrictionAnchors(unittest.TestCase):
                     self.assertTrue((sources[held] >= 0).all())
                     self.assertTrue((valid[held] != 0).all())
 
-    @allows_ignored_joint_limits
     def test_row_builders_store_anchor_separation_per_route(self):
         """Store raw separation in dense rows and gain-scaled separation in free-body rows."""
         beta = 0.3
@@ -401,7 +395,6 @@ class TestSteelFrictionAnchors(unittest.TestCase):
         model, _, _ = _build_incline(0.0, 0.5)
         self.assertGreater(check(model, {"iterations": 16, "baumgarte": 0.05})[1], 0)
 
-    @allows_ignored_joint_limits
     def test_graph_capture_replays(self):
         """Capture and replay two steps with device-side anchor history under a CUDA graph."""
         model, jaws, box = _build_v_jaws(5.0)
@@ -2823,7 +2816,6 @@ class TestSteelFrictionRolling(unittest.TestCase):
 class TestSteelFrictionGraspHistory(unittest.TestCase):
     """Patch history through grasps, geometry edits, resets and friction notifications."""
 
-    @allows_ignored_joint_limits
     def test_curved_grasp_preserves_history_under_small_disturbances(self):
         """Bound held sphere/capsule drift despite repeated small relative rotations."""
         device = _DEVICE

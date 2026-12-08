@@ -39,7 +39,6 @@ from newton.tests.steel._fixtures import (
     _reset_state,
     _shape_cfg,
     _sphere_inertia,
-    allows_ignored_joint_limits,
     printf_capture_is_reliable,
     set_torsion_radius,
     steel_mode_options,
@@ -2697,7 +2696,6 @@ BOX_PRESS_FORCE = 400.0
 BOX_HALF_HEIGHT = 0.05
 
 
-@allows_ignored_joint_limits
 def test_drive_pressed_resting_contact_does_not_bounce(test, device):
     """Keep a foot that a drive or joint force presses onto the ground at rest on every route.
 
@@ -2728,7 +2726,6 @@ def test_force_pressed_resting_free_body_does_not_bounce(test, device):
             test.assertLess(float(heights.max()), 1.0e-3, f"{response}: the pressed box left the ground")
 
 
-@allows_ignored_joint_limits
 def test_pressed_landing_rebounds_from_step_start_speed_and_settles(test, device):
     """Rebound a pressed landing at ``e`` times its step-start closing speed, then settle under the press.
 
@@ -2846,6 +2843,7 @@ def _pressed_solver(model, response, drive_mode="augmented"):
         solve_mode="colored" if response == "colored" else "serial",
         articulated_contact_response="propagation" if response == "colored" else response,
         drive_mode=drive_mode,
+        enable_joint_limits=False,
     )
 
 
@@ -4458,7 +4456,6 @@ def test_nesterov_momentum_converges_a_tower_in_fewer_sweeps(test, device):
     test.assertLess(accelerated, 0.5 * plain, f"24 sweeps: plain {plain:.3f}, momentum {accelerated:.3f}")
 
 
-@allows_ignored_joint_limits
 def test_nesterov_momentum_on_articulated_rows(test, device):
     """Preserve local ownership and accelerate the general sweep with articulated contacts and velocity limits."""
     builder = newton.ModelBuilder()
@@ -4485,8 +4482,8 @@ def test_nesterov_momentum_on_articulated_rows(test, device):
     builder.add_shape_box(box, hx=0.05, hy=0.05, hz=0.05, cfg=newton.ModelBuilder.ShapeConfig(density=4000.0))
     model = builder.finalize(device=device)
 
-    plain_solver = SolverSteel(model, nesterov_momentum=False)
-    accelerated_solver = SolverSteel(model, nesterov_momentum=True)
+    plain_solver = SolverSteel(model, enable_joint_limits=False, nesterov_momentum=False)
+    accelerated_solver = SolverSteel(model, enable_joint_limits=False, nesterov_momentum=True)
     test.assertTrue(plain_solver._local_internal_fast_path)
     for name in (
         "_local_internal_fast_path",

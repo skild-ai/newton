@@ -1949,8 +1949,8 @@ class SolverSteel(SolverBase, CouplingInterface):
       moved. Any other
       DISTANCE joint raises :class:`NotImplementedError` when limits are enabled, whatever its
       current bounds, since bounds are read every step. Joint limits are ignored by default, with a construction
-      warning when a tree DOF has a finite limit. Joint velocity limits
-      (:attr:`~newton.Model.joint_velocity_limit`) are enforced as rows when
+      warning when a tree DOF has a finite limit; ``enable_joint_limits=False`` ignores them silently.
+      Joint velocity limits (:attr:`~newton.Model.joint_velocity_limit`) are enforced as rows when
       ``enable_joint_velocity_limits`` is set.
     - Experimental dry joint friction: with ``enable_joint_friction=True``,
       :attr:`~newton.Model.joint_friction` of PRISMATIC, REVOLUTE, BALL and D6 DOFs bounds one
@@ -2526,7 +2526,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         cfm: float = 1.0e-6,
         relaxation: float = 1.0,
         update_mass_matrix_interval: int = 1,
-        enable_joint_limits: bool = False,
+        enable_joint_limits: bool | None = None,
         joint_limit_activation_gap: float | None = None,
         enable_joint_velocity_limits: bool = False,
         velocity_limit_activation_fraction: float = 0.0,
@@ -2636,10 +2636,11 @@ class SolverSteel(SolverBase, CouplingInterface):
             enable_joint_limits: Enforce :attr:`~newton.Model.joint_limit_lower` and
                 :attr:`~newton.Model.joint_limit_upper` of PRISMATIC, REVOLUTE and D6 DOFs, and the
                 anchor-distance bounds of root DISTANCE joints, as unilateral rows. When ``False``
-                (the default), all of these limits are ignored and use no
-                ``articulation_constraint_max`` capacity, and the constructor warns if a tree
-                PRISMATIC, REVOLUTE or D6 DOF has a limit below ``MAXVAL`` in magnitude. The default
-                matches the Steel reference implementation this solver is ported from.
+                or ``None`` (the default), all of these limits are ignored and use no
+                ``articulation_constraint_max`` capacity; with ``None`` the constructor also warns
+                if a tree PRISMATIC, REVOLUTE or D6 DOF has a limit below ``MAXVAL`` in magnitude.
+                The attribute reads ``False`` for both. Ignoring limits by default matches the Steel
+                reference implementation this solver is ported from.
             joint_limit_activation_gap: Distance from a finite position limit [m or rad] at
                 which its row is created, when ``enable_joint_limits`` is set. ``inf`` creates
                 the rows of every finite limit each step; a smaller gap creates a row only when
@@ -3773,7 +3774,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._body_rel_t = wp.zeros(model.body_count, dtype=wp.vec3, device=model.device)
             self._articulation_ref_t = wp.zeros(model.articulation_count, dtype=wp.vec3, device=model.device)
         self._build_joint_limit_gap(model)
-        self._warn_ignored_joint_limits(model)
+        if enable_joint_limits is None:
+            self._warn_ignored_joint_limits(model)
         self._build_distance_limit_plan(model)
         self._build_distance_limit_projection(model)
         if self._requested_dense_max_constraints is None:
@@ -5411,8 +5413,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 rows[int(art_to_world[art])] += int(np.sum(per_dof[start : start + size]))
 
     def _warn_ignored_joint_limits(self, model) -> None:
-        """Warn once at construction if ``enable_joint_limits`` is off and a tree joint DOF has a finite limit."""
-        if self._enable_joint_limits or not model.joint_count:
+        """Warn that the finite position limits of tree joint DOFs are ignored, if any DOF has one."""
+        if not model.joint_count:
             return
         limit_joint = np.isin(
             model.joint_type.numpy(), (int(JointType.PRISMATIC), int(JointType.REVOLUTE), int(JointType.D6))
@@ -5424,7 +5426,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         if limited:
             warnings.warn(
                 f"SolverSteel ignores the finite position limits of {limited} joint DOF(s) because "
-                "enable_joint_limits is False. Pass enable_joint_limits=True to enforce them.",
+                "enable_joint_limits is not set. Pass enable_joint_limits=True to enforce them, or "
+                "enable_joint_limits=False to ignore them without this warning.",
                 NewtonWarning,
                 stacklevel=3,
             )
