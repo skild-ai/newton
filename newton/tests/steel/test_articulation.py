@@ -6267,6 +6267,22 @@ def _joint_rows_scene(device, case):
     return model, mimic
 
 
+_JOINT_ROWS_SERIAL_REFERENCES = {}
+
+
+def _joint_rows_serial_reference(device, case):
+    """The 256-iteration serial run of a :func:`_joint_rows_scene` case, computed once per device and case.
+
+    The dense and block variants of the joint-row test compare against the same reference, which does not depend on
+    the direct solve's kernel choice. Returns joint q per step, limit penetration, mimic error, closure gap and
+    linear momentum, as :func:`_joint_rows_run` does without the solver.
+    """
+    key = (str(device), case)
+    if key not in _JOINT_ROWS_SERIAL_REFERENCES:
+        _JOINT_ROWS_SERIAL_REFERENCES[key] = _joint_rows_run(device, case, {}, iterations=256)[:5]
+    return _JOINT_ROWS_SERIAL_REFERENCES[key]
+
+
 def _joint_rows_run(device, case, overrides, iterations, steps=360, nesterov_momentum=False):
     """Step a :func:`_joint_rows_scene`; returns joint q per step, limit penetration [rad], mimic error [rad] after
     the first 0.25 s, the closure gap [m] and the linear momentum [kg m/s] per step, and the solver."""
@@ -6330,7 +6346,7 @@ def test_sparse_direct_joint_rows_match_the_serial_sweep(test, device):
     other cases keep it at float32 rounding.
     """
     for case in ("limit", "mimic", "fourbar_limit", "fourbar_mimic"):
-        traj, pen, mim, _gap, mom, _ = _joint_rows_run(device, case, {}, iterations=256)
+        traj, pen, mim, _gap, mom = _joint_rows_serial_reference(device, case)
         modes = ["sweep", "factor", "sweep_nesterov"] if case.endswith("mimic") else ["sweep", "sweep_nesterov"]
         for mode in modes:
             with test.subTest(case=case, mimic=mode):
