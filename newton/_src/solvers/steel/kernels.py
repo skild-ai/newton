@@ -28,7 +28,7 @@ from .friction_patches import (
     warmstart_dt_scale,
 )
 
-# SolverSteel rejects models with ``requires_grad``, so no kernel needs an adjoint.
+# Only the differentiable step needs adjoints, and it rebuilds the kernels it records with them.
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 
 
