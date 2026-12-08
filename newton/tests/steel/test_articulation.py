@@ -3918,7 +3918,8 @@ def test_jointless_parent_is_a_world_fixed_frame(test, device, capture=False, **
 
     No articulation joint places the jointless link, so the solver must not read uninitialized memory for its
     velocity or acceleration: the solver allocates its buffers while ``wp.empty`` returns NaN-filled arrays.
-    The trajectories match bit for bit, and the jointless link keeps its pose and zero velocity.
+    The trajectories match exactly (bodies to roundoff on the parallel tree), and the jointless link keeps its pose
+    and zero velocity.
     """
     steps = 50
     results = []
@@ -3954,9 +3955,12 @@ def test_jointless_parent_is_a_world_fixed_frame(test, device, capture=False, **
             # Drop the jointless link, so both models list the same moving bodies.
             body_q, body_qd = np.delete(body_q, 1, axis=1), np.delete(body_qd, 1, axis=1)
         results.append((state_0.joint_q.numpy(), state_0.joint_qd.numpy(), body_q, body_qd))
+    # The parallel tree may plan only one of the two models, which reorders its body pose and velocity sums.
+    body_atol = 1e-6 if solver_kwargs.get("parallel_tree") else 0.0
     for name, jointless, world in zip(("joint_q", "joint_qd", "body_q", "body_qd"), *results, strict=True):
         test.assertTrue(np.all(np.isfinite(jointless)), name)
-        np.testing.assert_array_equal(jointless, world, err_msg=name)
+        atol = body_atol if name.startswith("body") else 0.0
+        np.testing.assert_allclose(jointless, world, rtol=0.0, atol=atol, err_msg=name)
 
 
 class TestSteelJointMotion(unittest.TestCase):
