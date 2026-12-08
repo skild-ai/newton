@@ -225,6 +225,7 @@ def _attach(
     mf_body_a: wp.array2d[int],
     mf_body_b: wp.array2d[int],
     mf_eff_mass_inv: wp.array2d[float],
+    body_art: wp.array[int],
     is_free: wp.array[int],
     scratch: wp.array2d[int],
     # in/out
@@ -236,8 +237,9 @@ def _attach(
     status: wp.array[int],
 ):
     """Append to each block the free-body contacts of its free bodies with static or kinematic geometry (a contact row
-    and its sliding pair, MF_ROW + the row), to the first block holding the body, up to KG contacts a block (one past
-    it sets STATUS_OVERFLOW). They join a block only by its bodies: a box between horizontal fingertips and on a table
+    and its sliding pair, MF_ROW + the row), to the first block holding the body, up to KG contacts a block and up to
+    KMAX in the world less the original contacts of the blocks after it (one past either sets STATUS_OVERFLOW; the
+    contact stays on the sweep). They join a block only by its bodies: a box between horizontal fingertips and on a table
     couples to the table row through the fingers' friction, not through the normals."""
     world = wp.tid()
     ng = blk_ng[world]
@@ -262,9 +264,10 @@ def _attach(
             r = scratch[world, i]
             blk_row[world, n_out] = r
             n_out += 1
-            ba = body_a[world, r]
-            bb = body_b[world, r]
-            if (ba >= 0 and is_free[ba] != 0) or (bb >= 0 and is_free[bb] != 0):
+            # The free-body flag is per articulation.
+            aa = wp.where(body_a[world, r] >= 0, body_art[body_a[world, r]], -1)
+            ab = wp.where(body_b[world, r] >= 0, body_art[body_b[world, r]], -1)
+            if (aa >= 0 and is_free[aa] != 0) or (ab >= 0 and is_free[ab] != 0):
                 free = 1
         # A block on articulated links alone (a cable between fingers) has no free-body contacts to take.
         for m in range(wp.where(free != 0, nmf - 2, 0)):
@@ -288,7 +291,8 @@ def _attach(
                     first = i
             if first < s0:
                 continue
-            if n_out - start >= KG or n_out >= KMAX:
+            # Keep room for the original contacts of the blocks that follow.
+            if n_out - start >= KG or n_out + (total - s1) >= KMAX:
                 flags = flags | STATUS_OVERFLOW
                 continue
             blk_row[world, n_out] = MF_ROW + m
@@ -641,7 +645,7 @@ class ImmediateBlock:
                     dim=self.worlds,
                     inputs=[self.attach_free, self.body_a, self.body_b, solver._mf_constraint_count,
                             solver._mf_row_type, solver._mf_row_parent, solver._mf_dof_a, solver._mf_dof_b,
-                            solver._mf_body_a, solver._mf_body_b, solver._mf_eff_mass_inv, solver._is_free_rigid,
+                            solver._mf_body_a, solver._mf_body_b, solver._mf_eff_mass_inv, self.body_art, solver._is_free_rigid,
                             self.scratch],
                     outputs=[sr.blk_row, sr.blk_gs, sr.blk_goff, sr.blk_ng, sr.blk_n, sr.status],
                     device=self.device,

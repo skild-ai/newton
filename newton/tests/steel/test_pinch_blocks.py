@@ -392,35 +392,53 @@ def _resting_sphere_velocity_iterations(test, device):
     test.assertLess(abs(float(a.body_qd.numpy()[sphere, 2])), 1.0e-3)
 
 
-def _box_on_ground(device, press=0.004):
+def _box_on_ground(device, press=0.004, copies=1, pads=1, bystanders=0):
     """A light free box (4 g) resting on the ground, pinched by fingertips whose hand (0.65 kg) slides on a vertical
-    prismatic joint driven ``press`` below the grasp: the fingers' friction pushes the box into the ground."""
+    prismatic joint driven ``press`` below the grasp: the fingers' friction pushes the box into the ground.
+
+    ``copies`` grippers side by side, each with ``pads`` sphere pads per finger along the box, are built before their
+    boxes, and ``bystanders`` single-link pendulums far away after them, each its own articulation.
+    """
     b = newton.ModelBuilder()
     b.rigid_gap = 0.002
     z = 0.01
-    hand = b.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, z + 0.06), wp.quat_identity()), mass=0.65)
-    lift = newton.ModelBuilder.JointDofConfig(axis=(0.0, 0.0, -1.0), limit_lower=-0.05, limit_upper=0.05,
-                                              target_q=press, target_ke=2500.0, target_kd=30.0, armature=0.01,
-                                              effort_limit=35.0, actuator_mode=newton.JointTargetMode.POSITION)  # fmt: skip
-    joints = [b.add_joint_prismatic(-1, hand, parent_xform=wp.transform(wp.vec3(0.0, 0.0, z + 0.06),
-              wp.quat_identity()), child_xform=wp.transform_identity(), axis=lift)]  # fmt: skip
-    opening, squeeze = 0.022, 0.010
-    for side in (-1.0, 1.0):
-        finger = b.add_link(xform=wp.transform(wp.vec3(0.0, side * (opening - squeeze), z), wp.quat_identity()),
-                            mass=0.03, inertia=wp.mat33(np.eye(3) * 1e-5))  # fmt: skip
-        b.add_shape_sphere(finger, xform=wp.transform(wp.vec3(0.0, side * 0.006, 0.0), wp.quat_identity()),
-                           radius=0.006, cfg=_PAD)  # fmt: skip
-        dof = newton.ModelBuilder.JointDofConfig(axis=(0.0, -side, 0.0), limit_lower=-0.05, limit_upper=0.05,
-                                                 target_q=squeeze, target_ke=2500.0, target_kd=30.0, armature=0.01,
-                                                 effort_limit=35.0, actuator_mode=newton.JointTargetMode.POSITION)  # fmt: skip
-        joints.append(b.add_joint_prismatic(hand, finger, parent_xform=wp.transform(wp.vec3(0.0, side * opening,
-                      -0.06), wp.quat_identity()), child_xform=wp.transform_identity(), axis=dof))  # fmt: skip
-    b.add_articulation(joints)
-    box = b.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, z), wp.quat_identity()), mass=0.004,
-                     inertia=wp.mat33(np.eye(3) * 4e-7))  # fmt: skip
-    b.add_shape_box(box, hx=0.01, hy=0.014, hz=z, cfg=_PAD)
+    for c in range(copies):
+        x = 0.2 * c
+        hand = b.add_link(xform=wp.transform(wp.vec3(x, 0.0, z + 0.06), wp.quat_identity()), mass=0.65)
+        lift = newton.ModelBuilder.JointDofConfig(axis=(0.0, 0.0, -1.0), limit_lower=-0.05, limit_upper=0.05,
+                                                  target_q=press, target_ke=2500.0, target_kd=30.0, armature=0.01,
+                                                  effort_limit=35.0, actuator_mode=newton.JointTargetMode.POSITION)  # fmt: skip
+        joints = [b.add_joint_prismatic(-1, hand, parent_xform=wp.transform(wp.vec3(x, 0.0, z + 0.06),
+                  wp.quat_identity()), child_xform=wp.transform_identity(), axis=lift)]  # fmt: skip
+        opening, squeeze = 0.022, 0.010
+        for side in (-1.0, 1.0):
+            finger = b.add_link(xform=wp.transform(wp.vec3(x, side * (opening - squeeze), z), wp.quat_identity()),
+                                mass=0.03, inertia=wp.mat33(np.eye(3) * 1e-5))  # fmt: skip
+            for px in np.linspace(-0.008, 0.008, pads) if pads > 1 else (0.0,):
+                b.add_shape_sphere(finger, xform=wp.transform(wp.vec3(float(px), side * 0.006, 0.0),
+                                   wp.quat_identity()), radius=0.006, cfg=_PAD)  # fmt: skip
+            dof = newton.ModelBuilder.JointDofConfig(axis=(0.0, -side, 0.0), limit_lower=-0.05, limit_upper=0.05,
+                                                     target_q=squeeze, target_ke=2500.0, target_kd=30.0, armature=0.01,
+                                                     effort_limit=35.0, actuator_mode=newton.JointTargetMode.POSITION)  # fmt: skip
+            joints.append(b.add_joint_prismatic(hand, finger, parent_xform=wp.transform(wp.vec3(0.0, side * opening,
+                          -0.06), wp.quat_identity()), child_xform=wp.transform_identity(), axis=dof))  # fmt: skip
+        b.add_articulation(joints)
+    boxes = []
+    for c in range(copies):
+        box = b.add_body(xform=wp.transform(wp.vec3(0.2 * c, 0.0, z), wp.quat_identity()), mass=0.004,
+                         inertia=wp.mat33(np.eye(3) * 4e-7))  # fmt: skip
+        b.add_shape_box(box, hx=0.01, hy=0.014, hz=z, cfg=_PAD)
+        boxes.append(box)
+    for k in range(bystanders):
+        anchor = wp.vec3(0.3 * k, 1.0, 1.0)
+        link = b.add_link(xform=wp.transform(anchor, wp.quat_identity()), mass=0.1, inertia=wp.mat33(np.eye(3) * 1e-4))
+        b.add_articulation([b.add_joint_revolute(-1, link, parent_xform=wp.transform(anchor, wp.quat_identity()),
+                                                 child_xform=wp.transform_identity(), axis=(1.0, 0.0, 0.0))])  # fmt: skip
     b.add_ground_plane()
-    return b.finalize(device=device), box, z
+    model = b.finalize(device=device)
+    if copies == 1:
+        return model, boxes[0], z
+    return model, boxes, z
 
 
 def _pinched_box_on_ground(test, device, mode):
@@ -448,8 +466,58 @@ def _pinched_box_on_ground(test, device, mode):
     np.testing.assert_allclose(q, q_ref, atol=5.0e-4)
 
 
+def _free_members_layout(test, device, mode):
+    """The free-body members of several grasps in one world: each box's block takes its ground rows, and the members
+    leave room for the original contacts of every block.
+
+    With grippers built before their boxes and bystander articulations after them, a box's body id is no articulation
+    index of a free body, so the free-body flag must be read through the body's articulation. Ten pads per finger make
+    three 20-contact blocks: their 60 contacts fit the world's 64 only if the members of the first blocks leave room.
+    """
+    with kernel_overrides({"sparse_mass_matrix": False}):
+        model, boxes, _ = _box_on_ground(device, copies=3, bystanders=6)
+        solver, _ = _settle(model, 5, 8, "immediate", block=True, mode=mode, friction_anchor_beta=0.0)
+    pb, _, _ = _search(solver, "immediate")
+    ng = int(pb.blk_ng.numpy()[0])
+    gs = pb.blk_gs.numpy()[0]
+    rows = pb.blk_row.numpy()[0]
+    mf_body_a = solver._mf_body_a.numpy()[0]
+    mf_body_b = solver._mf_body_b.numpy()[0]
+    test.assertEqual(ng, 3)
+    held = set()
+    for g in range(ng):
+        for p in range(gs[g], gs[g + 1]):
+            if rows[p] >= (1 << 24):
+                m = rows[p] - (1 << 24)
+                held.update(int(x) for x in (mf_body_a[m], mf_body_b[m]) if x >= 0)
+    test.assertEqual(held, set(boxes), "every box's ground rows are in its block")
+
+    with kernel_overrides({"sparse_mass_matrix": False}):
+        model, boxes, _ = _box_on_ground(device, copies=3, pads=10)
+        solver, _ = _settle(model, 5, 8, "immediate", block=True, mode=mode, friction_anchor_beta=0.0)
+    pb, _, _ = _search(solver, "immediate")
+    ng = int(pb.blk_ng.numpy()[0])
+    gs = pb.blk_gs.numpy()[0]
+    rows = pb.blk_row.numpy()[0]
+    test.assertEqual(ng, 3)
+    test.assertLessEqual(int(gs[ng]), 64)
+    test.assertEqual(int(pb.blk_n.numpy()[0]), int(gs[ng]))
+    dense = [sum(1 for p in range(gs[g], gs[g + 1]) if rows[p] < (1 << 24)) for g in range(ng)]
+    test.assertEqual(dense, [20, 20, 20], "every block keeps its original contacts")
+    test.assertTrue(np.any(rows[: gs[ng]] >= (1 << 24)), "some ground rows still join")
+
+
 class TestSteelPinchBlocks(unittest.TestCase):
     pass
+
+
+for _mode in ("serial", "colored"):
+    add_function_test(
+        TestSteelPinchBlocks,
+        f"test_free_members_layout_immediate_{_mode}",
+        lambda test, device, mode=_mode: _free_members_layout(test, device, mode),
+        devices=get_cuda_test_devices(),
+    )
 
 
 for _mode in ("serial", "colored"):
