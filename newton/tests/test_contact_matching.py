@@ -1761,7 +1761,11 @@ def test_key_sorted_matching_without_deterministic_mode(test, device):
         test.assertIsNotNone(pipeline.contacts().rigid_contact_match_index)
         # An explicit deterministic pipeline sorts the contacts and matches them as usual.
         sorted_pipeline = newton.CollisionPipeline(
-            model, broad_phase="nxn", contact_matching="latest", contact_matching_sort="keys", deterministic=True
+            model,
+            broad_phase="nxn",
+            contact_matching="latest",
+            contact_matching_sort="keys",
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
         )
         test.assertTrue(sorted_pipeline.deterministic)
         test.assertFalse(sorted_pipeline._contact_matcher.orders_by_keys)

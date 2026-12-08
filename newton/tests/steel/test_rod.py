@@ -299,7 +299,7 @@ def test_contact_unit_sweep(test, device):
     _, rest, contacts = _settle(model, 60, iterations=64)
     test.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
     # Fixed contact and row order, so both sweeps solve the same rows in the same sequence.
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     results = {}
     for enabled in (True, False):
         # The rods' crossing contacts couple two articulations; without pinch blocks both sweeps solve the same rows.
@@ -399,7 +399,7 @@ def test_propagation_contact_units(test, device):
     with kernel_overrides({"colored_packed": False}):
         _, rest, contacts = _settle(model, 60, **options)
     test.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
-    pipeline = newton.CollisionPipeline(model, deterministic=True, contact_matching="latest")
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN, contact_matching="latest")
     results = {}
     for enabled in (True, False):
         with kernel_overrides({"colored_packed": False, "contact_units": enabled}):
@@ -466,7 +466,7 @@ def test_propagation_contact_units_self_contact(test, device):
     with kernel_overrides({"colored_packed": False}):
         _, rest, contacts = _settle(model, 30, **options)
     test.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
-    pipeline = newton.CollisionPipeline(model, deterministic=True, contact_matching="latest")
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN, contact_matching="latest")
     results = {}
     for enabled in (True, False):
         with kernel_overrides({"colored_packed": False, "contact_units": enabled}):
@@ -559,7 +559,7 @@ _PROPAGATION = {"articulated_contact_response": "propagation", "propagation_same
 
 def _step_from(model, state, solver, with_contacts=True):
     # A fixed contact order, so solvers compared from one state see the same rows in the same order.
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     a, b, control, contacts = model.state(), model.state(), model.control(), pipeline.contacts()
     a.assign(state)
     if with_contacts:
@@ -1048,7 +1048,7 @@ def test_inextensible_fused_loop(test, device):
     results = {}
     for fused, momentum in ((True, False), (False, False), (True, True)):
         model, bodies = _hanging_rod(device, inextensible=True)
-        pipeline = newton.CollisionPipeline(model, deterministic=True)
+        pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
         with kernel_overrides({"propagation_latency_fused": fused}):
             solver = newton.solvers.SolverSteel(
                 model,
@@ -1133,7 +1133,7 @@ def test_carried_rod_state_follows_resets_and_velocity_edits(test, device):
     """
 
     def run(solver, model, steps):
-        pipeline = newton.CollisionPipeline(model, deterministic=True)
+        pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
         contacts = pipeline.contacts()
         a, b, control = model.state(), model.state(), model.control()
         for _ in range(steps):
@@ -1163,7 +1163,7 @@ def test_carried_rod_state_follows_resets_and_velocity_edits(test, device):
 
     # The rod's articulation keeps its carried momenta while the state is the step's own ...
     solver = make(model)
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     a, b, control = model.state(), model.state(), model.control()
     art = int(model.joint_articulation.numpy()[int(model.articulation_start.numpy()[0])])
@@ -1395,7 +1395,7 @@ def _run_ground_cable(
 ):
     """Settle, set the root joint's velocity, and step; return the solver, final state and per-step body twists."""
     solver = newton.solvers.SolverSteel(model, iterations=24, **options)
-    pipeline = newton.CollisionPipeline(model, deterministic=True, contact_matching="latest")
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN, contact_matching="latest")
     contacts = pipeline.contacts()
     a, b, control = model.state(), model.state(), model.control()
     for _ in range(settle):

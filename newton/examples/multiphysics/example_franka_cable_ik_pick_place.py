@@ -161,7 +161,7 @@ class Example:
             shape_pairs_filtered=None if self.native_cable else self._ground_shape_pairs(),
             **capacity,
             # Native Steel: every world grasps alike (a sorted contact stream for Steel's deterministic mode).
-            deterministic=self.native_cable,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN if self.native_cable else None,
             **cable_solver.pipeline_options(args),
         )
         self.contacts = self.collision_pipeline.contacts()
