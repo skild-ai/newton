@@ -771,10 +771,13 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
         #pragma unroll
         for (int sl = 0; sl < {SL}; sl++) {{
             const float sp = (side[sl] & 1) ? 1.0f : 0.0f, sc = (side[sl] & 2) ? 1.0f : 0.0f;
+            // Each lever arm only on its own side's DOFs, as the rows take it, so an unused one stays out of the Gram.
+            float lv[3];
+            for (int q = 0; q < 3; q++) lv[q] = ((side[sl] & 1) ? pa[sl][q] : 0.0f) - ((side[sl] & 2) ? pb[sl][q] : 0.0f);
             // Only the DOFs that respond: a direction reachable only through kinematic DOFs is a null row.
-            const float x0 = fr[sl] * (grp ? (sp - sc) * ang[sl][0] : sp * pa[sl][0] - sc * pb[sl][0]);
-            const float x1 = fr[sl] * (grp ? (sp - sc) * ang[sl][1] : sp * pa[sl][1] - sc * pb[sl][1]);
-            const float x2 = fr[sl] * (grp ? (sp - sc) * ang[sl][2] : sp * pa[sl][2] - sc * pb[sl][2]);
+            const float x0 = fr[sl] * (grp ? (sp - sc) * ang[sl][0] : lv[0]);
+            const float x1 = fr[sl] * (grp ? (sp - sc) * ang[sl][1] : lv[1]);
+            const float x2 = fr[sl] * (grp ? (sp - sc) * ang[sl][2] : lv[2]);
             g6[0] += x0 * x0; g6[1] += x1 * x1; g6[2] += x2 * x2; g6[3] += x0 * x1; g6[4] += x0 * x2; g6[5] += x1 * x2;
         }}
         for (int q = 0; q < 6; q++) for (int o = {W // 2}; o > 0; o >>= 1) g6[q] += __shfl_xor_sync(gmask, g6[q], o);
@@ -784,9 +787,11 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
         #pragma unroll
         for (int sl = 0; sl < {SL}; sl++) {{
             const float sp = (side[sl] & 1) ? 1.0f : 0.0f, sc = (side[sl] & 2) ? 1.0f : 0.0f;
-            const float x0 = fr[sl] * (grp ? (sp - sc) * ang[sl][0] : sp * pa[sl][0] - sc * pb[sl][0]);
-            const float x1 = fr[sl] * (grp ? (sp - sc) * ang[sl][1] : sp * pa[sl][1] - sc * pb[sl][1]);
-            const float x2 = fr[sl] * (grp ? (sp - sc) * ang[sl][2] : sp * pa[sl][2] - sc * pb[sl][2]);
+            float lv[3];
+            for (int q = 0; q < 3; q++) lv[q] = ((side[sl] & 1) ? pa[sl][q] : 0.0f) - ((side[sl] & 2) ? pb[sl][q] : 0.0f);
+            const float x0 = fr[sl] * (grp ? (sp - sc) * ang[sl][0] : lv[0]);
+            const float x1 = fr[sl] * (grp ? (sp - sc) * ang[sl][1] : lv[1]);
+            const float x2 = fr[sl] * (grp ? (sp - sc) * ang[sl][2] : lv[2]);
             const float y1 = Eg[1][0] * x0 + Eg[1][1] * x1 + Eg[1][2] * x2;
             const float y2 = Eg[2][0] * x0 + Eg[2][1] * x1 + Eg[2][2] * x2;
             m11 += y1 * y1; m22 += y2 * y2; m12 += y1 * y2;

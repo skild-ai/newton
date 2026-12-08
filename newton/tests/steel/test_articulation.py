@@ -172,9 +172,6 @@ def test_nan_world_anchor_reaches_the_state(test, device, overrides=None, dense=
     """
     nan = float("nan")
     for closure, basis in itertools.product(("ball", "revolute"), ("eig", "world")):
-        # The direct solve's eigenbasis of the point rows takes the NaN parent lever arm, so those rows are inert.
-        if overrides is not None and closure == "ball" and basis == "eig":
-            continue
         with test.subTest(closure=closure, closure_row_basis=basis):
             b = newton.ModelBuilder()
             links = [b.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01)) for _ in range(2)]
