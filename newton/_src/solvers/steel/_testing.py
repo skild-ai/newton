@@ -19,9 +19,15 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     A solver reads the overrides once at construction and keeps them. Tasks and threads that
     inherit this context see the overrides; others do not. Keys: ``cholesky_kernel``, ``trisolve_kernel``,
     ``hinv_jt_kernel``, ``tile_threads``, ``serial_kernel_block_dim``,
-    ``sparse_mass_matrix``, ``diagonal_mass``, ``propagation_tree_kernel``, ``mass_solve`` and the
-    ``colored_*`` sweep variants. ``mass_solve="articulated_body"`` replaces the dense Cholesky
-    factor, solve and ``H^-1 J^T`` of the dense articulation groups with articulated-body passes.
+    ``sparse_mass_matrix``, ``diagonal_mass``, ``propagation_tree_kernel``, ``mass_solve``,
+    ``parallel_tree_ab_factor_max_articulations`` and the ``colored_*`` sweep variants.
+    ``mass_solve="articulated_body"`` replaces the dense Cholesky factor, solve and ``H^-1 J^T`` of
+    the dense articulation groups with articulated-body passes.
+    With it and ``parallel_tree``, ``parallel_tree_ab_factor_max_articulations`` (a non-negative
+    integer, default ``None`` = no cap) factors the articulations of one DOF count over their trees
+    only while there are at most that many of them; more keep the serial articulated-body factor, one
+    thread per articulation, whose fuller warps are faster once the articulations fill the device. The
+    tree tau solve is unaffected, and both factors give the same result bit for bit.
 
     ``closure_direct_factor="sparse"`` replaces the serial sweep over loop-closure rows by the
     experimental sparse direct solve (see ``closure_direct_sparse.py``), tuned by

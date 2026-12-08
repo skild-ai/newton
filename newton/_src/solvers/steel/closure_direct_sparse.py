@@ -41,11 +41,14 @@ import warp as wp
 from .closure_direct_symbolic import SparseCholeskyPlan
 from .friction_patches import WARP_DETERMINISM_OFF
 from .kernels import (
+    CONNECT_BASIS_WORLD,
     CONNECT_MAX_ROWS,
     CONNECT_PHI_MAX,
+    CONNECT_ROW_REL_TOL,
     PGS_CONSTRAINT_TYPE_CONNECT,
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_FRICTION,
+    SYM3_EIG_SWEEPS,
     _closure_anchor_parts,
     _connect_rotation_rows,
     _walk_has_free_dof,
@@ -56,7 +59,22 @@ wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 
 SOLVE_THREADS = 512
 WHOLE_W = 16  # a level that is a single supernode at least this wide runs with the whole block
-ROWS_WPB = 4  # closures (warps) per block of the row builder
+ROWS_WPB = 4  # warps per block of the row builder
+
+
+def rows_lanes(KJ: int) -> int:
+    """Lanes per closure of the row builder: the next power of two of the support size ``KJ``, a whole warp above 16.
+
+    A warp packs ``32 // rows_lanes(KJ)`` closures; their shuffle reductions stay within each closure's lanes.
+    """
+    if KJ > 16:
+        return 32
+    w = 1
+    while w < KJ:
+        w *= 2
+    return w
+
+
 GEOM_FLOATS = 8  # per closure row: e (3), phi, target, angular, unused (2)
 CLOSURE_FLOATS = 8  # per closure: rel_a (3), rel_b (3), prescribed, valid
 # Static shared memory Warp reserves in every kernel; the solve's dynamic shared memory gets the rest of the device's
@@ -661,6 +679,7 @@ def ds_connect_geometry(
     target = float(0.0)
     angular = float(0.0)
     if r < 3:
+        # World axes; under "eig" the rows kernel rotates each row group into its eigenbasis.
         e[r] = 1.0
         phi = delta[r]
         if prescribed:
@@ -695,14 +714,169 @@ def ds_connect_geometry(
         geom_closure[k, 7] = 1.0 if match else 2.0
 
 
+_SYM3_EIG_C = r"""
+// Eigenvectors of the symmetric 3x3 matrix g (xx, yy, zz, xy, xz, yz) as rows of E, by decreasing eigenvalue
+// (cyclic Jacobi, SYM3_EIG_SWEEPS sweeps; each row's largest component made positive). Same algorithm as
+// kernels._sym3_eig_rows.
+#define SYM3_EIG(g, E) do { \
+    float a_[3][3] = {{g[0], g[3], g[4]}, {g[3], g[1], g[5]}, {g[4], g[5], g[2]}}; \
+    float V_[3][3] = {{1.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, {0.f, 0.f, 1.f}}; \
+    for (int sw_ = 0; sw_ < SYM3_EIG_SWEEPS_; sw_++) { \
+        for (int pr_ = 0; pr_ < 3; pr_++) { \
+            const int p_ = pr_ == 2 ? 1 : 0, q_ = pr_ == 0 ? 1 : 2; \
+            const float apq_ = a_[p_][q_]; \
+            if (apq_ == 0.0f || fabsf(apq_) <= 1.0e-30f * (fabsf(a_[p_][p_]) + fabsf(a_[q_][q_]))) continue; \
+            const float th_ = (a_[q_][q_] - a_[p_][p_]) / (2.0f * apq_); \
+            const float t_ = fabsf(th_) > 1.0e15f ? 0.5f / th_ : copysignf(1.0f, th_) / (fabsf(th_) + sqrtf(th_ * th_ + 1.0f)); \
+            const float c_ = 1.0f / sqrtf(t_ * t_ + 1.0f), s_ = t_ * c_; \
+            for (int k_ = 0; k_ < 3; k_++) { const float x_ = a_[k_][p_], y_ = a_[k_][q_]; a_[k_][p_] = c_ * x_ - s_ * y_; a_[k_][q_] = s_ * x_ + c_ * y_; } \
+            for (int k_ = 0; k_ < 3; k_++) { const float x_ = a_[p_][k_], y_ = a_[q_][k_]; a_[p_][k_] = c_ * x_ - s_ * y_; a_[q_][k_] = s_ * x_ + c_ * y_; } \
+            for (int k_ = 0; k_ < 3; k_++) { const float x_ = V_[k_][p_], y_ = V_[k_][q_]; V_[k_][p_] = c_ * x_ - s_ * y_; V_[k_][q_] = s_ * x_ + c_ * y_; } \
+        } \
+    } \
+    int o_[3] = {0, 1, 2}; \
+    if (a_[o_[1]][o_[1]] > a_[o_[0]][o_[0]]) { int t2_ = o_[0]; o_[0] = o_[1]; o_[1] = t2_; } \
+    if (a_[o_[2]][o_[2]] > a_[o_[1]][o_[1]]) { int t2_ = o_[1]; o_[1] = o_[2]; o_[2] = t2_; } \
+    if (a_[o_[1]][o_[1]] > a_[o_[0]][o_[0]]) { int t2_ = o_[0]; o_[0] = o_[1]; o_[1] = t2_; } \
+    for (int r_ = 0; r_ < 3; r_++) { \
+        float x0_ = V_[0][o_[r_]], x1_ = V_[1][o_[r_]], x2_ = V_[2][o_[r_]]; \
+        int b_ = 0; float m_ = fabsf(x0_); \
+        if (fabsf(x1_) > m_) { b_ = 1; m_ = fabsf(x1_); } \
+        if (fabsf(x2_) > m_) { b_ = 2; } \
+        const float sg_ = ((b_ == 0 ? x0_ : (b_ == 1 ? x1_ : x2_)) < 0.0f) ? -1.0f : 1.0f; \
+        E[r_][0] = sg_ * x0_; E[r_][1] = sg_ * x1_; E[r_][2] = sg_ * x2_; \
+    } \
+} while (0)
+"""
+
+
 @cache
-def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int) -> wp.Kernel:
+def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
+    """Return the rows kernel; ``EIG`` 1 rotates every row group into the eigenbasis of its Gram matrix (as
+    :func:`~newton._src.solvers.steel.kernels.rebasis_connect_rows_for_size`) and adds the relative row floor on the
+    rows' responding (not kinematic) DOFs; 0 keeps the world-axis rows and their absolute floor only."""
     WPB = ROWS_WPB
-    SL = (KJ + 31) // 32
+    W = rows_lanes(KJ)
+    CPW = 32 // W
+    SL = (KJ + W - 1) // W
+    eig_block = ""
+    if EIG:
+        eig_block = f"""
+    // Eigenbasis of each row group: point rows 0-2 (and a FIXED closure's rotation rows 3-5). The geometry kernel wrote
+    // them along the world axes, so (phi, target) of the group are world vectors and rotate with E.
+    // Then one Jacobi rotation of the two smaller rows, from the Gram matrix of those rows turned into the eigenbasis,
+    // so a weak live row and a null one are told apart (see kernels.rebasis_connect_rows_for_size).
+    for (int grp = 0; grp < (rows == 6 ? 2 : 1); grp++) {{
+        float g6[6] = {{0.f, 0.f, 0.f, 0.f, 0.f, 0.f}};
+        #pragma unroll
+        for (int sl = 0; sl < {SL}; sl++) {{
+            const float sp = (side[sl] & 1) ? 1.0f : 0.0f, sc = (side[sl] & 2) ? 1.0f : 0.0f;
+            // Only the DOFs that respond: a direction reachable only through kinematic DOFs is a null row.
+            const float x0 = fr[sl] * (grp ? (sp - sc) * ang[sl][0] : sp * pa[sl][0] - sc * pb[sl][0]);
+            const float x1 = fr[sl] * (grp ? (sp - sc) * ang[sl][1] : sp * pa[sl][1] - sc * pb[sl][1]);
+            const float x2 = fr[sl] * (grp ? (sp - sc) * ang[sl][2] : sp * pa[sl][2] - sc * pb[sl][2]);
+            g6[0] += x0 * x0; g6[1] += x1 * x1; g6[2] += x2 * x2; g6[3] += x0 * x1; g6[4] += x0 * x2; g6[5] += x1 * x2;
+        }}
+        for (int q = 0; q < 6; q++) for (int o = {W // 2}; o > 0; o >>= 1) g6[q] += __shfl_xor_sync(gmask, g6[q], o);
+        float Eg[3][3];
+        SYM3_EIG(g6, Eg);
+        float m11 = 0.f, m22 = 0.f, m12 = 0.f;
+        #pragma unroll
+        for (int sl = 0; sl < {SL}; sl++) {{
+            const float sp = (side[sl] & 1) ? 1.0f : 0.0f, sc = (side[sl] & 2) ? 1.0f : 0.0f;
+            const float x0 = fr[sl] * (grp ? (sp - sc) * ang[sl][0] : sp * pa[sl][0] - sc * pb[sl][0]);
+            const float x1 = fr[sl] * (grp ? (sp - sc) * ang[sl][1] : sp * pa[sl][1] - sc * pb[sl][1]);
+            const float x2 = fr[sl] * (grp ? (sp - sc) * ang[sl][2] : sp * pa[sl][2] - sc * pb[sl][2]);
+            const float y1 = Eg[1][0] * x0 + Eg[1][1] * x1 + Eg[1][2] * x2;
+            const float y2 = Eg[2][0] * x0 + Eg[2][1] * x1 + Eg[2][2] * x2;
+            m11 += y1 * y1; m22 += y2 * y2; m12 += y1 * y2;
+        }}
+        for (int o = {W // 2}; o > 0; o >>= 1) {{
+            m11 += __shfl_xor_sync(gmask, m11, o);
+            m22 += __shfl_xor_sync(gmask, m22, o);
+            m12 += __shfl_xor_sync(gmask, m12, o);
+        }}
+        {{
+            const float th2 = 0.5f * atan2f(2.0f * m12, m11 - m22);
+            const float c2 = cosf(th2), s2 = sinf(th2);
+            for (int q = 0; q < 3; q++) {{
+                const float u = Eg[1][q], v = Eg[2][q];
+                Eg[1][q] = c2 * u + s2 * v;
+                Eg[2][q] = -s2 * u + c2 * v;
+            }}
+        }}
+        const int b0 = 3 * grp;
+        const float p0 = ph[b0], p1 = ph[b0 + 1], p2 = ph[b0 + 2];
+        const float t0 = tg[b0], t1 = tg[b0 + 1], t2 = tg[b0 + 2];
+        for (int i = 0; i < 3; i++) {{
+            ed[b0 + i][0] = Eg[i][0]; ed[b0 + i][1] = Eg[i][1]; ed[b0 + i][2] = Eg[i][2];
+            ph[b0 + i] = Eg[i][0] * p0 + Eg[i][1] * p1 + Eg[i][2] * p2;
+            tg[b0 + i] = Eg[i][0] * t0 + Eg[i][1] * t1 + Eg[i][2] * t2;
+        }}
+    }}
+"""
+    if EIG and MAXR >= 5:
+        eig_block += f"""
+    // A REVOLUTE closure's two hinge rows in the eigenbasis of their 2x2 Gram (one Jacobi rotation in the hinge-normal
+    // plane): a hinge normal that no joint of the loop turns is then an exactly null row however the parent turns.
+    if (rows == 5) {{
+        // Two passes, as the 3x3 groups: the second rotation diagonalizes the Gram matrix of the turned rows.
+        float th = 0.0f;
+        for (int pass = 0; pass < 2; pass++) {{
+            const float c1 = cosf(th), s1 = sinf(th);
+            float h00 = 0.f, h11 = 0.f, h01 = 0.f;
+            #pragma unroll
+            for (int sl = 0; sl < {SL}; sl++) {{
+                const float sp = (side[sl] & 1) ? 1.0f : 0.0f, sc = (side[sl] & 2) ? 1.0f : 0.0f;
+                const float w3 = ed[3][0] * ang[sl][0] + ed[3][1] * ang[sl][1] + ed[3][2] * ang[sl][2];
+                const float w4 = ed[4][0] * ang[sl][0] + ed[4][1] * ang[sl][1] + ed[4][2] * ang[sl][2];
+                const float r3 = fr[sl] * (sp - sc) * w3, r4 = fr[sl] * (sp - sc) * w4;
+                const float x3 = c1 * r3 + s1 * r4, x4 = -s1 * r3 + c1 * r4;
+                h00 += x3 * x3; h11 += x4 * x4; h01 += x3 * x4;
+            }}
+            for (int o = {W // 2}; o > 0; o >>= 1) {{
+                h00 += __shfl_xor_sync(gmask, h00, o);
+                h11 += __shfl_xor_sync(gmask, h11, o);
+                h01 += __shfl_xor_sync(gmask, h01, o);
+            }}
+            th += 0.5f * atan2f(2.0f * h01, h00 - h11);
+        }}
+        const float c = cosf(th), s = sinf(th);
+        float e3[3], e4[3];
+        for (int q = 0; q < 3; q++) {{ e3[q] = c * ed[3][q] + s * ed[4][q]; e4[q] = -s * ed[3][q] + c * ed[4][q]; }}
+        for (int q = 0; q < 3; q++) {{ ed[3][q] = e3[q]; ed[4][q] = e4[q]; }}
+        const float p3 = ph[3], p4 = ph[4], t3 = tg[3], t4 = tg[4];
+        ph[3] = c * p3 + s * p4; ph[4] = -s * p3 + c * p4;
+        tg[3] = c * t3 + s * t4; tg[4] = -s * t3 + c * t4;
+    }}
+"""
+    # A row's entry on a support DOF is e . (point velocity at the parent's lever arm), minus e . (at the child's),
+    # or e . omega on both sides for a rotation row, for the sides the DOF moves; with world axes this is the
+    # arithmetic of populate_connect_J_for_size.
+    row_value = """
+            float vp, vc;
+            if (angr[r]) {
+                vp = ed[r][0] * ang[sl][0] + ed[r][1] * ang[sl][1] + ed[r][2] * ang[sl][2];
+                vc = vp;
+            } else {
+                vp = ed[r][0] * pa[sl][0] + ed[r][1] * pa[sl][1] + ed[r][2] * pa[sl][2];
+                vc = ed[r][0] * pb[sl][0] + ed[r][1] * pb[sl][1] + ed[r][2] * pb[sl][2];
+            }
+            float x = 0.0f;
+            if (side[sl] & 1) x += vp;
+            if (side[sl] & 2) x -= vc;"""
+
+    def scaled(v: str) -> str:
+        # Under EIG an inert row is written as zeros (not scaled by zero), so a non-finite row stays inert; the
+        # world-axis rows keep their arithmetic.
+        return f"(inv != 0.0f ? {v} * inv : 0.0f)" if EIG else f"{v} * inv"
+
     snippet = f"""
 #if defined(__CUDA_ARCH__)
-    const int lane = threadIdx.x & 31;
-    const int k = blk * {WPB} + (threadIdx.x >> 5);
+    // {CPW} closures per warp, {W} lanes each (shuffles masked to the closure's lanes).
+    const int lane = (threadIdx.x & 31) & {W - 1};
+    const int k = (blk * {WPB} + (threadIdx.x >> 5)) * {CPW} + ((threadIdx.x & 31) / {W});
+    const unsigned gmask = {"0xFFFFFFFFu" if W == 32 else f"(0x{(1 << W) - 1:X}u << ((threadIdx.x & 31) & ~{W - 1}))"};
     if (k >= n_closures) return;
     if (geom_closure.data[k * {CLOSURE_FLOATS} + 7] == 0.0f) return;
     const int rows = connect_rows.data[k];
@@ -713,72 +887,99 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int) -> wp.Kernel:
     const int base = connect_slot.data[k];
     const int ns = sup_count.data[kl];
     const float* gc = &geom_closure.data[k * {CLOSURE_FLOATS}];
-    float lin[{SL}][3], ca[{SL}][3], cb[{SL}][3], ang[{SL}][3];
+    // Per support DOF: the point velocity per unit rate at the parent's (pa) and child's (pb) lever arm, and the
+    // angular velocity (ang).
+    float pa[{SL}][3], pb[{SL}][3], ang[{SL}][3];
     int side[{SL}];
+    float fr[{SL}];  // 1 for a DOF that responds, 0 for a kinematic one
     #pragma unroll
     for (int sl = 0; sl < {SL}; sl++) {{
-        const int a = lane + 32 * sl;
+        const int a = lane + {W} * sl;
         side[sl] = 0;
-        for (int q = 0; q < 3; q++) {{ lin[sl][q] = 0.0f; ang[sl][q] = 0.0f; }}
+        fr[sl] = 0.0f;
+        float lin[3] = {{0.f, 0.f, 0.f}};
+        for (int q = 0; q < 3; q++) ang[sl][q] = 0.0f;
         if (a < ns) {{
             const int d = sup_dof.data[kl * {KJ} + a];
             side[sl] = sup_side.data[kl * {KJ} + a];
+            fr[sl] = kinematic_dof_mask.data[dof0 + d] == 0 ? 1.0f : 0.0f;
             const float* Sd = (const float*)&joint_S_s.data[dof0 + d];
-            lin[sl][0] = Sd[0]; lin[sl][1] = Sd[1]; lin[sl][2] = Sd[2];
+            lin[0] = Sd[0]; lin[1] = Sd[1]; lin[2] = Sd[2];
             ang[sl][0] = Sd[3]; ang[sl][1] = Sd[4]; ang[sl][2] = Sd[5];
         }}
-        ca[sl][0] = ang[sl][1] * gc[2] - ang[sl][2] * gc[1];
-        ca[sl][1] = ang[sl][2] * gc[0] - ang[sl][0] * gc[2];
-        ca[sl][2] = ang[sl][0] * gc[1] - ang[sl][1] * gc[0];
-        cb[sl][0] = ang[sl][1] * gc[5] - ang[sl][2] * gc[4];
-        cb[sl][1] = ang[sl][2] * gc[3] - ang[sl][0] * gc[5];
-        cb[sl][2] = ang[sl][0] * gc[4] - ang[sl][1] * gc[3];
+        pa[sl][0] = lin[0] + (ang[sl][1] * gc[2] - ang[sl][2] * gc[1]);
+        pa[sl][1] = lin[1] + (ang[sl][2] * gc[0] - ang[sl][0] * gc[2]);
+        pa[sl][2] = lin[2] + (ang[sl][0] * gc[1] - ang[sl][1] * gc[0]);
+        pb[sl][0] = lin[0] + (ang[sl][1] * gc[5] - ang[sl][2] * gc[4]);
+        pb[sl][1] = lin[1] + (ang[sl][2] * gc[3] - ang[sl][0] * gc[5]);
+        pb[sl][2] = lin[2] + (ang[sl][0] * gc[4] - ang[sl][1] * gc[3]);
     }}
-    float* Jrow = &Jw.data[((size_t)world * {MAXR} * n_local + (size_t)kl * {MAXR}) * {KJ}];
+    float ed[{MAXR}][3], ph[{MAXR}], tg[{MAXR}];
+    bool angr[{MAXR}];
     for (int r = 0; r < {MAXR}; r++) {{
-        float v[{SL}];
-        float s = 0.0f;
         const float* g = &geom_row.data[(size_t)(k * {CONNECT_MAX_ROWS} + r) * {GEOM_FLOATS}];
         const bool live = r < rows;
-        const float e0 = live ? g[0] : 0.0f, e1 = live ? g[1] : 0.0f, e2 = live ? g[2] : 0.0f;
-        const bool angular = live && g[5] != 0.0f;
+        ed[r][0] = live ? g[0] : 0.0f; ed[r][1] = live ? g[1] : 0.0f; ed[r][2] = live ? g[2] : 0.0f;
+        ph[r] = live ? g[3] : 0.0f; tg[r] = live ? g[4] : 0.0f;
+        angr[r] = live && g[5] != 0.0f;
+    }}
+{eig_block}
+    // Squared row norms, then the floor: |J|^2 > 1e-8 and, with EIG, the norm on the responding DOFs above rel_tol
+    // times the largest of the row's group (point rows 0-2; a FIXED closure's rotation rows 3-5; a REVOLUTE closure's
+    // hinge rows 3-4).
+    float sq[{MAXR}], sqf[{MAXR}];
+    for (int r = 0; r < {MAXR}; r++) {{
+        float s = 0.0f, sf = 0.0f;
         #pragma unroll
-        for (int sl = 0; sl < {SL}; sl++) {{
-            float vp, vc;
-            if (angular) {{
-                vp = e0 * ang[sl][0] + e1 * ang[sl][1] + e2 * ang[sl][2];
-                vc = vp;
-            }} else {{
-                vp = e0 * (lin[sl][0] + ca[sl][0]) + e1 * (lin[sl][1] + ca[sl][1]) + e2 * (lin[sl][2] + ca[sl][2]);
-                vc = e0 * (lin[sl][0] + cb[sl][0]) + e1 * (lin[sl][1] + cb[sl][1]) + e2 * (lin[sl][2] + cb[sl][2]);
-            }}
-            float x = 0.0f;
-            if (side[sl] & 1) x += vp;
-            if (side[sl] & 2) x -= vc;
-            v[sl] = x;
+        for (int sl = 0; sl < {SL}; sl++) {{{row_value}
             s += x * x;
+            if ({EIG}) sf += fr[sl] * x * x;
         }}
-        for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xFFFFFFFF, s, o);
-        const float inv = s > 1.0e-8f ? 1.0f / sqrtf(s) : 0.0f;
+        for (int o = {W // 2}; o > 0; o >>= 1) s += __shfl_xor_sync(gmask, s, o);
+        if ({EIG}) for (int o = {W // 2}; o > 0; o >>= 1) sf += __shfl_xor_sync(gmask, sf, o);
+        sq[r] = s;
+        sqf[r] = sf;
+    }}
+    const float tol2 = rel_tol * rel_tol;
+    float* Jrow = &Jw.data[((size_t)world * {MAXR} * n_local + (size_t)kl * {MAXR}) * {KJ}];
+    for (int r = 0; r < {MAXR}; r++) {{
+        const bool live = r < rows;
+        const float s = sq[r];
+        float inv = s > 1.0e-8f ? 1.0f / sqrtf(s) : 0.0f;
+        if ({EIG}) {{
+            float gmax = sqf[r];
+            if (r < 3) {{
+                for (int i = 0; i < 3 && i < {MAXR}; i++) gmax = fmaxf(gmax, sqf[i]);
+            }} else if (rows == 6) {{
+                for (int i = 3; i < 6 && i < {MAXR}; i++) gmax = fmaxf(gmax, sqf[i]);
+            }} else if (rows == 5) {{
+                for (int i = 3; i < 5 && i < {MAXR}; i++) gmax = fmaxf(gmax, sqf[i]);
+            }}
+            if (!(sqf[r] > tol2 * gmax)) inv = 0.0f;
+        }}
         #pragma unroll
         for (int sl = 0; sl < {SL}; sl++) {{
-            const int a = lane + 32 * sl;
-            if (a < {KJ}) Jrow[r * {KJ} + a] = v[sl] * inv;
+            const int a = lane + {W} * sl;{row_value}
+            if (a < {KJ}) Jrow[r * {KJ} + a] = {scaled("x")};
         }}
         if (live && lane == 0) {{
             const size_t wr = (size_t)world * {M_D} + base + r;
             world_row_type.data[wr] = {PGS_CONSTRAINT_TYPE_CONNECT};
             world_row_parent.data[wr] = -1;
             world_row_mu.data[wr] = 0.0f;
-            const float phi = g[3] * inv;
+            const float phi = {scaled("ph[r]")};
             world_phi.data[wr] = wp::isfinite(phi) ? fminf(fmaxf(phi, -{CONNECT_PHI_MAX}f), {CONNECT_PHI_MAX}f) : phi;
-            world_target_velocity.data[wr] = g[4] * inv;
+            world_target_velocity.data[wr] = {scaled("tg[r]")};
             connect_row_inv_norm.data[k * {CONNECT_MAX_ROWS} + r] = inv;
+            float* dr = (float*)&connect_row_dir.data[k * {CONNECT_MAX_ROWS} + r];
+            dr[0] = ed[r][0]; dr[1] = ed[r][1]; dr[2] = ed[r][2];
         }}
     }}
     if (lane == 0 && gc[7] != 1.0f) atomicAdd(&status.data[1], 1);
 #endif
 """
+    if EIG:
+        snippet = _SYM3_EIG_C.replace("SYM3_EIG_SWEEPS_", str(SYM3_EIG_SWEEPS)) + snippet
 
     @wp.func_native(snippet)
     def ds_rows_native(
@@ -795,9 +996,11 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int) -> wp.Kernel:
         sup_dof: wp.array[int],
         sup_side: wp.array[int],
         joint_S_s: wp.array[wp.spatial_vector],
+        kinematic_dof_mask: wp.array[int],
         geom_row: wp.array2d[float],
         geom_closure: wp.array2d[float],
         status: wp.array[int],
+        rel_tol: float,
         Jw: wp.array2d[float],
         world_row_type: wp.array2d[int],
         world_row_parent: wp.array2d[int],
@@ -805,6 +1008,7 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int) -> wp.Kernel:
         world_phi: wp.array2d[float],
         world_target_velocity: wp.array2d[float],
         connect_row_inv_norm: wp.array2d[float],
+        connect_row_dir: wp.array2d[wp.vec3],
     ): ...
 
     def ds_rows(
@@ -820,9 +1024,11 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int) -> wp.Kernel:
         sup_dof: wp.array[int],
         sup_side: wp.array[int],
         joint_S_s: wp.array[wp.spatial_vector],
+        kinematic_dof_mask: wp.array[int],
         geom_row: wp.array2d[float],
         geom_closure: wp.array2d[float],
         status: wp.array[int],
+        rel_tol: float,
         Jw: wp.array2d[float],
         world_row_type: wp.array2d[int],
         world_row_parent: wp.array2d[int],
@@ -830,6 +1036,7 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int) -> wp.Kernel:
         world_phi: wp.array2d[float],
         world_target_velocity: wp.array2d[float],
         connect_row_inv_norm: wp.array2d[float],
+        connect_row_dir: wp.array2d[wp.vec3],
     ):
         blk, _lane = wp.tid()
         ds_rows_native(
@@ -846,9 +1053,11 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int) -> wp.Kernel:
             sup_dof,
             sup_side,
             joint_S_s,
+            kinematic_dof_mask,
             geom_row,
             geom_closure,
             status,
+            rel_tol,
             Jw,
             world_row_type,
             world_row_parent,
@@ -856,9 +1065,10 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int) -> wp.Kernel:
             world_phi,
             world_target_velocity,
             connect_row_inv_norm,
+            connect_row_dir,
         )
 
-    name = f"closure_ds_rows_{KJ}_{MAXR}_{M_D}"
+    name = f"closure_ds_rows_{KJ}_{MAXR}_{M_D}_{EIG}"
     ds_rows.__name__ = name
     ds_rows.__qualname__ = name
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(ds_rows)
@@ -870,6 +1080,8 @@ def launch_connect_rows(solver, state_in, state_aug) -> None:
     model = solver.model
     nk = solver._connect_count
     size = buf.size
+    eig = int(solver._connect_basis != CONNECT_BASIS_WORLD)
+    rel_tol = CONNECT_ROW_REL_TOL if eig else 0.0
     wp.launch(
         ds_connect_geometry,
         dim=nk * CONNECT_MAX_ROWS,
@@ -905,9 +1117,10 @@ def launch_connect_rows(solver, state_in, state_aug) -> None:
         outputs=[buf.geom_row, buf.geom_closure, solver._connect_at_midpoint],
         device=model.device,
     )
+    rows_per_block = ROWS_WPB * (32 // rows_lanes(buf.KJ))
     wp.launch_tiled(
-        get_ds_rows_kernel(buf.KJ, buf.MAXR, buf.M_D),
-        dim=[(nk + ROWS_WPB - 1) // ROWS_WPB],
+        get_ds_rows_kernel(buf.KJ, buf.MAXR, buf.M_D, eig),
+        dim=[(nk + rows_per_block - 1) // rows_per_block],
         inputs=[
             nk,
             buf.KL,
@@ -921,9 +1134,11 @@ def launch_connect_rows(solver, state_in, state_aug) -> None:
             buf.sup_dof,
             buf.sup_side,
             state_aug._joint_S_s,
+            solver._kinematic_dof_mask,
             buf.geom_row,
             buf.geom_closure,
             buf.status,
+            float(rel_tol),
         ],
         outputs=[
             buf.Jw,
@@ -933,6 +1148,7 @@ def launch_connect_rows(solver, state_in, state_aug) -> None:
             solver._phi,
             solver._target_velocity,
             solver._connect_row_inv_norm,
+            solver._connect_row_dir,
         ],
         block_dim=32 * ROWS_WPB,
         device=model.device,
