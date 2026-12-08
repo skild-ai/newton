@@ -770,7 +770,8 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int) -> wp.Kernel:
             world_row_type.data[wr] = {PGS_CONSTRAINT_TYPE_CONNECT};
             world_row_parent.data[wr] = -1;
             world_row_mu.data[wr] = 0.0f;
-            world_phi.data[wr] = fminf(fmaxf(g[3] * inv, -{CONNECT_PHI_MAX}f), {CONNECT_PHI_MAX}f);
+            const float phi = g[3] * inv;
+            world_phi.data[wr] = wp::isfinite(phi) ? fminf(fmaxf(phi, -{CONNECT_PHI_MAX}f), {CONNECT_PHI_MAX}f) : phi;
             world_target_velocity.data[wr] = g[4] * inv;
             connect_row_inv_norm.data[k * {CONNECT_MAX_ROWS} + r] = inv;
         }}

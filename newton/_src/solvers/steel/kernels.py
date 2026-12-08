@@ -5181,7 +5181,7 @@ def _finish_connect_row(
 ) -> float:
     """Normalize a connect row's Jacobian, ``phi`` and target, write its metadata, and return the factor applied.
 
-    The normalized ``phi`` is clamped to ``CONNECT_PHI_MAX``. A degenerate row is left inert and returns zero.
+    A finite normalized ``phi`` is clamped to ``CONNECT_PHI_MAX``. A degenerate row is left inert and returns zero.
     """
     norm_sq = float(0.0)
     for d in range(n_dofs):
@@ -5193,7 +5193,10 @@ def _finish_connect_row(
         inv_norm = 1.0 / wp.sqrt(norm_sq)
         for d in range(n_dofs):
             J_group[group_idx, slot, d] *= inv_norm
-        row_phi = wp.clamp(row_phi * inv_norm, -CONNECT_PHI_MAX, CONNECT_PHI_MAX)
+        row_phi *= inv_norm
+        # A non-finite error passes through so a bad anchor reaches the state's finiteness checks.
+        if wp.isfinite(row_phi):
+            row_phi = wp.clamp(row_phi, -CONNECT_PHI_MAX, CONNECT_PHI_MAX)
         row_target *= inv_norm
     else:
         for d in range(n_dofs):
@@ -5328,9 +5331,10 @@ def populate_connect_J_for_size(
     inert) so a solved impulse maps back to a force. The normalized error is ``phi / |J|``;
     near a singular configuration ``|J|`` is small, and an open gap along that row asks for a
     joint-space speed of ``baumgarte * phi / (dt |J|)``. ``CONNECT_PHI_MAX`` saturates the
-    normalized error of every closure row (point, hinge and weld rows alike), which bounds the
-    row's position correction (the Baumgarte bias, or the spring term of the implicit direct
-    bias); ``J``, the target velocity and the force mapping are unchanged.
+    finite normalized error of every closure row (point, hinge and weld rows alike), which bounds
+    the row's position correction (the Baumgarte bias, or the spring term of the implicit direct
+    bias); ``J``, the target velocity and the force mapping are unchanged. A non-finite error
+    passes through unclamped.
 
     The gap and lever arms are measured from the articulation's reference point
     ``articulation_ref_t`` (see :func:`eval_body_relative_poses`), not from world positions.
