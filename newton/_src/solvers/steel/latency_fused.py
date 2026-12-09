@@ -89,7 +89,6 @@ ROW_FIELDS = (
     "mf_gamma",
     "momentum_scratch",
     "split_previous_velocity",
-    "world_symmetric_momentum",
 )
 
 # Fields in the order of ``SolverSteel._colored_sweep_inputs``, which fills them.
@@ -170,7 +169,6 @@ class RowArgs:
     mf_gamma: wp.array2d[float]
     momentum_scratch: wp.array2d[float]
     split_previous_velocity: wp.array[float]
-    world_symmetric_momentum: wp.array[int]
 
 
 @wp.struct
@@ -325,6 +323,9 @@ class ExtraArgs:
     free_world_offsets: wp.array[int]
     free_bodies: wp.array[int]
     free_dof_start: wp.array[int]
+    # Worlds whose Nesterov momentum steps every other sweep (mimic stars). Kept here rather than in ``RowArgs``,
+    # whose fields count toward the launch's 4 KB of parameters.
+    world_symmetric_momentum: wp.array[int]
     # propagation_interval of the rod trees (1 without rods).
     every: int
 
@@ -695,6 +696,7 @@ def get_fused_iteration_kernel(
         world: int,
         phase: int,
         rows: RowArgs,
+        symmetric: wp.array[int],
         omega: float,
         regularize: int,
         freeze_drive_rows: int,
@@ -708,7 +710,7 @@ def get_fused_iteration_kernel(
             rows.drive_vel_multiplier, rows.drive_impulse_multiplier, rows.drive_max_impulse, rows.drive_vel_limit,
             rows.velocity_limit_slot, rows.velocity_limit_sign, rows.mf_constraint_count, rows.mf_contact_rows_end, rows.mf_meta, rows.mf_impulses, rows.mf_J_a,
             rows.mf_J_b, rows.mf_MiJt_a, rows.mf_MiJt_b, rows.mf_row_mu, rows.row_w, rows.mf_row_w,
-            rows.torsion_group, rows.torsion_row_radius, rows.dense_gamma, rows.mf_gamma, rows.momentum_scratch, rows.split_previous_velocity, rows.world_symmetric_momentum, 1, omega, regularize,
+            rows.torsion_group, rows.torsion_row_radius, rows.dense_gamma, rows.mf_gamma, rows.momentum_scratch, rows.split_previous_velocity, symmetric, 1, omega, regularize,
             freeze_drive_rows, phase, friction_start_iteration, iteration, v_out,
         )  # fmt: skip
 
@@ -717,6 +719,7 @@ def get_fused_iteration_kernel(
         world: int,
         phase: int,
         rows: RowArgs,
+        symmetric: wp.array[int],
         omega: float,
         regularize: int,
         freeze_drive_rows: int,
@@ -726,7 +729,16 @@ def get_fused_iteration_kernel(
     ):
         if wp.static(has_rows):
             row_phase_impl(
-                world, phase, rows, omega, regularize, freeze_drive_rows, friction_start_iteration, iteration, v_out
+                world,
+                phase,
+                rows,
+                symmetric,
+                omega,
+                regularize,
+                freeze_drive_rows,
+                friction_start_iteration,
+                iteration,
+                v_out,
             )
 
     def steel_fused_propagation_loop(
@@ -795,8 +807,30 @@ def get_fused_iteration_kernel(
             # row phases 3 (internal rows) and 4 (dense and free-body contacts)
             if warp_id == 0:
                 if wp.static(has_phase3):
-                    row_phase(world, 3, rows, omega, regularize, freeze_drive_rows, friction_start_iteration, g, v_out)
-                row_phase(world, 4, rows, omega, regularize, freeze_drive_rows, friction_start_iteration, g, v_out)
+                    row_phase(
+                        world,
+                        3,
+                        rows,
+                        extra[0].world_symmetric_momentum,
+                        omega,
+                        regularize,
+                        freeze_drive_rows,
+                        friction_start_iteration,
+                        g,
+                        v_out,
+                    )
+                row_phase(
+                    world,
+                    4,
+                    rows,
+                    extra[0].world_symmetric_momentum,
+                    omega,
+                    regularize,
+                    freeze_drive_rows,
+                    friction_start_iteration,
+                    g,
+                    v_out,
+                )
             _block_sync()
             # live twists from the generalized velocities
             for s in range(wp.static(n_slots)):
@@ -904,7 +938,18 @@ def get_fused_iteration_kernel(
             # row phase 5 (velocity limits); warp 0 runs it before the next iteration's phases 3 and 4
             if wp.static(has_phase5):
                 if warp_id == 0:
-                    row_phase(world, 5, rows, omega, regularize, freeze_drive_rows, friction_start_iteration, g, v_out)
+                    row_phase(
+                        world,
+                        5,
+                        rows,
+                        extra[0].world_symmetric_momentum,
+                        omega,
+                        regularize,
+                        freeze_drive_rows,
+                        friction_start_iteration,
+                        g,
+                        v_out,
+                    )
                 # The next lookahead reads phase 5 across the whole block.
                 if wp.static(split_momentum):
                     _block_sync()

@@ -18313,6 +18313,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         extra.free_dof_start = int_array(dof_start)
         extra.every = int(self._propagation_interval) if rod_sizes else 1
         extra.body_to_articulation = self._body_to_articulation
+        extra.world_symmetric_momentum = self._world_symmetric_momentum
         if self._split_momentum is not None:
             extra.split = self._split_momentum
         if rod_sizes:
@@ -18452,7 +18453,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             setattr(colored, name, value)
         rows = latency_fused.RowArgs()
         if self._max_world_dofs:
-            for name, value in zip(latency_fused.ROW_FIELDS, self._mf_gs_inputs(rhs), strict=True):
+            # The last input, the symmetric-momentum worlds, travels in ``ExtraArgs``.
+            inputs = self._mf_gs_inputs(rhs)
+            for name, value in zip(latency_fused.ROW_FIELDS, inputs[:-1], strict=True):
                 setattr(rows, name, value)
         wp.launch_tiled(
             self._latency_fused_kernel,
