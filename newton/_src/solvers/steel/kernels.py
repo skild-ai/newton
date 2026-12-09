@@ -6103,7 +6103,8 @@ def rebasis_connect_rows_for_size(
     and the normalization below scales it into a near copy of a live row with a conflicting target. The Gram matrix
     and the relative floor use only the DOFs that respond (not kinematic): a direction the closure can move only
     through a kinematic DOF is a null row too. A row is inert when ``|J|^2 <= 1e-8`` or when the norm of its
-    responding part is at most ``rel_tol`` times the largest of its group. Rows are normalized by their full norm,
+    responding part is at most ``rel_tol`` times the largest of its group; a row whose norm is not finite is not
+    inert, so a non-finite value reaches the state. Rows are normalized by their full norm,
     as :func:`populate_connect_J_for_size` normalizes them, and a live row's finite normalized ``phi`` is clamped to
     ``CONNECT_PHI_MAX`` (a non-finite one passes through). ``connect_row_dir`` keeps each row's direction for the
     force report.
@@ -6188,9 +6189,10 @@ def rebasis_connect_rows_for_size(
         floor_free = rel_tol * rel_tol * wp.max(nsq_free[0], wp.max(nsq_free[1], nsq_free[2]))
         inv = wp.vec3(0.0)
         for i in range(3):
-            if nsq[i] > 1.0e-8 and nsq_free[i] > floor_free:
+            # A non-finite norm is not degenerate: the row is scaled like any other, so the value reaches the state.
+            if (nsq[i] > 1.0e-8 and nsq_free[i] > floor_free) or not wp.isfinite(nsq[i]):
                 inv[i] = 1.0 / wp.sqrt(nsq[i])
-        # An inert row is written as zeros (not scaled by zero), so a non-finite row stays inert.
+        # An inert row is written as zeros, not scaled by zero.
         for s in range(s_begin, s_end):
             e = connect_sup_dof[s]
             d = e >> 1
@@ -6198,13 +6200,13 @@ def rebasis_connect_rows_for_size(
             x = E * wp.vec3(J_group[group_idx, s0, d], J_group[group_idx, s0 + 1, d], J_group[group_idx, s0 + 2, d])
             for i in range(3):
                 y = float(0.0)
-                if inv[i] > 0.0 and keep:
+                if inv[i] != 0.0 and keep:
                     y = x[i] * inv[i]
                 J_group[group_idx, s0 + i, d] = y
         for i in range(3):
             p_i = float(0.0)
             t_i = float(0.0)
-            if inv[i] > 0.0:
+            if inv[i] != 0.0:
                 p_i = phi[i] * inv[i]
                 if wp.isfinite(p_i):
                     p_i = wp.clamp(p_i, -CONNECT_PHI_MAX, CONNECT_PHI_MAX)
@@ -6272,7 +6274,7 @@ def rebasis_connect_rows_for_size(
         floor_free = rel_tol * rel_tol * wp.max(msq_free[0], msq_free[1])
         hinv = wp.vec2(0.0)
         for i in range(2):
-            if msq[i] > 1.0e-8 and msq_free[i] > floor_free:
+            if (msq[i] > 1.0e-8 and msq_free[i] > floor_free) or not wp.isfinite(msq[i]):
                 hinv[i] = 1.0 / wp.sqrt(msq[i])
         for s in range(s_begin, s_end):
             e = connect_sup_dof[s]
@@ -6282,9 +6284,9 @@ def rebasis_connect_rows_for_size(
             r4 = J_group[group_idx, s3 + 1, d]
             y3 = float(0.0)
             y4 = float(0.0)
-            if hinv[0] > 0.0 and hkeep:
+            if hinv[0] != 0.0 and hkeep:
                 y3 = (c * r3 + sn * r4) * hinv[0]
-            if hinv[1] > 0.0 and hkeep:
+            if hinv[1] != 0.0 and hkeep:
                 y4 = (-sn * r3 + c * r4) * hinv[1]
             J_group[group_idx, s3, d] = y3
             J_group[group_idx, s3 + 1, d] = y4
@@ -6296,7 +6298,7 @@ def rebasis_connect_rows_for_size(
                 si = c
             p_i = float(0.0)
             t_i = float(0.0)
-            if hinv[i] > 0.0:
+            if hinv[i] != 0.0:
                 p_i = (ci * p3 + si * p4) * hinv[i]
                 if wp.isfinite(p_i):
                     p_i = wp.clamp(p_i, -CONNECT_PHI_MAX, CONNECT_PHI_MAX)
@@ -6324,7 +6326,8 @@ def _finish_connect_row(
 ) -> float:
     """Normalize a connect row's Jacobian, ``phi`` and target, write its metadata, and return the factor applied.
 
-    A finite normalized ``phi`` is clamped to ``CONNECT_PHI_MAX``. A degenerate row is left inert and returns zero.
+    A finite normalized ``phi`` is clamped to ``CONNECT_PHI_MAX``. A degenerate row (``|J|^2 <= 1e-8``) is left inert
+    and returns zero; a row whose norm is not finite is normalized like any other, so the value reaches the state.
     """
     norm_sq = float(0.0)
     for d in range(n_dofs):
@@ -6332,7 +6335,7 @@ def _finish_connect_row(
     row_phi = phi
     row_target = target
     inv_norm = float(0.0)
-    if norm_sq > 1.0e-8:
+    if norm_sq > 1.0e-8 or not wp.isfinite(norm_sq):
         inv_norm = 1.0 / wp.sqrt(norm_sq)
         for d in range(n_dofs):
             J_group[group_idx, slot, d] *= inv_norm
