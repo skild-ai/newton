@@ -265,7 +265,9 @@ def test_matrix_free_gmres_unconverged_poisons_gradients(test, device):
         torsion_radius=zeros_f,
         ring=zeros_i,
     )
-    b_stub = SimpleNamespace(diagnostics=lambda: SimpleNamespace(implicit_error=error))
+    b_stub = SimpleNamespace(
+        diagnostics=lambda: SimpleNamespace(implicit_error=error, flags=wp.zeros(1, dtype=wp.int32, device=device))
+    )
 
     tape = wp.Tape()
     with tape:
@@ -531,7 +533,9 @@ def test_matrix_free_gmres_unconverged_correction_poisons_gradients(test, device
     count = _arr([n], wp.int32)
     row_w = _zeros((1, n))
     error = _zeros(1)
-    buf = SimpleNamespace(diagnostics=lambda: SimpleNamespace(implicit_error=error))
+    buf = SimpleNamespace(
+        diagnostics=lambda: SimpleNamespace(implicit_error=error, flags=wp.zeros(1, dtype=wp.int32, device=device))
+    )
 
     tape = wp.Tape()
     with tape:
@@ -848,7 +852,9 @@ def test_matrix_free_qr_redundant_rows_min_norm_no_damping(test, device):
     count = _arr([n], wp.int32)
     row_w = _zeros((1, n))
     error = _zeros(1)
-    buf = SimpleNamespace(diagnostics=lambda: SimpleNamespace(implicit_error=error))
+    buf = SimpleNamespace(
+        diagnostics=lambda: SimpleNamespace(implicit_error=error, flags=wp.zeros(1, dtype=wp.int32, device=device))
+    )
 
     tape = wp.Tape()
     with tape:
