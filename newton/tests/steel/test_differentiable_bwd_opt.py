@@ -9,6 +9,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.steel import differentiable as steel_diff
 from newton._src.solvers.steel import (
     differentiable_implicit_mf as implicit_mf,
 )
@@ -514,6 +515,58 @@ def test_per_step_y_buffers_and_share_y_across_steps_option(test, device):
     test.assertLess(float(np.max(np.abs(g_per_step - g_shared))), 1e-5)
 
 
+@wp.kernel
+def _test_transform_point_fwd(
+    xforms: wp.array[wp.transform],
+    pts: wp.array[wp.vec3],
+    out: wp.array[wp.vec3],
+):
+    i = wp.tid()
+    out[i] = wp.transform_point(xforms[i], pts[i])
+
+
+@wp.kernel
+def _test_transform_point_custom_adj(
+    xforms: wp.array[wp.transform],
+    pts: wp.array[wp.vec3],
+    d_out: wp.array[wp.vec3],
+    out: wp.array[wp.transform],
+):
+    i = wp.tid()
+    out[i] = steel_diff._transform_point_adj(xforms[i], pts[i], d_out[i])
+
+
+def test_transform_point_adj_matches_warp_native(test, device):
+    """_transform_point_adj matches Warp native transform_point backward on identity, unit, and non-unit quats."""
+    q_unit = wp.quat_from_axis_angle(wp.normalize(wp.vec3(0.3, -0.7, 0.5)), 1.1)
+    q_nonunit = wp.quat(q_unit[0] * 1.7, q_unit[1] * 1.7, q_unit[2] * 1.7, q_unit[3] * 1.7)
+    xforms = [
+        wp.transform(wp.vec3(0.0, 0.0, 0.0), wp.quat_identity()),
+        wp.transform(wp.vec3(0.2, -0.4, 0.7), q_unit),
+        wp.transform(wp.vec3(-0.1, 0.5, 0.3), q_nonunit),
+    ]
+    pts = [wp.vec3(1.0, 0.0, 0.0), wp.vec3(0.4, -0.8, 0.2), wp.vec3(-0.5, 0.3, 0.9)]
+    d_outs = [wp.vec3(1.0, 0.0, 0.0), wp.vec3(-0.2, 0.6, 0.5), wp.vec3(0.7, -0.1, 0.4)]
+
+    q_wp = wp.array(xforms, dtype=wp.transform, device=device, requires_grad=True)
+    v_wp = wp.array(pts, dtype=wp.vec3, device=device)
+    d_wp = wp.array(d_outs, dtype=wp.vec3, device=device)
+    y_wp = wp.zeros(3, dtype=wp.vec3, device=device, requires_grad=True)
+    z_wp = wp.zeros(3, dtype=wp.transform, device=device)
+
+    tape = wp.Tape()
+    with tape:
+        wp.launch(_test_transform_point_fwd, dim=3, inputs=[q_wp, v_wp], outputs=[y_wp], device=device)
+    tape.backward(grads={y_wp: d_wp})
+    wp.launch(_test_transform_point_custom_adj, dim=3, inputs=[q_wp, v_wp, d_wp], outputs=[z_wp], device=device)
+    wp.synchronize_device(device)
+
+    native = q_wp.grad.numpy()
+    custom = z_wp.numpy()
+    test.assertAlmostEqual(float(custom[0, 6]), 4.0, places=5)
+    test.assertLess(float(np.max(np.abs(native - custom))), 1e-5)
+
+
 devices = get_test_devices()
 
 
@@ -561,6 +614,12 @@ add_function_test(
     TestSteelDifferentiableBwdOpt,
     "test_per_step_y_buffers_and_share_y_across_steps_option",
     test_per_step_y_buffers_and_share_y_across_steps_option,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableBwdOpt,
+    "test_transform_point_adj_matches_warp_native",
+    test_transform_point_adj_matches_warp_native,
     devices=devices,
 )
 

@@ -6842,14 +6842,12 @@ def _dense_contact_jacobian(
 
 @wp.func
 def _transform_point_adj(xform: wp.transform, v: wp.vec3, d_out: wp.vec3) -> wp.transform:
-    """Adjoint of wp.transform_point(xform, v) with respect to xform."""
+    """Adjoint of Warp's wp.transform_point(xform, v) with respect to xform."""
     q = wp.transform_get_rotation(xform)
     qv = wp.vec3(q[0], q[1], q[2])
     qw = q[3]
-    t = 2.0 * wp.cross(qv, v)
-    d_qw = wp.dot(d_out, t)
-    d_t = qw * d_out + wp.cross(d_out, qv)
-    d_qv = wp.cross(t, d_out) + 2.0 * wp.cross(v, d_t)
+    d_qw = 4.0 * qw * wp.dot(v, d_out) + 2.0 * wp.dot(d_out, wp.cross(qv, v))
+    d_qv = 2.0 * wp.dot(qv, d_out) * v + 2.0 * wp.dot(qv, v) * d_out + 2.0 * qw * wp.cross(v, d_out)
     return wp.transform(d_out, wp.quat(d_qv[0], d_qv[1], d_qv[2], d_qw))
 
 
