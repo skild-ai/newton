@@ -580,7 +580,7 @@ def _check_launches_replay(test, configurations):
     for name, scene, options in configurations:
         with test.subTest(name):
             solver = SolverSteel(scene, deterministic=RUN_TO_RUN, **options)
-            test.assertEqual(solver._sparse_mass_matrix_size is not None, name == "sparse")
+            test.assertEqual(solver._sparse_mass_matrix_active, name == "sparse")
             pipeline = _make_pipeline(scene, options)
             contacts = pipeline.contacts()
             state_0, state_1, control = scene.state(), scene.state(), scene.control()

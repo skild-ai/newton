@@ -595,7 +595,7 @@ def _compare(
     runs = [_Run(device, skip, interval, velocity_limits, graph, arm, options) for skip in (False, True)]
     test.assertTrue(runs[1].solver._sleep_skips_dynamics)
     test.assertFalse(runs[0].solver._sleep_skips_dynamics)
-    test.assertEqual(runs[1].solver._sparse_mass_matrix_size is not None, expect_sparse)
+    test.assertEqual(runs[1].solver._sparse_mass_matrix_active, expect_sparse)
     latch = _MismatchLatch(device)
     for phase, steps, force in (("settle", settle_steps, 0.0), ("push", 6, 20.0), ("resettle", resettle_steps, 0.0)):
         latch.begin_phase()

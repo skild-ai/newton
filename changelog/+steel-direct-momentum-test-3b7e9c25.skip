@@ -1,0 +1,1 @@
+Test-only: per-step convergence check for elim Nesterov momentum and cached serial references in the joint-row tests.

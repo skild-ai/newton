@@ -1403,7 +1403,7 @@ def test_flags_are_ignored_where_they_do_not_apply(test, device):
     builder.add_articulation(joints)
     model = builder.finalize(device=device)
     solver = SolverSteel(model, friction_anchor_beta=0.0, use_parallel_streams=True, double_buffer=True)
-    test.assertIsNotNone(solver._sparse_mass_matrix_size)
+    test.assertTrue(solver._sparse_mass_matrix_active)
     test.assertFalse(solver._double_buffered)
     # One size group needs no extra streams.
     test.assertEqual(solver._size_streams, {})
@@ -2376,6 +2376,7 @@ def test_velocity_limit_pass_visits_every_active_row(test, device):
                     zeros((worlds, 1)),
                     None,  # No momentum scratch.
                     None,  # No split-sweep velocity history.
+                    None,  # No per-world symmetric momentum flags.
                     1,
                     1.0,
                     0,
@@ -2594,6 +2595,7 @@ def _solve_momentum_chain(device, inverse_mass, v_in, iterations, free_body=Fals
             zeros((1, 1)),
             zeros((1, 2 * (rows + 1))),
             None,  # No split-sweep velocity history.
+            None,  # No per-world symmetric momentum flags.
             iterations,
             1.0,
             0,

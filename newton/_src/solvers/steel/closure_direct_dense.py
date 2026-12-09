@@ -34,7 +34,12 @@ from functools import cache
 import warp as wp
 
 from .friction_patches import WARP_DETERMINISM_OFF
-from .kernels import PGS_CONSTRAINT_TYPE_CONTACT, PGS_CONSTRAINT_TYPE_FRICTION
+from .kernels import (
+    PGS_CONSTRAINT_TYPE_CONTACT,
+    PGS_CONSTRAINT_TYPE_FRICTION,
+    PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
+    PGS_CONSTRAINT_TYPE_MIMIC,
+)
 
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 
@@ -189,6 +194,8 @@ def get_dd_solve_kernel(key: tuple, CF: int, G: int = 1, pattern: bool = True) -
         iperm[d] = i
     CONTACT = int(PGS_CONSTRAINT_TYPE_CONTACT)
     FRICTION = int(PGS_CONSTRAINT_TYPE_FRICTION)
+    LIMIT = int(PGS_CONSTRAINT_TYPE_JOINT_LIMIT)
+    MIMIC = int(PGS_CONSTRAINT_TYPE_MIMIC)
     support_dofs = sorted({d for s in supports for d in s})
     L = []  # output lines
     # Storage of the factor: the packed lower triangle, or only the entries of its fill pattern (column by column).
@@ -400,7 +407,10 @@ def get_dd_solve_kernel(key: tuple, CF: int, G: int = 1, pattern: bool = True) -
         emit("    #pragma unroll 1")
         emit(f"    for (int r = (world == tid / {G} ? sub : nc); r < nc; r += {G}) {{")
         emit("        const int t = row_type.data[wrow + cb + r];")
-        emit(f"        if (t != {CONTACT} && t != {FRICTION}) {{ atomicAdd(&status.data[6], 1); continue; }}")
+        emit(
+            f"        if (t != {CONTACT} && t != {FRICTION} && t != {LIMIT} && t != {MIMIC}) "
+            "{ atomicAdd(&status.data[6], 1); continue; }"
+        )
         emit(f"        const float* Jr = Jc + (size_t)r * {KS};")
         emit("        const int hd = Hc[r];")
         emit(f"        float y[{D}], jd[{D}];")
@@ -549,9 +559,7 @@ def launch_solve(solver, rhs: wp.array, iterations: int, dt: float, spring_k: fl
         kernel,
         dim=buf.W * buf.dense_lanes,
         inputs=[
-            buf.world_closure_start,
-            solver._connect_slot,
-            buf.geom_closure,
+            *buf.closure_tables(solver),
             solver._world_dof_indices,
             buf.Ha,
             rhs,

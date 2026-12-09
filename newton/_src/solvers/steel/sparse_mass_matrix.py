@@ -17,12 +17,15 @@ from .kernels import WARP_DETERMINISM_OFF
 
 wp.set_module_options(WARP_DETERMINISM_OFF)
 
+_MAX_SPARSE_DOFS = 128
+
 
 @wp.struct
 class _SparseMassMatrixIndices:
     dof_count: int
     nonzero_count: int
     factor_level_count: int
+    mask_words: int
     permutation: wp.array[int]
     inverse_permutation: wp.array[int]
     row_offsets: wp.array[int]
@@ -30,7 +33,7 @@ class _SparseMassMatrixIndices:
     entry_rows: wp.array[int]
     lookup: wp.array2d[int]
     dof_joint: wp.array[int]
-    ancestor_mask: wp.array[wp.uint64]
+    ancestor_mask_words: wp.array2d[wp.uint64]
     column_offsets: wp.array[int]
     column_entries: wp.array[int]
     factor_level_offsets: wp.array[int]
@@ -46,7 +49,8 @@ class _SparseMassMatrixPlan:
     Parent indices are local joint indices, not body indices. Fixed joints have
     zero DOFs; physical DOFs are consecutive in input joint order. Mask bits use
     sparse coordinates, including every coordinate in an ancestor joint block.
-    The initial device path is bounded to 64 DOFs, not to a robot or task name.
+    The device path supports up to 128 DOFs using one or two 64-bit mask words,
+    bounded by articulation DOF count rather than by a robot or task name.
     """
 
     joint_parent: np.ndarray
@@ -67,10 +71,10 @@ class _SparseMassMatrixPlan:
     """Dense index table containing a packed entry index or -1."""
     dof_joint: np.ndarray
     """Local joint owning each physical coordinate."""
-    ancestor_mask: np.ndarray
-    """Sparse-coordinate ancestor support for each physical coordinate."""
-    joint_ancestor_mask: np.ndarray
-    """Sparse-coordinate endpoint support including fixed-joint endpoints."""
+    ancestor_mask_words: np.ndarray
+    """Multi-word uint64 sparse-coordinate ancestor support, shape (dof_count, mask_words)."""
+    joint_ancestor_mask_words: np.ndarray
+    """Multi-word uint64 endpoint support, shape (joint_count, mask_words)."""
     column_offsets: np.ndarray
     """CSC offsets for each factor column's ancestor chain."""
     column_entries: np.ndarray
@@ -96,6 +100,10 @@ class _SparseMassMatrixPlan:
     def factor_level_count(self) -> int:
         return len(self.factor_level_offsets) - 1
 
+    @property
+    def mask_words(self) -> int:
+        return int(self.ancestor_mask_words.shape[1])
+
     @classmethod
     def build(cls, joint_parent, joint_dof_count) -> "_SparseMassMatrixPlan":
         """Build a fill-free scalar pattern from a checked joint forest."""
@@ -107,13 +115,13 @@ class _SparseMassMatrixPlan:
             raise ValueError("Joint parents and DOF counts must be integers")
         if np.any(parents < -1) or np.any(parents >= len(parents)) or np.any(counts < 0):
             raise ValueError("Invalid joint parent or negative DOF count")
-        if np.any(counts > 64):
-            raise ValueError("Sparse mass-matrix factors currently require 1 to 64 DOFs")
+        if np.any(counts > _MAX_SPARSE_DOFS):
+            raise ValueError(f"Sparse mass-matrix factors currently require 1 to {_MAX_SPARSE_DOFS} DOFs")
         parents = parents.astype(np.int32)
         counts = counts.astype(np.int32)
         n = int(np.sum(counts, dtype=np.int64))
-        if n < 1 or n > 64:
-            raise ValueError("Sparse mass-matrix factors currently require 1 to 64 DOFs")
+        if n < 1 or n > _MAX_SPARSE_DOFS:
+            raise ValueError(f"Sparse mass-matrix factors currently require 1 to {_MAX_SPARSE_DOFS} DOFs")
         children = [[] for _ in parents]
         roots = []
         for joint, parent in enumerate(parents):
@@ -177,6 +185,13 @@ class _SparseMassMatrixPlan:
             key=lambda entry: (levels[columns[entry]], columns[entry], entry_rows[entry]),
         )
         entry_counts = np.bincount([levels[columns[entry]] for entry in level_entries], minlength=level_count)
+        mask_words = (n + 63) // 64
+        word_mask = (1 << 64) - 1
+        joint_mask_words = np.asarray(
+            [[(mask >> (64 * w)) & word_mask for w in range(mask_words)] for mask in joint_masks],
+            dtype=np.uint64,
+        )
+        ancestor_mask_words = joint_mask_words[dof_joint].copy()
         values = {
             "joint_parent": parents,
             "joint_dof_count": counts,
@@ -187,8 +202,8 @@ class _SparseMassMatrixPlan:
             "entry_rows": np.asarray(entry_rows, dtype=np.int32),
             "lookup": lookup,
             "dof_joint": dof_joint,
-            "ancestor_mask": np.asarray([joint_masks[joint] for joint in dof_joint], dtype=np.uint64),
-            "joint_ancestor_mask": np.asarray(joint_masks, dtype=np.uint64),
+            "ancestor_mask_words": ancestor_mask_words,
+            "joint_ancestor_mask_words": joint_mask_words,
             "column_offsets": np.asarray(column_offsets, dtype=np.int32),
             "column_entries": np.asarray(column_entries, dtype=np.int32),
             "factor_level_offsets": np.asarray(level_offsets, dtype=np.int32),
@@ -202,13 +217,16 @@ class _SparseMassMatrixPlan:
 
     def endpoint_support(self, joint_a: int, joint_b: int = -1) -> np.ndarray:
         """Return sparse DOFs supporting either endpoint; -1 denotes the world."""
-        mask = 0
+        mask_words = np.zeros(self.mask_words, dtype=np.uint64)
         for joint in (joint_a, joint_b):
             if joint < -1 or joint >= len(self.joint_parent):
                 raise ValueError("Endpoint must be a local joint index or -1")
             if joint != -1:
-                mask |= int(self.joint_ancestor_mask[joint])
-        return np.asarray([dof for dof in range(self.dof_count) if mask & (1 << dof)], dtype=np.int32)
+                mask_words |= self.joint_ancestor_mask_words[joint]
+        return np.asarray(
+            [dof for dof in range(self.dof_count) if int(mask_words[dof >> 6]) & (1 << (dof & 63))],
+            dtype=np.int32,
+        )
 
     def to_device(self, device) -> _SparseMassMatrixIndices:
         """Upload the topology once; all per-step values remain caller-owned."""
@@ -216,6 +234,7 @@ class _SparseMassMatrixPlan:
         indices.dof_count = self.dof_count
         indices.nonzero_count = self.nonzero_count
         indices.factor_level_count = self.factor_level_count
+        indices.mask_words = self.mask_words
         for name in (
             "permutation",
             "inverse_permutation",
@@ -224,7 +243,7 @@ class _SparseMassMatrixPlan:
             "entry_rows",
             "lookup",
             "dof_joint",
-            "ancestor_mask",
+            "ancestor_mask_words",
             "column_offsets",
             "column_entries",
             "factor_level_offsets",
@@ -232,7 +251,7 @@ class _SparseMassMatrixPlan:
             "factor_level_entry_offsets",
             "factor_level_entries",
         ):
-            dtype = wp.uint64 if name == "ancestor_mask" else int
+            dtype = wp.uint64 if name == "ancestor_mask_words" else int
             setattr(indices, name, wp.array(getattr(self, name), dtype=dtype, device=device))
         return indices
 
@@ -247,8 +266,11 @@ def _get_crba_sparse_factor_kernel(dof_count: int, nonzero_count: int, *, warps_
     or one for a nonpositive/nonfinite pivot; no pivot floor is introduced.
     """
     n, nnz, warps = int(dof_count), int(nonzero_count), int(warps_per_block)
-    if not 1 <= n <= 64 or not n <= nnz <= n * (n + 1) // 2 or not 1 <= warps <= 32:
+    if not 1 <= n <= _MAX_SPARSE_DOFS or not n <= nnz <= n * (n + 1) // 2 or not 1 <= warps <= 32:
         raise ValueError("Invalid sparse factor dimensions or warp count")
+    # CRBA spatial forces (6 * n) and the inverse factor (nnz) have disjoint lifetimes,
+    # separated by the warp barrier after H assembly, so they share one scratch buffer.
+    scratch_stride = max(nnz, n * 6)
     snippet = f"""
     const int group = tid >> 5;
     if (group >= group_to_art.shape[0]) return;
@@ -259,11 +281,10 @@ def _get_crba_sparse_factor_kernel(dof_count: int, nonzero_count: int, *, warps_
     const int stride = 32;
     const int warp = threadIdx.x >> 5;
     __shared__ float factors[{warps * nnz}];
-    __shared__ float inverses[{warps * nnz}];
-    __shared__ float forces[{warps * n * 6}];
+    __shared__ float scratch[{warps * scratch_stride}];
     float* factor = factors + warp * {nnz};
-    float* inverse = inverses + warp * {nnz};
-    float* force = forces + warp * {n * 6};
+    float* force = scratch + warp * {scratch_stride};
+    float* inverse = scratch + warp * {scratch_stride};
 #else
     if ((tid & 31) != 0) return;
     const int lane = 0;

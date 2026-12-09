@@ -1,0 +1,1 @@
+Fix `SolverSteel` loop closures going non-finite when a closure is open along a direction its articulation can barely move, such as a gap along the axis of a straight chain: each closure row's error, normalized by its Jacobian norm, is now clamped to 0.5 as a numerical safeguard, which bounds the correction such a gap asks for in one step.
