@@ -66,7 +66,16 @@ def _build_multiworld_arm_box_model(device, worlds: int = 2, friction_mu: float 
     return builder.finalize(device=device, requires_grad=True)
 
 
-def _run_implicit_grad(model, device, *, forward: str, friction_patches: bool = False, steps: int = 2):
+def _run_implicit_grad(
+    model,
+    device,
+    *,
+    forward: str,
+    friction_patches: bool = False,
+    deterministic: wp.DeterministicMode = wp.DeterministicMode.NOT_GUARANTEED,
+    compute_fd: bool = True,
+    steps: int = 2,
+):
     pipeline = newton.CollisionPipeline(model, rigid_contact_max=512, deterministic=True)
     solver = SolverSteel(
         model,
@@ -75,12 +84,13 @@ def _run_implicit_grad(model, device, *, forward: str, friction_patches: bool = 
         nesterov_momentum=False,
         contact_warmstart=False,
         friction_anchor_beta=0.1 if friction_patches else 0.0,
-        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        deterministic=deterministic,
         differentiable=True,
         differentiable_options=DifferentiableOptions(
             pgs_adjoint="implicit",
             forward=forward,
             implicit_regularization=1e-2,
+            contact_geometry_derivatives=False,
         ),
     )
     states = [model.state(requires_grad=True) for _ in range(steps + 1)]
@@ -117,6 +127,9 @@ def _run_implicit_grad(model, device, *, forward: str, friction_patches: bool = 
     g_qd = states[0].joint_qd.grad.numpy().copy()
     g_tq = ctrl.joint_target_q.grad.numpy().copy()
 
+    if not compute_fd:
+        return solver, g_qd, g_tq, None, None
+
     # Finite-difference spot check on 3 representative DOFs (arm joint + box linear/angular).
     eps = 1e-4
     fd_indices = [0, 2, 4]
@@ -140,38 +153,214 @@ def _run_implicit_grad(model, device, *, forward: str, friction_patches: bool = 
             wp.synchronize_device(device)
             vals.append(float(np.dot(s_cur.joint_qd.numpy(), w_qd)))
         fd_vals.append((vals[0] - vals[1]) / (2.0 * eps))
-    return g_qd, g_tq, np.array(fd_vals, dtype=np.float32), np.array([g_qd[i] for i in fd_indices], dtype=np.float32)
+    return (
+        solver,
+        g_qd,
+        g_tq,
+        np.array(fd_vals, dtype=np.float32),
+        np.array([g_qd[i] for i in fd_indices], dtype=np.float32),
+    )
 
 
-def test_custom_rhs_accum_and_apply_impulses_adjoint_fd(test, device):
-    """Custom atomic-free _rhs_accum_world_par_art and _apply_impulses_world_par_dof adjoints match mirrored ref and FD."""
+def test_dense_contact_jacobian_custom_adjoint_matches_native_raw_grads(test, device):
+    """Custom _dense_contact_jacobian_adj matches native recorded kernel on raw body_q/origin/S/patch grads."""
     model = _build_multiworld_arm_box_model(device, worlds=2)
-    g_qd_prod, g_tq_prod, fd_vals, ana_vals = _run_implicit_grad(model, device, forward="production")
-    g_qd_ref, g_tq_ref, _, _ = _run_implicit_grad(model, device, forward="mirrored")
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=512, deterministic=True)
+    rng = np.random.default_rng(17)
 
-    test.assertTrue(np.all(np.isfinite(g_qd_prod)))
-    test.assertTrue(np.all(np.isfinite(g_tq_prod)))
-    test.assertLess(float(np.max(np.abs(g_qd_prod - g_qd_ref))), 5e-3)
-    test.assertLess(float(np.max(np.abs(g_tq_prod - g_tq_ref))), 5e-3)
-    # FD spot check on active contact + articulated DOFs.
-    rel_fd = float(np.linalg.norm(ana_vals - fd_vals) / (np.linalg.norm(fd_vals) + 1e-6))
-    test.assertLess(rel_fd, 5e-2)
-
-
-def test_dense_contact_jacobian_custom_adjoint_with_and_without_patches(test, device):
-    """Contact-parallel _dense_contact_jacobian_adj matches mirrored ref and FD with and without friction patches."""
-    model = _build_multiworld_arm_box_model(device, worlds=2)
     for use_patches in (False, True):
-        g_qd_prod, g_tq_prod, fd_vals, ana_vals = _run_implicit_grad(
-            model, device, forward="production", friction_patches=use_patches
+        solver = SolverSteel(
+            model,
+            iterations=24,
+            articulation_constraint_max=96,
+            nesterov_momentum=False,
+            contact_warmstart=False,
+            friction_anchor_beta=0.1 if use_patches else 0.0,
+            deterministic=wp.DeterministicMode.NOT_GUARANTEED,
+            differentiable=True,
+            differentiable_options=DifferentiableOptions(
+                pgs_adjoint="implicit",
+                forward="production",
+                implicit_regularization=1e-2,
+                contact_geometry_derivatives=False,
+            ),
         )
-        g_qd_ref, g_tq_ref, _, _ = _run_implicit_grad(model, device, forward="mirrored", friction_patches=use_patches)
-        test.assertTrue(np.all(np.isfinite(g_qd_prod)))
-        test.assertTrue(np.all(np.isfinite(g_tq_prod)))
-        test.assertLess(float(np.max(np.abs(g_qd_prod - g_qd_ref))), 5e-3)
-        test.assertLess(float(np.max(np.abs(g_tq_prod - g_tq_ref))), 5e-3)
+        test.assertFalse(solver._ordered_rows)
+        step_helper = solver._differentiable_step
+        test.assertFalse(step_helper.contact_geometry_derivatives)
+
+        s0 = model.state(requires_grad=True)
+        s1 = model.state(requires_grad=True)
+        ctrl = model.control(requires_grad=True)
+        s0.joint_q.assign(model.joint_q)
+        s0.joint_qd.assign(rng.normal(scale=0.35, size=model.joint_dof_count).astype(np.float32))
+        ctrl.joint_target_q.assign(model.joint_q)
+        newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+        contacts = pipeline.contacts()
+        for _ in range(4):
+            pipeline.collide(s0, contacts)
+            solver.step(s0, s1, ctrl, contacts, 1.0 / 60.0)
+            for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
+                wp.copy(getattr(s0, name), getattr(s1, name))
+
+        # Populate live contact/patch buffers on s1 via one taped step.
+        pipeline.collide(s0, contacts)
+        tape_prep = wp.Tape()
+        with tape_prep:
+            solver.step(s0, s1, ctrl, contacts, 1.0 / 60.0)
+        tape_prep.zero()
+
+        b = s1._steel_differentiable_buffers
+        c = b.contacts
+        route = c.forward_route
+        n_contacts = int(c.count.numpy()[0])
+        test.assertGreater(n_contacts, 0)
+        patches = bool(solver._friction_anchors_enabled and solver._friction_patches.view.enabled)
+        test.assertEqual(patches, use_patches)
+
+        pt0, pt1, nrm = c.point0, c.point1, c.normal
+        # Compare native recorded _dense_contact_jacobian vs custom _dense_contact_jacobian_adj on raw grads.
+        j_bars = {size: rng.normal(size=c.J[size].shape).astype(np.float32) for size in solver._size_groups}
+
+        has_patch_grads = bool(
+            patches and c.patch_view.point_a.grad is not None and c.patch_view.point_b.grad is not None
+        )
+
+        def _zero_raw_grads(buf, cb, zero_patch_grads):
+            buf.body_q.grad.zero_()
+            buf.articulation_origin.grad.zero_()
+            buf.joint_S_s.grad.zero_()
+            if zero_patch_grads:
+                cb.patch_view.point_a.grad.zero_()
+                cb.patch_view.point_b.grad.zero_()
+
+        # 1) Native Warp tape backward of _dense_contact_jacobian.
+        _zero_raw_grads(b, c, has_patch_grads)
+        tape_nat = wp.Tape()
+        for size in solver._size_groups:
+            with tape_nat:
+                wp.launch(
+                    steel_diff._dense_contact_jacobian,
+                    dim=(c.capacity, size),
+                    inputs=[
+                        c.count,
+                        pt0,
+                        pt1,
+                        nrm,
+                        c.shape0,
+                        c.shape1,
+                        c.margin0,
+                        c.margin1,
+                        route.slot,
+                        route.art_a,
+                        route.art_b,
+                        route.path,
+                        route.slots_needed,
+                        size,
+                        solver._articulation_response_dof_count,
+                        solver._art_group_idx,
+                        solver._articulation_dof_start,
+                        b.articulation_origin,
+                        step_helper.body_dof_chain,
+                        b.joint_S_s,
+                        model.shape_body,
+                        b.body_q,
+                        int(solver._contact_shared_anchor),
+                        steel_diff.free_rigid_friction_modes(solver),
+                        solver._free_rigid_mu_torsional,
+                        solver._free_rigid_mu_rolling,
+                        int(solver._contact_friction_shared_anchor),
+                        int(patches),
+                        c.patch_view.point_a if patches else c.patch_local_a,
+                        c.patch_view.point_b if patches else c.patch_local_b,
+                        c.patch_local_a,
+                        c.patch_local_b,
+                        c.patch_q0,
+                    ],
+                    outputs=[c.J[size]],
+                    device=device,
+                    record_tape=True,
+                )
+        for size, jb in j_bars.items():
+            c.J[size].grad.assign(jb)
+        tape_nat.backward()
+        wp.synchronize_device(device)
+        bq_nat = b.body_q.grad.numpy().copy()
+        orig_nat = b.articulation_origin.grad.numpy().copy()
+        s_nat = b.joint_S_s.grad.numpy().copy()
+        pa_nat = c.patch_view.point_a.grad.numpy().copy() if has_patch_grads else None
+        pb_nat = c.patch_view.point_b.grad.numpy().copy() if has_patch_grads else None
+        tape_nat.zero()
+
+        # 2) Custom _dense_contact_jacobian_adj via _record_dense_contact_jacobian_adjoint.
+        _zero_raw_grads(b, c, has_patch_grads)
+        tape_cus = wp.Tape()
+        with tape_cus:
+            for size in solver._size_groups:
+                step_helper._record_dense_contact_jacobian_adjoint(b, c, route, pt0, pt1, nrm, size, patches)
+        for size, jb in j_bars.items():
+            c.J[size].grad.assign(jb)
+        tape_cus.backward()
+        wp.synchronize_device(device)
+        bq_cus = b.body_q.grad.numpy().copy()
+        orig_cus = b.articulation_origin.grad.numpy().copy()
+        s_cus = b.joint_S_s.grad.numpy().copy()
+        pa_cus = c.patch_view.point_a.grad.numpy().copy() if has_patch_grads else None
+        pb_cus = c.patch_view.point_b.grad.numpy().copy() if has_patch_grads else None
+        tape_cus.zero()
+
+        # Non-vacuous check: raw gradients are genuinely nonzero and match native to <1e-4.
+        test.assertGreater(float(np.max(np.abs(bq_nat))), 1e-2)
+        test.assertGreater(float(np.max(np.abs(orig_nat))), 1e-2)
+        test.assertGreater(float(np.max(np.abs(s_nat))), 1e-2)
+        test.assertLess(float(np.max(np.abs(bq_cus - bq_nat))), 1e-4)
+        test.assertLess(float(np.max(np.abs(orig_cus - orig_nat))), 1e-4)
+        test.assertLess(float(np.max(np.abs(s_cus - s_nat))), 1e-4)
+        if has_patch_grads:
+            test.assertGreater(float(np.max(np.abs(pa_nat))) + float(np.max(np.abs(pb_nat))), 1e-2)
+            test.assertLess(float(np.max(np.abs(pa_cus - pa_nat))), 1e-4)
+            test.assertLess(float(np.max(np.abs(pb_cus - pb_nat))), 1e-4)
+
+
+def test_unordered_and_ordered_implicit_grad_fd(test, device):
+    """Unordered (NOT_GUARANTEED, custom RHS/apply/J) and ordered (RUN_TO_RUN) routes match FD and mirrored ref."""
+    model = _build_multiworld_arm_box_model(device, worlds=2)
+    # Unordered path exercises custom RHS/apply/J adjoints with patches off and on.
+    for use_patches in (False, True):
+        solver_u, g_qd_u, g_tq_u, fd_vals, ana_vals = _run_implicit_grad(
+            model,
+            device,
+            forward="production",
+            friction_patches=use_patches,
+            deterministic=wp.DeterministicMode.NOT_GUARANTEED,
+            compute_fd=True,
+        )
+        test.assertFalse(solver_u._ordered_rows)
+        test.assertTrue(np.all(np.isfinite(g_qd_u)))
+        test.assertTrue(np.all(np.isfinite(g_tq_u)))
         rel_fd = float(np.linalg.norm(ana_vals - fd_vals) / (np.linalg.norm(fd_vals) + 1e-6))
         test.assertLess(rel_fd, 5e-2)
+
+    # Ordered route parity check (no redundant FD).
+    solver_o, g_qd_o, g_tq_o, _, _ = _run_implicit_grad(
+        model,
+        device,
+        forward="production",
+        friction_patches=False,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        compute_fd=False,
+    )
+    _, g_qd_ref, g_tq_ref, _, _ = _run_implicit_grad(
+        model,
+        device,
+        forward="mirrored",
+        friction_patches=False,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        compute_fd=False,
+    )
+    test.assertTrue(solver_o._ordered_rows)
+    test.assertLess(float(np.max(np.abs(g_qd_o - g_qd_ref))), 5e-3)
+    test.assertLess(float(np.max(np.abs(g_tq_o - g_tq_ref))), 5e-3)
 
 
 def test_mf_classify_and_compact_tiled_parity(test, device):
@@ -346,9 +535,38 @@ def test_mf_gmres_fused_large_active_graph_capture(test, device):
     if not wp.get_device(device).is_cuda:
         test.skipTest("CUDA graph capture requires CUDA device")
 
-    # 7 boxes on ground plane -> >64 active contact rows per world (triggers large-active GMRES path).
+    # 7 boxes + 2-link articulated arm -> >64 active contact rows across 2 size groups (dof=2 and dof=6).
     world = newton.ModelBuilder(up_axis=newton.Axis.Z)
     world.add_ground_plane()
+    b_base = world.add_link(
+        mass=1.0,
+        inertia=wp.mat33(0.01, 0.0, 0.0, 0.0, 0.01, 0.0, 0.0, 0.0, 0.01),
+        xform=wp.transform((0.0, 0.30, 0.18), wp.quat_identity()),
+    )
+    j0 = world.add_joint_fixed(parent=-1, child=b_base)
+    b_l1 = world.add_link(mass=1.0, xform=wp.transform((0.0, 0.30, 0.08), wp.quat_identity()))
+    world.add_shape_sphere(b_l1, radius=0.04, cfg=newton.ModelBuilder.ShapeConfig(mu=0.6))
+    j1 = world.add_joint_revolute(
+        parent=b_base,
+        child=b_l1,
+        axis=(0.0, 1.0, 0.0),
+        parent_xform=wp.transform((0.0, 0.0, 0.0), wp.quat_identity()),
+        child_xform=wp.transform((0.0, 0.0, 0.10), wp.quat_identity()),
+        target_ke=60.0,
+        target_kd=6.0,
+    )
+    b_l2 = world.add_link(mass=1.0, xform=wp.transform((0.08, 0.30, 0.05), wp.quat_identity()))
+    world.add_shape_sphere(b_l2, radius=0.045, cfg=newton.ModelBuilder.ShapeConfig(mu=0.6))
+    j2 = world.add_joint_revolute(
+        parent=b_l1,
+        child=b_l2,
+        axis=(0.0, 1.0, 0.0),
+        parent_xform=wp.transform((0.08, 0.0, -0.03), wp.quat_identity()),
+        child_xform=wp.transform((0.0, 0.0, 0.0), wp.quat_identity()),
+        target_ke=60.0,
+        target_kd=6.0,
+    )
+    world.add_articulation([j0, j1, j2])
     for i in range(7):
         x = (i - 3) * 0.16
         b = world.add_body(xform=wp.transform((x, 0.0, 0.05), wp.quat_identity()), mass=1.0)
@@ -373,6 +591,7 @@ def test_mf_gmres_fused_large_active_graph_capture(test, device):
             implicit_regularization=1e-2,
         ),
     )
+    test.assertEqual(len(solver._size_groups), 2)
 
     s_init = model.state()
     s_tmp = model.state()
@@ -576,14 +795,14 @@ class TestSteelDifferentiableBwdOpt(unittest.TestCase):
 
 add_function_test(
     TestSteelDifferentiableBwdOpt,
-    "test_custom_rhs_accum_and_apply_impulses_adjoint_fd",
-    test_custom_rhs_accum_and_apply_impulses_adjoint_fd,
+    "test_dense_contact_jacobian_custom_adjoint_matches_native_raw_grads",
+    test_dense_contact_jacobian_custom_adjoint_matches_native_raw_grads,
     devices=devices,
 )
 add_function_test(
     TestSteelDifferentiableBwdOpt,
-    "test_dense_contact_jacobian_custom_adjoint_with_and_without_patches",
-    test_dense_contact_jacobian_custom_adjoint_with_and_without_patches,
+    "test_unordered_and_ordered_implicit_grad_fd",
+    test_unordered_and_ordered_implicit_grad_fd,
     devices=devices,
 )
 add_function_test(
