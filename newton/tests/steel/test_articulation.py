@@ -18,6 +18,7 @@ import newton
 from newton._src.core.types import MAXVAL
 from newton._src.solvers.steel import kernels as steel_kernels
 from newton._src.solvers.steel._testing import kernel_overrides
+from newton._src.solvers.steel.friction_patches import _CARRIED_HISTORY_FIELDS
 from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_CONNECT,
     PGS_CONSTRAINT_TYPE_CONTACT,
@@ -6136,37 +6137,106 @@ def test_sparse_direct_contact_elim_matches_the_serial_sweep(test, device):
     test.assertLess(np.linalg.norm(f_elim - f_serial), 5.0e-2 * np.linalg.norm(f_serial))
 
 
-def test_sparse_direct_contact_elim_with_nesterov_matches_the_serial_sweep(test, device):
-    """elim with ``nesterov_momentum=True``: the accelerated compact sweep converges faster on the four-bar landing.
+_LANDING_STATE_FIELDS = ("joint_q", "joint_qd", "body_q", "body_qd")
 
-    The landing of :func:`test_sparse_direct_contact_elim_matches_the_serial_sweep` with 8 contact sweeps, measured
-    against the same direct solve converged with 256 sweeps, so the comparison isolates the sweep's convergence from
-    how the direct solve and the serial sweep differ (that test bounds the latter). With momentum the body origins stay
-    within 0.15 mm through the landing and 0.05 mm at rest (on an RTX PRO 6000: 0.083 / 0.025 mm on the dense solve,
-    0.028 / 0.028 mm on the block solve), below 0.6x and 0.5x of the plain sweep's deviations at the same count
-    (0.17 / 0.094 and 0.23 / 0.089 mm). Two worlds per warp keep their own momentum history and land where one world per
-    warp does, and every foot carries load.
+
+def _four_bar_landing_steps(device, overrides, starts=None, steps=240, nesterov_momentum=None):
+    """Record the landing of :func:`_build_landing_four_bar`, or take one step from each of its recorded states.
+
+    Without ``starts``, the landing is stepped and the state each step starts from is recorded: joint and body
+    coordinates and velocities, and the friction patches' carried history (anchors, tangent impulses, previous body
+    poses), the only solver state that crosses steps here (elim has no contact warm start, and the mass matrix is
+    refreshed every step). With ``starts``, each recorded state is restored and stepped once; contacts are regenerated
+    from it by a run-to-run deterministic pipeline, so a step depends only on the state it starts from.
+    Returns the solver, the recorded states and ``joint_qd`` [rad/s or m/s, depending on joint type] after each step.
+    """
+    model = _build_landing_four_bar(device)
+    with kernel_overrides(overrides):
+        solver = SolverSteel(
+            model,
+            iterations=2,
+            update_mass_matrix_interval=1,
+            articulation_constraint_max=256,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            nesterov_momentum=nesterov_momentum,
+        )
+    patches = solver._friction_patches
+    history = [getattr(patches.previous, name) for name in sorted(_CARRIED_HISTORY_FIELDS)] + [patches.previous_q]
+    pipe = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+    contacts = pipe.contacts()
+    state_0, state_1 = model.state(), model.state()
+    control = model.control()
+    record = starts is None
+    if record:
+        newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+        starts = []
+    joint_qd = []
+    for step in range(steps):
+        state = [getattr(state_0, name) for name in _LANDING_STATE_FIELDS] + history
+        if record:
+            starts.append([a.numpy() for a in state])
+        else:
+            for a, saved in zip(state, starts[step], strict=True):
+                a.assign(saved)
+        state_0.clear_forces()
+        pipe.collide(state_0, contacts)
+        solver.step(state_0, state_1, control, contacts, 1.0 / 120.0)
+        joint_qd.append(state_1.joint_qd.numpy())
+        if record:
+            state_0, state_1 = state_1, state_0
+    np.testing.assert_array_equal(solver._closure_direct_sparse.status.numpy(), 0)
+    return solver, starts, np.asarray(joint_qd)
+
+
+def test_sparse_direct_contact_elim_with_nesterov_converges_faster_per_step(test, device):
+    """elim with ``nesterov_momentum=True``: the accelerated compact sweep converges faster, step by step.
+
+    The four-bar landing of :func:`test_sparse_direct_contact_elim_matches_the_serial_sweep` is recorded with 256
+    contact sweeps. From every recorded state one step is taken with 8 and with 16 sweeps, and its ``joint_qd`` is
+    compared with the 256-sweep step from the same state, so each step measures the sweep's convergence alone (whole
+    trajectories also measure when the feet touch down, which a tiny early difference shifts). Per step the error is
+    the largest over the DOFs; its mean over the landing with momentum must stay below 0.6x the plain sweep's at 8
+    sweeps and 0.25x at 16, and at 256 sweeps momentum must reach the plain sweep's fixed point within 1e-3. On an RTX
+    PRO 6000 with Warp 1.19.0, 1.20.0 and a 1.20 dev build, on both the dense and the block solve, the ratios are
+    0.39-0.40 and 0.10-0.11 and the fixed points agree within 1.7e-4. A momentum step lost from the kernel gives ratios
+    of exactly 1; extrapolating the velocity image but not the impulses gives 1.5-1.6 at 16 sweeps and stays 0.14 off
+    at 256. Two worlds per warp keep their own momentum history and land where one world per warp does, and every
+    foot carries load.
     """
     converged = {**_SPARSE_ELIM, "closure_direct_contact_sweeps": 256}
-    _, reference, _ = _four_bar_drop(device, converged, iterations=2)
+    _, starts, recorded = _four_bar_landing_steps(device, converged)
 
-    def landing(g, nesterov):
-        overrides = {**_SPARSE_ELIM, "closure_direct_contact_sweeps": 8, "closure_compact_worlds_per_warp": g}
-        solver, bodies, last = _four_bar_drop(device, overrides, iterations=2, nesterov_momentum=nesterov)
+    def one_step_each(sweeps, nesterov):
+        overrides = {**_SPARSE_ELIM, "closure_direct_contact_sweeps": sweeps}
+        solver, _, joint_qd = _four_bar_landing_steps(device, overrides, starts, nesterov_momentum=nesterov)
         test.assertEqual(solver._nesterov_momentum, nesterov)
-        np.testing.assert_array_equal(solver._closure_direct_sparse.status.numpy(), 0)
-        return bodies, last, np.linalg.norm(bodies - reference, axis=2).max(axis=1)
+        return joint_qd
 
-    _, _, plain = landing(1, False)
-    bodies, last, accelerated = landing(1, True)
-    test.assertLess(accelerated.max(), 1.5e-4)
-    test.assertLess(accelerated[-1], 5.0e-5)
-    test.assertLess(accelerated.max(), 0.6 * plain.max())
-    test.assertLess(accelerated[-1], 0.5 * plain[-1])
+    # Stepped from the restored states in reverse order, the converged steps repeat the recorded ones exactly: nothing
+    # but the restored state carries over between steps.
+    _, _, reference = _four_bar_landing_steps(device, converged, starts[::-1], nesterov_momentum=False)
+    reference = reference[::-1]
+    np.testing.assert_array_equal(reference, recorded)
+
+    def mean_error(joint_qd):  # the largest DOF error of each step, averaged over the steps
+        return np.abs(joint_qd - reference).max(axis=1).mean()
+
+    for sweeps, ratio in ((8, 0.6), (16, 0.25)):
+        plain, accelerated = mean_error(one_step_each(sweeps, False)), mean_error(one_step_each(sweeps, True))
+        test.assertLess(accelerated, ratio * plain, msg=f"{sweeps} sweeps: {accelerated:.3g} vs plain {plain:.3g}")
+    np.testing.assert_allclose(one_step_each(256, True), reference, rtol=0.0, atol=1.0e-3)
+
+    def landing(g):
+        overrides = {**_SPARSE_ELIM, "closure_direct_contact_sweeps": 8, "closure_compact_worlds_per_warp": g}
+        solver, bodies, last = _four_bar_drop(device, overrides, iterations=2, nesterov_momentum=True)
+        np.testing.assert_array_equal(solver._closure_direct_sparse.status.numpy(), 0)
+        return bodies, last
+
+    bodies, last = landing(1)
     for w, a in enumerate(last["contact"]):
         test.assertEqual(len(a), 4, msg=f"world {w}")
         test.assertTrue(np.all(a > 0.0), msg=f"world {w}: {a}")
-    packed, _, _ = landing(2, True)
+    packed, _ = landing(2)
     np.testing.assert_allclose(packed, bodies, rtol=0.0, atol=1.0e-6)
 
 
@@ -7004,7 +7074,7 @@ for _name in (
     "test_sparse_direct_closure_solve_sizes_shared_memory_from_the_device",
     "test_sparse_direct_closure_solve_rejects_mimic_rows",
     "test_sparse_direct_contact_elim_matches_the_serial_sweep",
-    "test_sparse_direct_contact_elim_with_nesterov_matches_the_serial_sweep",
+    "test_sparse_direct_contact_elim_with_nesterov_converges_faster_per_step",
     "test_sparse_direct_joint_rows_match_the_serial_sweep",
     "test_sparse_direct_contact_responses_match_float64",
     "test_sparse_direct_contact_elim_is_translation_invariant",
@@ -7027,7 +7097,7 @@ for _name in (
     "test_sparse_direct_closure_solve_matches_with_the_articulated_body_solve",
     "test_sparse_direct_closure_solve_keeps_moving_scissors_finite",
     "test_sparse_direct_contact_elim_matches_the_serial_sweep",
-    "test_sparse_direct_contact_elim_with_nesterov_matches_the_serial_sweep",
+    "test_sparse_direct_contact_elim_with_nesterov_converges_faster_per_step",
     "test_sparse_direct_joint_rows_match_the_serial_sweep",
     "test_sparse_direct_contact_responses_match_float64",
     "test_sparse_direct_contact_elim_is_translation_invariant",
