@@ -1,0 +1,175 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""Regression, parity, and finite-difference tests for Steel differentiable backward optimizations."""
+
+import unittest
+
+import numpy as np
+import warp as wp
+
+import newton
+from newton._src.solvers.steel import (
+    differentiable_implicit_mf as implicit_mf,
+)
+from newton._src.solvers.steel import (
+    differentiable_rows_adjoint as rows_adj,
+)
+from newton._src.solvers.steel.differentiable import DifferentiableOptions
+from newton.solvers import SolverSteel
+from newton.tests.unittest_utils import add_function_test, get_test_devices
+
+
+def _build_multiworld_arm_box_model(device, worlds: int = 2, friction_mu: float = 0.6):
+    """Build a multi-world scene with an articulated 2-link arm and a free box on a ground plane."""
+    world = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    world.add_ground_plane()
+
+    # Articulated 2-link arm (size group dof=2) pushing near a free box (size group dof=6).
+    b_base = world.add_link(
+        mass=1.0,
+        inertia=wp.mat33(0.01, 0.0, 0.0, 0.0, 0.01, 0.0, 0.0, 0.0, 0.01),
+        xform=wp.transform((0.0, 0.0, 0.20), wp.quat_identity()),
+    )
+    j0 = world.add_joint_fixed(parent=-1, child=b_base)
+    b_l1 = world.add_link(mass=1.0, xform=wp.transform((0.12, 0.0, 0.20), wp.quat_identity()))
+    world.add_shape_capsule(b_l1, radius=0.03, half_height=0.08, cfg=newton.ModelBuilder.ShapeConfig(mu=friction_mu))
+    j1 = world.add_joint_revolute(
+        parent=b_base,
+        child=b_l1,
+        axis=(0.0, 1.0, 0.0),
+        parent_xform=wp.transform((0.0, 0.0, 0.0), wp.quat_identity()),
+        child_xform=wp.transform((-0.10, 0.0, 0.0), wp.quat_identity()),
+        target_ke=80.0,
+        target_kd=8.0,
+    )
+    b_l2 = world.add_link(mass=1.0, xform=wp.transform((0.24, 0.0, 0.08), wp.quat_identity()))
+    world.add_shape_sphere(b_l2, radius=0.045, cfg=newton.ModelBuilder.ShapeConfig(mu=friction_mu))
+    j2 = world.add_joint_revolute(
+        parent=b_l1,
+        child=b_l2,
+        axis=(0.0, 1.0, 0.0),
+        parent_xform=wp.transform((0.10, 0.0, 0.0), wp.quat_identity()),
+        child_xform=wp.transform((-0.08, 0.0, 0.0), wp.quat_identity()),
+        target_ke=80.0,
+        target_kd=8.0,
+    )
+    world.add_articulation([j0, j1, j2])
+
+    # Free box resting on the ground plane in contact with the arm tip.
+    b_box = world.add_body(xform=wp.transform((0.28, 0.0, 0.055), wp.quat_identity()), mass=1.0)
+    world.add_shape_box(b_box, hx=0.05, hy=0.05, hz=0.05, cfg=newton.ModelBuilder.ShapeConfig(mu=friction_mu))
+
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.replicate(world, worlds)
+    return builder.finalize(device=device, requires_grad=True)
+
+
+def _run_implicit_grad(model, device, *, forward: str, friction_patches: bool = False, steps: int = 2):
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=512, deterministic=True)
+    solver = SolverSteel(
+        model,
+        iterations=32,
+        articulation_constraint_max=96,
+        nesterov_momentum=False,
+        contact_warmstart=False,
+        friction_anchor_beta=0.1 if friction_patches else 0.0,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        differentiable=True,
+        differentiable_options=DifferentiableOptions(
+            pgs_adjoint="implicit",
+            forward=forward,
+            implicit_regularization=1e-2,
+        ),
+    )
+    states = [model.state(requires_grad=True) for _ in range(steps + 1)]
+    ctrl = model.control(requires_grad=True)
+    rng = np.random.default_rng(11)
+    qd0 = (rng.normal(scale=0.35, size=model.joint_dof_count)).astype(np.float32)
+    target_q = model.joint_q.numpy().copy()
+    states[0].joint_q.assign(model.joint_q)
+    states[0].joint_qd.assign(qd0)
+    ctrl.joint_target_q.assign(target_q)
+    newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+
+    # Run 4 settle steps into active contact so the taped window has active impulses.
+    contacts = pipeline.contacts()
+    for _ in range(4):
+        pipeline.collide(states[0], contacts)
+        solver.step(states[0], states[1], ctrl, contacts, 1.0 / 60.0)
+        for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
+            wp.copy(getattr(states[0], name), getattr(states[1], name))
+
+    q_init = states[0].joint_q.numpy().copy()
+    qd_init = states[0].joint_qd.numpy().copy()
+    w_qd = rng.normal(size=model.joint_dof_count).astype(np.float32)
+
+    step_contacts = [pipeline.contacts() for _ in range(steps)]
+    tape = wp.Tape()
+    with tape:
+        for k in range(steps):
+            pipeline.collide(states[k], step_contacts[k])
+            solver.step(states[k], states[k + 1], ctrl, step_contacts[k], 1.0 / 60.0)
+    states[-1].joint_qd.grad.assign(w_qd)
+    tape.backward()
+    wp.synchronize_device(device)
+    g_qd = states[0].joint_qd.grad.numpy().copy()
+    g_tq = ctrl.joint_target_q.grad.numpy().copy()
+
+    # Finite-difference spot check on 3 representative DOFs (arm joint + box linear/angular).
+    eps = 1e-4
+    fd_indices = [0, 2, 4]
+    fd_vals = []
+    for idx in fd_indices:
+        vals = []
+        for sign in (+1.0, -1.0):
+            s_cur = model.state()
+            s_nxt = model.state()
+            qd_p = qd_init.copy()
+            qd_p[idx] += sign * eps
+            s_cur.joint_q.assign(q_init)
+            s_cur.joint_qd.assign(qd_p)
+            newton.eval_fk(model, s_cur.joint_q, s_cur.joint_qd, s_cur)
+            solver.reset(s_cur)
+            c_fd = pipeline.contacts()
+            for _ in range(steps):
+                pipeline.collide(s_cur, c_fd)
+                solver.step(s_cur, s_nxt, ctrl, c_fd, 1.0 / 60.0)
+                s_cur, s_nxt = s_nxt, s_cur
+            wp.synchronize_device(device)
+            vals.append(float(np.dot(s_cur.joint_qd.numpy(), w_qd)))
+        fd_vals.append((vals[0] - vals[1]) / (2.0 * eps))
+    return g_qd, g_tq, np.array(fd_vals, dtype=np.float32), np.array([g_qd[i] for i in fd_indices], dtype=np.float32)
+
+
+def test_custom_rhs_accum_and_apply_impulses_adjoint_fd(test, device):
+    """Custom atomic-free _rhs_accum_world_par_art and _apply_impulses_world_par_dof adjoints match mirrored ref and FD."""
+    model = _build_multiworld_arm_box_model(device, worlds=2)
+    g_qd_prod, g_tq_prod, fd_vals, ana_vals = _run_implicit_grad(model, device, forward="production")
+    g_qd_ref, g_tq_ref, _, _ = _run_implicit_grad(model, device, forward="mirrored")
+
+    test.assertTrue(np.all(np.isfinite(g_qd_prod)))
+    test.assertTrue(np.all(np.isfinite(g_tq_prod)))
+    test.assertLess(float(np.max(np.abs(g_qd_prod - g_qd_ref))), 5e-3)
+    test.assertLess(float(np.max(np.abs(g_tq_prod - g_tq_ref))), 5e-3)
+    # FD spot check on active contact + articulated DOFs.
+    rel_fd = float(np.linalg.norm(ana_vals - fd_vals) / (np.linalg.norm(fd_vals) + 1e-6))
+    test.assertLess(rel_fd, 5e-2)
+
+
+devices = get_test_devices()
+
+
+class TestSteelDifferentiableBwdOpt(unittest.TestCase):
+    pass
+
+
+add_function_test(
+    TestSteelDifferentiableBwdOpt,
+    "test_custom_rhs_accum_and_apply_impulses_adjoint_fd",
+    test_custom_rhs_accum_and_apply_impulses_adjoint_fd,
+    devices=devices,
+)
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

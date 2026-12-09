@@ -1635,7 +1635,9 @@ class DifferentiableStep:
                 ],
                 outputs=[c.rhs],
                 device=device,
+                record_tape=False,
             )
+            self._record_rhs_adjoint(c.J[size], v_hat, all_rows, size, None, c.rhs)
 
         rhs = c.rhs_restituted
         row_w = c.row_w_restituted
@@ -1771,7 +1773,7 @@ class DifferentiableStep:
             self._record_barrier_adjoint(b, c, all_rows, rhs, row_w, dt)
         for size in solver._size_groups:
             n_arts = solver._n_arts_by_size[size]
-            ordered = solver._ordered_rows
+            use_custom_adj = size in self.world_groups_by_size
             wp.launch(
                 _apply_impulses_world_par_dof,
                 dim=n_arts * size,
@@ -1788,9 +1790,9 @@ class DifferentiableStep:
                 ],
                 outputs=[c.v_out],
                 device=device,
-                record_tape=not ordered,
+                record_tape=not use_custom_adj,
             )
-            if ordered:
+            if use_custom_adj:
                 self._record_apply_impulses_adjoint(c.Y[size], c.impulses[-1], all_rows, size, v_hat, c.v_out)
         wp.copy(c.prev_row_count, all_rows)
         pool = c.shared_row_grad_pool
@@ -2070,15 +2072,17 @@ class DifferentiableStep:
                 outputs=[v_hat.grad],
                 device=device,
             )
-            wp.launch(
-                rows_adjoint.pass_through_adjoint,
-                dim=rhs_out.shape,
-                inputs=[row_count, rhs_out.grad],
-                outputs=[rhs_in.grad],
-                device=device,
-            )
+            if rhs_in is not None:
+                wp.launch(
+                    rows_adjoint.pass_through_adjoint,
+                    dim=rhs_out.shape,
+                    inputs=[row_count, rhs_out.grad],
+                    outputs=[rhs_in.grad],
+                    device=device,
+                )
 
-        tape.record_func(backward, [J, v_hat, rhs_in, rhs_out])
+        arrays = [J, v_hat, rhs_out] if rhs_in is None else [J, v_hat, rhs_in, rhs_out]
+        tape.record_func(backward, arrays)
 
     def _record_apply_impulses_adjoint(self, Y, impulses, row_count, size, v_hat, v_out) -> None:
         """Record the atomic-free adjoint of one size group's v_out = v_hat + Y impulses."""
