@@ -1949,7 +1949,8 @@ class SolverSteel(SolverBase, CouplingInterface):
       moved. Any other
       DISTANCE joint raises :class:`NotImplementedError` when limits are enabled, whatever its
       current bounds, since bounds are read every step. Joint limits are ignored by default, with a construction
-      warning when a tree DOF has a finite limit; ``enable_joint_limits=False`` ignores them silently.
+      warning when a dynamic tree DOF this solver simulates has a finite limit; ``enable_joint_limits=False`` ignores
+      them silently.
       Joint velocity limits (:attr:`~newton.Model.joint_velocity_limit`) are enforced as rows when
       ``enable_joint_velocity_limits`` is set.
     - Experimental dry joint friction: with ``enable_joint_friction=True``,
@@ -2638,7 +2639,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 anchor-distance bounds of root DISTANCE joints, as unilateral rows. When ``False``
                 or ``None`` (the default), all of these limits are ignored and use no
                 ``articulation_constraint_max`` capacity; with ``None`` the constructor also warns
-                if a tree PRISMATIC, REVOLUTE or D6 DOF has a limit below ``MAXVAL`` in magnitude.
+                if a tree PRISMATIC, REVOLUTE or D6 DOF has a limit below ``MAXVAL`` in magnitude, leaving
+                out DOFs that are kinematic at construction and joints another coupled entry simulates.
                 The attribute reads ``False`` for both. Ignoring limits by default matches the Steel
                 reference implementation this solver is ported from.
             joint_limit_activation_gap: Distance from a finite position limit [m or rad] at
@@ -5413,13 +5415,17 @@ class SolverSteel(SolverBase, CouplingInterface):
                 rows[int(art_to_world[art])] += int(np.sum(per_dof[start : start + size]))
 
     def _warn_ignored_joint_limits(self, model) -> None:
-        """Warn that the finite position limits of tree joint DOFs are ignored, if any DOF has one."""
+        """Warn that the finite position limits of dynamic tree joint DOFs are ignored, if any DOF has one."""
         if not model.joint_count:
             return
         limit_joint = np.isin(
             model.joint_type.numpy(), (int(JointType.PRISMATIC), int(JointType.REVOLUTE), int(JointType.D6))
         ) & (model.joint_articulation.numpy() >= 0)
-        limit_dof = np.repeat(limit_joint, np.diff(model.joint_qd_start.numpy()))
+        if isinstance(model, ModelView):
+            # Another coupled entry or the coupling algorithm simulates these joints.
+            limit_joint[model.coupling_disabled_joints.numpy()] = False
+        # Limits cannot move a kinematic DOF, so only DOFs dynamic at construction count.
+        limit_dof = np.repeat(limit_joint, np.diff(model.joint_qd_start.numpy())) & (self._kinematic_dof_mask_host == 0)
         # Bounds at or beyond the builder's unlimited default MAXVAL get no row when limits are enabled.
         finite = (np.abs(model.joint_limit_lower.numpy()) < MAXVAL) | (np.abs(model.joint_limit_upper.numpy()) < MAXVAL)
         limited = int(np.count_nonzero(limit_dof & finite))

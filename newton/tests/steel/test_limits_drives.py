@@ -371,6 +371,51 @@ def test_disabled_finite_joint_limits_warn_at_construction(test, device):
     test.assertFalse([w for w in caught if IGNORED_JOINT_LIMITS_WARNING in str(w.message)])
 
 
+def test_ignored_limits_warning_counts_only_simulated_dynamic_dofs(test, device):
+    """Leave kinematic DOFs and joints another coupled entry simulates out of the ignored-limits warning."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    root = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    child = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    builder.add_shape_box(root, hx=0.1, hy=0.1, hz=0.1)
+    builder.add_shape_box(child, hx=0.1, hy=0.1, hz=0.1)
+    free = builder.add_joint_free(root)
+    hinge = builder.add_joint_revolute(root, child, axis=newton.Axis.Z, limit_lower=-0.1, limit_upper=0.1)
+    builder.add_articulation([free, hinge])
+    kinematic = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), is_kinematic=True)
+    pin = builder.add_joint_revolute(-1, kinematic, axis=newton.Axis.Z, limit_lower=-0.1, limit_upper=0.1)
+    builder.add_articulation([pin])
+    model = builder.finalize(device=device)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        SolverSteel(model)
+    ignored = [str(w.message) for w in caught if IGNORED_JOINT_LIMITS_WARNING in str(w.message)]
+    test.assertEqual(len(ignored), 1, ignored)
+    test.assertIn("of 1 joint DOF(s)", ignored[0])
+
+    # The entry that owns the hinge enables limits; the other entry still holds the hinge, disabled.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        solver = SolverCoupled(
+            model=model,
+            entries=[
+                SolverCoupled.Entry(
+                    name="root", solver=SolverSteel, bodies=[root, kinematic], joints=[free, pin], shapes=[0, 1]
+                ),
+                SolverCoupled.Entry(
+                    name="hinge",
+                    solver=lambda view: SolverSteel(view, enable_joint_limits=True),
+                    bodies=[child],
+                    joints=[hinge],
+                ),
+            ],
+        )
+    test.assertFalse([str(w.message) for w in caught if IGNORED_JOINT_LIMITS_WARNING in str(w.message)])
+    root_view = solver.view("root")
+    test.assertFalse(bool(root_view.joint_enabled.numpy()[hinge]))
+    np.testing.assert_array_equal(root_view.coupling_disabled_joints.numpy(), [hinge])
+
+
 def _build_default_limit_chain(device, count: int, limit: float | None = None):
     """Build ``count`` independent revolute links with ``+/-limit``, or the builder's default (+/-1e10) limits."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -841,6 +886,10 @@ for _name, _func in (
     ("test_disabled_joint_limits_are_not_enforced", test_disabled_joint_limits_are_not_enforced),
     ("test_disabled_joint_limits_build_no_rows", test_disabled_joint_limits_build_no_rows),
     ("test_disabled_finite_joint_limits_warn_at_construction", test_disabled_finite_joint_limits_warn_at_construction),
+    (
+        "test_ignored_limits_warning_counts_only_simulated_dynamic_dofs",
+        test_ignored_limits_warning_counts_only_simulated_dynamic_dofs,
+    ),
 ):
     add_function_test(TestSteelJointLimitActivationGap, _name, _func, devices=all_devices)
 
