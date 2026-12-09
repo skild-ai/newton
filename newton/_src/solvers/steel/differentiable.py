@@ -6005,14 +6005,18 @@ def _prepare_contact_geometry(
         if t0 == _GEO_CAPSULE:
             ax0 = wp.quat_rotate(wp.transform_get_rotation(S0), wp.vec3(0.0, 0.0, 1.0))
             hh0 = shape_scale[s0][1]
-            Xa = _body_xform(body_a, body_q)
-            n_loc0 = wp.quat_rotate_inv(wp.transform_get_rotation(Xa), contact_normal[c])
-            p0_surf = point0[c] + margin0[c] * n_loc0
-            proj0 = wp.dot(p0_surf - c0, ax0)
-            if (kind == 1 or kind == 4) and wp.abs(proj0) <= hh0 + 1.0e-4 * wp.max(shape_scale[s0][0], hh0):
-                geom_kind[c] = 0
-                return
-            seg0 = c0 + wp.clamp(proj0, -hh0, hh0) * ax0
+            if kind == 1 or kind == 4:
+                Xa = _body_xform(body_a, body_q)
+                n_loc0 = wp.quat_rotate_inv(wp.transform_get_rotation(Xa), contact_normal[c])
+                p0_surf = point0[c] + margin0[c] * n_loc0
+                proj0_surf = wp.dot(p0_surf - c0, ax0)
+                if wp.abs(proj0_surf) <= hh0 + 1.0e-4 * wp.max(shape_scale[s0][0], hh0):
+                    geom_kind[c] = 0
+                    return
+                seg0 = c0 + wp.clamp(proj0_surf, -hh0, hh0) * ax0
+            else:
+                proj0 = wp.dot(point0[c] - c0, ax0)
+                seg0 = c0 + wp.clamp(proj0, -hh0, hh0) * ax0
         else:
             seg0 = c0
     elif t0 == _GEO_PLANE:
@@ -6028,14 +6032,18 @@ def _prepare_contact_geometry(
         if t1 == _GEO_CAPSULE:
             ax1 = wp.quat_rotate(wp.transform_get_rotation(S1), wp.vec3(0.0, 0.0, 1.0))
             hh1 = shape_scale[s1][1]
-            Xb = _body_xform(body_b, body_q)
-            n_loc1 = wp.quat_rotate_inv(wp.transform_get_rotation(Xb), contact_normal[c])
-            p1_surf = point1[c] - margin1[c] * n_loc1
-            proj1 = wp.dot(p1_surf - c1, ax1)
-            if (kind == 1 or kind == 5) and wp.abs(proj1) <= hh1 + 1.0e-4 * wp.max(shape_scale[s1][0], hh1):
-                geom_kind[c] = 0
-                return
-            seg1 = c1 + wp.clamp(proj1, -hh1, hh1) * ax1
+            if kind == 1 or kind == 5:
+                Xb = _body_xform(body_b, body_q)
+                n_loc1 = wp.quat_rotate_inv(wp.transform_get_rotation(Xb), contact_normal[c])
+                p1_surf = point1[c] - margin1[c] * n_loc1
+                proj1_surf = wp.dot(p1_surf - c1, ax1)
+                if wp.abs(proj1_surf) <= hh1 + 1.0e-4 * wp.max(shape_scale[s1][0], hh1):
+                    geom_kind[c] = 0
+                    return
+                seg1 = c1 + wp.clamp(proj1_surf, -hh1, hh1) * ax1
+            else:
+                proj1 = wp.dot(point1[c] - c1, ax1)
+                seg1 = c1 + wp.clamp(proj1, -hh1, hh1) * ax1
         else:
             seg1 = c1
     elif t1 == _GEO_PLANE:

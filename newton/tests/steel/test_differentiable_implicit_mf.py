@@ -1932,6 +1932,112 @@ def test_contact_geometry_short_capsule_side_fd(test, device):
     test.assertAlmostEqual(analytic_dz, fd_dz, delta=1.0e-3)
 
 
+def test_contact_geometry_capsule_plane_both_endpoints_fd(test, device):
+    """Pitched capsule with both endpoints on a dynamic plane matches pitch FD in both shape orders."""
+    for plane_first in (True, False):
+        world = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        r = 0.1
+        hh = 0.2
+        pitch = 1.4
+        # Place capsule so both endpoints penetrate the z=0 plane (lowest at z ~ -0.044, highest at z ~ -0.010).
+        cap_z = 0.088
+        if plane_first:
+            b_plane = world.add_body(
+                xform=wp.transform((0.0, 0.0, 0.0), wp.quat_identity()),
+                mass=10.0,
+                inertia=wp.mat33(np.eye(3, dtype=np.float32)),
+            )
+            world.add_shape_plane(body=b_plane, width=0.0, length=0.0, cfg=newton.ModelBuilder.ShapeConfig(mu=0.3))
+            b_cap = world.add_body(
+                xform=wp.transform((0.0, 0.0, cap_z), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), pitch)),
+                mass=1.0,
+            )
+            world.add_shape_capsule(b_cap, radius=r, half_height=hh, cfg=newton.ModelBuilder.ShapeConfig(mu=0.3))
+            cap_q_off, cap_qd_off = 7, 6
+        else:
+            b_cap = world.add_body(
+                xform=wp.transform((0.0, 0.0, cap_z), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), pitch)),
+                mass=1.0,
+            )
+            world.add_shape_capsule(b_cap, radius=r, half_height=hh, cfg=newton.ModelBuilder.ShapeConfig(mu=0.3))
+            b_plane = world.add_body(
+                xform=wp.transform((0.0, 0.0, 0.0), wp.quat_identity()),
+                mass=10.0,
+                inertia=wp.mat33(np.eye(3, dtype=np.float32)),
+            )
+            world.add_shape_plane(body=b_plane, width=0.0, length=0.0, cfg=newton.ModelBuilder.ShapeConfig(mu=0.3))
+            cap_q_off, cap_qd_off = 0, 0
+
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        builder.replicate(world, 1)
+        model = builder.finalize(device=device, requires_grad=True)
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=True)
+        solver = SolverSteel(
+            model,
+            iterations=32,
+            articulation_constraint_max=32,
+            nesterov_momentum=False,
+            contact_warmstart=False,
+            friction_anchor_beta=0.0,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            differentiable=True,
+            differentiable_options=DifferentiableOptions(
+                pgs_adjoint="implicit",
+                forward="production",
+                implicit_regularization=0.0,
+                contact_geometry_derivatives=True,
+            ),
+        )
+
+        q0 = model.joint_q.numpy().copy()
+        qd0 = np.zeros(12, dtype=np.float32)
+        qd0[cap_qd_off + 2] = -1.5
+        seed = np.zeros(12, dtype=np.float32)
+        seed[cap_qd_off + 4] = 1.0  # omega_y of capsule
+
+        def _step(q_in, tape=None):
+            s0 = model.state(requires_grad=tape is not None)
+            s1 = model.state(requires_grad=tape is not None)
+            ctrl = model.control(requires_grad=tape is not None)
+            s0.joint_q.assign(q_in)
+            s0.joint_qd.assign(qd0)
+            newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+            contacts = pipeline.contacts()
+            pipeline.collide(s0, contacts)
+            if tape is not None:
+                with tape:
+                    solver.step(s0, s1, ctrl, contacts, 1.0 / 120.0)
+            else:
+                solver.step(s0, s1, ctrl, contacts, 1.0 / 120.0)
+            return s0, s1, int(contacts.rigid_contact_count.numpy()[0])
+
+        eps = 1.0e-3
+        qp, qm = q0.copy(), q0.copy()
+        rot_p = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), pitch + eps)
+        rot_m = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), pitch - eps)
+        qp[cap_q_off + 3 : cap_q_off + 7] = [rot_p[0], rot_p[1], rot_p[2], rot_p[3]]
+        qm[cap_q_off + 3 : cap_q_off + 7] = [rot_m[0], rot_m[1], rot_m[2], rot_m[3]]
+        dq_vec = (qp - qm) / (2.0 * eps)
+
+        tape = wp.Tape()
+        s0, s1, n_contacts = _step(q0, tape=tape)
+        test.assertGreaterEqual(n_contacts, 2, f"Expected both capsule endpoints contacting (plane_first={plane_first})")
+        s1.joint_qd.grad.assign(seed)
+        tape.backward()
+        wp.synchronize_device(device)
+        ad_pitch = float(np.dot(s0.joint_q.grad.numpy(), dq_vec))
+
+        _, sp, _ = _step(qp)
+        _, sm, _ = _step(qm)
+        fd_pitch = float(np.dot(seed, sp.joint_qd.numpy() - sm.joint_qd.numpy()) / (2.0 * eps))
+        test.assertGreater(abs(fd_pitch), 0.1, f"Expected nonzero pitch sensitivity, got {fd_pitch}")
+        test.assertLess(
+            abs(ad_pitch - fd_pitch) / abs(fd_pitch),
+            0.02,
+            f"Capsule-plane both-endpoints pitch AD {ad_pitch:.5f} vs FD {fd_pitch:.5f} (plane_first={plane_first})",
+        )
+
+
 class TestSteelDifferentiableImplicitMF(unittest.TestCase):
     pass
 
@@ -2085,6 +2191,12 @@ add_function_test(
     TestSteelDifferentiableImplicitMF,
     "test_contact_geometry_box_ellipsoid_excluded_from_box_face",
     test_contact_geometry_box_ellipsoid_excluded_from_box_face,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableImplicitMF,
+    "test_contact_geometry_capsule_plane_both_endpoints_fd",
+    test_contact_geometry_capsule_plane_both_endpoints_fd,
     devices=devices,
 )
 
