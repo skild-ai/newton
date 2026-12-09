@@ -213,6 +213,7 @@ _NONFINITE_ADJOINT = wp.constant(2)
 _FORWARD_UNCONVERGED = wp.constant(16)
 _FORWARD_LAYOUT = wp.constant(32)
 _BARRIER_BAND_DROPPED = wp.constant(64)
+_IMPLICIT_LEAST_SQUARES = wp.constant(128)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -387,6 +388,9 @@ class DifferentiableDiagnostics:
     dropped rows; the world's adjoint misses those rows."""
     BARRIER_BAND_DROPPED = int(_BARRIER_BAND_DROPPED)
     """Flag bit: backward-only band contacts of this world exceeded :attr:`DifferentiableOptions.barrier_band_rows`."""
+    IMPLICIT_LEAST_SQUARES = int(_IMPLICIT_LEAST_SQUARES)
+    """Flag bit: the rank-deficient implicit adjoint received an incompatible right-hand side and returned the
+    equilibrated least-squares projection."""
 
     adjoint_out: wp.array[wp.float32]
     """Norm of the world's adjoints of the output state's joint and body coordinates and velocities when the
@@ -2261,6 +2265,7 @@ class DifferentiableStep:
         lam = c.impulses[-1]
         regularization, tolerance = self.implicit_regularization, self.implicit_slide_tolerance
         error = b.diagnostics().implicit_error if self.world_diagnostics else None
+        diag_flags = b.diagnostics().flags if self.world_diagnostics else None
         regularize = int(solver._regularization_enabled)
         torsion = int(solver._contact_torsion_enabled)
         patches = int(solver._friction_anchors_enabled)
@@ -2774,7 +2779,15 @@ class DifferentiableStep:
                     scratch["singular_flag"],
                     scratch["rank_def_flag"],
                 ],
-                outputs=[scratch["b_bar"], rhs.grad, c.diag.grad, self.implicit_status, self.implicit_rank_deficient, error],
+                outputs=[
+                    scratch["b_bar"],
+                    rhs.grad,
+                    c.diag.grad,
+                    self.implicit_status,
+                    self.implicit_rank_deficient,
+                    error,
+                    diag_flags,
+                ],
                 device=device,
             )
 

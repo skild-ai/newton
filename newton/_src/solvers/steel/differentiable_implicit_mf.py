@@ -41,6 +41,8 @@ from .differentiable_implicit import (
     spin_slide_entry,
 )
 from .friction import friction_pair_candidate
+
+IMPLICIT_LEAST_SQUARES = wp.constant(128)
 from .kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
@@ -2099,6 +2101,7 @@ def mf_compute_b_bar(
     status: wp.array[int],
     rank_def_status: wp.array[int],
     error: wp.array[float],
+    flags: wp.array[int],
 ):
     """Compute b_bar = -B^T u, accumulate rhs_bar and row_diag_bar, poison unsupported/failed worlds."""
     world = wp.tid()
@@ -2122,6 +2125,8 @@ def mf_compute_b_bar(
         wp.atomic_add(rank_def_status, 0, dropped)
     if (rdef & 65536) != 0:
         wp.atomic_add(rank_def_status, 1, 1)
+        if flags:
+            wp.atomic_or(flags, world, IMPLICIT_LEAST_SQUARES)
 
     for i in range(m):
         cls = row_class[world, i]

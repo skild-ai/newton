@@ -2038,6 +2038,115 @@ def test_contact_geometry_capsule_plane_both_endpoints_fd(test, device):
         )
 
 
+def test_implicit_least_squares_diagnostic_flag(test, device):
+    """4-corner redundant contact system sets IMPLICIT_LEAST_SQUARES only for an incompatible seed."""
+    from types import SimpleNamespace
+
+    from newton._src.solvers.steel.differentiable import DifferentiableDiagnostics, DifferentiableStep
+    from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_MIMIC
+
+    # 4 coplanar corners at (+-1, +-1): J has rank 3 with nullspace [1, -1, -1, 1].
+    L_4corner = np.array(
+        [
+            [1.0, -1.0, -1.0, 0.0],
+            [1.0, 1.0, -1.0, 0.0],
+            [1.0, -1.0, 1.0, 0.0],
+            [1.0, 1.0, 1.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    C_4corner = L_4corner @ L_4corner.T
+
+    def _arr(data, dtype=wp.float32, grad=False):
+        return wp.array(np.asarray(data, dtype=np.float32 if dtype == wp.float32 else np.int32), dtype=dtype, device=device, requires_grad=grad)
+
+    def _zeros(shape, dtype=wp.float32, grad=False):
+        return wp.zeros(shape, dtype=dtype, device=device, requires_grad=grad)
+
+    def _run(seed_vec, tiled):
+        n = 4
+        step = object.__new__(DifferentiableStep)
+        step.solver = SimpleNamespace(
+            model=SimpleNamespace(device=device),
+            _world_count=1,
+            _size_groups=[n],
+            _n_arts_by_size={n: 1},
+            _group_to_art={n: _arr([0], wp.int32)},
+            _art_to_world=_arr([0], wp.int32),
+            _iterations=1,
+            _regularization_enabled=False,
+            _contact_torsion_enabled=False,
+            _friction_anchors_enabled=False,
+        )
+        step.world_groups_by_size = {n: (_arr([0, 1], wp.int32), _arr([0], wp.int32))}
+        step._mf_implicit_scratch = None
+        step.implicit_regularization = 0.0
+        step.implicit_slide_tolerance = 1.0e-3
+        step.implicit_refinement = 0
+        step.world_diagnostics = True
+        step.production_forward = True
+        step._tiled_sweeps = tiled
+        step.implicit_status = _zeros(2, wp.int32)
+        step.implicit_rank_deficient = _zeros(2, wp.int32)
+
+        diag_flags = _zeros(1, wp.int32)
+        diag_err = _zeros(1, wp.float32)
+        diag = SimpleNamespace(flags=diag_flags, implicit_error=diag_err)
+
+        lam = _arr(np.ones((1, n), dtype=np.float32), grad=True)
+        c = SimpleNamespace(
+            rows=n,
+            J={n: _arr(L_4corner[None], grad=True)},
+            Y={n: _arr(L_4corner[None], grad=True)},
+            diag=_arr(np.diag(C_4corner)[None], grad=True),
+            diag_raw=_arr(np.diag(C_4corner)[None]),
+            impulses=[None, lam],
+            row_type=_arr(np.full((1, n), PGS_CONSTRAINT_TYPE_MIMIC, dtype=np.int32), wp.int32),
+            row_parent=_zeros((1, n), wp.int32),
+            row_mu=_zeros((1, n)),
+            torsion_group=_zeros((1, n), wp.int32),
+            torsion_radius=_zeros((1, n)),
+            ring=_zeros((1, n), wp.int32),
+        )
+        rhs = _arr(np.zeros((1, n), dtype=np.float32), grad=True)
+        count = _arr([n], wp.int32)
+        row_w = _zeros((1, n))
+        buf = SimpleNamespace(diagnostics=lambda: diag)
+
+        tape = wp.Tape()
+        with tape:
+            step._record_implicit_adjoint(buf, c, count, rhs, row_w)
+        lam.grad.assign(np.asarray(seed_vec, dtype=np.float32)[None])
+        tape.backward()
+        wp.synchronize_device(device)
+        return (
+            int(diag_flags.numpy()[0]),
+            step.implicit_status.numpy().tolist(),
+            step.implicit_rank_deficient.numpy().tolist(),
+            -rhs.grad.numpy()[0].copy(),
+        )
+
+    tiled_modes = (False, True) if wp.get_device(device).is_cuda else (False,)
+    for tiled in tiled_modes:
+        # Consistent seeds (orthogonal to nullspace [1, -1, -1, 1]) must NOT set IMPLICIT_LEAST_SQUARES.
+        for consistent_seed in ([1.0, 1.0, 1.0, 1.0], [1.0, -1.0, 1.0, -1.0]):
+            flags, status, rd, u = _run(consistent_seed, tiled)
+            test.assertEqual(status, [0, 0])
+            test.assertEqual(rd, [1, 0])
+            test.assertEqual(flags & DifferentiableDiagnostics.IMPLICIT_LEAST_SQUARES, 0)
+            test.assertTrue(np.all(np.isfinite(u)))
+
+        # Incompatible seed in the nullspace [1, -1, -1, 1] MUST set IMPLICIT_LEAST_SQUARES.
+        flags, status, rd, u = _run([1.0, -1.0, -1.0, 1.0], tiled)
+        test.assertEqual(status, [0, 0])
+        test.assertEqual(rd, [1, 1])
+        test.assertEqual(
+            flags & DifferentiableDiagnostics.IMPLICIT_LEAST_SQUARES,
+            DifferentiableDiagnostics.IMPLICIT_LEAST_SQUARES,
+        )
+        test.assertTrue(np.all(np.isfinite(u)))
+
+
 class TestSteelDifferentiableImplicitMF(unittest.TestCase):
     pass
 
@@ -2197,6 +2306,12 @@ add_function_test(
     TestSteelDifferentiableImplicitMF,
     "test_contact_geometry_capsule_plane_both_endpoints_fd",
     test_contact_geometry_capsule_plane_both_endpoints_fd,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableImplicitMF,
+    "test_implicit_least_squares_diagnostic_flag",
+    test_implicit_least_squares_diagnostic_flag,
     devices=devices,
 )
 
