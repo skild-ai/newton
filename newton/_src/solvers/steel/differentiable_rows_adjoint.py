@@ -189,6 +189,15 @@ def hinv_jt_adjoint_rows(
     g, row = wp.tid()
     if row >= row_count[art_to_world[group_to_art[g]]]:
         return
+    any_nz = int(0)
+    for i in range(n):
+        if Y_bar[g, row, i] != 0.0:
+            any_nz = 1
+    if any_nz == 0:
+        for i in range(n):
+            Wt[g, row, i] = 0.0
+            U[g, row, i] = 0.0
+        return
     for i in range(n):
         value = Y_bar[g, row, i]
         for k in range(i):
@@ -235,7 +244,12 @@ def hinv_jt_adjoint_factor(
     m = row_count[art_to_world[group_to_art[g]]]
     total = float(0.0)
     for r in range(m):
-        total += U[g, r, a] * Z[g, r, b] + Y[g, r, a] * Wt[g, r, b]
+        u_a = U[g, r, a]
+        if u_a != 0.0:
+            total += u_a * Z[g, r, b]
+        w_b = Wt[g, r, b]
+        if w_b != 0.0:
+            total += Y[g, r, a] * w_b
     L_bar[g, a, b] = L_bar[g, a, b] - total
 
 

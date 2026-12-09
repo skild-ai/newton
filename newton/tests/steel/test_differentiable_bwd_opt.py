@@ -217,6 +217,67 @@ def test_mf_classify_and_compact_tiled_parity(test, device):
             test.assertEqual(int(r2a_out[w, row_idx]), -1)
 
 
+def test_hinv_jt_adjoint_sparse_y_bar_parity(test, device):
+    """Early-skip of zero Y_bar rows zeroes U/Wt properly and matches exact analytical J_bar and L_bar."""
+    n_arts, rows, n = 2, 16, 6
+    rng = np.random.default_rng(19)
+    L_np = np.zeros((n_arts, n, n), dtype=np.float32)
+    for g in range(n_arts):
+        A = rng.normal(size=(n, n)).astype(np.float32)
+        H = A @ A.T + 2.0 * np.eye(n, dtype=np.float32)
+        L_np[g] = np.linalg.cholesky(H).astype(np.float32)
+    Y_np = rng.normal(size=(n_arts, rows, n)).astype(np.float32)
+    Y_bar_np = np.zeros((n_arts, rows, n), dtype=np.float32)
+    # Only 4 of 16 rows are nonzero; the rest must be skipped and zeroed in U/Wt.
+    nz_rows = [1, 5, 9, 14]
+    Y_bar_np[:, nz_rows, :] = rng.normal(size=(n_arts, len(nz_rows), n)).astype(np.float32)
+
+    L_wp = wp.array(L_np, dtype=wp.float32, device=device)
+    Y_wp = wp.array(Y_np, dtype=wp.float32, device=device)
+    Y_bar_wp = wp.array(Y_bar_np, dtype=wp.float32, device=device)
+    group_to_art = wp.array(np.arange(n_arts, dtype=np.int32), dtype=wp.int32, device=device)
+    art_to_world = wp.array(np.arange(n_arts, dtype=np.int32), dtype=wp.int32, device=device)
+    row_count = wp.array(np.full(n_arts, rows, dtype=np.int32), dtype=wp.int32, device=device)
+    # Pre-fill U/Wt with non-zero sentinels to verify zero Y_bar rows still clear U/Wt.
+    U_wp = wp.full((n_arts, rows, n), 99.0, dtype=wp.float32, device=device)
+    Wt_wp = wp.full((n_arts, rows, n), -99.0, dtype=wp.float32, device=device)
+    Z_wp = wp.zeros((n_arts, rows, n), dtype=wp.float32, device=device)
+    J_bar_wp = wp.zeros((n_arts, rows, n), dtype=wp.float32, device=device)
+    L_bar_wp = wp.zeros((n_arts, n, n), dtype=wp.float32, device=device)
+
+    wp.launch(
+        rows_adj.hinv_jt_adjoint_rows,
+        dim=(n_arts, rows),
+        inputs=[L_wp, Y_wp, Y_bar_wp, group_to_art, art_to_world, row_count, n],
+        outputs=[U_wp, Wt_wp, Z_wp, J_bar_wp],
+        device=device,
+    )
+    wp.launch(
+        rows_adj.hinv_jt_adjoint_factor,
+        dim=(n_arts, n, n),
+        inputs=[Y_wp, U_wp, Wt_wp, Z_wp, group_to_art, art_to_world, row_count],
+        outputs=[L_bar_wp],
+        device=device,
+    )
+    wp.synchronize_device(device)
+
+    J_bar_out = J_bar_wp.numpy()
+    L_bar_out = L_bar_wp.numpy()
+    for g in range(n_arts):
+        Lg = L_np[g].astype(np.float64)
+        L_bar_ref = np.zeros((n, n), dtype=np.float64)
+        for r in range(rows):
+            yb = Y_bar_np[g, r].astype(np.float64)
+            y = Y_np[g, r].astype(np.float64)
+            w = np.linalg.solve(Lg, yb)
+            u = np.linalg.solve(Lg.T, w)
+            z = Lg.T @ y
+            test.assertLess(float(np.max(np.abs(J_bar_out[g, r] - u))), 1e-5)
+            L_bar_ref -= np.outer(u, z) + np.outer(y, w)
+        tril = np.tril(np.ones((n, n), dtype=bool))
+        test.assertLess(float(np.max(np.abs(L_bar_out[g][tril] - L_bar_ref[tril]))), 1e-4)
+
+
 devices = get_test_devices()
 
 
@@ -240,6 +301,12 @@ add_function_test(
     TestSteelDifferentiableBwdOpt,
     "test_mf_classify_and_compact_tiled_parity",
     test_mf_classify_and_compact_tiled_parity,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableBwdOpt,
+    "test_hinv_jt_adjoint_sparse_y_bar_parity",
+    test_hinv_jt_adjoint_sparse_y_bar_parity,
     devices=devices,
 )
 
