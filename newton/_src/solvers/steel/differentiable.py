@@ -287,8 +287,9 @@ class DifferentiableOptions:
     world_diagnostics: bool = False
     """Record per-world adjoint norms and non-finite flags for every step; read them with
     :meth:`~newton.solvers.SolverSteel.differentiable_diagnostics`."""
-    contact_geometry_derivatives: bool = True
-    """Differentiate analytic contact witnesses and turning normals (sphere, capsule, plane, box) wrt body_q."""
+    contact_geometry_derivatives: bool = False
+    """Differentiate analytic contact witnesses and turning normals (sphere, capsule, plane, box) wrt body_q. Skipped
+    automatically when the model contains no supported shape pair."""
     zero_nonfinite_adjoints: bool = False
     """Drop a step's contribution to a world's input-state and control adjoints when the backward leaves it with a
     non-finite one, so one diverged world cannot spread NaN to the batch. Requires :attr:`world_diagnostics`."""
@@ -590,7 +591,11 @@ class DifferentiableStep:
         # Cumulative [dropped_rank_sum, incompatible_rhs_worlds] for compact QR solves.
         self.implicit_rank_deficient = wp.zeros(2, dtype=wp.int32, device=device)
         self.world_diagnostics = options.world_diagnostics
-        self.contact_geometry_derivatives = options.contact_geometry_derivatives and options.pgs_adjoint == "implicit"
+        self.contact_geometry_derivatives = (
+            options.contact_geometry_derivatives
+            and options.pgs_adjoint == "implicit"
+            and _model_supports_contact_geometry(model)
+        )
         self.zero_nonfinite_adjoints = options.zero_nonfinite_adjoints
         self.production_forward = options.forward == "production"
         # The production forward gathers the default step's final impulses and differentiates no sweep.
@@ -5710,6 +5715,31 @@ _GEO_SPHERE = wp.constant(3)
 _GEO_CAPSULE = wp.constant(4)
 _GEO_BOX = wp.constant(7)
 _GEO_CONVEX_MESH = wp.constant(10)
+
+
+def _model_supports_contact_geometry(model: Model) -> bool:
+    """Return True if ``model`` can form a shape pair with analytic contact-geometry derivatives."""
+    if model.shape_count == 0 or model.shape_type is None:
+        return False
+    types = model.shape_type.numpy()
+    if np.any((types == int(_GEO_SPHERE)) | (types == int(_GEO_CAPSULE))):
+        return True
+    box_mask = types == int(_GEO_BOX)
+    if not np.any(box_mask):
+        return False
+    if np.any(types == int(_GEO_CONVEX_MESH)):
+        return True
+    if model.shape_world is None:
+        return int(np.count_nonzero(box_mask)) >= 2
+    box_worlds = model.shape_world.numpy()[box_mask]
+    global_boxes = int(np.count_nonzero(box_worlds < 0))
+    if global_boxes >= 2 or (global_boxes == 1 and len(box_worlds) >= 2):
+        return True
+    local_boxes = box_worlds[box_worlds >= 0]
+    if local_boxes.size < 2:
+        return False
+    _, counts = np.unique(local_boxes, return_counts=True)
+    return bool(np.any(counts >= 2))
 
 
 @wp.func

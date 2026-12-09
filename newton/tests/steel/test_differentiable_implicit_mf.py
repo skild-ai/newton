@@ -2147,6 +2147,47 @@ def test_implicit_least_squares_diagnostic_flag(test, device):
         test.assertTrue(np.all(np.isfinite(u)))
 
 
+def test_contact_geometry_skips_box_plane_only_model(test, device):
+    """contact_geometry_derivatives defaults to False and skips BOX-PLANE-only models even when enabled."""
+    test.assertFalse(DifferentiableOptions().contact_geometry_derivatives)
+
+    # 1. BOX-PLANE only (1 box per world + ground plane): skipped even when enabled.
+    w_bp = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    b = w_bp.add_body(xform=wp.transform((0.0, 0.0, 0.1), wp.quat_identity()), mass=1.0)
+    w_bp.add_shape_box(b, hx=0.05, hy=0.05, hz=0.05)
+    b_bp = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    b_bp.add_ground_plane()
+    b_bp.replicate(w_bp, 4)
+    m_bp = b_bp.finalize(device=device, requires_grad=True)
+    s_bp = SolverSteel(
+        m_bp,
+        differentiable=True,
+        differentiable_options=DifferentiableOptions(
+            pgs_adjoint="implicit", forward="production", contact_geometry_derivatives=True
+        ),
+    )
+    test.assertFalse(s_bp._differentiable_step.contact_geometry_derivatives)
+
+    # 2. Two boxes in the same world: stays enabled when requested.
+    w_bb = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    b0 = w_bb.add_body(xform=wp.transform((0.0, 0.0, 0.1), wp.quat_identity()), mass=1.0)
+    w_bb.add_shape_box(b0, hx=0.05, hy=0.05, hz=0.05)
+    b1 = w_bb.add_body(xform=wp.transform((0.0, 0.0, 0.25), wp.quat_identity()), mass=1.0)
+    w_bb.add_shape_box(b1, hx=0.05, hy=0.05, hz=0.05)
+    b_bb = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    b_bb.add_ground_plane()
+    b_bb.replicate(w_bb, 2)
+    m_bb = b_bb.finalize(device=device, requires_grad=True)
+    s_bb = SolverSteel(
+        m_bb,
+        differentiable=True,
+        differentiable_options=DifferentiableOptions(
+            pgs_adjoint="implicit", forward="production", contact_geometry_derivatives=True
+        ),
+    )
+    test.assertTrue(s_bb._differentiable_step.contact_geometry_derivatives)
+
+
 class TestSteelDifferentiableImplicitMF(unittest.TestCase):
     pass
 
@@ -2312,6 +2353,12 @@ add_function_test(
     TestSteelDifferentiableImplicitMF,
     "test_implicit_least_squares_diagnostic_flag",
     test_implicit_least_squares_diagnostic_flag,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableImplicitMF,
+    "test_contact_geometry_skips_box_plane_only_model",
+    test_contact_geometry_skips_box_plane_only_model,
     devices=devices,
 )
 
