@@ -640,7 +640,10 @@ def test_matrix_free_shared_row_grad_pool_multistep_replay(test, device):
         deterministic=wp.DeterministicMode.RUN_TO_RUN,
         differentiable=True,
         differentiable_options=DifferentiableOptions(
-            pgs_adjoint="implicit", forward="production", implicit_regularization=1e-2
+            pgs_adjoint="implicit",
+            forward="production",
+            implicit_regularization=1e-2,
+            share_y_across_steps=True,
         ),
     )
     solver_ref = SolverSteel(

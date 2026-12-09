@@ -451,6 +451,69 @@ def test_mf_gmres_fused_large_active_graph_capture(test, device):
     test.assertLess(float(np.max(np.abs(g_qd_graph - g_qd_eager))), 5e-4)
 
 
+def test_per_step_y_buffers_and_share_y_across_steps_option(test, device):
+    """Per-step Y buffers (default) and share_y_across_steps=True produce matching gradients with expected buffer sharing."""
+    model = _build_multiworld_arm_box_model(device, worlds=2)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=512, deterministic=True)
+    rng = np.random.default_rng(43)
+    qd0 = rng.normal(scale=0.35, size=model.joint_dof_count).astype(np.float32)
+    w_qd = rng.normal(size=model.joint_dof_count).astype(np.float32)
+
+    def _run(share_y: bool):
+        solver = SolverSteel(
+            model,
+            iterations=24,
+            articulation_constraint_max=96,
+            nesterov_momentum=False,
+            contact_warmstart=False,
+            friction_anchor_beta=0.0,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            differentiable=True,
+            differentiable_options=DifferentiableOptions(
+                pgs_adjoint="implicit",
+                forward="production",
+                implicit_regularization=1e-2,
+                share_y_across_steps=share_y,
+            ),
+        )
+        states = [model.state(requires_grad=True) for _ in range(4)]
+        ctrl = model.control(requires_grad=True)
+        states[0].joint_q.assign(model.joint_q)
+        states[0].joint_qd.assign(qd0)
+        newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+        step_contacts = [pipeline.contacts() for _ in range(3)]
+        tape = wp.Tape()
+        with tape:
+            for k in range(3):
+                pipeline.collide(states[k], step_contacts[k])
+                solver.step(states[k], states[k + 1], ctrl, step_contacts[k], 1.0 / 60.0)
+        states[-1].joint_qd.grad.assign(w_qd)
+        tape.backward()
+        wp.synchronize_device(device)
+        bufs = [states[k]._steel_differentiable_buffers.contacts for k in (1, 2, 3)]
+        return states[0].joint_qd.grad.numpy().copy(), bufs
+
+    g_per_step, bufs_per_step = _run(share_y=False)
+    g_shared, bufs_shared = _run(share_y=True)
+
+    # Default (share_y_across_steps=False): distinct per-step Y buffers.
+    for b in bufs_per_step:
+        test.assertFalse(b.y_is_shared)
+    for size in bufs_per_step[0].Y:
+        ptrs = {b.Y[size].ptr for b in bufs_per_step}
+        test.assertEqual(len(ptrs), 3)
+
+    # Opt-out (share_y_across_steps=True): single shared Y buffer across all steps.
+    for b in bufs_shared:
+        test.assertTrue(b.y_is_shared)
+    for size in bufs_shared[0].Y:
+        ptrs = {b.Y[size].ptr for b in bufs_shared}
+        test.assertEqual(len(ptrs), 1)
+
+    test.assertTrue(np.all(np.isfinite(g_per_step)))
+    test.assertLess(float(np.max(np.abs(g_per_step - g_shared))), 1e-5)
+
+
 devices = get_test_devices()
 
 
@@ -492,6 +555,12 @@ add_function_test(
     TestSteelDifferentiableBwdOpt,
     "test_mf_gmres_fused_large_active_graph_capture",
     test_mf_gmres_fused_large_active_graph_capture,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableBwdOpt,
+    "test_per_step_y_buffers_and_share_y_across_steps_option",
+    test_per_step_y_buffers_and_share_y_across_steps_option,
     devices=devices,
 )
 

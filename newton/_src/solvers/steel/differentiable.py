@@ -316,6 +316,8 @@ class DifferentiableOptions:
     match differences of the forward more closely."""
     forward_refine_sweeps: int = 16
     """Plain sweeps of ``forward_residual_policy="refine"``."""
+    share_y_across_steps: bool = False
+    """Share one ``Y = H^-1 J^T`` buffer across steps (recomputing ``Y`` in backward to save VRAM on long horizons)."""
 
     def __post_init__(self):
         if self.pgs_adjoint not in ("unrolled", "truncated", "implicit", "barrier"):
@@ -556,6 +558,7 @@ class DifferentiableStep:
         self._mf_implicit_scratch = None
         self._y_tmp_scratch = {}
         self._shared_Y = {}
+        self.share_y_across_steps = options.share_y_across_steps
         self._shared_row_grad_pools = {}
         self._hinv_adjoint_scratch = {}
         self._torsion_gather_scratch = None
@@ -1802,24 +1805,25 @@ class DifferentiableStep:
             def _prepare_row_backward():
                 pool.zero_active(solver)
                 wp.copy(pool.prev_row_count, all_rows)
-                for size in solver._size_groups:
-                    wp.launch(
-                        _hinv_jt_dense,
-                        dim=(solver._n_arts_by_size[size], rows),
-                        inputs=[
-                            b.L[size],
-                            c.J[size],
-                            solver._group_to_art[size],
-                            solver._art_to_world,
-                            all_rows,
-                            size,
-                            rows,
-                            y_tmp[size],
-                        ],
-                        outputs=[c.Y[size]],
-                        device=device,
-                        record_tape=False,
-                    )
+                if c.y_is_shared:
+                    for size in solver._size_groups:
+                        wp.launch(
+                            _hinv_jt_dense,
+                            dim=(solver._n_arts_by_size[size], rows),
+                            inputs=[
+                                b.L[size],
+                                c.J[size],
+                                solver._group_to_art[size],
+                                solver._art_to_world,
+                                all_rows,
+                                size,
+                                rows,
+                                y_tmp[size],
+                            ],
+                            outputs=[c.Y[size]],
+                            device=device,
+                            record_tape=False,
+                        )
 
             tape.record_func(_prepare_row_backward, [])
         return c.v_out
@@ -5241,13 +5245,23 @@ class _ContactBuffers:
                 arr = wp.zeros((n_arts, rows, size), dtype=wp.float32, device=device)
                 arr.grad = pool.J_grad[size]
                 self.J[size] = arr
-            self.Y = owner._ensure_shared_Y(rows, pool)
+            if owner.share_y_across_steps:
+                self.Y = owner._ensure_shared_Y(rows, pool)
+                self.y_is_shared = True
+            else:
+                for size in solver._size_groups:
+                    n_arts = solver._n_arts_by_size[size]
+                    y_arr = wp.zeros((n_arts, rows, size), dtype=wp.float32, device=device)
+                    y_arr.grad = pool.Y_grad[size]
+                    self.Y[size] = y_arr
+                self.y_is_shared = False
             self.shared_row_grad_pool = pool
         else:
             for size in solver._size_groups:
                 n_arts = solver._n_arts_by_size[size]
                 self.J[size] = zeros((n_arts, rows, size))
                 self.Y[size] = zeros((n_arts, rows, size))
+            self.y_is_shared = False
             self.shared_row_grad_pool = None
         self.gradients.allocate()
 
