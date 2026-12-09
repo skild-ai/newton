@@ -2523,7 +2523,7 @@ class DifferentiableStep:
                 world_group_start, world_groups = self.world_groups_by_size[size]
                 wp.launch(
                     implicit_mf.mf_compact_accum_C,
-                    dim=(worlds, compact_m, compact_m),
+                    dim=(worlds, compact_m),
                     inputs=[
                         c.J[size],
                         c.Y[size],
@@ -3259,7 +3259,7 @@ class DifferentiableStep:
                 world_group_start, world_groups = self.world_groups_by_size[size]
                 wp.launch(
                     implicit_mf.mf_compact_accum_C,
-                    dim=(worlds, compact_m, compact_m),
+                    dim=(worlds, compact_m),
                     inputs=[
                         c.J[size],
                         c.Y[size],

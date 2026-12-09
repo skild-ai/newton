@@ -278,6 +278,68 @@ def test_hinv_jt_adjoint_sparse_y_bar_parity(test, device):
         test.assertLess(float(np.max(np.abs(L_bar_out[g][tril] - L_bar_ref[tril]))), 1e-4)
 
 
+def test_mf_compact_accum_c_symmetry_and_parity(test, device):
+    """mf_compact_accum_C produces exact symmetric C_small matching sum_g J[g, act] @ Y[g, act]^T."""
+    worlds, max_rows, compact_m = 3, 24, implicit_mf.COMPACT_MAX
+    rng = np.random.default_rng(29)
+    active_count_np = np.array([0, 7, 14], dtype=np.int32)
+    unsupported_np = np.zeros(worlds, dtype=np.int32)
+    active_rows_np = np.zeros((worlds, max_rows), dtype=np.int32)
+    for w in range(worlds):
+        if active_count_np[w] > 0:
+            active_rows_np[w, : active_count_np[w]] = np.sort(
+                rng.choice(max_rows, size=active_count_np[w], replace=False)
+            )
+
+    active_count = wp.array(active_count_np, dtype=wp.int32, device=device)
+    unsupported = wp.array(unsupported_np, dtype=wp.int32, device=device)
+    active_rows = wp.array(active_rows_np, dtype=wp.int32, device=device)
+    C_small = wp.full((worlds, compact_m, compact_m), 7.0, dtype=wp.float32, device=device)
+
+    # Accumulate across two size groups (dof=6 and dof=9) with SPD H_inv so J @ Y^T is symmetric.
+    C_ref = np.zeros((worlds, compact_m, compact_m), dtype=np.float64)
+    for g_idx, n_dofs in enumerate((6, 9)):
+        J_np = rng.normal(size=(worlds, max_rows, n_dofs)).astype(np.float32)
+        Y_np = np.zeros_like(J_np)
+        for w in range(worlds):
+            A = rng.normal(size=(n_dofs, n_dofs)).astype(np.float32)
+            H_inv = (A @ A.T + np.eye(n_dofs, dtype=np.float32)).astype(np.float32)
+            Y_np[w] = J_np[w] @ H_inv
+            m = active_count_np[w]
+            if m > 0:
+                idx = active_rows_np[w, :m]
+                C_ref[w, :m, :m] += J_np[w, idx].astype(np.float64) @ Y_np[w, idx].astype(np.float64).T
+
+        wgs = wp.array(np.arange(worlds + 1, dtype=np.int32), dtype=wp.int32, device=device)
+        wg = wp.array(np.arange(worlds, dtype=np.int32), dtype=wp.int32, device=device)
+        wp.launch(
+            implicit_mf.mf_compact_accum_C,
+            dim=(worlds, compact_m),
+            inputs=[
+                wp.array(J_np, dtype=wp.float32, device=device),
+                wp.array(Y_np, dtype=wp.float32, device=device),
+                wgs,
+                wg,
+                active_count,
+                unsupported,
+                active_rows,
+                n_dofs,
+                1 if g_idx == 0 else 0,
+            ],
+            outputs=[C_small],
+            device=device,
+        )
+    wp.synchronize_device(device)
+    C_out = C_small.numpy()
+    for w in range(worlds):
+        m = active_count_np[w]
+        if m == 0:
+            continue
+        sub = C_out[w, :m, :m]
+        np.testing.assert_array_equal(sub, sub.T)
+        test.assertLess(float(np.max(np.abs(sub - C_ref[w, :m, :m]))), 1e-4)
+
+
 devices = get_test_devices()
 
 
@@ -307,6 +369,12 @@ add_function_test(
     TestSteelDifferentiableBwdOpt,
     "test_hinv_jt_adjoint_sparse_y_bar_parity",
     test_hinv_jt_adjoint_sparse_y_bar_parity,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableBwdOpt,
+    "test_mf_compact_accum_c_symmetry_and_parity",
+    test_mf_compact_accum_c_symmetry_and_parity,
     devices=devices,
 )
 

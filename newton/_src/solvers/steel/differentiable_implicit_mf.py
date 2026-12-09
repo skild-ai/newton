@@ -577,21 +577,26 @@ def mf_compact_accum_C(
     first_group: int,
     C_small: wp.array3d[float],
 ):
-    """Accumulate C_small[world, a, b] = sum_{g in world} J[g, row_a] . Y[g, row_b] for m_act <= 64."""
-    world, a, b = wp.tid()
+    """Accumulate symmetric C_small[world, a, b] = sum_{g in world} J[g, row_a] . Y[g, row_b] for m_act <= 64."""
+    world, b = wp.tid()
     m_act = active_count[world]
     if m_act == 0 or m_act > COMPACT_MAX or unsupported_flag[world] > 0:
         return
-    if a >= m_act or b >= m_act:
+    if b >= m_act:
         return
-    row_a = active_rows[world, a]
     row_b = active_rows[world, b]
-    total = float(0.0) if first_group != 0 else C_small[world, a, b]
-    for e in range(world_group_start[world], world_group_start[world + 1]):
-        g = world_groups[e]
-        for d in range(n_dofs):
-            total += J[g, row_a, d] * Y[g, row_b, d]
-    C_small[world, a, b] = total
+    g_start = world_group_start[world]
+    g_end = world_group_start[world + 1]
+    for a in range(b, m_act):
+        row_a = active_rows[world, a]
+        total = float(0.0) if first_group != 0 else C_small[world, a, b]
+        for e in range(g_start, g_end):
+            g = world_groups[e]
+            for d in range(n_dofs):
+                total += J[g, row_a, d] * Y[g, row_b, d]
+        C_small[world, a, b] = total
+        if b < a:
+            C_small[world, b, a] = total
 
 
 @wp.func
