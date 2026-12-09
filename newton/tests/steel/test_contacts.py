@@ -4765,8 +4765,9 @@ def test_nesterov_momentum_keeps_a_large_mimic_star_stable(test, device):
     test.assertTrue(local_solver._local_internal_fast_path)
     test.assertEqual(local_solver._local_internal_fast_path, local_off._local_internal_fast_path)
 
-    small_model = build_star(3)
-    test.assertFalse(SolverSteel(small_model, nesterov_momentum=True)._symmetric_momentum)
+    # Five followers, as in a parallel gripper's linkage, keep per-sweep momentum; six pair their sweeps.
+    test.assertFalse(SolverSteel(build_star(6), nesterov_momentum=True)._symmetric_momentum)
+    test.assertTrue(SolverSteel(build_star(7), nesterov_momentum=True)._symmetric_momentum)
 
 
 def test_nesterov_momentum_mimic_star_is_per_world(test, device):
@@ -4853,7 +4854,7 @@ def test_nesterov_momentum_tracks_runtime_equality_enabled(test, device):
     model = builder.finalize(device=device)
     n_eq = sliders - 1
     eq_enabled = np.zeros(n_eq, dtype=bool)
-    eq_enabled[:2] = True  # Only the 2 chain rows active -> max degree 2 (< 3)
+    eq_enabled[:2] = True  # Only the 2 chain rows active -> max degree 2, below the star threshold
     model.mujoco.equality_constraint_enabled.assign(eq_enabled)
 
     # Physics check first: with only the 2 chain rows active, 2 sweeps on (0, 0, 4) must stay forward-only (1, 1.5, 1.5).
@@ -4884,6 +4885,98 @@ def test_nesterov_momentum_tracks_runtime_equality_enabled(test, device):
     test.assertLess(np.max(np.abs(qd - 4.8333)), 5.0e-3)
 
 
+def test_nesterov_momentum_drives_gripper_mimic_linkage(test, device):
+    """A parallel gripper's five mimic joints squeezing a box keep per-sweep momentum and track their leader."""
+    builder = newton.ModelBuilder()
+    pad = newton.ModelBuilder.ShapeConfig(mu=1.0, gap=0.002, density=0.0)
+    hand = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 1.0e-3))
+    joints = [builder.add_joint_fixed(-1, hand, parent_xform=wp.transform((0.0, 0.0, 0.166), wp.quat_identity()))]
+    inertia = wp.mat33(np.eye(3) * 2.0e-6)
+    driver, followers = -1, []
+    # Each side: an outer knuckle, an inner finger carrying the pad and an inner knuckle, all mimicking the left
+    # outer knuckle; the inner fingers counter-rotate to keep the pads parallel.
+    for side in (-1.0, 1.0):
+        drive = newton.ModelBuilder.JointDofConfig(
+            axis=(0.0, side, 0.0),
+            limit_lower=0.0,
+            limit_upper=0.8,
+            target_ke=40.0,
+            target_kd=0.5,
+            armature=1.0e-3,
+            effort_limit=2.0,
+            actuator_mode=newton.JointTargetMode.POSITION,
+        )
+        passive = newton.ModelBuilder.JointDofConfig(
+            axis=(0.0, side, 0.0), limit_lower=-0.8, limit_upper=0.8, armature=1.0e-4
+        )
+        outer = builder.add_link(mass=0.023, inertia=inertia)
+        outer_joint = builder.add_joint_revolute(
+            hand,
+            outer,
+            parent_xform=wp.transform((side * 0.0306, 0.0, -0.066), wp.quat_identity()),
+            axis=drive if side < 0.0 else passive,
+        )
+        inner = builder.add_link(mass=0.0225, inertia=inertia)
+        builder.add_shape_box(
+            inner,
+            xform=wp.transform((-side * 0.008, 0.0, -0.02), wp.quat_identity()),
+            hx=0.004,
+            hy=0.011,
+            hz=0.018,
+            cfg=pad,
+        )
+        inner_joint = builder.add_joint_revolute(
+            outer, inner, parent_xform=wp.transform((0.0, 0.0, -0.05), wp.quat_identity()), axis=passive
+        )
+        knuckle = builder.add_link(mass=0.022, inertia=inertia)
+        knuckle_joint = builder.add_joint_revolute(
+            hand, knuckle, parent_xform=wp.transform((side * 0.013, 0.0, -0.07), wp.quat_identity()), axis=passive
+        )
+        joints += [outer_joint, inner_joint, knuckle_joint]
+        if side < 0.0:
+            driver = outer_joint
+        else:
+            followers.append((outer_joint, 1.0))
+        followers += [(inner_joint, -1.0), (knuckle_joint, 1.0)]
+    builder.add_articulation(joints)
+    for joint, coefficient in followers:
+        builder.set_joint_mimic(joint, driver, coeffs=(0.0, coefficient))
+    builder.add_shape_box(
+        -1, xform=wp.transform((0.0, 0.0, 0.03), wp.quat_identity()), hx=0.015, hy=0.02, hz=0.03, cfg=pad
+    )
+    model = builder.finalize(device=device)
+    q_start = builder.joint_q_start
+    pairs = [(q_start[joint], coefficient) for joint, coefficient in followers]
+
+    def squeeze_mimic_error(momentum: bool) -> float:
+        solver = SolverSteel(model, iterations=8, nesterov_momentum=momentum)
+        pipeline = newton.CollisionPipeline(model)
+        contacts = pipeline.contacts()
+        s0, s1 = model.state(), model.state()
+        control = model.control()
+        target = model.joint_target_q.numpy()
+        error = 0.0
+        for frame in range(75):
+            # Close onto the box over half a second, then hold the squeeze.
+            target[q_start[driver]] = 0.25 * min(frame / 30.0, 1.0)
+            control.joint_target_q.assign(target)
+            for _ in range(4):
+                pipeline.collide(s0, contacts)
+                solver.step(s0, s1, control, contacts, 1.0 / 240.0)
+                s0, s1 = s1, s0
+            q = s0.joint_q.numpy()
+            test.assertTrue(np.isfinite(q).all() and np.isfinite(s0.joint_qd.numpy()).all(), f"frame {frame}")
+            if frame >= 45:
+                error = max(error, *(abs(q[i] - c * q[q_start[driver]]) for i, c in pairs))
+        test.assertEqual(solver._world_symmetric_momentum.numpy().tolist(), [0])
+        return error
+
+    plain = squeeze_mimic_error(False)
+    accelerated = squeeze_mimic_error(True)
+    test.assertTrue(np.isfinite(plain) and plain > 0.0 and np.isfinite(accelerated))
+    test.assertLess(accelerated, 0.5 * plain, f"mimic error under load: plain {plain:.2e}, momentum {accelerated:.2e}")
+
+
 def test_nesterov_momentum_deferred_rebuild_cadence_is_per_world(test, device):
     """Unflagged worlds keep their 32-sweep deferred-rebuild cadence when another world has a mimic star."""
     inertia = wp.mat33(np.eye(3, dtype=np.float32) * 1.0e-2)
@@ -4910,10 +5003,10 @@ def test_nesterov_momentum_deferred_rebuild_cadence_is_per_world(test, device):
             newton.solvers.mujoco.add_equality_joint(wb, joints[i + 1], joints[i])
         parent_builder.add_world(wb)
 
-    def add_four_slider_star_world(parent_builder):
+    def add_seven_slider_star_world(parent_builder):
         wb = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
         joints = []
-        for _ in range(4):
+        for _ in range(7):
             link = wb.add_link(mass=1.0, inertia=inertia, lock_inertia=True)
             joints.append(wb.add_joint_prismatic(parent=-1, child=link, axis=(1.0, 0.0, 0.0)))
         wb.add_articulation(joints)
@@ -4929,7 +5022,7 @@ def test_nesterov_momentum_deferred_rebuild_cadence_is_per_world(test, device):
     mixed_b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     newton.solvers.SolverMuJoCo.register_custom_attributes(mixed_b)
     add_revolute_chain_world(mixed_b)
-    add_four_slider_star_world(mixed_b)
+    add_seven_slider_star_world(mixed_b)
     mixed_model = mixed_b.finalize(device=device)
 
     qd0 = np.linspace(-2.0, 2.0, n_chain, dtype=np.float32)
@@ -4943,7 +5036,9 @@ def test_nesterov_momentum_deferred_rebuild_cadence_is_per_world(test, device):
             solo_solver.step(s_a0, s_a1, solo_model.control(), None, 1.0 / 60.0)
 
             s_m0, s_m1 = mixed_model.state(), mixed_model.state()
-            s_m0.joint_qd.assign(np.concatenate([qd0, np.array([1.0, -1.0, 0.5, -0.5], dtype=np.float32)]))
+            s_m0.joint_qd.assign(
+                np.concatenate([qd0, np.array([1.0, -1.0, 0.5, -0.5, 0.25, -0.25, 0.75], dtype=np.float32)])
+            )
             newton.eval_fk(mixed_model, s_m0.joint_q, s_m0.joint_qd, s_m0)
             mixed_solver.step(s_m0, s_m1, mixed_model.control(), None, 1.0 / 60.0)
 
@@ -4966,6 +5061,7 @@ for _name in (
     "test_nesterov_momentum_mimic_star_is_per_world",
     "test_nesterov_momentum_tracks_runtime_equality_enabled",
     "test_nesterov_momentum_deferred_rebuild_cadence_is_per_world",
+    "test_nesterov_momentum_drives_gripper_mimic_linkage",
 ):
     add_function_test(TestSteelNesterovMomentum, _name, globals()[_name], devices=cuda_devices)
 

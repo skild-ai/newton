@@ -96,6 +96,7 @@ from .kernels import (
     MATERIAL_COMBINE_MULTIPLY,
     MF_META_ROW_TYPE_BITS,
     MF_META_ROW_TYPE_MASK,
+    MIMIC_STAR_MIN_ROWS,
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
     PGS_CONSTRAINT_TYPE_CONTACT_SPIN,
@@ -3231,7 +3232,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 O'Donoghue-Candes gradient restart). The squared cosine between the correction and the
                 preceding lookahead scales extrapolation. A friction patch carrying traction into the solve
                 contributes its initial tangential impulse to both directions. Patch torsion limits angular extrapolation
-                to the magnitude of the projected angular correction.
+                to the magnitude of the projected angular correction. A world where six or more mimic or
+                joint-equality rows share one DOF alternates forward and backward sweeps over its non-contact
+                rows and extrapolates once per pair.
                 Can converge in fewer iterations on stacks, mass ratios and long chains; gains appear above a
                 few iterations. The position and velocity passes each start fresh history. On CUDA this
                 preserves the selected mass factorization, row ownership, scheduling and propagation fusion.
@@ -5648,7 +5651,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if n == 0:
             return
         dof_counts = np.bincount(np.concatenate((dof0, dof1)))
-        self._has_mimic_star = bool(np.any(dof_counts >= 3))
+        self._has_mimic_star = bool(np.any(dof_counts >= MIMIC_STAR_MIN_ROWS))
         row_art_np = np.asarray(row_art, dtype=np.int32)
         row_world_np = articulation_world[row_art_np]
         order = np.argsort(row_art_np, kind="stable").astype(np.int32)
@@ -5675,7 +5678,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             else:
                 star_worlds = np.zeros(max(self._world_count, 1), dtype=np.int32)
                 for w_idx, d0_v, d1_v in zip(row_world_np.tolist(), dof0, dof1, strict=True):
-                    if dof_counts[d0_v] >= 3 or dof_counts[d1_v] >= 3:
+                    if dof_counts[d0_v] >= MIMIC_STAR_MIN_ROWS or dof_counts[d1_v] >= MIMIC_STAR_MIN_ROWS:
                         star_worlds[w_idx] = 1
                 self._world_symmetric_momentum = wp.array(star_worlds, dtype=wp.int32, device=device)
         if self._mimic_reads_equality:

@@ -5745,6 +5745,11 @@ def allocate_mimic_slots(
     )
 
 
+# Mimic or joint-equality rows that must share one DOF before its world pairs momentum sweeps. Smaller stars, such as
+# a parallel gripper's five-joint linkage, converge under per-sweep momentum, and pairing would halve its acceleration.
+MIMIC_STAR_MIN_ROWS = wp.constant(6)
+
+
 @wp.kernel(enable_backward=False)
 def detect_active_mimic_stars(
     mimic_slot: wp.array[int],
@@ -5755,11 +5760,12 @@ def detect_active_mimic_stars(
     dof_degree: wp.array[int],
     world_symmetric_momentum: wp.array[int],
 ):
-    """Mark every world whose active mimic or joint-equality rows give some DOF degree >= 3."""
+    """Mark every world whose active mimic or joint-equality rows give some DOF degree >= ``MIMIC_STAR_MIN_ROWS``."""
     k = wp.tid()
     if mimic_slot[k] < 0:
         return
-    if wp.atomic_add(dof_degree, mimic_dof0[k], 1) >= 2 or wp.atomic_add(dof_degree, mimic_dof1[k], 1) >= 2:
+    last = MIMIC_STAR_MIN_ROWS - 1
+    if wp.atomic_add(dof_degree, mimic_dof0[k], 1) >= last or wp.atomic_add(dof_degree, mimic_dof1[k], 1) >= last:
         world_symmetric_momentum[mimic_world[k]] = 1
 
 
