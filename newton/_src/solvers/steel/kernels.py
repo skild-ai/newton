@@ -5745,24 +5745,6 @@ def allocate_mimic_slots(
     )
 
 
-@wp.kernel(enable_backward=False)
-def detect_active_mimic_stars(
-    mimic_slot: wp.array[int],
-    mimic_dof0: wp.array[int],
-    mimic_dof1: wp.array[int],
-    mimic_world: wp.array[int],
-    # outputs
-    dof_degree: wp.array[int],
-    world_symmetric_momentum: wp.array[int],
-):
-    """Mark every world whose active mimic or joint-equality rows give some DOF degree >= 3."""
-    k = wp.tid()
-    if mimic_slot[k] < 0:
-        return
-    if wp.atomic_add(dof_degree, mimic_dof0[k], 1) >= 2 or wp.atomic_add(dof_degree, mimic_dof1[k], 1) >= 2:
-        world_symmetric_momentum[mimic_world[k]] = 1
-
-
 @wp.kernel
 def populate_mimic_J_for_size(
     articulation_dof_start: wp.array[int],
