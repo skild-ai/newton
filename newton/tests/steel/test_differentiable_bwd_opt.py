@@ -671,15 +671,15 @@ def test_mf_gmres_fused_large_active_graph_capture(test, device):
     test.assertLess(float(np.max(np.abs(g_qd_graph - g_qd_eager))), 5e-4)
 
 
-def test_per_step_y_buffers_and_share_y_across_steps_option(test, device):
-    """Per-step Y buffers (default) and share_y_across_steps=True produce matching gradients with expected buffer sharing."""
+def test_shared_y_default_and_retain_y_per_step_opt_in(test, device):
+    """Shared Y (default) and retain_y_per_step=True (opt-in) produce matching gradients with expected buffer sharing."""
     model = _build_multiworld_arm_box_model(device, worlds=2)
     pipeline = newton.CollisionPipeline(model, rigid_contact_max=512, deterministic=True)
     rng = np.random.default_rng(43)
     qd0 = rng.normal(scale=0.35, size=model.joint_dof_count).astype(np.float32)
     w_qd = rng.normal(size=model.joint_dof_count).astype(np.float32)
 
-    def _run(share_y: bool):
+    def _run(retain_y: bool):
         solver = SolverSteel(
             model,
             iterations=24,
@@ -693,7 +693,7 @@ def test_per_step_y_buffers_and_share_y_across_steps_option(test, device):
                 pgs_adjoint="implicit",
                 forward="production",
                 implicit_regularization=1e-2,
-                share_y_across_steps=share_y,
+                retain_y_per_step=retain_y,
             ),
         )
         states = [model.state(requires_grad=True) for _ in range(4)]
@@ -713,22 +713,22 @@ def test_per_step_y_buffers_and_share_y_across_steps_option(test, device):
         bufs = [states[k]._steel_differentiable_buffers.contacts for k in (1, 2, 3)]
         return states[0].joint_qd.grad.numpy().copy(), bufs
 
-    g_per_step, bufs_per_step = _run(share_y=False)
-    g_shared, bufs_shared = _run(share_y=True)
+    g_shared, bufs_shared = _run(retain_y=False)
+    g_per_step, bufs_per_step = _run(retain_y=True)
 
-    # Default (share_y_across_steps=False): distinct per-step Y buffers.
-    for b in bufs_per_step:
-        test.assertFalse(b.y_is_shared)
-    for size in bufs_per_step[0].Y:
-        ptrs = {b.Y[size].ptr for b in bufs_per_step}
-        test.assertEqual(len(ptrs), 3)
-
-    # Opt-out (share_y_across_steps=True): single shared Y buffer across all steps.
+    # Default (retain_y_per_step=False): single shared Y buffer across all steps.
     for b in bufs_shared:
         test.assertTrue(b.y_is_shared)
     for size in bufs_shared[0].Y:
         ptrs = {b.Y[size].ptr for b in bufs_shared}
         test.assertEqual(len(ptrs), 1)
+
+    # Opt-in (retain_y_per_step=True): distinct per-step Y buffers.
+    for b in bufs_per_step:
+        test.assertFalse(b.y_is_shared)
+    for size in bufs_per_step[0].Y:
+        ptrs = {b.Y[size].ptr for b in bufs_per_step}
+        test.assertEqual(len(ptrs), 3)
 
     test.assertTrue(np.all(np.isfinite(g_per_step)))
     test.assertLess(float(np.max(np.abs(g_per_step - g_shared))), 1e-5)
@@ -831,8 +831,8 @@ add_function_test(
 )
 add_function_test(
     TestSteelDifferentiableBwdOpt,
-    "test_per_step_y_buffers_and_share_y_across_steps_option",
-    test_per_step_y_buffers_and_share_y_across_steps_option,
+    "test_shared_y_default_and_retain_y_per_step_opt_in",
+    test_shared_y_default_and_retain_y_per_step_opt_in,
     devices=devices,
 )
 add_function_test(

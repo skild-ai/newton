@@ -316,8 +316,8 @@ class DifferentiableOptions:
     match differences of the forward more closely."""
     forward_refine_sweeps: int = 16
     """Plain sweeps of ``forward_residual_policy="refine"``."""
-    share_y_across_steps: bool = False
-    """Share one ``Y = H^-1 J^T`` buffer across steps (recomputing ``Y`` in backward to save VRAM on long horizons)."""
+    retain_y_per_step: bool = False
+    """Retain per-step ``Y = H^-1 J^T`` buffers to skip backward recomputation (~11 KiB/world/step at 184 rows x 15 DOFs; 4 * rows * sum_dof bytes/world/step)."""
 
     def __post_init__(self):
         if self.pgs_adjoint not in ("unrolled", "truncated", "implicit", "barrier"):
@@ -558,7 +558,7 @@ class DifferentiableStep:
         self._mf_implicit_scratch = None
         self._y_tmp_scratch = {}
         self._shared_Y = {}
-        self.share_y_across_steps = options.share_y_across_steps
+        self.retain_y_per_step = options.retain_y_per_step
         self._shared_row_grad_pools = {}
         self._hinv_adjoint_scratch = {}
         self._torsion_gather_scratch = None
@@ -5245,7 +5245,7 @@ class _ContactBuffers:
                 arr = wp.zeros((n_arts, rows, size), dtype=wp.float32, device=device)
                 arr.grad = pool.J_grad[size]
                 self.J[size] = arr
-            if owner.share_y_across_steps:
+            if not owner.retain_y_per_step:
                 self.Y = owner._ensure_shared_Y(rows, pool)
                 self.y_is_shared = True
             else:
