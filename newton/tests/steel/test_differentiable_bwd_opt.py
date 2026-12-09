@@ -340,6 +340,117 @@ def test_mf_compact_accum_c_symmetry_and_parity(test, device):
         test.assertLess(float(np.max(np.abs(sub - C_ref[w, :m, :m]))), 1e-4)
 
 
+def test_mf_gmres_fused_large_active_graph_capture(test, device):
+    """Fused large-active (>64 rows) GMRES backward inside CUDA graph matches eager implicit MF."""
+    if not wp.get_device(device).is_cuda:
+        test.skipTest("CUDA graph capture requires CUDA device")
+
+    # 7 boxes on ground plane -> >64 active contact rows per world (triggers large-active GMRES path).
+    world = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    world.add_ground_plane()
+    for i in range(7):
+        x = (i - 3) * 0.16
+        b = world.add_body(xform=wp.transform((x, 0.0, 0.05), wp.quat_identity()), mass=1.0)
+        world.add_shape_box(b, hx=0.05, hy=0.05, hz=0.05, cfg=newton.ModelBuilder.ShapeConfig(mu=0.6))
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.replicate(world, 2)
+    model = builder.finalize(device=device, requires_grad=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=512, deterministic=True)
+
+    solver = SolverSteel(
+        model,
+        iterations=32,
+        articulation_constraint_max=192,
+        nesterov_momentum=False,
+        contact_warmstart=False,
+        friction_anchor_beta=0.0,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        differentiable=True,
+        differentiable_options=DifferentiableOptions(
+            pgs_adjoint="implicit",
+            forward="production",
+            implicit_regularization=1e-2,
+        ),
+    )
+
+    s_init = model.state()
+    s_tmp = model.state()
+    ctrl = model.control(requires_grad=True)
+    rng = np.random.default_rng(31)
+    qd0 = rng.normal(scale=0.15, size=model.joint_dof_count).astype(np.float32)
+    s_init.joint_q.assign(model.joint_q)
+    s_init.joint_qd.assign(qd0)
+    newton.eval_fk(model, s_init.joint_q, s_init.joint_qd, s_init)
+    c_settle = pipeline.contacts()
+    for _ in range(6):
+        pipeline.collide(s_init, c_settle)
+        solver.step(s_init, s_tmp, ctrl, c_settle, 1.0 / 60.0)
+        for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
+            wp.copy(getattr(s_init, name), getattr(s_tmp, name))
+
+    w_qd = wp.array(rng.normal(size=model.joint_dof_count).astype(np.float32), device=device)
+
+    # 1) Eager (uncaptured) forward + backward.
+    s0_e = model.state(requires_grad=True)
+    s1_e = model.state(requires_grad=True)
+    for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
+        wp.copy(getattr(s0_e, name), getattr(s_init, name))
+    c_e = pipeline.contacts()
+    tape_e = wp.Tape()
+    pipeline.collide(s0_e, c_e)
+    with tape_e:
+        solver.step(s0_e, s1_e, ctrl, c_e, 1.0 / 60.0)
+    wp.copy(s1_e.joint_qd.grad, w_qd)
+    tape_e.backward()
+    wp.synchronize_device(device)
+    g_qd_eager = s0_e.joint_qd.grad.numpy().copy()
+    act_counts = solver._differentiable_step._mf_implicit_scratch["active_count"].numpy()
+    test.assertTrue(
+        np.all(act_counts > implicit_mf.COMPACT_MAX),
+        f"Expected >{implicit_mf.COMPACT_MAX} active rows, got {act_counts}",
+    )
+    tape_e.zero()
+
+    # 2) CUDA-graph-captured forward + backward (uses fused single-kernel GMRES).
+    s0_g = model.state(requires_grad=True)
+    s1_g = model.state(requires_grad=True)
+    for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
+        wp.copy(getattr(s0_g, name), getattr(s_init, name))
+    c_g = pipeline.contacts()
+    # Warmup once before capture.
+    tape_w = wp.Tape()
+    pipeline.collide(s0_g, c_g)
+    with tape_w:
+        solver.step(s0_g, s1_g, ctrl, c_g, 1.0 / 60.0)
+    wp.copy(s1_g.joint_qd.grad, w_qd)
+    tape_w.backward()
+    tape_w.zero()
+
+    for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
+        wp.copy(getattr(s0_g, name), getattr(s_init, name))
+    tape_g = wp.Tape()
+    with wp.ScopedCapture(device=device) as cap_f:
+        pipeline.collide(s0_g, c_g)
+        with tape_g:
+            solver.step(s0_g, s1_g, ctrl, c_g, 1.0 / 60.0)
+    g_out = wp.zeros_like(s0_g.joint_qd)
+    with wp.ScopedCapture(device=device) as cap_b:
+        tape_g.backward()
+        wp.copy(g_out, s0_g.joint_qd.grad)
+        tape_g.zero()
+
+    for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
+        wp.copy(getattr(s0_g, name), getattr(s_init, name))
+    wp.capture_launch(cap_f.graph)
+    wp.copy(s1_g.joint_qd.grad, w_qd)
+    wp.capture_launch(cap_b.graph)
+    wp.synchronize_device(device)
+    g_qd_graph = g_out.numpy().copy()
+
+    test.assertTrue(np.all(np.isfinite(g_qd_graph)))
+    test.assertLess(float(np.max(np.abs(g_qd_graph - g_qd_eager))), 5e-4)
+
+
 devices = get_test_devices()
 
 
@@ -375,6 +486,12 @@ add_function_test(
     TestSteelDifferentiableBwdOpt,
     "test_mf_compact_accum_c_symmetry_and_parity",
     test_mf_compact_accum_c_symmetry_and_parity,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableBwdOpt,
+    "test_mf_gmres_fused_large_active_graph_capture",
+    test_mf_gmres_fused_large_active_graph_capture,
     devices=devices,
 )
 

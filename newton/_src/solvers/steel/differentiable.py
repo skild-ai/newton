@@ -2584,12 +2584,76 @@ class DifferentiableStep:
 
             # 3B. Matrix-free preconditioned GMRES for worlds with m_act > COMPACT_MAX.
             run_gmres = rows > int(implicit_mf.COMPACT_MAX)
-            if run_gmres and not wp.get_device(device).is_capturing:
+            capturing = wp.get_device(device).is_capturing
+            if run_gmres and not capturing:
                 run_gmres = int(scratch["active_count"].numpy().max()) > int(implicit_mf.COMPACT_MAX)
             if run_gmres:
                 K = int(implicit_mf.GMRES_K)
+                use_fused_gmres = capturing and 1 <= len(solver._size_groups) <= 2
 
                 def _gmres_solve(rhs_vec: wp.array, sol_out: wp.array) -> None:
+                    if use_fused_gmres:
+                        s0 = solver._size_groups[0]
+                        wg_s0, wg_g0 = self.world_groups_by_size[s0]
+                        if len(solver._size_groups) == 2:
+                            s1 = solver._size_groups[1]
+                            wg_s1, wg_g1 = self.world_groups_by_size[s1]
+                            j1, y1, dv1, n1 = c.J[s1], c.Y[s1], scratch["art_vec"][s1], s1
+                        else:
+                            wg_s1, wg_g1, j1, y1, dv1, n1 = wg_s0, wg_g0, c.J[s0], c.Y[s0], scratch["art_vec"][s0], 0
+                        wp.launch(
+                            implicit_mf.mf_gmres_solve_large,
+                            dim=worlds,
+                            inputs=[
+                                all_rows,
+                                c.row_type,
+                                c.row_parent,
+                                c.row_mu,
+                                c.diag_raw,
+                                c.diag,
+                                row_w,
+                                regularize,
+                                regularization,
+                                torsion,
+                                c.torsion_group,
+                                c.torsion_radius,
+                                patches,
+                                c.ring,
+                                lam,
+                                scratch["row_class"],
+                                scratch["alpha_buf"],
+                                scratch["active_rows"],
+                                scratch["row_to_active"],
+                                scratch["active_count"],
+                                scratch["unsupported_flag"],
+                                c.J[s0],
+                                c.Y[s0],
+                                wg_s0,
+                                wg_g0,
+                                s0,
+                                scratch["art_vec"][s0],
+                                j1,
+                                y1,
+                                wg_s1,
+                                wg_g1,
+                                n1,
+                                dv1,
+                                rhs_vec,
+                                scratch["V"],
+                                scratch["H"],
+                                scratch["g_rhs"],
+                                scratch["y_coeff"],
+                                scratch["beta_buf"],
+                                scratch["b_norm_buf"],
+                                scratch["x_tmp"],
+                                scratch["z_tmp"],
+                                scratch["q_tmp"],
+                                scratch["y_tmp"],
+                            ],
+                            outputs=[sol_out, scratch["converged"], scratch["singular_flag"]],
+                            device=device,
+                        )
+                        return
                     for restart in range(int(implicit_mf.GMRES_RESTARTS)):
                         if restart > 0:
                             _apply_mt_large(sol_out, scratch["y_tmp"])
