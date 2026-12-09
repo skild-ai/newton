@@ -1939,8 +1939,8 @@ def test_contact_geometry_capsule_plane_both_endpoints_fd(test, device):
         r = 0.1
         hh = 0.2
         pitch = 1.4
-        # Place capsule so both endpoints actively penetrate z=0 (positive endpoint at z ~ -0.011, negative at -0.079).
-        cap_z = 0.055
+        # Place capsule so both endpoints carry active impulse (positive endpoint driven down by omega_y).
+        cap_z = 0.065
         if plane_first:
             b_plane = world.add_body(
                 xform=wp.transform((0.0, 0.0, 0.0), wp.quat_identity()),
@@ -1991,7 +1991,8 @@ def test_contact_geometry_capsule_plane_both_endpoints_fd(test, device):
 
         q0 = model.joint_q.numpy().copy()
         qd0 = np.zeros(12, dtype=np.float32)
-        qd0[cap_qd_off + 2] = -1.5
+        qd0[cap_qd_off + 2] = -4.0
+        qd0[cap_qd_off + 4] = 5.0
         seed = np.zeros(12, dtype=np.float32)
         seed[cap_qd_off + 4] = 1.0  # omega_y of capsule
 
@@ -2006,9 +2007,9 @@ def test_contact_geometry_capsule_plane_both_endpoints_fd(test, device):
             pipeline.collide(s0, contacts)
             if tape is not None:
                 with tape:
-                    solver.step(s0, s1, ctrl, contacts, 1.0 / 120.0)
+                    solver.step(s0, s1, ctrl, contacts, 1.0 / 60.0)
             else:
-                solver.step(s0, s1, ctrl, contacts, 1.0 / 120.0)
+                solver.step(s0, s1, ctrl, contacts, 1.0 / 60.0)
             return s0, s1, int(contacts.rigid_contact_count.numpy()[0])
 
         eps = 1.0e-3
@@ -2033,7 +2034,7 @@ def test_contact_geometry_capsule_plane_both_endpoints_fd(test, device):
         test.assertGreater(abs(fd_pitch), 0.1, f"Expected nonzero pitch sensitivity, got {fd_pitch}")
         test.assertLess(
             abs(ad_pitch - fd_pitch) / abs(fd_pitch),
-            0.02,
+            1.0e-3,
             f"Capsule-plane both-endpoints pitch AD {ad_pitch:.5f} vs FD {fd_pitch:.5f} (plane_first={plane_first})",
         )
 
