@@ -173,6 +173,50 @@ def test_dense_contact_jacobian_custom_adjoint_with_and_without_patches(test, de
         test.assertLess(rel_fd, 5e-2)
 
 
+def test_mf_classify_and_compact_tiled_parity(test, device):
+    """Tiled prefix-sum compaction preserves ascending active-row order, counts, and inverse map across tiles."""
+    if not wp.get_device(device).is_cuda:
+        test.skipTest("tiled block compaction is CUDA-only")
+
+    worlds, max_rows = 4, 192
+    rng = np.random.default_rng(7)
+    row_count_np = np.array([0, 64, 137, 192], dtype=np.int32)
+    row_class_np = np.zeros((worlds, max_rows), dtype=np.int32)
+    # World 0: 0 rows; World 1: sparse; World 2: random across 3 tiles; World 3: all active.
+    row_class_np[1, [0, 31, 63]] = 1
+    row_class_np[2, :137] = (rng.random(137) > 0.6).astype(np.int32)
+    row_class_np[3, :192] = 1
+
+    row_count = wp.array(row_count_np, dtype=wp.int32, device=device)
+    row_class = wp.array(row_class_np, dtype=wp.int32, device=device)
+    active_rows = wp.full((worlds, max_rows), -1, dtype=wp.int32, device=device)
+    row_to_active = wp.full((worlds, max_rows), -1, dtype=wp.int32, device=device)
+    active_count = wp.zeros(worlds, dtype=wp.int32, device=device)
+
+    wp.launch(
+        implicit_mf.mf_compact_active_rows_tiled,
+        dim=(worlds, 64),
+        block_dim=64,
+        inputs=[row_count, row_class],
+        outputs=[active_rows, row_to_active, active_count],
+        device=device,
+    )
+    wp.synchronize_device(device)
+
+    ac_out = active_count.numpy()
+    ar_out = active_rows.numpy()
+    r2a_out = row_to_active.numpy()
+    for w in range(worlds):
+        expected = np.flatnonzero(row_class_np[w, : row_count_np[w]] > 0).astype(np.int32)
+        test.assertEqual(int(ac_out[w]), int(len(expected)))
+        np.testing.assert_array_equal(ar_out[w, : len(expected)], expected)
+        for pos, row_idx in enumerate(expected):
+            test.assertEqual(int(r2a_out[w, row_idx]), pos)
+        inactive = np.flatnonzero(row_class_np[w, : row_count_np[w]] == 0)
+        for row_idx in inactive:
+            test.assertEqual(int(r2a_out[w, row_idx]), -1)
+
+
 devices = get_test_devices()
 
 
@@ -190,6 +234,12 @@ add_function_test(
     TestSteelDifferentiableBwdOpt,
     "test_dense_contact_jacobian_custom_adjoint_with_and_without_patches",
     test_dense_contact_jacobian_custom_adjoint_with_and_without_patches,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableBwdOpt,
+    "test_mf_classify_and_compact_tiled_parity",
+    test_mf_classify_and_compact_tiled_parity,
     devices=devices,
 )
 

@@ -2457,10 +2457,12 @@ class DifferentiableStep:
             )
             self._mf_matvec_C_add(c, all_rows, lam, scratch["w"], scratch)
 
-            # 2. Classify rows and compact active set.
+            # 2. Classify rows in parallel across (worlds, rows) and compact active set.
+            scratch["unsupported_flag"].zero_()
+            scratch["singular_flag"].zero_()
             wp.launch(
-                implicit_mf.mf_classify_and_compact,
-                dim=worlds,
+                implicit_mf.mf_classify_rows,
+                dim=(worlds, rows),
                 inputs=[
                     all_rows,
                     c.row_type,
@@ -2482,14 +2484,36 @@ class DifferentiableStep:
                 outputs=[
                     scratch["row_class"],
                     scratch["alpha_buf"],
-                    scratch["active_rows"],
                     scratch["row_to_active"],
-                    scratch["active_count"],
                     scratch["unsupported_flag"],
-                    scratch["singular_flag"],
                 ],
                 device=device,
             )
+            if tiled:
+                wp.launch(
+                    implicit_mf.mf_compact_active_rows_tiled,
+                    dim=(worlds, TILE_LANES),
+                    block_dim=TILE_LANES,
+                    inputs=[all_rows, scratch["row_class"]],
+                    outputs=[
+                        scratch["active_rows"],
+                        scratch["row_to_active"],
+                        scratch["active_count"],
+                    ],
+                    device=device,
+                )
+            else:
+                wp.launch(
+                    implicit_mf.mf_compact_active_rows,
+                    dim=worlds,
+                    inputs=[all_rows, scratch["row_class"]],
+                    outputs=[
+                        scratch["active_rows"],
+                        scratch["row_to_active"],
+                        scratch["active_count"],
+                    ],
+                    device=device,
+                )
 
             scratch["u_full"].zero_()
             scratch["rank_def_flag"].zero_()

@@ -392,6 +392,159 @@ def mf_classify_and_compact(
     unsupported_flag[world] = unsupported
 
 
+@wp.kernel
+def mf_classify_rows(
+    row_count: wp.array[int],
+    row_type: wp.array2d[int],
+    row_parent: wp.array2d[int],
+    row_mu: wp.array2d[float],
+    diag_raw: wp.array2d[float],
+    rhs: wp.array2d[float],
+    w: wp.array2d[float],
+    lam: wp.array2d[float],
+    torsion: int,
+    torsion_group: wp.array2d[int],
+    torsion_radius: wp.array2d[float],
+    patches: int,
+    ring: wp.array2d[int],
+    regularization: float,
+    slide_tolerance: float,
+    freeze_stuck: int,
+    # outputs
+    row_class: wp.array2d[int],
+    alpha_buf: wp.array2d[float],
+    row_to_active: wp.array2d[int],
+    unsupported_flag: wp.array[int],
+):
+    """Classify each (world, row) independently in parallel."""
+    world, i = wp.tid()
+    m = row_count[world]
+    if i >= m:
+        return
+
+    cls = ROW_FROZEN
+    alpha_buf[world, i] = 0.0
+    row_to_active[world, i] = -1
+
+    kind = row_type[world, i]
+    if _is_equality_kind(kind):
+        state = _limit_row_state_mf(kind, world, i, diag_raw, rhs, w, lam)
+        if state == LIMIT_ROW_HELD:
+            cls = ROW_ACTIVE
+        elif state == LIMIT_ROW_STUCK and freeze_stuck == 0:
+            cls = ROW_UNSUPPORTED
+            wp.atomic_add(unsupported_flag, world, 1)
+    elif kind == PGS_CONSTRAINT_TYPE_FRICTION or kind == PGS_CONSTRAINT_TYPE_CONTACT_ROLLING:
+        parent = row_parent[world, i]
+        first = pair_first_row(kind, parent)
+        if (i == first or i == first + 1) and first + 1 < m:
+            sib = first + 1
+            load = float(0.0)
+            if patches == 0:
+                load = lam[world, parent]
+            else:
+                for j in range(m):
+                    if _in_ring(row_type, ring, patches, world, parent, j):
+                        load += lam[world, j]
+            mu = row_mu[world, first]
+            radius = mu * load
+            t0 = lam[world, first]
+            t1 = lam[world, sib]
+            rho = wp.sqrt(t0 * t0 + t1 * t1)
+            if radius > 0.0 and load > 0.0:
+                if rho < radius * (1.0 - slide_tolerance):
+                    cls = ROW_STICK
+                else:
+                    if i == first:
+                        cls = ROW_SLIDE_RADIAL
+                    else:
+                        d0 = t0 / rho
+                        d1 = t1 / rho
+                        alpha = wp.max(-(d0 * w[world, first] + d1 * w[world, sib]), 0.0) / rho
+                        alpha += regularization * 0.5 * (diag_raw[world, first] + diag_raw[world, sib])
+                        alpha_buf[world, i] = alpha
+                        cls = ROW_SLIDE_TANGENT
+    elif kind == PGS_CONSTRAINT_TYPE_CONTACT_SPIN:
+        parent = row_parent[world, i]
+        bound = wp.max(row_mu[world, i] * lam[world, parent], 0.0)
+        tau = lam[world, i]
+        if bound > 0.0 and diag_raw[world, i] > 0.0:
+            if wp.abs(tau) < bound * (1.0 - slide_tolerance):
+                cls = ROW_SPIN_STICK
+            else:
+                cls = ROW_SPIN_SLIDE
+    elif kind == PGS_CONSTRAINT_TYPE_TORSION and torsion != 0:
+        bound = spin_bound(world, i, m, row_type, row_parent, row_mu, torsion_group, torsion_radius, lam)
+        tau = lam[world, i]
+        if bound > 0.0 and diag_raw[world, i] > 0.0:
+            if wp.abs(tau) < bound * (1.0 - slide_tolerance):
+                cls = ROW_SPIN_STICK
+            else:
+                cls = ROW_SPIN_SLIDE
+    else:
+        cls = ROW_UNSUPPORTED
+        wp.atomic_add(unsupported_flag, world, 1)
+
+    if _immobile_held(cls, diag_raw[world, i]):
+        cls = ROW_FROZEN
+    row_class[world, i] = cls
+
+
+@wp.kernel
+def mf_compact_active_rows(
+    row_count: wp.array[int],
+    row_class: wp.array2d[int],
+    active_rows: wp.array2d[int],
+    row_to_active: wp.array2d[int],
+    active_count: wp.array[int],
+):
+    """Compact non-frozen, non-unsupported rows in ascending order per world."""
+    world = wp.tid()
+    m = row_count[world]
+    m_act = int(0)
+    for i in range(m):
+        cls = row_class[world, i]
+        if cls != ROW_FROZEN and cls != ROW_UNSUPPORTED:
+            active_rows[world, m_act] = i
+            row_to_active[world, i] = m_act
+            m_act += 1
+    active_count[world] = m_act
+
+
+@wp.kernel
+def mf_compact_active_rows_tiled(
+    row_count: wp.array[int],
+    row_class: wp.array2d[int],
+    active_rows: wp.array2d[int],
+    row_to_active: wp.array2d[int],
+    active_count: wp.array[int],
+):
+    """Block-parallel prefix-sum compaction preserving ascending row order per world."""
+    world, lane = wp.tid()
+    m = row_count[world]
+    base = int(0)
+    chunk = int(0)
+    while chunk < m:
+        idx = chunk + lane
+        is_act = int(0)
+        if idx < m:
+            cls = row_class[world, idx]
+            if cls != ROW_FROZEN and cls != ROW_UNSUPPORTED:
+                is_act = int(1)
+        t_flags = wp.tile(is_act)
+        t_scan = wp.tile_scan_inclusive(t_flags)
+        scan_val = wp.untile(t_scan)
+        if is_act != 0:
+            pos = base + scan_val - 1
+            active_rows[world, pos] = idx
+            row_to_active[world, idx] = pos
+        t_total = wp.tile_extract(wp.tile_sum(t_flags), 0)
+        base += t_total
+        chunk += wp.block_dim()
+    if lane == 0:
+        active_count[world] = base
+
+
 # ---------------------------------------------------------------------------
 # Compact direct LU path for worlds with 1 <= m_act <= COMPACT_MAX (64)
 # ---------------------------------------------------------------------------
