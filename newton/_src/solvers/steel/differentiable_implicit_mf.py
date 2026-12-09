@@ -392,6 +392,159 @@ def mf_classify_and_compact(
     unsupported_flag[world] = unsupported
 
 
+@wp.kernel
+def mf_classify_rows(
+    row_count: wp.array[int],
+    row_type: wp.array2d[int],
+    row_parent: wp.array2d[int],
+    row_mu: wp.array2d[float],
+    diag_raw: wp.array2d[float],
+    rhs: wp.array2d[float],
+    w: wp.array2d[float],
+    lam: wp.array2d[float],
+    torsion: int,
+    torsion_group: wp.array2d[int],
+    torsion_radius: wp.array2d[float],
+    patches: int,
+    ring: wp.array2d[int],
+    regularization: float,
+    slide_tolerance: float,
+    freeze_stuck: int,
+    # outputs
+    row_class: wp.array2d[int],
+    alpha_buf: wp.array2d[float],
+    row_to_active: wp.array2d[int],
+    unsupported_flag: wp.array[int],
+):
+    """Classify each (world, row) independently in parallel."""
+    world, i = wp.tid()
+    m = row_count[world]
+    if i >= m:
+        return
+
+    cls = ROW_FROZEN
+    alpha_buf[world, i] = 0.0
+    row_to_active[world, i] = -1
+
+    kind = row_type[world, i]
+    if _is_equality_kind(kind):
+        state = _limit_row_state_mf(kind, world, i, diag_raw, rhs, w, lam)
+        if state == LIMIT_ROW_HELD:
+            cls = ROW_ACTIVE
+        elif state == LIMIT_ROW_STUCK and freeze_stuck == 0:
+            cls = ROW_UNSUPPORTED
+            wp.atomic_add(unsupported_flag, world, 1)
+    elif kind == PGS_CONSTRAINT_TYPE_FRICTION or kind == PGS_CONSTRAINT_TYPE_CONTACT_ROLLING:
+        parent = row_parent[world, i]
+        first = pair_first_row(kind, parent)
+        if (i == first or i == first + 1) and first + 1 < m:
+            sib = first + 1
+            load = float(0.0)
+            if patches == 0:
+                load = lam[world, parent]
+            else:
+                for j in range(m):
+                    if _in_ring(row_type, ring, patches, world, parent, j):
+                        load += lam[world, j]
+            mu = row_mu[world, first]
+            radius = mu * load
+            t0 = lam[world, first]
+            t1 = lam[world, sib]
+            rho = wp.sqrt(t0 * t0 + t1 * t1)
+            if radius > 0.0 and load > 0.0:
+                if rho < radius * (1.0 - slide_tolerance):
+                    cls = ROW_STICK
+                else:
+                    if i == first:
+                        cls = ROW_SLIDE_RADIAL
+                    else:
+                        d0 = t0 / rho
+                        d1 = t1 / rho
+                        alpha = wp.max(-(d0 * w[world, first] + d1 * w[world, sib]), 0.0) / rho
+                        alpha += regularization * 0.5 * (diag_raw[world, first] + diag_raw[world, sib])
+                        alpha_buf[world, i] = alpha
+                        cls = ROW_SLIDE_TANGENT
+    elif kind == PGS_CONSTRAINT_TYPE_CONTACT_SPIN:
+        parent = row_parent[world, i]
+        bound = wp.max(row_mu[world, i] * lam[world, parent], 0.0)
+        tau = lam[world, i]
+        if bound > 0.0 and diag_raw[world, i] > 0.0:
+            if wp.abs(tau) < bound * (1.0 - slide_tolerance):
+                cls = ROW_SPIN_STICK
+            else:
+                cls = ROW_SPIN_SLIDE
+    elif kind == PGS_CONSTRAINT_TYPE_TORSION and torsion != 0:
+        bound = spin_bound(world, i, m, row_type, row_parent, row_mu, torsion_group, torsion_radius, lam)
+        tau = lam[world, i]
+        if bound > 0.0 and diag_raw[world, i] > 0.0:
+            if wp.abs(tau) < bound * (1.0 - slide_tolerance):
+                cls = ROW_SPIN_STICK
+            else:
+                cls = ROW_SPIN_SLIDE
+    else:
+        cls = ROW_UNSUPPORTED
+        wp.atomic_add(unsupported_flag, world, 1)
+
+    if _immobile_held(cls, diag_raw[world, i]):
+        cls = ROW_FROZEN
+    row_class[world, i] = cls
+
+
+@wp.kernel
+def mf_compact_active_rows(
+    row_count: wp.array[int],
+    row_class: wp.array2d[int],
+    active_rows: wp.array2d[int],
+    row_to_active: wp.array2d[int],
+    active_count: wp.array[int],
+):
+    """Compact non-frozen, non-unsupported rows in ascending order per world."""
+    world = wp.tid()
+    m = row_count[world]
+    m_act = int(0)
+    for i in range(m):
+        cls = row_class[world, i]
+        if cls != ROW_FROZEN and cls != ROW_UNSUPPORTED:
+            active_rows[world, m_act] = i
+            row_to_active[world, i] = m_act
+            m_act += 1
+    active_count[world] = m_act
+
+
+@wp.kernel
+def mf_compact_active_rows_tiled(
+    row_count: wp.array[int],
+    row_class: wp.array2d[int],
+    active_rows: wp.array2d[int],
+    row_to_active: wp.array2d[int],
+    active_count: wp.array[int],
+):
+    """Block-parallel prefix-sum compaction preserving ascending row order per world."""
+    world, lane = wp.tid()
+    m = row_count[world]
+    base = int(0)
+    chunk = int(0)
+    while chunk < m:
+        idx = chunk + lane
+        is_act = int(0)
+        if idx < m:
+            cls = row_class[world, idx]
+            if cls != ROW_FROZEN and cls != ROW_UNSUPPORTED:
+                is_act = int(1)
+        t_flags = wp.tile(is_act)
+        t_scan = wp.tile_scan_inclusive(t_flags)
+        scan_val = wp.untile(t_scan)
+        if is_act != 0:
+            pos = base + scan_val - 1
+            active_rows[world, pos] = idx
+            row_to_active[world, idx] = pos
+        t_total = wp.tile_extract(wp.tile_sum(t_flags), 0)
+        base += t_total
+        chunk += wp.block_dim()
+    if lane == 0:
+        active_count[world] = base
+
+
 # ---------------------------------------------------------------------------
 # Compact direct LU path for worlds with 1 <= m_act <= COMPACT_MAX (64)
 # ---------------------------------------------------------------------------
@@ -424,21 +577,26 @@ def mf_compact_accum_C(
     first_group: int,
     C_small: wp.array3d[float],
 ):
-    """Accumulate C_small[world, a, b] = sum_{g in world} J[g, row_a] . Y[g, row_b] for m_act <= 64."""
-    world, a, b = wp.tid()
+    """Accumulate symmetric C_small[world, a, b] = sum_{g in world} J[g, row_a] . Y[g, row_b] for m_act <= 64."""
+    world, b = wp.tid()
     m_act = active_count[world]
     if m_act == 0 or m_act > COMPACT_MAX or unsupported_flag[world] > 0:
         return
-    if a >= m_act or b >= m_act:
+    if b >= m_act:
         return
-    row_a = active_rows[world, a]
     row_b = active_rows[world, b]
-    total = float(0.0) if first_group != 0 else C_small[world, a, b]
-    for e in range(world_group_start[world], world_group_start[world + 1]):
-        g = world_groups[e]
-        for d in range(n_dofs):
-            total += J[g, row_a, d] * Y[g, row_b, d]
-    C_small[world, a, b] = total
+    g_start = world_group_start[world]
+    g_end = world_group_start[world + 1]
+    for a in range(b, m_act):
+        row_a = active_rows[world, a]
+        total = float(0.0) if first_group != 0 else C_small[world, a, b]
+        for e in range(g_start, g_end):
+            g = world_groups[e]
+            for d in range(n_dofs):
+                total += J[g, row_a, d] * Y[g, row_b, d]
+        C_small[world, a, b] = total
+        if b < a:
+            C_small[world, b, a] = total
 
 
 @wp.func
@@ -2522,3 +2680,381 @@ def mf_solve_vlim_large(
                             dv1[g, k] = dv1[g, k] + Y1[g, i, k] * delta
         if moved <= tolerance:
             break
+
+
+@wp.func
+def _gmres_apply_precond_world(
+    world: int,
+    m_act: int,
+    active_rows: wp.array2d[int],
+    row_type: wp.array2d[int],
+    row_class: wp.array2d[int],
+    diag_raw: wp.array2d[float],
+    row_diag: wp.array2d[float],
+    row_w: wp.array2d[float],
+    regularize: int,
+    regularization: float,
+    lam: wp.array2d[float],
+    alpha_buf: wp.array2d[float],
+    x_in: wp.array2d[float],
+    z_out: wp.array2d[float],
+):
+    for a in range(m_act):
+        i = active_rows[world, a]
+        cls = row_class[world, i]
+        if cls == ROW_ACTIVE:
+            d = diag_raw[world, i] * (1.0 + regularization) + regularized_compliance(world, i, regularize, row_type, row_w) * row_diag[world, i]
+            z_out[world, i] = x_in[world, i] / d if d > 1.0e-20 else x_in[world, i]
+        elif cls == ROW_STICK or cls == ROW_SPIN_STICK:
+            d = diag_raw[world, i] * (1.0 + regularization)
+            z_out[world, i] = x_in[world, i] / d if d > 1.0e-20 else x_in[world, i]
+        elif cls == ROW_SPIN_SLIDE:
+            z_out[world, i] = x_in[world, i]
+        elif cls == ROW_SLIDE_RADIAL:
+            sib = i + 1
+            t0 = lam[world, i]
+            t1 = lam[world, sib]
+            rho = wp.sqrt(t0 * t0 + t1 * t1)
+            d0 = t0 / rho
+            d1 = t1 / rho
+            alpha = alpha_buf[world, sib]
+            s0 = diag_raw[world, i] + alpha
+            s1 = diag_raw[world, sib] + alpha
+            det = d0 * d0 * s1 + d1 * d1 * s0
+            xi = x_in[world, i]
+            xs = x_in[world, sib]
+            if det > 1.0e-20:
+                z_out[world, i] = (d0 * s1 * xi + d1 * s0 * xs) / det
+                z_out[world, sib] = (-d1 * xi + d0 * xs) / det
+            else:
+                z_out[world, i] = xi
+                z_out[world, sib] = xs
+        elif cls != ROW_SLIDE_TANGENT:
+            z_out[world, i] = 0.0
+
+
+@wp.func
+def _gmres_apply_mt_world(
+    world: int,
+    m: int,
+    m_act: int,
+    active_rows: wp.array2d[int],
+    row_to_active: wp.array2d[int],
+    row_type: wp.array2d[int],
+    row_parent: wp.array2d[int],
+    row_mu: wp.array2d[float],
+    diag_raw: wp.array2d[float],
+    row_diag: wp.array2d[float],
+    row_w: wp.array2d[float],
+    regularize: int,
+    regularization: float,
+    torsion: int,
+    torsion_group: wp.array2d[int],
+    torsion_radius: wp.array2d[float],
+    patches: int,
+    ring: wp.array2d[int],
+    lam: wp.array2d[float],
+    row_class: wp.array2d[int],
+    alpha_buf: wp.array2d[float],
+    J0: wp.array3d[float],
+    Y0: wp.array3d[float],
+    wg_start0: wp.array[int],
+    wg_groups0: wp.array[int],
+    n_dofs0: int,
+    dv0: wp.array2d[float],
+    J1: wp.array3d[float],
+    Y1: wp.array3d[float],
+    wg_start1: wp.array[int],
+    wg_groups1: wp.array[int],
+    n_dofs1: int,
+    dv1: wp.array2d[float],
+    x_in: wp.array2d[float],
+    q_tmp: wp.array2d[float],
+    y_out: wp.array2d[float],
+):
+    for a in range(m_act):
+        i = active_rows[world, a]
+        cls = row_class[world, i]
+        q = float(0.0)
+        if cls == ROW_ACTIVE or cls == ROW_STICK or cls == ROW_SPIN_STICK:
+            q = x_in[world, i]
+        elif cls == ROW_SLIDE_RADIAL:
+            t0 = lam[world, i]
+            t1 = lam[world, i + 1]
+            q = -(t1 / wp.sqrt(t0 * t0 + t1 * t1)) * x_in[world, i + 1]
+        elif cls == ROW_SLIDE_TANGENT:
+            t0 = lam[world, i - 1]
+            t1 = lam[world, i]
+            q = (t0 / wp.sqrt(t0 * t0 + t1 * t1)) * x_in[world, i]
+        q_tmp[world, i] = q
+        y_out[world, i] = 0.0
+
+    for e in range(wg_start0[world], wg_start0[world + 1]):
+        g = wg_groups0[e]
+        for d in range(n_dofs0):
+            s = float(0.0)
+            for a in range(m_act):
+                i = active_rows[world, a]
+                s += J0[g, i, d] * q_tmp[world, i]
+            dv0[g, d] = s
+        for a in range(m_act):
+            i = active_rows[world, a]
+            s = float(0.0)
+            for d in range(n_dofs0):
+                s += Y0[g, i, d] * dv0[g, d]
+            y_out[world, i] = y_out[world, i] + s
+
+    if n_dofs1 > 0:
+        for e in range(wg_start1[world], wg_start1[world + 1]):
+            g = wg_groups1[e]
+            for d in range(n_dofs1):
+                s = float(0.0)
+                for a in range(m_act):
+                    i = active_rows[world, a]
+                    s += J1[g, i, d] * q_tmp[world, i]
+                dv1[g, d] = s
+            for a in range(m_act):
+                i = active_rows[world, a]
+                s = float(0.0)
+                for d in range(n_dofs1):
+                    s += Y1[g, i, d] * dv1[g, d]
+                y_out[world, i] = y_out[world, i] + s
+
+    for a in range(m_act):
+        i = active_rows[world, a]
+        cls = row_class[world, i]
+        xi = x_in[world, i]
+        if cls == ROW_ACTIVE:
+            reg = regularization * diag_raw[world, i] + regularized_compliance(world, i, regularize, row_type, row_w) * row_diag[world, i]
+            y_out[world, i] = y_out[world, i] + reg * xi
+        elif cls == ROW_STICK or cls == ROW_SPIN_STICK:
+            y_out[world, i] = y_out[world, i] + regularization * diag_raw[world, i] * xi
+        elif cls == ROW_SLIDE_RADIAL:
+            sib = i + 1
+            xs = x_in[world, sib]
+            t0 = lam[world, i]
+            t1 = lam[world, sib]
+            rho = wp.sqrt(t0 * t0 + t1 * t1)
+            d0 = t0 / rho
+            d1 = t1 / rho
+            alpha = alpha_buf[world, sib]
+            y_out[world, i] = y_out[world, i] + d0 * xi - alpha * d1 * xs
+            y_out[world, sib] = y_out[world, sib] + d1 * xi + alpha * d0 * xs
+            parent = row_parent[world, i]
+            mu = row_mu[world, i]
+            if patches == 0:
+                if row_to_active[world, parent] >= 0:
+                    y_out[world, parent] = y_out[world, parent] - mu * xi
+            else:
+                for b in range(m_act):
+                    j = active_rows[world, b]
+                    if _in_ring(row_type, ring, patches, world, parent, j):
+                        y_out[world, j] = y_out[world, j] - mu * xi
+        elif cls == ROW_SPIN_SLIDE:
+            kind = row_type[world, i]
+            tau = lam[world, i]
+            if kind == PGS_CONSTRAINT_TYPE_CONTACT_SPIN:
+                y_out[world, i] = y_out[world, i] + xi
+                parent = row_parent[world, i]
+                if row_to_active[world, parent] >= 0:
+                    y_out[world, parent] = y_out[world, parent] - wp.sign(tau) * wp.max(row_mu[world, i], 0.0) * xi
+            elif torsion != 0:
+                sign_radius = wp.sign(tau) * torsion_radius[world, i]
+                for b in range(m_act):
+                    j = active_rows[world, b]
+                    val = spin_slide_entry(world, i, j, m, sign_radius, row_type, row_parent, row_mu, torsion_group, lam)
+                    if val != 0.0:
+                        y_out[world, j] = y_out[world, j] + val * xi
+
+
+@wp.kernel
+def mf_gmres_solve_large(
+    row_count: wp.array[int],
+    row_type: wp.array2d[int],
+    row_parent: wp.array2d[int],
+    row_mu: wp.array2d[float],
+    diag_raw: wp.array2d[float],
+    row_diag: wp.array2d[float],
+    row_w: wp.array2d[float],
+    regularize: int,
+    regularization: float,
+    torsion: int,
+    torsion_group: wp.array2d[int],
+    torsion_radius: wp.array2d[float],
+    patches: int,
+    ring: wp.array2d[int],
+    lam: wp.array2d[float],
+    row_class: wp.array2d[int],
+    alpha_buf: wp.array2d[float],
+    active_rows: wp.array2d[int],
+    row_to_active: wp.array2d[int],
+    active_count: wp.array[int],
+    unsupported_flag: wp.array[int],
+    J0: wp.array3d[float],
+    Y0: wp.array3d[float],
+    wg_start0: wp.array[int],
+    wg_groups0: wp.array[int],
+    n_dofs0: int,
+    dv0: wp.array2d[float],
+    J1: wp.array3d[float],
+    Y1: wp.array3d[float],
+    wg_start1: wp.array[int],
+    wg_groups1: wp.array[int],
+    n_dofs1: int,
+    dv1: wp.array2d[float],
+    b_vec: wp.array2d[float],
+    V: wp.array3d[float],
+    H: wp.array3d[float],
+    g_rhs: wp.array2d[float],
+    y_coeff: wp.array2d[float],
+    beta_buf: wp.array[float],
+    b_norm_buf: wp.array[float],
+    x_tmp: wp.array2d[float],
+    z_tmp: wp.array2d[float],
+    q_tmp: wp.array2d[float],
+    y_tmp: wp.array2d[float],
+    sol_out: wp.array2d[float],
+    converged: wp.array[int],
+    singular_flag: wp.array[int],
+):
+    """Single-kernel restarted preconditioned GMRES for worlds with m_act > COMPACT_MAX (avoids graph launch explosion)."""
+    world = wp.tid()
+    m_act = active_count[world]
+    if m_act <= COMPACT_MAX or unsupported_flag[world] > 0 or singular_flag[world] > 0:
+        converged[world] = 1
+        return
+    m = row_count[world]
+    K = int(GMRES_K)
+    converged[world] = 0
+
+    for restart in range(int(GMRES_RESTARTS)):
+        if restart > 0:
+            if converged[world] != 0:
+                break
+            _gmres_apply_mt_world(
+                world, m, m_act, active_rows, row_to_active, row_type, row_parent, row_mu, diag_raw, row_diag,
+                row_w, regularize, regularization, torsion, torsion_group, torsion_radius, patches, ring, lam,
+                row_class, alpha_buf, J0, Y0, wg_start0, wg_groups0, n_dofs0, dv0,
+                J1, Y1, wg_start1, wg_groups1, n_dofs1, dv1, sol_out, q_tmp, y_tmp,
+            )
+        r_sq = float(0.0)
+        b_sq = float(0.0)
+        for a in range(m_act):
+            i = active_rows[world, a]
+            bi = b_vec[world, i]
+            b_sq += bi * bi
+            ri = bi if restart == 0 else (bi - y_tmp[world, i])
+            V[world, 0, i] = ri
+            r_sq += ri * ri
+        if restart == 0:
+            b_norm_buf[world] = wp.sqrt(b_sq)
+        beta = wp.sqrt(r_sq)
+        beta_buf[world] = beta
+        if beta <= GMRES_TOL * wp.max(b_norm_buf[world], 1.0e-30) or beta <= 1.0e-30:
+            converged[world] = 1
+            break
+        inv_beta = 1.0 / beta
+        for a in range(m_act):
+            i = active_rows[world, a]
+            V[world, 0, i] = V[world, 0, i] * inv_beta
+
+        for k in range(K):
+            for a in range(m_act):
+                i = active_rows[world, a]
+                x_tmp[world, i] = V[world, k, i]
+            _gmres_apply_precond_world(
+                world, m_act, active_rows, row_type, row_class, diag_raw, row_diag, row_w,
+                regularize, regularization, lam, alpha_buf, x_tmp, z_tmp,
+            )
+            _gmres_apply_mt_world(
+                world, m, m_act, active_rows, row_to_active, row_type, row_parent, row_mu, diag_raw, row_diag,
+                row_w, regularize, regularization, torsion, torsion_group, torsion_radius, patches, ring, lam,
+                row_class, alpha_buf, J0, Y0, wg_start0, wg_groups0, n_dofs0, dv0,
+                J1, Y1, wg_start1, wg_groups1, n_dofs1, dv1, z_tmp, q_tmp, y_tmp,
+            )
+            for j in range(k + 1):
+                H[world, j, k] = 0.0
+            for _pass in range(2):
+                for j in range(k + 1):
+                    dot = float(0.0)
+                    for a in range(m_act):
+                        i = active_rows[world, a]
+                        dot += y_tmp[world, i] * V[world, j, i]
+                    H[world, j, k] = H[world, j, k] + dot
+                    for a in range(m_act):
+                        i = active_rows[world, a]
+                        y_tmp[world, i] = y_tmp[world, i] - dot * V[world, j, i]
+            nrm_sq = float(0.0)
+            for a in range(m_act):
+                i = active_rows[world, a]
+                v = y_tmp[world, i]
+                nrm_sq += v * v
+            h_next = wp.sqrt(nrm_sq)
+            H[world, k + 1, k] = h_next
+            if h_next > 1.0e-12:
+                inv_h = 1.0 / h_next
+                for a in range(m_act):
+                    i = active_rows[world, a]
+                    V[world, k + 1, i] = y_tmp[world, i] * inv_h
+            else:
+                for a in range(m_act):
+                    i = active_rows[world, a]
+                    V[world, k + 1, i] = 0.0
+
+        for j in range(K + 1):
+            g_rhs[world, j] = 0.0
+        g_rhs[world, 0] = beta_buf[world]
+        for j in range(K):
+            h0 = H[world, j, j]
+            h1 = H[world, j + 1, j]
+            r = wp.sqrt(h0 * h0 + h1 * h1)
+            if r > 1.0e-30:
+                cs = h0 / r
+                sn = h1 / r
+                for col in range(j, K):
+                    a_val = H[world, j, col]
+                    b_val = H[world, j + 1, col]
+                    H[world, j, col] = cs * a_val + sn * b_val
+                    H[world, j + 1, col] = -sn * a_val + cs * b_val
+                ga = g_rhs[world, j]
+                gb = g_rhs[world, j + 1]
+                g_rhs[world, j] = cs * ga + sn * gb
+                g_rhs[world, j + 1] = -sn * ga + cs * gb
+        for jj in range(K):
+            j = K - 1 - jj
+            val = g_rhs[world, j]
+            for col in range(j + 1, K):
+                val -= H[world, j, col] * y_coeff[world, col]
+            diag = H[world, j, j]
+            y_coeff[world, j] = val / diag if wp.abs(diag) > 1.0e-20 else 0.0
+        for a in range(m_act):
+            i = active_rows[world, a]
+            acc = float(0.0)
+            for j in range(K):
+                acc += V[world, j, i] * y_coeff[world, j]
+            x_tmp[world, i] = acc
+        _gmres_apply_precond_world(
+            world, m_act, active_rows, row_type, row_class, diag_raw, row_diag, row_w,
+            regularize, regularization, lam, alpha_buf, x_tmp, z_tmp,
+        )
+        for a in range(m_act):
+            i = active_rows[world, a]
+            sol_out[world, i] = sol_out[world, i] + z_tmp[world, i]
+
+    if converged[world] == 0:
+        _gmres_apply_mt_world(
+            world, m, m_act, active_rows, row_to_active, row_type, row_parent, row_mu, diag_raw, row_diag,
+            row_w, regularize, regularization, torsion, torsion_group, torsion_radius, patches, ring, lam,
+            row_class, alpha_buf, J0, Y0, wg_start0, wg_groups0, n_dofs0, dv0,
+            J1, Y1, wg_start1, wg_groups1, n_dofs1, dv1, sol_out, q_tmp, y_tmp,
+        )
+        r_sq = float(0.0)
+        for a in range(m_act):
+            i = active_rows[world, a]
+            diff = b_vec[world, i] - y_tmp[world, i]
+            r_sq += diff * diff
+        res_norm = wp.sqrt(r_sq)
+        if (not wp.isfinite(res_norm)) or res_norm > GMRES_FAIL_TOL * wp.max(b_norm_buf[world], 1.0e-30):
+            singular_flag[world] = singular_flag[world] + 1
+        else:
+            converged[world] = 1
