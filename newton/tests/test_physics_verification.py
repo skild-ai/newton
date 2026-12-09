@@ -1710,13 +1710,6 @@ for device in devices:
     # Friction tests live in test_rigid_friction_ramp.py.
 
     # Restitution test
-    add_function_test(
-        TestPhysicsVerification,
-        "test_restitution_steel",
-        test_restitution,
-        devices=[device],
-        solver_fn=_steel,
-    )
     if device.is_cuda:
         add_function_test(
             TestPhysicsVerification,

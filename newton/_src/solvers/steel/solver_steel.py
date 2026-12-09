@@ -55,6 +55,7 @@ from .contact_angular_friction import (
     launch_free_rigid_angular_friction_rows,
     launch_propagation_free_rigid_angular_friction_rows,
     refresh_free_rigid_angular_friction,
+    report_free_rigid_angular_contact_torques,
     unsupplied_angular_friction,
     validate_free_rigid_angular_friction,
     validate_free_rigid_angular_overrides,
@@ -193,6 +194,7 @@ from .kernels import (
     copy_unarticulated_body_state,
     count_propagation_joint_split,
     crba_fill_par_dof,
+    detect_active_mimic_stars,
     diag_from_JY_par_art,
     diag_from_JY_world,
     eval_body_relative_poses,
@@ -2172,8 +2174,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         :attr:`~newton.solvers.SolverBase.Observables.contact_f` is populated when
         :attr:`~newton.solvers.SolverBase.ObservableKind.CONTACT_F` is requested. Each live rigid
         contact row holds the force [N] on shape 0's body, in world frame, from the solved
-        normal and friction impulses of the step divided by ``dt``; the torque part is zero
-        (torsional friction is not reported). Contacts whose rows were dropped for capacity
+        normal and friction impulses of the step divided by ``dt``. The torque part [N·m] is the
+        couple of the contact's rolling and spin friction rows on that body (see
+        :attr:`~newton.Model.shape_material_friction_mode`), which only free-body contacts have; it is
+        zero for every other contact, and the torsional friction of articulated contacts
+        (``steel:min_torsional_patch_radius``) is not reported. Contacts whose rows were dropped for capacity
         report zero, as do rows beyond the contact count or the rigid capacity and the
         soft-contact rows.
 
@@ -3798,6 +3803,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 f"{self._articulated_contact_response!r}"
             )
         self._build_preelimination_plan(model)
+        self._symmetric_momentum = bool(
+            self._nesterov_momentum
+            and self._has_mimic_star
+            and not (self._preelim_active and self._bilateral_preelimination_include_mimics)
+        )
         self._setup_passive_joint_forces(model)
         self._compute_world_response_dof_mapping(model)
         self._parallel_tree = bool(parallel_tree)
@@ -5539,10 +5549,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         here, so the per-step launches are compatible with CUDA graph capture.
         """
         self._mimic_count = 0
+        self._has_mimic_star = False
         self._mimic_reads_equality = False
         self._mimic_art_start_np = None
         self._mimic_sizes = frozenset()
         self._mimic_slot = None
+        self._mimic_dof_degree = None
+        self._world_symmetric_momentum = wp.zeros(max(self._world_count, 1), dtype=wp.int32, device=model.device)
         if not model.articulation_count or not model.joint_count:
             return
 
@@ -5634,7 +5647,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         n = len(dof0)
         if n == 0:
             return
+        dof_counts = np.bincount(np.concatenate((dof0, dof1)))
+        self._has_mimic_star = bool(np.any(dof_counts >= 3))
         row_art_np = np.asarray(row_art, dtype=np.int32)
+        row_world_np = articulation_world[row_art_np]
         order = np.argsort(row_art_np, kind="stable").astype(np.int32)
         counts = np.bincount(row_art_np, minlength=model.articulation_count)
         art_start = np.zeros(model.articulation_count + 1, dtype=np.int32)
@@ -5645,7 +5661,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._mimic_sizes = frozenset(int(response_dof_count[a]) for a in np.unique(row_art_np))
         self._mimic_art_start = wp.array(art_start, dtype=wp.int32, device=device)
         self._mimic_art_list = wp.array(order, dtype=wp.int32, device=device)
-        self._mimic_world = wp.array(articulation_world[row_art_np], dtype=wp.int32, device=device)
+        self._mimic_world = wp.array(row_world_np, dtype=wp.int32, device=device)
         self._mimic_dof0 = wp.array(dof0, dtype=wp.int32, device=device)
         self._mimic_dof1 = wp.array(dof1, dtype=wp.int32, device=device)
         self._mimic_q0 = wp.array(q0, dtype=wp.int32, device=device)
@@ -5653,6 +5669,15 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._mimic_equality = wp.array(equality, dtype=wp.int32, device=device)
         self._mimic_owner = wp.array(owner, dtype=wp.int32, device=device)
         self._mimic_reads_equality = bool(equality_rows.size)
+        if self._has_mimic_star:
+            if self._mimic_reads_equality:
+                self._mimic_dof_degree = wp.zeros(max(model.joint_dof_count, 1), dtype=wp.int32, device=device)
+            else:
+                star_worlds = np.zeros(max(self._world_count, 1), dtype=np.int32)
+                for w_idx, d0_v, d1_v in zip(row_world_np.tolist(), dof0, dof1, strict=True):
+                    if dof_counts[d0_v] >= 3 or dof_counts[d1_v] >= 3:
+                        star_worlds[w_idx] = 1
+                self._world_symmetric_momentum = wp.array(star_worlds, dtype=wp.int32, device=device)
         if self._mimic_reads_equality:
             self._equality_enabled = model.mujoco.equality_constraint_enabled
             self._equality_polycoef = model.mujoco.equality_constraint_polycoef
@@ -6180,6 +6205,16 @@ class SolverSteel(SolverBase, CouplingInterface):
                 )
 
             self._reserve_rows(self._mimic_world_index, self._slot_counter, launch_mimic, ordered=True)
+            if self._symmetric_momentum and self._mimic_reads_equality:
+                self._world_symmetric_momentum.zero_()
+                self._mimic_dof_degree.zero_()
+                wp.launch(
+                    detect_active_mimic_stars,
+                    dim=self._mimic_count,
+                    inputs=[self._mimic_slot, self._mimic_dof0, self._mimic_dof1, self._mimic_world],
+                    outputs=[self._mimic_dof_degree, self._world_symmetric_momentum],
+                    device=model.device,
+                )
             for size in self._size_groups:
                 if size not in self._mimic_sizes:
                     continue
@@ -8695,6 +8730,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 stream_mf_lambda=self._mfgs_stream_mf_lambda,
                 torsion_links=self._mfgs_torsion_links,
                 nesterov_momentum=self._nesterov_momentum,
+                symmetric_momentum=self._symmetric_momentum,
             )
             self._mf_gs_row_phases = row_phases
             split_momentum = self._nesterov_momentum and (self._propagation_active or self._row_schedule == "phased")
@@ -8773,19 +8809,22 @@ class SolverSteel(SolverBase, CouplingInterface):
         h.age = wp.empty(worlds, dtype=int, device=device)
         if patch_anchors:
             h.anchor_sq = wp.empty(worlds, device=device)
+        h.world_symmetric_momentum = self._world_symmetric_momentum
         self._advance_split_sweep = latency_fused.get_advance_split_sweep(
-            propagation, self._contact_torsion_enabled, ordered, patch_anchors
+            propagation, self._contact_torsion_enabled, ordered, patch_anchors, self._symmetric_momentum
         )
         self._split_momentum_state = h
         self._split_momentum = wp.array([h], dtype=latency_fused.SplitSweep, device=device)
 
-    def _advance_split_momentum(self, iteration: int, friction_transition: bool) -> None:
+    def _advance_split_momentum(
+        self, iteration: int, friction_transition: bool, sym_friction_transition: bool, iterations: int
+    ) -> None:
         if self._split_momentum is not None:
             wp.launch_tiled(
                 self._advance_split_sweep,
                 dim=[self._world_count],
                 block_dim=32,
-                inputs=[self._split_momentum, iteration, friction_transition],
+                inputs=[self._split_momentum, iteration, friction_transition, sym_friction_transition, iterations],
                 device=self.model.device,
             )
 
@@ -8823,6 +8862,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 contact_capable=False,
                 dense_response_matrix=True,
                 nesterov_momentum=self._nesterov_momentum,
+                symmetric_momentum=self._symmetric_momentum,
             )
         for size, count in self._local_pair_art_counts.items():
             if count <= 0:
@@ -8839,6 +8879,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 warps_per_block=warps_per_block,
                 dense_response_matrix=True,
                 nesterov_momentum=self._nesterov_momentum,
+                symmetric_momentum=self._symmetric_momentum,
             )
         for size, count in self._local_residual_art_counts.items():
             if count <= 0:
@@ -8855,6 +8896,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 local_mf_max_constraints=self._local_residual_mf_max_rows,
                 dense_response_matrix=True,
                 nesterov_momentum=self._nesterov_momentum,
+                symmetric_momentum=self._symmetric_momentum,
             )
 
     def _pack_mf_meta(self, mf_rhs: wp.array) -> None:
@@ -8921,6 +8963,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._compliance.mf_gamma if self._compliance is not None else self._compliance_off_gamma,
             self._momentum_scratch,
             self._split_momentum_state.prev_velocity if self._split_momentum is not None else None,
+            self._world_symmetric_momentum,
         ]
 
     def _launch_pgs_solve(
@@ -8979,7 +9022,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         elif self._row_schedule == "phased":
             has_internal_rows, has_velocity_limits = self._internal_row_phases()
             for iteration in range(iteration_offset, iteration_offset + iterations):
-                self._advance_split_momentum(iteration - iteration_offset, iteration == friction_start_iteration)
+                local_iter = iteration - iteration_offset
+                transition = iteration == friction_start_iteration
+                sym_transition = transition or (local_iter > 0 and iteration - 1 == friction_start_iteration)
+                self._advance_split_momentum(local_iter, transition, sym_transition, iterations)
                 if has_internal_rows:
                     launch(3, 1, iteration_offset=iteration)
                 launch(4, 1, iteration_offset=iteration)
@@ -9027,6 +9073,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._paired_factor_primary_offsets_by_world,
                 self._paired_factor_secondary_offsets_by_world,
                 self._compliance.dense_gamma if self._compliance is not None else self._compliance_off_gamma,
+                self._world_symmetric_momentum,
                 int(iterations),
                 self._relaxation,
                 int(friction_start_iteration),
@@ -9173,6 +9220,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     int(regularize),
                     self._row_w,
                     self._mf_row_w,
+                    self._world_symmetric_momentum,
                     int(iterations),
                     self._relaxation,
                     int(friction_start_iteration),
@@ -9452,6 +9500,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 outputs=[observables.contact_f],
                 device=self.model.device,
             )
+            if self._free_rigid_angular_rows and inv_dt > 0.0:
+                report_free_rigid_angular_contact_torques(self, contacts, inv_dt, observables.contact_f)
             if self._sleeping is not None and self._sleeping.contact_force_history is not None:
                 self._sleeping.latch_contact_forces(contacts, observables.contact_f, self._contact_stream(contacts))
         if observables is not None and observables.is_requested(self.ObservableKind.BODY_AWAKE):
@@ -11923,6 +11973,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 secondary_size,
                 device_arch,
                 nesterov_momentum=self._nesterov_momentum,
+                symmetric_momentum=self._symmetric_momentum,
                 contact_triples=self._factor_coordinate_contact_triples,
                 contact_compliance=self._contact_compliance,
             )
@@ -15775,7 +15826,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         wpb = _PROPAGATION_WORLDS_PER_BLOCK
         for iteration in range(iteration_offset, iteration_offset + iterations):
-            self._advance_split_momentum(iteration - iteration_offset, iteration == friction_start_iteration)
+            local_iter = iteration - iteration_offset
+            transition = iteration == friction_start_iteration
+            sym_transition = transition or (local_iter > 0 and iteration - 1 == friction_start_iteration)
+            self._advance_split_momentum(local_iter, transition, sym_transition, iterations)
             if has_internal_rows and not contact_then_internal:
                 phase(3, iteration_offset=iteration)
             phase(4, iteration_offset=iteration)
@@ -16052,6 +16106,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             warps=block_threads // 32,
             patch_anchors=self._momentum_patch_anchors,
             momentum=self._nesterov_momentum,
+            symmetric_momentum=self._symmetric_momentum,
             torsion=self._contact_torsion_enabled,
             ordered=self._ordered_rows,
             has_phase3=interleaved and has_internal_rows,
@@ -17397,6 +17452,7 @@ def _get_pgs_solve_paired_factor_kernel(
     contact_triples: bool = False,
     contact_compliance: bool = False,
     nesterov_momentum: bool = False,
+    symmetric_momentum: bool = False,
 ) -> "wp.Kernel":
     """Build the dense PGS solve for a fixed articulation/free-body pair.
 
@@ -17420,12 +17476,48 @@ def _get_pgs_solve_paired_factor_kernel(
     friction_type = int(PGS_CONSTRAINT_TYPE_FRICTION)
     joint_limit_type = int(PGS_CONSTRAINT_TYPE_JOINT_LIMIT)
     joint_velocity_limit_type = int(PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT)
+    if symmetric_momentum and not nesterov_momentum:
+        raise ValueError("symmetric_momentum requires nesterov_momentum")
     mom_history, mom_step = warp_momentum(
         nesterov_momentum,
         [SweepField("s_lam[i]", "m", M, True), SweepField("factor_velocity", "32", 32)],
-        iteration="iter",
-        restart="global_iter == friction_start_iteration",
+        iteration="(sym_world ? (iter >> 1) : iter)" if symmetric_momentum else "iter",
+        restart=(
+            "(sym_world ? (global_iter == friction_start_iteration || (iter > 0 && global_iter - 1 == friction_start_iteration)) : (global_iter == friction_start_iteration))"
+            if symmetric_momentum
+            else "global_iter == friction_start_iteration"
+        ),
     )
+    if symmetric_momentum:
+        sym_prologue = "\n    const bool sym_world = world_symmetric_momentum.data[world] != 0;"
+        sym_iter_init = "\n        const bool reverse_internal = sym_world && (global_iter & 1) != 0;"
+        mom_step = f"        if (!sym_world || ((iter & 1) == 0 && (iter == 0 || iter + 1 < iterations))) {{\n{mom_step}\n        }}"
+        prefix_loop = (
+            "for (int step_i = 0; step_i < contact_start; ++step_i) {\n"
+            "                const int i = reverse_internal ? (contact_start - 1 - step_i) : step_i;"
+        )
+        else_prefetch_init = (
+            f"        const int first_row = (reverse_internal && contact_start > 0) ? (contact_start - 1) : 0;\n"
+            f"        float prefetched_factor = lane < {D} ? factor_rows.data[row_base + first_row * {D} + lane] : 0.0f;\n\n"
+            f"        for (int step_i = 0; step_i < m; ++step_i) {{\n"
+            f"            const int i = (reverse_internal && step_i < contact_start) ? (contact_start - 1 - step_i) : step_i;\n"
+            f"            const float row_factor = prefetched_factor;\n"
+            f"            if (step_i + 1 < m && lane < {D}) {{\n"
+            f"                const int next_i = (reverse_internal && step_i + 1 < contact_start) ? (contact_start - 2 - step_i) : (step_i + 1);\n"
+            f"                prefetched_factor = factor_rows.data[row_base + next_i * {D} + lane];\n"
+            f"            }}"
+        )
+    else:
+        sym_prologue = ""
+        sym_iter_init = ""
+        prefix_loop = "for (int i = 0; i < contact_start; ++i) {"
+        else_prefetch_init = (
+            f"        float prefetched_factor = lane < {D} ? factor_rows.data[row_base + lane] : 0.0f;\n\n"
+            f"        for (int i = 0; i < m; ++i) {{\n"
+            f"            const float row_factor = prefetched_factor;\n"
+            f"            if (i + 1 < m && lane < {D})\n"
+            f"                prefetched_factor = factor_rows.data[row_base + (i + 1) * {D} + lane];"
+        )
     snippet = f"""
 #if defined(__CUDA_ARCH__)
     __shared__ float s_lam_storage[{W * M}];
@@ -17495,9 +17587,9 @@ def _get_pgs_solve_paired_factor_kernel(
     }}
     __syncwarp(MASK);
 
-{mom_history}
+{mom_history}{sym_prologue}
     for (int iter = 0; iter < iterations; ++iter) {{
-        const int global_iter = iteration_offset + iter;
+        const int global_iter = iteration_offset + iter;{sym_iter_init}
 {mom_step}
         int iteration_changed = 0;
 
@@ -17506,7 +17598,7 @@ def _get_pgs_solve_paired_factor_kernel(
             // contacts then own exact normal/tangent/tangent triples. Consume
             // the trailing structural contract directly instead of decoding
             // parent, sibling, and friction metadata for every contact row.
-            for (int i = 0; i < contact_start; ++i) {{
+            {prefix_loop}
                 const float row_factor = lane < {D}
                     ? factor_rows.data[row_base + i * {D} + lane] : 0.0f;
                 const float denom = s_diag[i];
@@ -17620,12 +17712,7 @@ def _get_pgs_solve_paired_factor_kernel(
                 __syncwarp(MASK);
             }}
         }} else {{
-        float prefetched_factor = lane < {D} ? factor_rows.data[row_base + lane] : 0.0f;
-
-        for (int i = 0; i < m; ++i) {{
-            const float row_factor = prefetched_factor;
-            if (i + 1 < m && lane < {D})
-                prefetched_factor = factor_rows.data[row_base + (i + 1) * {D} + lane];
+{else_prefetch_init}
 
             const int row_type = static_cast<int>(s_type[i]);
             if (row_type == {friction_type} && global_iter < friction_start_iteration) {{
@@ -17787,6 +17874,7 @@ def _get_pgs_solve_paired_factor_kernel(
         primary_offset_by_world: wp.array[int],
         secondary_offset_by_world: wp.array[int],
         compliance_dense_gamma: wp.array2d[float],
+        world_symmetric_momentum: wp.array[int],
         iterations: int,
         omega: float,
         friction_start_iteration: int,
@@ -17816,6 +17904,7 @@ def _get_pgs_solve_paired_factor_kernel(
         primary_offset_by_world: wp.array[int],
         secondary_offset_by_world: wp.array[int],
         compliance_dense_gamma: wp.array2d[float],
+        world_symmetric_momentum: wp.array[int],
         iterations: int,
         omega: float,
         friction_start_iteration: int,
@@ -17847,6 +17936,7 @@ def _get_pgs_solve_paired_factor_kernel(
                 primary_offset_by_world,
                 secondary_offset_by_world,
                 compliance_dense_gamma,
+                world_symmetric_momentum,
                 iterations,
                 omega,
                 friction_start_iteration,
@@ -17859,6 +17949,8 @@ def _get_pgs_solve_paired_factor_kernel(
         name += "_contact3"
     if contact_compliance:
         name += "_compliance"
+    if symmetric_momentum:
+        name += "_sym"
     pgs_solve_paired_factor_template.__name__ = name
     pgs_solve_paired_factor_template.__qualname__ = name
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(
@@ -18039,6 +18131,7 @@ def _get_pgs_solve_local_owned_kernel(
     local_mf_max_constraints: int = 0,
     dense_response_matrix: bool = False,
     nesterov_momentum: bool = False,
+    symmetric_momentum: bool = False,
 ) -> "wp.Kernel":
     """Build the articulation-local Gauss-Seidel solve: response construction and sweep in one kernel.
 
@@ -18804,12 +18897,45 @@ def _get_pgs_solve_local_owned_kernel(
         )
     else:
         fields.append(SweepField("s_v[i]", str(total_dofs), total_dofs))
+    if symmetric_momentum and not nesterov_momentum:
+        raise ValueError("symmetric_momentum requires nesterov_momentum")
     mom_history, mom_step = warp_momentum(
         nesterov_momentum,
         fields,
         lanes=lanes_per_world,
-        restart="iteration_offset + iteration == friction_start_iteration",
+        iteration="(sym_world ? (iteration >> 1) : iteration)" if symmetric_momentum else "iteration",
+        restart=(
+            "(sym_world ? (iteration_offset + iteration == friction_start_iteration || (iteration > 0 && iteration_offset + iteration - 1 == friction_start_iteration)) : (iteration_offset + iteration == friction_start_iteration))"
+            if symmetric_momentum
+            else "iteration_offset + iteration == friction_start_iteration"
+        ),
     )
+    if symmetric_momentum:
+        if contact_capable:
+            local_sym_prologue = f"""
+    const bool sym_world = world_symmetric_momentum.data[world] != 0;
+    int internal_end = row_count;
+    for (int r = 0; r < row_count; ++r) {{
+        const int rt = world_row_type.data[world_row_base + r];
+        if (rt == {int(PGS_CONSTRAINT_TYPE_CONTACT)} || rt == {int(PGS_CONSTRAINT_TYPE_FRICTION)}) {{
+            internal_end = r;
+            break;
+        }}
+    }}"""
+        else:
+            local_sym_prologue = "\n    const bool sym_world = world_symmetric_momentum.data[world] != 0;\n    const int internal_end = row_count;"
+        local_sym_iter_init = (
+            "\n        const bool reverse_internal = sym_world && ((iteration_offset + iteration) & 1) != 0;"
+        )
+        mom_step = f"        if (!sym_world || ((iteration & 1) == 0 && (iteration == 0 || iteration + 1 < iterations))) {{\n{mom_step}\n        }}"
+        local_row_loop = (
+            "for (int step_row = 0; step_row < row_count; ++step_row) {\n"
+            "            const int row = (reverse_internal && step_row < internal_end) ? (internal_end - 1 - step_row) : step_row;"
+        )
+    else:
+        local_sym_prologue = ""
+        local_sym_iter_init = ""
+        local_row_loop = "for (int row = 0; row < row_count; ++row) {"
     snippet = f"""
 #if defined(__CUDA_ARCH__)
 {group_setup}
@@ -18879,12 +19005,12 @@ def _get_pgs_solve_local_owned_kernel(
 
 {row_masks}
 
-{mom_history}
+{mom_history}{local_sym_prologue}
     for (int iteration = 0; iteration < iterations; ++iteration) {{
-{iteration_setup}
+{iteration_setup}{local_sym_iter_init}
 {mom_step}
         int changed = 0;
-        for (int row = 0; row < row_count; ++row) {{
+        {local_row_loop}
 {row_setup}
 {friction_gate}
             const float inverse_diagonal = s_inverse_diagonal[row];
@@ -18953,6 +19079,7 @@ def _get_pgs_solve_local_owned_kernel(
         regularize: int,
         world_row_w: wp.array2d[float],
         mf_row_w: wp.array2d[float],
+        world_symmetric_momentum: wp.array[int],
         iterations: int,
         omega: float,
         friction_start_iteration: int,
@@ -18990,6 +19117,7 @@ def _get_pgs_solve_local_owned_kernel(
         regularize: int,
         world_row_w: wp.array2d[float],
         mf_row_w: wp.array2d[float],
+        world_symmetric_momentum: wp.array[int],
         iterations: int,
         omega: float,
         friction_start_iteration: int,
@@ -19029,6 +19157,7 @@ def _get_pgs_solve_local_owned_kernel(
             regularize,
             world_row_w,
             mf_row_w,
+            world_symmetric_momentum,
             iterations,
             omega,
             friction_start_iteration,
@@ -19068,6 +19197,7 @@ def _get_pgs_solve_local_owned_kernel(
         regularize: int,
         world_row_w: wp.array2d[float],
         mf_row_w: wp.array2d[float],
+        world_symmetric_momentum: wp.array[int],
         iterations: int,
         omega: float,
         friction_start_iteration: int,
@@ -19109,6 +19239,7 @@ def _get_pgs_solve_local_owned_kernel(
                 regularize,
                 world_row_w,
                 mf_row_w,
+                world_symmetric_momentum,
                 iterations,
                 omega,
                 friction_start_iteration,
@@ -19130,6 +19261,8 @@ def _get_pgs_solve_local_owned_kernel(
         name += f"_mf{local_mf_rows}"
     if dense_response_matrix:
         name += "_denseamat"
+    if symmetric_momentum:
+        name += "_sym"
     template = pgs_solve_local_internal_template
     if persistent_queue:
         name += "_queue"
@@ -19175,6 +19308,7 @@ def _get_pgs_solve_mf_gs_kernel(
     nesterov_momentum: bool = False,
     patch_anchors: bool = False,
     split_phases_only: bool = False,
+    symmetric_momentum: bool = False,
 ) -> "wp.Kernel":
     """Build the fused matrix-free projected Gauss-Seidel kernel for one solver shape.
 
@@ -19263,6 +19397,8 @@ def _get_pgs_solve_mf_gs_kernel(
         raise ValueError("row_phase requires row_phases")
     if torsion_links and not contact_torsion:
         raise ValueError("torsion_links requires contact_torsion")
+    if symmetric_momentum and not nesterov_momentum:
+        raise ValueError("symmetric_momentum requires nesterov_momentum")
     if pair_cache and (friction_mode != "fixed_normal" or factor_coordinates):
         raise ValueError("the friction-pair cache requires the fixed-normal pair solve")
     if factor_coordinates and (
@@ -19290,9 +19426,10 @@ def _get_pgs_solve_mf_gs_kernel(
         )
 
     dense_pipe_decl = lanes("        float pre_dJ_{k} = 0.0f, pre_dY_{k} = 0.0f;")
+    first_jy_expr = "first_jy_base" if symmetric_momentum else "jy_world_base"
     dense_prefetch_init = lanes(
-        "            if ({d} < " + str(D) + ") { pre_dJ_{k} = J_world.data[jy_world_base + {d}]; "
-        "pre_dY_{k} = Y_world.data[jy_world_base + {d}]; }"
+        f"            if ({{d}} < {D}) {{ pre_dJ_{{k}} = J_world.data[{first_jy_expr} + {{d}}]; "
+        f"pre_dY_{{k}} = Y_world.data[{first_jy_expr} + {{d}}]; }}"
     )
     dense_consume = lanes("            float cur_dJ_{k} = pre_dJ_{k}, cur_dY_{k} = pre_dY_{k};")
     dense_prefetch_next = lanes(
@@ -19814,8 +19951,12 @@ def _get_pgs_solve_mf_gs_kernel(
             ],
             check_response_roundoff=True,
             patch_anchors=patch_anchors,
-            iteration="iter",
-            restart="global_iter == friction_start_iteration",
+            iteration="(sym_world ? (iter >> 1) : iter)" if symmetric_momentum else "iter",
+            restart=(
+                "(sym_world ? (global_iter == friction_start_iteration || (iter > 0 && global_iter - 1 == friction_start_iteration)) : (global_iter == friction_start_iteration))"
+                if symmetric_momentum
+                else "global_iter == friction_start_iteration"
+            ),
         )
         momentum_init += declarations
         # Padded DOFs and disjoint small mechanisms do not make a dense response. During the first sweep the row
@@ -19860,7 +20001,76 @@ def _get_pgs_solve_mf_gs_kernel(
                 rebuild_each_sweep = true;
                 continue;
             }}"""
-        momentum_sweep = f"""
+        reapply_mixed = f"""
+                // Advance the mixed velocity from its stored row increments when rounding
+                // erased an increment or exceeded the last projected correction.
+                for (int d = lane; d < {D}; d += 32) {{
+                    float v = previous_velocity[d / 32];
+                    for (int i = 0; i < m_dense; ++i) {{
+                        const float e = mom_e_d[i];
+                        if (e != 0.0f) v += Y_world.data[jy_world_base + i * {D} + d] * e;
+                    }}
+                    s_v[d] = v;
+                }}
+                __syncwarp();
+                // Load a warp of free rows and visit its nonzero increments in row order.
+                // The same lane writes each twist component, including on coincident endpoints.
+                for (int base = 0; base < mf_contact_end; base += 32) {{
+                    const int i = base + lane;
+                    const float e = i < mf_contact_end ? mom_e_m[i] : 0.0f;
+                    const int pair = i < mf_contact_end ? mf_meta.data[off_meta + 4 * i] : -1;
+                    unsigned active = __ballot_sync(MASK, e != 0.0f);
+                    while (active) {{
+                        const int source = __ffs(active) - 1;
+                        const float change = __shfl_sync(MASK, e, source);
+                        const int endpoints = __shfl_sync(MASK, pair, source);
+                        const int a = endpoints >> 16, b = static_cast<short>(endpoints);
+                        const int k = mf6_base + 6 * (base + source) + lane;
+                        if (lane < 6 && a >= 0) s_v[a + lane] += mf_MiJt_a.data[k] * change;
+                        if (lane < 6 && b >= 0) s_v[b + lane] += mf_MiJt_b.data[k] * change;
+                        active &= active - 1;
+                    }}
+                }}
+                __syncwarp();"""
+        if symmetric_momentum:
+            momentum_sweep = f"""
+        if ({inner_guard}) {{
+            // Advance momentum only before a complete forward-backward non-contact-row pair on star worlds.
+            const bool pair_step = !sym_world || ((iter & 1) == 0 && (iter == 0 || iter + 1 < iterations));
+            const int mom_iter = sym_world ? (iter >> 1) : iter;
+            const bool dense_affine = m_mf == 0 && !__any_sync(MASK, projected_limit);
+            if (pair_step) {{
+                if (!eager_rebuild && mom_iter > 0 && dense_affine && !rebuild_each_sweep) {{
+                    float scale = 0.0f, change = 0.0f;
+                    for (int d = lane; d < {D}; d += 32) {{
+                        scale = fmaxf(scale, fabsf(s_v[d]));
+                        change = fmaxf(change, fabsf(s_v[d] - previous_velocity[d / 32]));
+                    }}
+                    for (int o = 16; o; o >>= 1) {{
+                        scale = fmaxf(scale, __shfl_xor_sync(MASK, scale, o));
+                        change = fmaxf(change, __shfl_xor_sync(MASK, change, o));
+                    }}
+                    rebuild_each_sweep = change <= {_MOMENTUM_FLOOR_EPSILONS}.0f * 1.1920929e-7f * scale;
+                }}
+                {update}
+                bool rebuild, reapply;
+                if (eager_rebuild) {{
+                    rebuild = beta != 0.0f && dense_affine;
+                    reapply = !rebuild && beta != 0.0f && __any_sync(MASK, reapply_impulses);
+                }} else {{
+                    reapply = beta != 0.0f && __any_sync(MASK, reapply_impulses);
+                    affine_pending = dense_affine && (affine_pending || beta != 0.0f);
+                    const bool refresh = reapply || mom_iter % {_MOMENTUM_REBUILD_INTERVAL} == 0 || iter == iterations - 1;
+                    rebuild = dense_affine && (rebuild_each_sweep || (affine_pending && refresh));
+                }}
+                if (rebuild) {{{dense_rebuild}
+                }} else if (reapply) {{{reapply_mixed}
+                }}
+            }} else if (!eager_rebuild && dense_affine && (rebuild_each_sweep || (affine_pending && iter == iterations - 1))) {{{dense_rebuild}
+            }}
+        }}"""
+        else:
+            momentum_sweep = f"""
         if ({inner_guard}) {{
             // A sweep that moved no velocity by more than float32 epsilon times the world's largest one is taken to be
             // at the rounding floor; from there every sweep starts from the rebuilt velocity, so the velocity carries at
@@ -19892,39 +20102,44 @@ def _get_pgs_solve_mf_gs_kernel(
                 rebuild = dense_affine && (rebuild_each_sweep || (affine_pending && refresh));
             }}
             if (rebuild) {{{dense_rebuild}
-            }} else if (reapply) {{
-                // Advance the mixed velocity from its stored row increments when rounding
-                // erased an increment or exceeded the last projected correction.
-                for (int d = lane; d < {D}; d += 32) {{
-                    float v = previous_velocity[d / 32];
-                    for (int i = 0; i < m_dense; ++i) {{
-                        const float e = mom_e_d[i];
-                        if (e != 0.0f) v += Y_world.data[jy_world_base + i * {D} + d] * e;
-                    }}
-                    s_v[d] = v;
-                }}
-                __syncwarp();
-                // Load a warp of free rows and visit its nonzero increments in row order.
-                // The same lane writes each twist component, including on coincident endpoints.
-                for (int base = 0; base < mf_contact_end; base += 32) {{
-                    const int i = base + lane;
-                    const float e = i < mf_contact_end ? mom_e_m[i] : 0.0f;
-                    const int pair = i < mf_contact_end ? mf_meta.data[off_meta + 4 * i] : -1;
-                    unsigned active = __ballot_sync(MASK, e != 0.0f);
-                    while (active) {{
-                        const int source = __ffs(active) - 1;
-                        const float change = __shfl_sync(MASK, e, source);
-                        const int endpoints = __shfl_sync(MASK, pair, source);
-                        const int a = endpoints >> 16, b = static_cast<short>(endpoints);
-                        const int k = mf6_base + 6 * (base + source) + lane;
-                        if (lane < 6 && a >= 0) s_v[a + lane] += mf_MiJt_a.data[k] * change;
-                        if (lane < 6 && b >= 0) s_v[b + lane] += mf_MiJt_b.data[k] * change;
-                        active &= active - 1;
-                    }}
-                }}
-                __syncwarp();
+            }} else if (reapply) {{{reapply_mixed}
             }}
         }}"""
+    symmetric_prologue = symmetric_iter_init = symmetric_first_jy = ""
+    dense_loop_open = "for (int i = 0; i < dense_main_end; i++) {"
+    dense_next_open = (
+        f"if (i + 1 < dense_main_end) {{\n                long long next_jy_base = jy_world_base + (i + 1) * {D};"
+    )
+    if symmetric_momentum:
+        row_type_r = f"(s_meta_dense[r] & {type_mask})" if shared_metadata else "world_row_type.data[off_dense + r]"
+        symmetric_prologue = f"""
+    // Non-contact scalar rows precede dense contacts; reverse that prefix on odd sweeps for star worlds.
+    const bool sym_world = world_symmetric_momentum.data[world] != 0;
+    int internal_end = 0;
+    if (internal_rows && sym_world) {{
+        internal_end = dense_main_end;
+        for (int r = lane; r < dense_main_end; r += 32) {{
+            const int rt = {row_type_r};
+            if (rt == {int(PGS_CONSTRAINT_TYPE_CONTACT)} || rt == {int(PGS_CONSTRAINT_TYPE_FRICTION)} || rt == {int(PGS_CONSTRAINT_TYPE_TORSION)}) {{
+                internal_end = r;
+                break;
+            }}
+        }}
+        for (int o = 16; o > 0; o >>= 1) internal_end = min(internal_end, __shfl_xor_sync(MASK, internal_end, o));
+    }}"""
+        symmetric_iter_init = """
+        const bool reverse_internal = sym_world && (global_iter & 1) != 0;
+        const int first_dense_row = (reverse_internal && internal_end > 0) ? internal_end - 1 : 0;"""
+        symmetric_first_jy = f"\n            const long long first_jy_base = jy_world_base + first_dense_row * {D};"
+        dense_loop_open = (
+            "for (int step_i = 0; step_i < dense_main_end; step_i++) {\n"
+            "            const int i = (reverse_internal && step_i < internal_end) ? (internal_end - 1 - step_i) : step_i;"
+        )
+        dense_next_open = (
+            "if (step_i + 1 < dense_main_end) {\n"
+            "                const int next_dense_row = (reverse_internal && step_i + 1 < internal_end) ? (internal_end - 2 - step_i) : (step_i + 1);\n"
+            f"                long long next_jy_base = jy_world_base + next_dense_row * {D};"
+        )
     snippet = f"""
 #if defined(__CUDA_ARCH__)
     const unsigned MASK = 0xFFFFFFFF;
@@ -19980,7 +20195,7 @@ def _get_pgs_solve_mf_gs_kernel(
         s_v[d] = global_dof >= 0 ? v_out.data[global_dof] : 0.0f;
     }}
     __syncwarp();
-{pair_cache_build}
+{pair_cache_build}{symmetric_prologue}
 {velocity_limit_range}
 {torsion_link_build}
 {dense_pipe_decl}
@@ -19988,15 +20203,14 @@ def _get_pgs_solve_mf_gs_kernel(
     for (int iter = 0; iter < iterations; iter++) {{
         const int global_iter = iteration_offset + iter;
         int iteration_changed = 0;
-{momentum_sweep}
+{momentum_sweep}{symmetric_iter_init}
         // Dense rows, prefetching the response of the next row.
-        if (dense_main_end > 0) {{
+        if (dense_main_end > 0) {{{symmetric_first_jy}
 {dense_prefetch_init}
         }}
-        for (int i = 0; i < dense_main_end; i++) {{
+        {dense_loop_open}
 {dense_consume}
-            if (i + 1 < dense_main_end) {{
-                long long next_jy_base = jy_world_base + (i + 1) * {D};
+            {dense_next_open}
 {dense_prefetch_next}
             }}
 
@@ -20236,7 +20450,7 @@ def _get_pgs_solve_mf_gs_kernel(
         snippet = re.sub(r"s_meta_dense\[i\] & \d+", "world_row_type.data[off_dense + i]", snippet)
         if "s_meta_dense" in snippet:
             raise RuntimeError("streaming the dense row metadata left a reference to the shared array")
-        snippet = _prefetch_streamed_dense_metadata(snippet)
+        snippet = _prefetch_streamed_dense_metadata(snippet, symmetric_momentum=symmetric_momentum)
     if row_cache:
         # Every later row type or parent read comes from the compact shared copy.
         snippet = re.sub(r"world_row_type\.data\[off_dense \+ ([^\]]+)\]", r"s_row_type[\1]", snippet)
@@ -20288,6 +20502,8 @@ def _get_pgs_solve_mf_gs_kernel(
         name += "_stream"
     if nesterov_momentum and split_phases_only:
         name += "_split"
+    if symmetric_momentum:
+        name += "_sym"
     if skip_local_internal_worlds:
         return _mf_gs_skip_local_kernel(snippet, name + "_local")
 
@@ -20328,6 +20544,7 @@ def _get_pgs_solve_mf_gs_kernel(
         compliance_mf_gamma: wp.array2d[float],
         momentum_scratch: wp.array2d[float],
         split_previous_velocity: wp.array[float],
+        world_symmetric_momentum: wp.array[int],
         iterations: int,
         omega: float,
         regularize: int,
@@ -20373,6 +20590,7 @@ def _get_pgs_solve_mf_gs_kernel(
         compliance_mf_gamma: wp.array2d[float],
         momentum_scratch: wp.array2d[float],
         split_previous_velocity: wp.array[float],
+        world_symmetric_momentum: wp.array[int],
         iterations: int,
         omega: float,
         regularize: int,
@@ -20419,6 +20637,7 @@ def _get_pgs_solve_mf_gs_kernel(
             compliance_mf_gamma,
             momentum_scratch,
             split_previous_velocity,
+            world_symmetric_momentum,
             iterations,
             omega,
             regularize,
@@ -20475,7 +20694,7 @@ def _mf_gs_kernel_name(
     )
 
 
-def _prefetch_streamed_dense_metadata(snippet: str) -> str:
+def _prefetch_streamed_dense_metadata(snippet: str, *, symmetric_momentum: bool = False) -> str:
     """Load row i+1's streamed metadata with its prefetched J and Y rows in the MF-GS dense sweep.
 
     The dense rows form a serial chain, so each row otherwise waits on these global loads.
@@ -20499,17 +20718,24 @@ def _prefetch_streamed_dense_metadata(snippet: str) -> str:
         line_end = source.index("\n", source.index(fragment)) + 1
         return source[:line_end] + text + source[line_end:]
 
+    first_row = "first_dense_row" if symmetric_momentum else "0"
+    loop_header = (
+        "        for (int step_i = 0; step_i < dense_main_end; step_i++) {"
+        if symmetric_momentum
+        else "        for (int i = 0; i < dense_main_end; i++) {"
+    )
+    next_row = "next_dense_row" if symmetric_momentum else "i + 1"
     start = snippet.index("// Dense rows, prefetching the response of the next row.")
     end = snippet.index("// Free-body contact and friction rows, prefetching the next row.")
     sweep = snippet[start:end]
-    sweep = after_line(sweep, "        if (dense_main_end > 0) {", loads("0", " " * 12))
+    sweep = after_line(sweep, "        if (dense_main_end > 0) {", loads(first_row, " " * 12))
     sweep = after_line(
         sweep,
-        "        for (int i = 0; i < dense_main_end; i++) {",
+        loop_header,
         "            const int cur_row_type = pre_row_type, cur_row_parent = pre_row_parent;\n"
         "            const float cur_diag = pre_diag, cur_rhs = pre_rhs, cur_row_w = pre_row_w;\n",
     )
-    sweep = after_line(sweep, "long long next_jy_base = ", loads("i + 1", " " * 16))
+    sweep = after_line(sweep, "long long next_jy_base = ", loads(next_row, " " * 16))
     for source, register in (
         ("world_row_type.data[off_dense + i]", "cur_row_type"),
         ("world_row_parent.data[off_dense + i]", "cur_row_parent"),
@@ -20570,6 +20796,7 @@ def _mf_gs_skip_local_kernel(snippet: str, name: str) -> "wp.Kernel":
         compliance_mf_gamma: wp.array2d[float],
         momentum_scratch: wp.array2d[float],
         split_previous_velocity: wp.array[float],
+        world_symmetric_momentum: wp.array[int],
         iterations: int,
         omega: float,
         regularize: int,
@@ -20616,6 +20843,7 @@ def _mf_gs_skip_local_kernel(snippet: str, name: str) -> "wp.Kernel":
         compliance_mf_gamma: wp.array2d[float],
         momentum_scratch: wp.array2d[float],
         split_previous_velocity: wp.array[float],
+        world_symmetric_momentum: wp.array[int],
         iterations: int,
         omega: float,
         regularize: int,
@@ -20663,6 +20891,7 @@ def _mf_gs_skip_local_kernel(snippet: str, name: str) -> "wp.Kernel":
             compliance_mf_gamma,
             momentum_scratch,
             split_previous_velocity,
+            world_symmetric_momentum,
             iterations,
             omega,
             regularize,
@@ -27034,6 +27263,7 @@ def _get_pgs_solve_sparse_diagonal_kernel(
     speculative_contact_batches: bool = False,
     contact_compliance: bool = False,
     nesterov_momentum: bool = False,
+    symmetric_momentum: bool = False,
 ) -> "wp.Kernel":
     """Build the Gauss-Seidel kernel of sparse-diagonal worlds, one warp per world.
 

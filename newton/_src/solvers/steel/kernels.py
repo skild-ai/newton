@@ -5745,6 +5745,24 @@ def allocate_mimic_slots(
     )
 
 
+@wp.kernel(enable_backward=False)
+def detect_active_mimic_stars(
+    mimic_slot: wp.array[int],
+    mimic_dof0: wp.array[int],
+    mimic_dof1: wp.array[int],
+    mimic_world: wp.array[int],
+    # outputs
+    dof_degree: wp.array[int],
+    world_symmetric_momentum: wp.array[int],
+):
+    """Mark every world whose active mimic or joint-equality rows give some DOF degree >= 3."""
+    k = wp.tid()
+    if mimic_slot[k] < 0:
+        return
+    if wp.atomic_add(dof_degree, mimic_dof0[k], 1) >= 2 or wp.atomic_add(dof_degree, mimic_dof1[k], 1) >= 2:
+        world_symmetric_momentum[mimic_world[k]] = 1
+
+
 @wp.kernel
 def populate_mimic_J_for_size(
     articulation_dof_start: wp.array[int],
@@ -10181,6 +10199,58 @@ def build_propagation_free_rigid_angular_rows(
             propagation_target_velocity[world, row] = -known
 
 
+@wp.func
+def free_rigid_angular_contact_torque(
+    c: int,
+    contact_world: wp.array[wp.int32],
+    contact_slot: wp.array[wp.int32],
+    contact_path: wp.array[wp.int32],
+    contact_slots_needed: wp.array[wp.int32],
+    contact_normal: wp.array[wp.vec3],
+    mf_constraint_count: wp.array[wp.int32],
+    mf_row_type: wp.array2d[int],
+    mf_impulses: wp.array2d[wp.float32],
+    propagation_constraint_count: wp.array[wp.int32],
+    propagation_row_type: wp.array2d[int],
+    propagation_impulses: wp.array2d[wp.float32],
+    inv_dt: float,
+):
+    """Return the world-frame torque on shape 0's body from the rolling and spin rows of free-body contact ``c``."""
+    torque = wp.vec3(0.0)
+    path = contact_path[c]
+    if path != 1 and path != 2:
+        return torque
+    slot = contact_slot[c]
+    if slot < 0:
+        return torque
+    world = contact_world[c]
+    # Rebuild the row axes from the world contact basis; the rows' J is in each free body's anchor frame.
+    normal = -contact_normal[c]
+    t0, t1 = contact_tangent_basis(normal)
+    row_count = mf_constraint_count[world]
+    if path == 2:
+        row_count = propagation_constraint_count[world]
+    for row in range(slot + 3, wp.min(slot + contact_slots_needed[c], row_count)):
+        # The two row families have independent capacities, so index only the contact's own.
+        row_type = int(0)
+        impulse = float(0.0)
+        if path == 2:
+            row_type = propagation_row_type[world, row]
+            impulse = propagation_impulses[world, row]
+        else:
+            row_type = mf_row_type[world, row]
+            impulse = mf_impulses[world, row]
+        # A propagation torsion spare shares these slots on non-free pairs; its torque is reported separately.
+        if row_type == PGS_CONSTRAINT_TYPE_CONTACT_ROLLING or row_type == PGS_CONSTRAINT_TYPE_CONTACT_SPIN:
+            axis = normal
+            if row_type == PGS_CONSTRAINT_TYPE_CONTACT_ROLLING:
+                axis = t0
+                if row == slot + 4:
+                    axis = t1
+            torque += impulse * inv_dt * axis
+    return torque
+
+
 @wp.kernel
 def accumulate_free_rigid_angular_wrenches_from_impulses(
     contact_count: wp.array[wp.int32],
@@ -10210,39 +10280,68 @@ def accumulate_free_rigid_angular_wrenches_from_impulses(
     path = contact_path[c]
     if path != 1 and path != 2:
         return
-    slot = contact_slot[c]
-    if slot < 0:
+    if contact_slot[c] < 0:
         return
-    world = contact_world[c]
-    # Rebuild the row axes from the world contact basis; the rows' J is in each free body's anchor frame.
-    normal = -contact_normal[c]
-    t0, t1 = contact_tangent_basis(normal)
-    torque = wp.vec3(0.0)
-    row_count = mf_constraint_count[world]
-    if path == 2:
-        row_count = propagation_constraint_count[world]
-    for row in range(slot + 3, wp.min(slot + contact_slots_needed[c], row_count)):
-        # The two row families have independent capacities, so index only the contact's own.
-        row_type = int(0)
-        impulse = float(0.0)
-        if path == 2:
-            row_type = propagation_row_type[world, row]
-            impulse = propagation_impulses[world, row]
-        else:
-            row_type = mf_row_type[world, row]
-            impulse = mf_impulses[world, row]
-        # A propagation torsion spare shares these slots on non-free pairs; its torque is reported separately.
-        if row_type == PGS_CONSTRAINT_TYPE_CONTACT_ROLLING or row_type == PGS_CONSTRAINT_TYPE_CONTACT_SPIN:
-            axis = normal
-            if row_type == PGS_CONSTRAINT_TYPE_CONTACT_ROLLING:
-                axis = t0
-                if row == slot + 4:
-                    axis = t1
-            torque += impulse * inv_dt * axis
+    torque = free_rigid_angular_contact_torque(
+        c,
+        contact_world,
+        contact_slot,
+        contact_path,
+        contact_slots_needed,
+        contact_normal,
+        mf_constraint_count,
+        mf_row_type,
+        mf_impulses,
+        propagation_constraint_count,
+        propagation_row_type,
+        propagation_impulses,
+        inv_dt,
+    )
     if contact_shape0[c] >= 0 and shape_body[contact_shape0[c]] >= 0:
         wp.atomic_add(body_contact_wrench, shape_body[contact_shape0[c]], wp.spatial_vector(wp.vec3(0.0), torque))
     if contact_shape1[c] >= 0 and shape_body[contact_shape1[c]] >= 0:
         wp.atomic_add(body_contact_wrench, shape_body[contact_shape1[c]], wp.spatial_vector(wp.vec3(0.0), -torque))
+
+
+@wp.kernel
+def add_free_rigid_angular_torques_to_contact_f(
+    contact_count: wp.array[wp.int32],
+    rigid_contact_max: int,
+    contact_world: wp.array[wp.int32],
+    contact_slot: wp.array[wp.int32],
+    contact_path: wp.array[wp.int32],
+    contact_slots_needed: wp.array[wp.int32],
+    contact_normal: wp.array[wp.vec3],
+    mf_constraint_count: wp.array[wp.int32],
+    mf_row_type: wp.array2d[int],
+    mf_impulses: wp.array2d[wp.float32],
+    propagation_constraint_count: wp.array[wp.int32],
+    propagation_row_type: wp.array2d[int],
+    propagation_impulses: wp.array2d[wp.float32],
+    inv_dt: float,
+    # outputs
+    contact_f: wp.array[wp.spatial_vector],
+):
+    """Write the rolling and spin torque of each free-body contact into the torque part of its ``CONTACT_F`` row."""
+    c = wp.tid()
+    if c >= wp.min(contact_count[0], rigid_contact_max):
+        return
+    torque = free_rigid_angular_contact_torque(
+        c,
+        contact_world,
+        contact_slot,
+        contact_path,
+        contact_slots_needed,
+        contact_normal,
+        mf_constraint_count,
+        mf_row_type,
+        mf_impulses,
+        propagation_constraint_count,
+        propagation_row_type,
+        propagation_impulses,
+        inv_dt,
+    )
+    contact_f[c] = wp.spatial_vector(wp.spatial_top(contact_f[c]), torque)
 
 
 @wp.kernel

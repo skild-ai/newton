@@ -4220,6 +4220,7 @@ def _link_launch(kernel, inputs, friction_start, row_phase):
             zeros((worlds, 1)),
             None,  # No momentum scratch.
             None,  # No split-sweep velocity history.
+            None,  # No per-world symmetric momentum flags.
             6,
             1.0,
             0,

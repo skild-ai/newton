@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Literal
 import numpy as np
 import warp as wp
 
-from ..core.capture_release import make_pinned_release_capture_safe
 from ..core.reset import normalize_reset_world_mask
 from ..exceptions import NewtonWarning
 from ..geometry.broad_phase_nxn import BroadPhaseAllPairs, BroadPhaseExplicit
@@ -33,7 +32,7 @@ from ..geometry.contact_reduction_body_pairs import (
     build_group_reduction_config,
     build_reduction_groups,
 )
-from ..geometry.contact_reduction_global import CONTACT_ID_BITS, MAX_GROUP_ID
+from ..geometry.contact_reduction_global import MAX_DETERMINISTIC_CONTACTS, MAX_GROUP_ID
 from ..geometry.contact_sort import ContactSorter
 from ..geometry.flags import MeshProperties, ShapeFlags
 from ..geometry.kernels import create_soft_contacts
@@ -1329,8 +1328,8 @@ def _resolve_auto_triangle_pairs(
 ) -> int:
     """Apply route limits to an automatic estimate and warn about clipping or large allocations."""
     capacity = estimate.capacity
-    # Deterministic reduction packs reducer buffer indices into CONTACT_ID_BITS.
-    packing_limit = (1 << int(CONTACT_ID_BITS)) - 1
+    # Deterministic reduction packs reducer buffer indices into at most MAX_CONTACT_ID_BITS.
+    packing_limit = MAX_DETERMINISTIC_CONTACTS
     if has_reducer and deterministic and capacity > packing_limit:
         warnings.warn(
             f"CollisionPipeline estimated max_triangle_pairs={capacity:,} but deterministic contact reduction "
@@ -1887,7 +1886,6 @@ class CollisionPipeline:
         sdf_hydroelastic_config: HydroelasticSDF.Config | None = None,
         shape_pairs_max: int | None = None,
         deterministic: wp.DeterministicMode | None = None,
-        box_box_sat: bool = False,
         convex_face_clip: bool = False,
         contact_matching: Literal["disabled", "latest", "sticky"] = "disabled",
         contact_matching_pos_threshold: float = 0.0005,
@@ -1983,11 +1981,6 @@ class CollisionPipeline:
             broad_phase:
                 Either a broad phase mode string ("explicit", "nxn", "sap") or
                 a prebuilt broad phase instance for expert usage.
-            box_box_sat: Route box-box pairs through the SAT reference-face
-                clipping primitive instead of GJK/MPR, with a feature-identity-reduced
-                4-slot manifold. Stable multi-point box manifolds (no witness-
-                point teleports). Cannot be combined with a prebuilt
-                ``narrow_phase``. Defaults to False.
             convex_face_clip: Build box/plane versus convex-mesh manifolds by
                 clipping the hull's incident face against the box or plane
                 reference face, keeping up to 4 points; pairs the face does not
@@ -2236,11 +2229,6 @@ class CollisionPipeline:
                 raise ValueError("body_pair_reduction requires the pipeline to build its own narrow phase")
             if sdf_hydroelastic_config is not None:
                 raise ValueError("sdf_hydroelastic_config cannot be used when narrow_phase is provided")
-            if box_box_sat:
-                raise ValueError(
-                    "box_box_sat cannot be used when narrow_phase is provided; "
-                    "construct the NarrowPhase with box_box_sat=True instead"
-                )
             if convex_face_clip:
                 raise ValueError(
                     "convex_face_clip cannot be used when narrow_phase is provided; "
@@ -2665,7 +2653,6 @@ class CollisionPipeline:
                 has_meshes=has_meshes,
                 has_heightfields=has_heightfields,
                 use_lean_gjk_mpr=use_lean_gjk_mpr,
-                box_box_sat=box_box_sat,
                 convex_face_clip=convex_face_clip,
                 tetrahedron_separation=tetrahedron_separation,
                 convex_support_acceleration=model._convex_support_lut.shape[0] > 1,
@@ -2695,8 +2682,8 @@ class CollisionPipeline:
         if unit_scale_sdf_shapes is not None:
             self.narrow_phase._shape_unit_scale_sdf = self._shape_unit_scale_sdf
             self.narrow_phase._unit_scale_sdf_rescaled = self._unit_scale_sdf_rescaled
-            self._unit_scale_sdf_rescaled_host = make_pinned_release_capture_safe(
-                wp.zeros(1, dtype=wp.int32, device="cpu", pinned=wp.get_device(device).is_cuda)
+            self._unit_scale_sdf_rescaled_host = wp.zeros(
+                1, dtype=wp.int32, device="cpu", pinned=wp.get_device(device).is_cuda
             )
 
         # Analytic and convex manifolds use compact unique sub-keys even when
