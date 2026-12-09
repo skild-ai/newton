@@ -1939,8 +1939,8 @@ def test_contact_geometry_capsule_plane_both_endpoints_fd(test, device):
         r = 0.1
         hh = 0.2
         pitch = 1.4
-        # Place capsule so both endpoints penetrate the z=0 plane (lowest at z ~ -0.044, highest at z ~ -0.010).
-        cap_z = 0.088
+        # Place capsule so both endpoints actively penetrate z=0 (positive endpoint at z ~ -0.011, negative at -0.079).
+        cap_z = 0.055
         if plane_first:
             b_plane = world.add_body(
                 xform=wp.transform((0.0, 0.0, 0.0), wp.quat_identity()),
