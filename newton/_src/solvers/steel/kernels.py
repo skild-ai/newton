@@ -6102,8 +6102,8 @@ def rebasis_connect_rows_for_size(
     normal that no joint turns. Built along fixed directions, such a row is weak but nonzero once the loop turns,
     and the normalization below scales it into a near copy of a live row with a conflicting target. The Gram matrix
     and the relative floor use only the DOFs that respond (not kinematic): a direction the closure can move only
-    through a kinematic DOF is a null row too. A row is inert when ``|J|^2 <= 1e-8``, when its norm is not finite, or
-    when the norm of its responding part is at most ``rel_tol`` times the largest of its group. Rows are normalized by their full norm,
+    through a kinematic DOF is a null row too. A row is inert when ``|J|^2 <= 1e-8``, when its norm is NaN, or when
+    the norm of its responding part is at most ``rel_tol`` times the largest of its group. Rows are normalized by their full norm,
     as :func:`populate_connect_J_for_size` normalizes them, and a live row's finite normalized ``phi`` is clamped to
     ``CONNECT_PHI_MAX`` (a non-finite one passes through). ``connect_row_dir`` keeps each row's direction for the
     force report.
@@ -6324,8 +6324,8 @@ def _finish_connect_row(
 ) -> float:
     """Normalize a connect row's Jacobian, ``phi`` and target, write its metadata, and return the factor applied.
 
-    A finite normalized ``phi`` is clamped to ``CONNECT_PHI_MAX``. A degenerate row, or one whose norm is not finite, is
-    left inert and returns zero.
+    A finite normalized ``phi`` is clamped to ``CONNECT_PHI_MAX``. A row with ``|J|^2 <= 1e-8`` or a NaN norm is left
+    inert and returns zero.
     """
     norm_sq = float(0.0)
     for d in range(n_dofs):
