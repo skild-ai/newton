@@ -6050,6 +6050,22 @@ def _sym3_eig_rows(G: wp.mat33) -> wp.mat33:
 
 
 @wp.func
+def _rotate_rows(E: wp.mat33, v: wp.vec3) -> wp.vec3:
+    """Return ``E v``, where a non-finite component sums only the nonzero weights of its row.
+
+    So a NaN along a direction that a row does not weigh, such as an inert world axis, stays out of that row.
+    """
+    r = E * v
+    for i in range(3):
+        if not wp.isfinite(r[i]):
+            r[i] = 0.0
+            for j in range(3):
+                if E[i, j] != 0.0:
+                    r[i] += E[i, j] * v[j]
+    return r
+
+
+@wp.func
 def _write_raw_connect_row(
     slot: int,
     world: int,
@@ -6105,7 +6121,8 @@ def rebasis_connect_rows_for_size(
     through a kinematic DOF is a null row too. A row is inert when ``|J|^2 <= 1e-8``, when its norm is NaN, or when
     the norm of its responding part is at most ``rel_tol`` times the largest of its group. Rows are normalized by their full norm,
     as :func:`populate_connect_J_for_size` normalizes them, and a live row's finite normalized ``phi`` is clamped to
-    ``CONNECT_PHI_MAX`` (a non-finite one passes through). ``connect_row_dir`` keeps each row's direction for the
+    ``CONNECT_PHI_MAX`` (a non-finite one passes through). ``phi`` and the target rotate by :func:`_rotate_rows`, so a
+    NaN along a direction a row does not weigh stays out of it. ``connect_row_dir`` keeps each row's direction for the
     force report.
 
     The rows are read and written only on the closure's support: the sorted local DOFs of the two bodies' ancestor
@@ -6181,9 +6198,14 @@ def rebasis_connect_rows_for_size(
             nsq += sq
             if kinematic_dof_mask[dof_start + d] == 0:
                 nsq_free += sq
-        phi = E * wp.vec3(world_phi[world, s0], world_phi[world, s0 + 1], world_phi[world, s0 + 2])
-        tgt = E * wp.vec3(
-            world_target_velocity[world, s0], world_target_velocity[world, s0 + 1], world_target_velocity[world, s0 + 2]
+        phi = _rotate_rows(E, wp.vec3(world_phi[world, s0], world_phi[world, s0 + 1], world_phi[world, s0 + 2]))
+        tgt = _rotate_rows(
+            E,
+            wp.vec3(
+                world_target_velocity[world, s0],
+                world_target_velocity[world, s0 + 1],
+                world_target_velocity[world, s0 + 2],
+            ),
         )
         floor_free = rel_tol * rel_tol * wp.max(nsq_free[0], wp.max(nsq_free[1], nsq_free[2]))
         inv = wp.vec3(0.0)
@@ -6265,10 +6287,9 @@ def rebasis_connect_rows_for_size(
                 msq_free += hsq
         d3 = connect_row_dir[k, 3]
         d4 = connect_row_dir[k, 4]
-        p3 = world_phi[world, s3]
-        p4 = world_phi[world, s3 + 1]
-        t3 = world_target_velocity[world, s3]
-        t4 = world_target_velocity[world, s3 + 1]
+        H = wp.mat33(c, sn, 0.0, -sn, c, 0.0, 0.0, 0.0, 0.0)
+        hphi = _rotate_rows(H, wp.vec3(world_phi[world, s3], world_phi[world, s3 + 1], 0.0))
+        htgt = _rotate_rows(H, wp.vec3(world_target_velocity[world, s3], world_target_velocity[world, s3 + 1], 0.0))
         floor_free = rel_tol * rel_tol * wp.max(msq_free[0], msq_free[1])
         hinv = wp.vec2(0.0)
         for i in range(2):
@@ -6297,10 +6318,10 @@ def rebasis_connect_rows_for_size(
             p_i = float(0.0)
             t_i = float(0.0)
             if hinv[i] > 0.0:
-                p_i = (ci * p3 + si * p4) * hinv[i]
+                p_i = hphi[i] * hinv[i]
                 if wp.isfinite(p_i):
                     p_i = wp.clamp(p_i, -CONNECT_PHI_MAX, CONNECT_PHI_MAX)
-                t_i = (ci * t3 + si * t4) * hinv[i]
+                t_i = htgt[i] * hinv[i]
             world_phi[world, s3 + i] = p_i
             world_target_velocity[world, s3 + i] = t_i
             connect_row_inv_norm[k, 3 + i] = hinv[i]

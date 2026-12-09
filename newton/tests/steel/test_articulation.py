@@ -261,6 +261,34 @@ def test_nan_closure_jacobian_leaves_the_row_inert(test, device, overrides=None,
             test.assertTrue(np.isfinite(state_1.body_qd.numpy()).all())
 
 
+def test_nan_error_along_an_inert_row_stays_out_of_the_live_rows(test, device, overrides=None, dense=None):
+    """Keep a NaN closure error along an inert world axis out of the live row, on both row bases.
+
+    Two serial X-prismatic joints leave only the X point row live, and the eigenbasis rows are then the world axes.
+    """
+    nan = float("nan")
+    ident = wp.quat_identity()
+    for basis in ("eig", "world"):
+        with test.subTest(closure_row_basis=basis):
+            b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            links = [b.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01)) for _ in range(2)]
+            joints = [
+                b.add_joint_prismatic(-1 if i == 0 else links[0], link, axis=(1.0, 0.0, 0.0))
+                for i, link in enumerate(links)
+            ]
+            b.add_articulation(joints)
+            b.add_joint_ball(-1, links[1], parent_xform=wp.transform((0.0, nan, 0.0), ident))
+            model = b.finalize(device=device)
+            with kernel_overrides(overrides or {}):
+                solver = SolverSteel(model, closure_row_basis=basis)
+            if overrides is not None:
+                test.assertEqual(solver._closure_direct_sparse.dense, dense)
+            state_0, state_1 = model.state(), model.state()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+            solver.step(state_0, state_1, model.control(), None, DT)
+            test.assertTrue(np.isfinite(state_1.body_qd.numpy()).all())
+
+
 def test_rocker_follows_crank(test, device):
     """Move the undriven rocker coherently with the driven crank through the loop."""
     _, _, state = _run(device, steps=720, crank_target=0.6)
@@ -1338,6 +1366,7 @@ for _name in (
     "test_open_closure_at_a_singular_pose_closes",
     "test_nan_world_anchor_reaches_the_state",
     "test_nan_closure_jacobian_leaves_the_row_inert",
+    "test_nan_error_along_an_inert_row_stays_out_of_the_live_rows",
 ):
     add_function_test(TestSteelConnect, _name, globals()[_name], devices=get_test_devices())
 
@@ -6918,6 +6947,7 @@ for _route, _dense, _max_dofs in (("block", False, 0), ("dense", True, 7)):
         "test_open_closure_at_a_singular_pose_closes",
         "test_nan_world_anchor_reaches_the_state",
         "test_nan_closure_jacobian_leaves_the_row_inert",
+        "test_nan_error_along_an_inert_row_stays_out_of_the_live_rows",
     ):
         add_function_test(
             TestSteelSparseDirectClosureSolve,
