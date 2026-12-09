@@ -6537,12 +6537,14 @@ def test_sparse_direct_solve_rejects_world_layouts_it_cannot_factor(test, device
     """The direct solve factors every world with world 0's static plan, so a world whose mechanism has another joint
     tree, other closures or other mimic rows is rejected at construction, also when it lies outside the 64
     articulations and the worlds 1, W / 2 and W - 1 the checks used to sample (world 2 of 200 ran on world 0's plan
-    and landed 0.4 m off the serial sweep). Here world 2 of 100 differs."""
+    and landed 0.4 m off the serial sweep). Here world 2 of 100 differs. A world that only declares fixed siblings in
+    another order has the same plan and is accepted."""
 
-    def four_bar(builder, tree="std", closure="std", mimic="std"):
+    def four_bar(builder, tree="std", closure="std", mimic="std", pads=None):
         # The landing four-bar's links; tree "alt" hangs crank 1 from the coupler and closes it to the base (same
         # 9 DOFs), closure "alt" closes the coupler to the base (same 3 rows), mimic "alt" swaps the mimic row's
-        # follower and leader (same row count); mimic None adds no mimic row.
+        # follower and leader (same row count); mimic None adds no mimic row. pads "std" or "swapped" welds two pads
+        # to crank 1, declared in that order, and closes the coupler to the first pad, at crank 1's tip.
         def at(x, z):
             return wp.transform(wp.vec3(x, 0.0, z), wp.quat_identity())
 
@@ -6572,6 +6574,13 @@ def test_sparse_direct_solve_rejects_world_layouts_it_cannot_factor(test, device
             loop = (base, crank1, at(0.15, 0.0), at(0.0, 0.1))
         if closure == "alt":
             loop = (base, coupler, at(0.15, -0.2), at(0.15, 0.0))
+        if pads is not None:
+            tip = builder.add_link(mass=0.02, inertia=wp.mat33(np.eye(3) * 1.0e-5))
+            side = builder.add_link(mass=0.02, inertia=wp.mat33(np.eye(3) * 1.0e-5))
+            welds = ((tip, at(0.0, -0.1)), (side, at(0.0, 0.0)))
+            for pad, xform in welds if pads == "std" else welds[::-1]:
+                joints.append(builder.add_joint_fixed(crank1, pad, parent_xform=xform))
+            loop = (coupler, tip, at(0.15, 0.0), wp.transform_identity())
         builder.add_articulation(joints)
         builder.add_joint_ball(loop[0], loop[1], parent_xform=loop[2], child_xform=loop[3])
         if mimic is not None:
@@ -6605,11 +6614,17 @@ def test_sparse_direct_solve_rejects_world_layouts_it_cannot_factor(test, device
                 test.assertRaisesRegex(NotImplementedError, message),
             ):
                 SolverSteel(model, iterations=2, articulation_constraint_max=64)
-    # The 100 identical worlds the failing ones are built from are accepted.
-    model = build(100, lambda b, w: four_bar(b))
-    for overrides, mode in with_mimic:
-        with test.subTest(case="identical", mode=mode), kernel_overrides(overrides):
-            SolverSteel(model, iterations=2, articulation_constraint_max=64)
+    # The 100 identical worlds the failing ones are built from are accepted, and so is world 2 declaring the welded
+    # pads in the other order: the closed pad's local joint moves, its DOFs do not.
+    accepted = (
+        ("identical", lambda b, w: four_bar(b)),
+        ("fixed siblings reordered", lambda b, w: four_bar(b, pads="swapped" if w == 2 else "std")),
+    )
+    for name, fill in accepted:
+        model = build(100, fill)
+        for overrides, mode in with_mimic:
+            with test.subTest(case=name, mode=mode), kernel_overrides(overrides):
+                SolverSteel(model, iterations=2, articulation_constraint_max=64)
 
 
 def test_dense_direct_closure_solve_matches_the_block_solve(test, device):

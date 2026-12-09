@@ -243,8 +243,10 @@ class DirectSparseBuffers:
 
         locs = [local_closure(k) for k in range(KL)]
         # Every world's closures against world 0's. With identical trees a closure's support is fixed by its end
-        # bodies' local joints, its parent being prescribed and the kinematic DOFs on its paths, so compare those for
-        # all closures at once; only worlds whose kinematic DOFs differ from world 0's are compared closure by closure.
+        # bodies' local joints, its parent being prescribed and the kinematic DOFs on its paths, so worlds that match
+        # world 0 on those are accepted at once. A mismatch does not prove the plans differ (fixed siblings declared
+        # in another order move an end body's local joint but not its DOFs), so those worlds, like worlds whose
+        # kinematic DOFs differ, are compared closure by closure.
         c_j0 = art_start[c_art].astype(np.int64)
         local_p = np.where(body_p < 0, -1, body_to_joint[np.maximum(body_p, 0)].astype(np.int64) - c_j0)
         local_c = body_to_joint[body_c].astype(np.int64) - c_j0
@@ -252,10 +254,9 @@ class DirectSparseBuffers:
             [prescribed.astype(np.int64), np.where(prescribed != 0, -2, local_p), local_c, rows_np.astype(np.int64)],
             axis=1,
         ).reshape(W, KL, 4)
-        if np.any(signature != signature[:1]):
-            raise NotImplementedError("closure_direct_factor='sparse': closures differ between worlds")
         kin_local = kin_mask[dof_start[g2a].astype(np.int64)[:, None] + np.arange(D, dtype=np.int64)[None, :]] != 0
-        for w in np.flatnonzero(np.any(kin_local != kin_local[:1], axis=1)):
+        compare = np.any(signature != signature[:1], axis=(1, 2)) | np.any(kin_local != kin_local[:1], axis=1)
+        for w in np.flatnonzero(compare):
             for kl in range(KL):
                 k = int(world_closure_start[w]) + kl
                 if local_closure(k) != locs[kl]:
