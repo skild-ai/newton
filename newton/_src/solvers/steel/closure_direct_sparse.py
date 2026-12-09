@@ -872,8 +872,8 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
             if (side[sl] & 2) x -= vc;"""
 
     def scaled(v: str) -> str:
-        # Under EIG an inert row is written as zeros, not scaled by zero; the world-axis rows keep their arithmetic.
-        return f"(inv != 0.0f ? {v} * inv : 0.0f)" if EIG else f"{v} * inv"
+        # An inert row is written as zeros (not scaled by zero), so a non-finite row stays inert on both bases.
+        return f"(inv != 0.0f ? {v} * inv : 0.0f)"
 
     snippet = f"""
 #if defined(__CUDA_ARCH__)
@@ -949,8 +949,7 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
     for (int r = 0; r < {MAXR}; r++) {{
         const bool live = r < rows;
         const float s = sq[r];
-        // A live row with a non-finite norm is not degenerate: it is scaled, so the value reaches the state.
-        float inv = (s > 1.0e-8f || (live && !wp::isfinite(s))) ? 1.0f / sqrtf(s) : 0.0f;
+        float inv = s > 1.0e-8f ? 1.0f / sqrtf(s) : 0.0f;
         if ({EIG}) {{
             float gmax = sqf[r];
             if (r < 3) {{
@@ -960,7 +959,7 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
             }} else if (rows == 5) {{
                 for (int i = 3; i < 5 && i < {MAXR}; i++) gmax = fmaxf(gmax, sqf[i]);
             }}
-            if (wp::isfinite(s) && !(sqf[r] > tol2 * gmax)) inv = 0.0f;
+            if (!(sqf[r] > tol2 * gmax)) inv = 0.0f;
         }}
         #pragma unroll
         for (int sl = 0; sl < {SL}; sl++) {{

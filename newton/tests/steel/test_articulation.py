@@ -167,14 +167,60 @@ def test_open_closure_at_a_singular_pose_closes(test, device, overrides=None, de
 def test_nan_world_anchor_reaches_the_state(test, device, overrides=None, dense=None):
     """Carry a NaN in a world-parent closure anchor into the state, where finiteness checks see it.
 
-    A NaN parent anchor position (BALL) or child anchor rotation (REVOLUTE) leaves the Jacobian finite and makes only
-    the error NaN, which the clamp passes through. A NaN child anchor position (BALL) or parent anchor rotation
-    (REVOLUTE) makes the point or hinge rows' Jacobian NaN, and such a row is not treated as degenerate.
+    The closure error is clamped only when finite, so the NaN does not turn into a finite pull. A BALL closure's NaN
+    anchor position reaches its point rows; a REVOLUTE closure's NaN child anchor rotation reaches only its hinge rows.
+    """
+    nan = float("nan")
+    for closure, basis in itertools.product(("ball", "revolute"), ("eig", "world")):
+        with test.subTest(closure=closure, closure_row_basis=basis):
+            b = newton.ModelBuilder()
+            links = [b.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01)) for _ in range(2)]
+            joints = [
+                b.add_joint_revolute(
+                    -1 if i == 0 else links[0],
+                    link,
+                    axis=(0.0, 1.0, 0.0) if i == 0 else (1.0, 0.0, 0.0),
+                    parent_xform=wp.transform((0.0, 0.0, 1.5) if i == 0 else (0.0, 0.0, -0.1), wp.quat_identity()),
+                    child_xform=wp.transform((0.0, 0.0, 0.1), wp.quat_identity()),
+                )
+                for i, link in enumerate(links)
+            ]
+            b.add_articulation(joints)
+            if closure == "ball":
+                b.add_joint_ball(
+                    -1,
+                    links[1],
+                    parent_xform=wp.transform((nan, 0.0, 1.2), wp.quat_identity()),
+                    child_xform=wp.transform((0.0, 0.0, -0.1), wp.quat_identity()),
+                )
+            else:
+                b.add_joint_revolute(
+                    -1,
+                    links[1],
+                    axis=(0.0, 0.0, 1.0),
+                    parent_xform=wp.transform((0.0, 0.0, 1.2), wp.quat_identity()),
+                    child_xform=wp.transform((0.0, 0.0, -0.1), wp.quat(nan, 0.0, 0.0, 1.0)),
+                )
+            model = b.finalize(device=device)
+            with kernel_overrides(overrides or {}):
+                solver = SolverSteel(model, closure_row_basis=basis)
+            if overrides is not None:
+                test.assertEqual(solver._closure_direct_sparse.dense, dense)
+            state_0, state_1 = model.state(), model.state()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+            solver.step(state_0, state_1, model.control(), None, DT)
+            test.assertFalse(np.isfinite(state_1.body_qd.numpy()).all())
+
+
+def test_nan_closure_jacobian_leaves_the_row_inert(test, device, overrides=None, dense=None):
+    """Leave a world-parent closure row inert when a NaN anchor makes its Jacobian non-finite, as a degenerate row.
+
+    A NaN child anchor position (BALL) reaches the point rows' lever arms, and a NaN parent anchor rotation (REVOLUTE)
+    the hinge rows' directions; every route drops such a row, so the state stays finite.
     """
     nan = float("nan")
     ident = wp.quat_identity()
-    closures = ("ball", "revolute", "ball_nan_jacobian", "revolute_nan_jacobian")
-    for closure, basis in itertools.product(closures, ("eig", "world")):
+    for closure, basis in itertools.product(("ball", "revolute"), ("eig", "world")):
         with test.subTest(closure=closure, closure_row_basis=basis):
             b = newton.ModelBuilder()
             links = [b.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01)) for _ in range(2)]
@@ -189,23 +235,20 @@ def test_nan_world_anchor_reaches_the_state(test, device, overrides=None, dense=
                 for i, link in enumerate(links)
             ]
             b.add_articulation(joints)
-            if closure.startswith("ball"):
-                bad = closure == "ball_nan_jacobian"
+            if closure == "ball":
                 b.add_joint_ball(
                     -1,
                     links[1],
-                    parent_xform=wp.transform((0.0 if bad else nan, 0.0, 1.2), ident),
-                    child_xform=wp.transform((nan if bad else 0.0, 0.0, -0.1), ident),
+                    parent_xform=wp.transform((0.0, 0.0, 1.2), ident),
+                    child_xform=wp.transform((nan, 0.0, -0.1), ident),
                 )
             else:
-                bad_rot = wp.quat(nan, 0.0, 0.0, 1.0)
-                bad = closure == "revolute_nan_jacobian"
                 b.add_joint_revolute(
                     -1,
                     links[1],
                     axis=(0.0, 0.0, 1.0),
-                    parent_xform=wp.transform((0.0, 0.0, 1.2), bad_rot if bad else ident),
-                    child_xform=wp.transform((0.0, 0.0, -0.1), ident if bad else bad_rot),
+                    parent_xform=wp.transform((0.0, 0.0, 1.2), wp.quat(nan, 0.0, 0.0, 1.0)),
+                    child_xform=wp.transform((0.0, 0.0, -0.1), ident),
                 )
             model = b.finalize(device=device)
             with kernel_overrides(overrides or {}):
@@ -215,7 +258,7 @@ def test_nan_world_anchor_reaches_the_state(test, device, overrides=None, dense=
             state_0, state_1 = model.state(), model.state()
             newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
             solver.step(state_0, state_1, model.control(), None, DT)
-            test.assertFalse(np.isfinite(state_1.body_qd.numpy()).all())
+            test.assertTrue(np.isfinite(state_1.body_qd.numpy()).all())
 
 
 def test_rocker_follows_crank(test, device):
@@ -1291,7 +1334,11 @@ for _name in (
     add_function_test(TestSteelConnect, _name, globals()[_name], devices=cuda_devices)
 
 
-for _name in ("test_open_closure_at_a_singular_pose_closes", "test_nan_world_anchor_reaches_the_state"):
+for _name in (
+    "test_open_closure_at_a_singular_pose_closes",
+    "test_nan_world_anchor_reaches_the_state",
+    "test_nan_closure_jacobian_leaves_the_row_inert",
+):
     add_function_test(TestSteelConnect, _name, globals()[_name], devices=get_test_devices())
 
 
@@ -6867,7 +6914,11 @@ for _name in (
     )
 # The sparse direct solve builds its closure rows in its own kernel; pin both of its routes.
 for _route, _dense, _max_dofs in (("block", False, 0), ("dense", True, 7)):
-    for _name in ("test_open_closure_at_a_singular_pose_closes", "test_nan_world_anchor_reaches_the_state"):
+    for _name in (
+        "test_open_closure_at_a_singular_pose_closes",
+        "test_nan_world_anchor_reaches_the_state",
+        "test_nan_closure_jacobian_leaves_the_row_inert",
+    ):
         add_function_test(
             TestSteelSparseDirectClosureSolve,
             f"{_name}_on_the_{_route}_solve",
