@@ -157,6 +157,22 @@ def test_custom_rhs_accum_and_apply_impulses_adjoint_fd(test, device):
     test.assertLess(rel_fd, 5e-2)
 
 
+def test_dense_contact_jacobian_custom_adjoint_with_and_without_patches(test, device):
+    """Contact-parallel _dense_contact_jacobian_adj matches mirrored ref and FD with and without friction patches."""
+    model = _build_multiworld_arm_box_model(device, worlds=2)
+    for use_patches in (False, True):
+        g_qd_prod, g_tq_prod, fd_vals, ana_vals = _run_implicit_grad(
+            model, device, forward="production", friction_patches=use_patches
+        )
+        g_qd_ref, g_tq_ref, _, _ = _run_implicit_grad(model, device, forward="mirrored", friction_patches=use_patches)
+        test.assertTrue(np.all(np.isfinite(g_qd_prod)))
+        test.assertTrue(np.all(np.isfinite(g_tq_prod)))
+        test.assertLess(float(np.max(np.abs(g_qd_prod - g_qd_ref))), 5e-3)
+        test.assertLess(float(np.max(np.abs(g_tq_prod - g_tq_ref))), 5e-3)
+        rel_fd = float(np.linalg.norm(ana_vals - fd_vals) / (np.linalg.norm(fd_vals) + 1e-6))
+        test.assertLess(rel_fd, 5e-2)
+
+
 devices = get_test_devices()
 
 
@@ -168,6 +184,12 @@ add_function_test(
     TestSteelDifferentiableBwdOpt,
     "test_custom_rhs_accum_and_apply_impulses_adjoint_fd",
     test_custom_rhs_accum_and_apply_impulses_adjoint_fd,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableBwdOpt,
+    "test_dense_contact_jacobian_custom_adjoint_with_and_without_patches",
+    test_dense_contact_jacobian_custom_adjoint_with_and_without_patches,
     devices=devices,
 )
 

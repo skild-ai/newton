@@ -2047,6 +2047,82 @@ class DifferentiableStep:
 
         tape.record_func(backward, [J, Y, C_out, diag_out])
 
+    def _record_dense_contact_jacobian_adjoint(self, b, c, route, pt0, pt1, nrm, size: int, patches: bool) -> None:
+        """Record contact-parallel early-skip adjoint of _dense_contact_jacobian (geom_deriv=False)."""
+        tape = wp._src.context.runtime.tape
+        if tape is None:
+            return
+        solver = self.solver
+        model = solver.model
+        device = model.device
+        J_group = c.J[size]
+        fmodes = free_rigid_friction_modes(solver)
+        shared = int(solver._contact_shared_anchor)
+        fric_shared = int(solver._contact_friction_shared_anchor)
+        p_int = int(patches)
+        patch_pa = c.patch_view.point_a if patches else c.patch_local_a
+        patch_pb = c.patch_view.point_b if patches else c.patch_local_b
+        patch_pa_bar = patch_pa.grad if patches else None
+        patch_pb_bar = patch_pb.grad if patches else None
+
+        def backward():
+            wp.launch(
+                _dense_contact_jacobian_adj,
+                dim=c.capacity,
+                inputs=[
+                    c.count,
+                    pt0,
+                    pt1,
+                    nrm,
+                    c.shape0,
+                    c.shape1,
+                    c.margin0,
+                    c.margin1,
+                    route.slot,
+                    route.art_a,
+                    route.art_b,
+                    route.path,
+                    route.slots_needed,
+                    size,
+                    solver._articulation_response_dof_count,
+                    solver._art_group_idx,
+                    solver._articulation_dof_start,
+                    b.articulation_origin,
+                    self.body_dof_chain,
+                    b.joint_S_s,
+                    model.shape_body,
+                    b.body_q,
+                    shared,
+                    fmodes,
+                    solver._free_rigid_mu_torsional,
+                    solver._free_rigid_mu_rolling,
+                    fric_shared,
+                    p_int,
+                    patch_pa,
+                    patch_pb,
+                    c.patch_local_a,
+                    c.patch_local_b,
+                    c.patch_q0,
+                    J_group.grad,
+                ],
+                outputs=[
+                    b.body_q.grad,
+                    b.articulation_origin.grad,
+                    b.joint_S_s.grad,
+                    patch_pa_bar,
+                    patch_pb_bar,
+                ],
+                device=device,
+            )
+
+        arrays = [b.body_q, b.articulation_origin, b.joint_S_s, J_group]
+        if patches:
+            if patch_pa.grad is not None:
+                arrays.append(patch_pa)
+            if patch_pb.grad is not None:
+                arrays.append(patch_pb)
+        tape.record_func(backward, arrays)
+
     def _record_rhs_adjoint(self, J, v_hat, row_count, size, rhs_in, rhs_out) -> None:
         """Record the atomic-free adjoint of one size group's ordered rhs = rhs_in + J v_hat."""
         tape = wp._src.context.runtime.tape
@@ -4414,6 +4490,11 @@ class DifferentiableStep:
             device=device,
         )
         for size in solver._size_groups:
+            use_custom_j_adj = (
+                not solver._ordered_rows
+                and not self.contact_geometry_derivatives
+                and wp._src.context.runtime.tape is not None
+            )
             wp.launch(
                 self._ordered(_dense_contact_jacobian),
                 dim=(c.capacity, size),
@@ -4454,7 +4535,10 @@ class DifferentiableStep:
                 ],
                 outputs=[c.J[size]],
                 device=device,
+                record_tape=not use_custom_j_adj,
             )
+            if use_custom_j_adj:
+                self._record_dense_contact_jacobian_adjoint(b, c, route, pt0, pt1, nrm, size, patches)
 
     def _append_band_rows(self, b: _StepBuffers, c: _ContactBuffers, contacts: Contacts) -> wp.array:
         """Rows of backward-only contacts after every world's forward rows; returns the per-world total row count.
@@ -6652,6 +6736,244 @@ def _dense_contact_jacobian(
                         joint_S_s,
                     )
                     J_group[art_group_idx[art_b], slot + k, dof] = value
+
+
+@wp.func
+def _transform_point_adj(xform: wp.transform, v: wp.vec3, d_out: wp.vec3) -> wp.transform:
+    """Adjoint of wp.transform_point(xform, v) with respect to xform."""
+    q = wp.transform_get_rotation(xform)
+    qv = wp.vec3(q[0], q[1], q[2])
+    qw = q[3]
+    t = 2.0 * wp.cross(qv, v)
+    d_qw = wp.dot(d_out, t)
+    d_t = qw * d_out + wp.cross(d_out, qv)
+    d_qv = wp.cross(t, d_out) + 2.0 * wp.cross(v, d_t)
+    return wp.transform(d_out, wp.quat(d_qv[0], d_qv[1], d_qv[2], d_qw))
+
+
+@wp.kernel(enable_backward=False)
+def _dense_contact_jacobian_adj(
+    contact_count: wp.array[int],
+    point0: wp.array[wp.vec3],
+    point1: wp.array[wp.vec3],
+    contact_normal: wp.array[wp.vec3],
+    shape0: wp.array[int],
+    shape1: wp.array[int],
+    margin0: wp.array[float],
+    margin1: wp.array[float],
+    contact_slot: wp.array[int],
+    contact_art_a: wp.array[int],
+    contact_art_b: wp.array[int],
+    contact_path: wp.array[int],
+    slots_needed: wp.array[int],
+    target_size: int,
+    articulation_response_dof_count: wp.array[int],
+    art_group_idx: wp.array[int],
+    articulation_dof_start: wp.array[int],
+    articulation_origin: wp.array[wp.vec3],
+    body_dof_chain: wp.array2d[int],
+    joint_S_s: wp.array[wp.spatial_vector],
+    shape_body: wp.array[int],
+    body_q: wp.array[wp.transform],
+    contact_shared_anchor: int,
+    shape_material_friction_mode: wp.array[wp.int32],
+    free_rigid_mu_torsional: wp.array[float],
+    free_rigid_mu_rolling: wp.array[float],
+    contact_friction_shared_anchor: int,
+    patches: int,
+    patch_point_a: wp.array[wp.vec3],
+    patch_point_b: wp.array[wp.vec3],
+    patch_local_a: wp.array[wp.vec3],
+    patch_local_b: wp.array[wp.vec3],
+    patch_q0: wp.array[wp.transform],
+    J_bar: wp.array3d[float],
+    # outputs, accumulated
+    body_q_bar: wp.array[wp.transform],
+    articulation_origin_bar: wp.array[wp.vec3],
+    joint_S_s_bar: wp.array[wp.spatial_vector],
+    patch_point_a_bar: wp.array[wp.vec3],
+    patch_point_b_bar: wp.array[wp.vec3],
+):
+    """Contact-parallel early-skip adjoint of _dense_contact_jacobian (geom_deriv=False)."""
+    c = wp.tid()
+    if c >= wp.min(contact_count[0], point0.shape[0]):
+        return
+    slot = contact_slot[c]
+    if contact_path[c] < 0 or contact_path[c] > 1 or slot < 0:
+        return
+    art_a = contact_art_a[c]
+    art_b = contact_art_b[c]
+    a_matches = art_a >= 0 and articulation_response_dof_count[art_a] == target_size
+    b_matches = art_b >= 0 and articulation_response_dof_count[art_b] == target_size
+    if not a_matches and not b_matches:
+        return
+    n_slots = slots_needed[c]
+    g_a = art_group_idx[art_a] if a_matches else -1
+    g_b = art_group_idx[art_b] if b_matches else -1
+
+    # Early-skip inactive contacts whose Jacobian adjoints are all zero.
+    any_nz = int(0)
+    for r in range(n_slots):
+        for dof in range(target_size):
+            if a_matches and J_bar[g_a, slot + r, dof] != 0.0:
+                any_nz = 1
+            if b_matches and art_b != art_a and J_bar[g_b, slot + r, dof] != 0.0:
+                any_nz = 1
+    if any_nz == 0:
+        return
+
+    normal = -contact_normal[c]
+    body_a = shape_body[shape0[c]] if shape0[c] >= 0 else -1
+    body_b = shape_body[shape1[c]] if shape1[c] >= 0 else -1
+    point_a, point_b = _contact_world_points(c, point0, point1, normal, body_a, body_b, margin0, margin1, body_q)
+    anchor = 0.5 * (point_a + point_b)
+    row_pt_a = anchor if contact_shared_anchor != 0 else point_a
+    row_pt_b = anchor if contact_shared_anchor != 0 else point_b
+    fric_pt_a = anchor if (contact_shared_anchor != 0 or contact_friction_shared_anchor != 0) else point_a
+    fric_pt_b = anchor if (contact_shared_anchor != 0 or contact_friction_shared_anchor != 0) else point_b
+    if patches != 0:
+        fric_pt_a = _patch_point(body_q, patch_q0, body_a, patch_point_a[c], patch_local_a[c])
+        fric_pt_b = _patch_point(body_q, patch_q0, body_b, patch_point_b[c], patch_local_b[c])
+
+    t0, t1 = contact_tangent_basis(normal)
+    row_total = 3 if n_slots >= 3 else 1
+    if n_slots > 3:
+        torsional, rolling = free_rigid_angular_friction_coefficients(
+            shape0[c], shape1[c], shape_material_friction_mode, free_rigid_mu_torsional, free_rigid_mu_rolling
+        )
+        for row_offset in range(3, n_slots):
+            _angular_type, _angular_mu, axis = _free_rigid_angular_row(row_offset, torsional, rolling, t0, t1, normal)
+            for dof in range(target_size):
+                if a_matches:
+                    jb = J_bar[g_a, slot + row_offset, dof]
+                    if jb != 0.0:
+                        if body_a >= 0 and body_dof_chain[body_a, dof] != 0:
+                            da = jb * axis
+                            wp.atomic_add(
+                                joint_S_s_bar,
+                                articulation_dof_start[art_a] + dof,
+                                wp.spatial_vector(0.0, 0.0, 0.0, da[0], da[1], da[2]),
+                            )
+                        if b_matches and art_b == art_a and body_b >= 0 and body_dof_chain[body_b, dof] != 0:
+                            db = -jb * axis
+                            wp.atomic_add(
+                                joint_S_s_bar,
+                                articulation_dof_start[art_b] + dof,
+                                wp.spatial_vector(0.0, 0.0, 0.0, db[0], db[1], db[2]),
+                            )
+                if b_matches and art_b != art_a:
+                    jb = J_bar[g_b, slot + row_offset, dof]
+                    if jb != 0.0 and body_b >= 0 and body_dof_chain[body_b, dof] != 0:
+                        db = -jb * axis
+                        wp.atomic_add(
+                            joint_S_s_bar,
+                            articulation_dof_start[art_b] + dof,
+                            wp.spatial_vector(0.0, 0.0, 0.0, db[0], db[1], db[2]),
+                        )
+
+    d_row_a = wp.vec3(0.0, 0.0, 0.0)
+    d_row_b = wp.vec3(0.0, 0.0, 0.0)
+    d_fric_a = wp.vec3(0.0, 0.0, 0.0)
+    d_fric_b = wp.vec3(0.0, 0.0, 0.0)
+    d_orig_a = wp.vec3(0.0, 0.0, 0.0)
+    d_orig_b = wp.vec3(0.0, 0.0, 0.0)
+    orig_a = articulation_origin[art_a] if a_matches else wp.vec3(0.0, 0.0, 0.0)
+    orig_b = articulation_origin[art_b] if b_matches else wp.vec3(0.0, 0.0, 0.0)
+    dof_start_a = articulation_dof_start[art_a] if a_matches else 0
+    dof_start_b = articulation_dof_start[art_b] if b_matches else 0
+
+    for k in range(row_total):
+        direction = normal
+        if k == 1:
+            direction = t0
+        elif k == 2:
+            direction = t1
+        ra_pt = fric_pt_a if k > 0 else row_pt_a
+        rb_pt = fric_pt_b if k > 0 else row_pt_b
+        r_a = ra_pt - orig_a
+        r_b = rb_pt - orig_b
+        for dof in range(target_size):
+            if a_matches:
+                jb = J_bar[g_a, slot + k, dof]
+                if jb != 0.0:
+                    if body_a >= 0 and body_dof_chain[body_a, dof] != 0:
+                        S = joint_S_s[dof_start_a + dof]
+                        ang = wp.vec3(S[3], S[4], S[5])
+                        d_lin = jb * direction
+                        d_ang = jb * wp.cross(r_a, direction)
+                        wp.atomic_add(
+                            joint_S_s_bar,
+                            dof_start_a + dof,
+                            wp.spatial_vector(d_lin[0], d_lin[1], d_lin[2], d_ang[0], d_ang[1], d_ang[2]),
+                        )
+                        d_r = jb * wp.cross(direction, ang)
+                        if k > 0:
+                            d_fric_a += d_r
+                        else:
+                            d_row_a += d_r
+                        d_orig_a -= d_r
+                    if b_matches and art_b == art_a and body_b >= 0 and body_dof_chain[body_b, dof] != 0:
+                        S = joint_S_s[dof_start_b + dof]
+                        ang = wp.vec3(S[3], S[4], S[5])
+                        d_lin = -jb * direction
+                        d_ang = -jb * wp.cross(r_b, direction)
+                        wp.atomic_add(
+                            joint_S_s_bar,
+                            dof_start_b + dof,
+                            wp.spatial_vector(d_lin[0], d_lin[1], d_lin[2], d_ang[0], d_ang[1], d_ang[2]),
+                        )
+                        d_r = -jb * wp.cross(direction, ang)
+                        if k > 0:
+                            d_fric_b += d_r
+                        else:
+                            d_row_b += d_r
+                        d_orig_b -= d_r
+            if b_matches and art_b != art_a:
+                jb = J_bar[g_b, slot + k, dof]
+                if jb != 0.0 and body_b >= 0 and body_dof_chain[body_b, dof] != 0:
+                    S = joint_S_s[dof_start_b + dof]
+                    ang = wp.vec3(S[3], S[4], S[5])
+                    d_lin = -jb * direction
+                    d_ang = -jb * wp.cross(r_b, direction)
+                    wp.atomic_add(
+                        joint_S_s_bar,
+                        dof_start_b + dof,
+                        wp.spatial_vector(d_lin[0], d_lin[1], d_lin[2], d_ang[0], d_ang[1], d_ang[2]),
+                    )
+                    d_r = -jb * wp.cross(direction, ang)
+                    if k > 0:
+                        d_fric_b += d_r
+                    else:
+                        d_row_b += d_r
+                    d_orig_b -= d_r
+
+    if a_matches and (d_orig_a[0] != 0.0 or d_orig_a[1] != 0.0 or d_orig_a[2] != 0.0):
+        wp.atomic_add(articulation_origin_bar, art_a, d_orig_a)
+    if b_matches and (d_orig_b[0] != 0.0 or d_orig_b[1] != 0.0 or d_orig_b[2] != 0.0):
+        wp.atomic_add(articulation_origin_bar, art_b, d_orig_b)
+
+    d_pt_a = 0.5 * (d_row_a + d_row_b) if contact_shared_anchor != 0 else d_row_a
+    d_pt_b = 0.5 * (d_row_a + d_row_b) if contact_shared_anchor != 0 else d_row_b
+    if patches != 0:
+        if patch_point_a_bar and (d_fric_a[0] != 0.0 or d_fric_a[1] != 0.0 or d_fric_a[2] != 0.0):
+            wp.atomic_add(patch_point_a_bar, c, d_fric_a)
+        if patch_point_b_bar and (d_fric_b[0] != 0.0 or d_fric_b[1] != 0.0 or d_fric_b[2] != 0.0):
+            wp.atomic_add(patch_point_b_bar, c, d_fric_b)
+        if body_a >= 0 and (d_fric_a[0] != 0.0 or d_fric_a[1] != 0.0 or d_fric_a[2] != 0.0):
+            wp.atomic_add(body_q_bar, body_a, _transform_point_adj(body_q[body_a], patch_local_a[c], d_fric_a))
+        if body_b >= 0 and (d_fric_b[0] != 0.0 or d_fric_b[1] != 0.0 or d_fric_b[2] != 0.0):
+            wp.atomic_add(body_q_bar, body_b, _transform_point_adj(body_q[body_b], patch_local_b[c], d_fric_b))
+    elif contact_shared_anchor != 0 or contact_friction_shared_anchor != 0:
+        d_pt_a += 0.5 * (d_fric_a + d_fric_b)
+        d_pt_b += 0.5 * (d_fric_a + d_fric_b)
+    else:
+        d_pt_a += d_fric_a
+        d_pt_b += d_fric_b
+
+    if body_a >= 0 and (d_pt_a[0] != 0.0 or d_pt_a[1] != 0.0 or d_pt_a[2] != 0.0):
+        wp.atomic_add(body_q_bar, body_a, _transform_point_adj(body_q[body_a], point0[c], d_pt_a))
+    if body_b >= 0 and (d_pt_b[0] != 0.0 or d_pt_b[1] != 0.0 or d_pt_b[2] != 0.0):
+        wp.atomic_add(body_q_bar, body_b, _transform_point_adj(body_q[body_b], point1[c], d_pt_b))
 
 
 @wp.func
