@@ -524,7 +524,8 @@ def _check_int32_index_range(
         worlds: Solver worlds.
         dense_rows: ``articulation_constraint_max``.
         world_dofs: DOFs of the largest world.
-        dense_group_articulations: Articulations of the largest mass-matrix size group.
+        dense_group_articulations: Articulations of the largest mass-matrix size group, or zero when no
+            group launches dense rows.
         dense_gather_dofs: Largest ``articulations x DOFs`` of a size group whose rows are gathered into
             the world rows, or zero when no gather runs.
         sparse_diagonal: Whether the sparse-diagonal contact solve stores its row Jacobians.
@@ -2064,18 +2065,22 @@ class SolverSteel(SolverBase, CouplingInterface):
     On CUDA, branched articulations use sparse mass factors when
     every articulated (non-free-body) topology is branched (strictly fewer factor nonzeros
     than a dense lower triangle) with at most 128 DOFs, joint velocity-limit and joint friction
-    rows are disabled, the model has no mimic or loop-closing joints, drives are augmented and
+    rows are disabled, the model has no mimic or loop-closing joints, drives are augmented,
     contacts use hard point friction or persistent friction patches
     (no warm start, adhesion, regularization, velocity-only iterations, friction gap threshold, restitution,
-    contact torsion or compliance): batches that mix multiple articulation sizes or topologies
+    contact torsion or compliance), and the row capacities fit the sparse kernels: worlds x
+    ``articulation_constraint_max`` x the DOFs a row touches stays within 2**31 - 1 elements, and the
+    sparse solve's shared memory holds the ``articulation_constraint_max`` and ``free_body_constraint_max``
+    rows. Batches that mix multiple articulation sizes or topologies
     are supported automatically when every articulated topology qualifies (if any articulation is
     a serial chain, diagonal, exceeds 128 DOFs, or exceeds the static shared-memory budget, the
     whole batch keeps dense factors). The mass matrix is assembled and factored in
     the fill-free pattern of each kinematic tree, and constraint rows keep only the DOFs
     that support them.
     Otherwise, and for free bodies, dense factors are used. Both give the same dynamics up
-    to floating-point rounding. The selection follows the model's structure only; it is not
-    a performance prediction. Sparse factors take longer to set up and, depending on the
+    to floating-point rounding. The selection follows the model's structure, the world count
+    and these capacities; it is not a performance prediction, and the dense factors of a large
+    scene can need much more memory. Sparse factors take longer to set up and, depending on the
     articulation and the number of worlds, can run faster or markedly slower than dense
     factors. Articulations whose DOFs are not coupled at all, for example independent
     single-DOF branches of a fixed base, have a diagonal mass matrix; they skip the
@@ -3851,6 +3856,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._mf_contact_rows_possible = bool(self._has_free_rigid_bodies and not self._propagation_active)
         self._mf_rows_possible = bool(
             self._has_free_rigid_bodies and (not self._propagation_active or self._has_rigid_body_velocity_limits)
+        )
+        # The response setups below allocate sparse rows; the free-body rows must fit before they do.
+        _check_int32_index_range(
+            worlds=self._world_count,
+            dense_rows=0,
+            world_dofs=0,
+            free_body_rows=self._free_body_constraint_max if self._mf_rows_possible else 1,
         )
         self._articulation_constraint_max = self._requested_dense_max_constraints
         self._setup_diagonal_mass(model)
@@ -8125,6 +8137,7 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         world_dof_count = np.asarray([len(indices) for indices in world_indices], dtype=np.int32)
         self._max_world_dofs = int(np.max(world_dof_count)) if len(world_dof_count) else 0
+        _check_int32_index_range(worlds=self._world_count, dense_rows=0, world_dofs=self._max_world_dofs)
         padded_indices = np.full((self._world_count, self._max_world_dofs), -1, dtype=np.int32)
         for world, indices in enumerate(world_indices):
             padded_indices[world, : len(indices)] = indices
@@ -8165,7 +8178,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             worlds=self._world_count,
             dense_rows=self._articulation_constraint_max,
             world_dofs=self._max_world_dofs,
-            dense_group_articulations=max(self._n_arts_by_size.values(), default=0),
+            # The sparse factor solve launches no dense rows for any group, free bodies included.
+            dense_group_articulations=(
+                0 if self._sparse_mass_matrix_active else max(self._n_arts_by_size.values(), default=0)
+            ),
             dense_gather_dofs=max((n * size for size, n in self._n_arts_by_size.items()), default=0) if gather else 0,
             sparse_diagonal=self._sparse_diagonal_contact_solve,
             free_body_rows=self._free_body_constraint_max if self._mf_rows_possible else 1,
