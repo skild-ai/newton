@@ -26,6 +26,11 @@ from .contact_reduction_global import (
 from .flags import MeshSignMethod
 from .kernels import mesh_query_point_sign, resolve_mesh_sign_method, triangle_closest_point
 from .sdf_planar_recovery import MeshRecoveryData, pair_was_recovered
+from .utils import WARP_DETERMINISM_OFF
+
+# Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
+# option, which rejects some of them.
+wp.set_module_options(WARP_DETERMINISM_OFF)
 
 # Upper bound (mesh-local units) on the closest-point search for the mesh sign
 # queries below. It is not a physical contact range: culling uses the tight
@@ -1437,6 +1442,8 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
         f"{deterministic_reduction}_{flat_pass}"
     )
 
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=_module)
+
     @wp.kernel(enable_backward=False, module=_module)
     def mesh_sdf_collision_kernel(
         shape_data: wp.array[wp.vec4],
@@ -1865,6 +1872,8 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
 
     # The tiled launch provides exactly ``total_num_blocks`` blocks and the
     # kernel strides those blocks over all active combinations itself.
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=_module)
+
     @wp.kernel(enable_backward=False, launch_bounds=(MESH_SDF_BLOCK_DIM, 4), grid_stride=False, module=_module)
     def mesh_sdf_collision_global_reduce_kernel(
         shape_data: wp.array[wp.vec4],
@@ -2298,7 +2307,9 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                         aabb_upper_tri,
                                         voxel_res_tri,
                                         reducer_data,
-                                        wp.static(reducer_deterministic),
+                                        # Zero stays a compile-time constant; otherwise pass the
+                                        # reducer's contact_id width.
+                                        wp.static(reducer_deterministic) * reducer_data.deterministic,
                                     )
                                     if wp.static(speculative):
                                         if dist >= inner_spatial_depth:

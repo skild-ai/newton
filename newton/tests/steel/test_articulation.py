@@ -3,6 +3,7 @@
 
 """Loop closures, mimic joints, pre-elimination, springs, free roots and resets of SolverSteel."""
 
+import contextlib
 import functools
 import inspect
 import itertools
@@ -33,6 +34,7 @@ from newton.tests.steel._fixtures import (
     _build_four_bar,
     _build_two_revolute_chain,
     _loop_anchor_gap,
+    _tree,
     steel_mode_options,
 )
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
@@ -134,6 +136,26 @@ def test_loop_closure_is_enforced(test, device):
     test.assertTrue(np.isfinite(state.body_q.numpy()).all())
     gap = _loop_anchor_gap(model, state)
     test.assertLess(gap, 2.0e-3, f"loop anchor gap {gap * 1e3:.2f} mm: four-bar not closed")
+
+
+def test_open_closure_at_a_singular_pose_closes(test, device):
+    """Close a loop authored 1.9 m open along the axis of a straight chain, which the tree cannot move to first order."""
+    model = _tree(device, 7, loop=True)
+    for preelimination in (False, True):
+        with test.subTest(enable_bilateral_preelimination=preelimination):
+            solver = SolverSteel(model, enable_bilateral_preelimination=preelimination)
+            state_0, state_1 = model.state(), model.state()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+            control = model.control()
+            peak = 0.0
+            for _ in range(120):
+                solver.step(state_0, state_1, control, None, DT)
+                state_0, state_1 = state_1, state_0
+                peak = max(peak, float(np.abs(state_0.body_qd.numpy()).max()))
+            test.assertTrue(np.isfinite(state_0.body_q.numpy()).all())
+            test.assertTrue(np.isfinite(state_0.body_qd.numpy()).all())
+            test.assertLess(peak, 100.0)
+            test.assertLess(_loop_anchor_gap(model, state_0), 1.0e-3)
 
 
 def test_rocker_follows_crank(test, device):
@@ -1209,6 +1231,14 @@ for _name in (
     add_function_test(TestSteelConnect, _name, globals()[_name], devices=cuda_devices)
 
 
+add_function_test(
+    TestSteelConnect,
+    "test_open_closure_at_a_singular_pose_closes",
+    test_open_closure_at_a_singular_pose_closes,
+    devices=get_test_devices(),
+)
+
+
 for _name in (
     "test_kinematic_parent_closure_carries_load",
     "test_world_parent_closure_holds_hanging_load",
@@ -1305,6 +1335,7 @@ class TestPreeliminationKernels(unittest.TestCase):
                 wp.zeros(1, dtype=wp.vec3, device=device),  # articulation_ref_t
                 arr([0]),  # articulation_start
                 arr([0]),  # joint_child
+                0,  # defer
             ],
             outputs=[
                 J,
@@ -1315,6 +1346,7 @@ class TestPreeliminationKernels(unittest.TestCase):
                 target,
                 inv_norm,
                 wp.zeros(1, dtype=int, device=device),
+                wp.zeros((1, 6), dtype=wp.vec3, device=device),
             ],
             device=device,
         )
@@ -1532,33 +1564,44 @@ def test_mimic_held_at_low_iterations(test, device):
     """Hold an eliminated mimic row coupled to a closure at one iteration.
 
     In the parallel four-bar the coupler joint angle is minus the crank angle; a mimic row
-    stating the same relationship competes with the connect rows in an iterative sweep.
+    stating the same relationship competes with the connect rows in an iterative sweep. The eliminated error is float32
+    rounding of the joint angles (about 6e-8 rad per ulp at 0.6 rad): within 16 ulp with world-axis closure rows, and
+    within 64 ulp with the default rows, whose in-plane directions the elimination regularizes differently.
     """
-    errors = []
-    for enabled in (False, True):
-        builder = _build_four_bar()
-        builder.set_joint_mimic(1, 0, coeffs=(0.0, -1.0))
-        model = builder.finalize(device=device)
-        solver = SolverSteel(
-            model, solve_mode="serial", iterations=1, baumgarte=0.1, enable_bilateral_preelimination=enabled
-        )
-        test.assertEqual(solver._preelim_active, enabled)
-        state_0, state_1 = model.state(), model.state()
-        control = model.control()
-        targets = model.joint_target_q.numpy().copy()
-        targets[0] = 0.6
-        control.joint_target_q.assign(targets)
-        worst = 0.0
-        for _ in range(480):
-            solver.step(state_0, state_1, control, None, DT)
-            state_0, state_1 = state_1, state_0
-            q = state_0.joint_q.numpy()
-            worst = max(worst, abs(float(q[1] + q[0])))
-        test.assertGreater(abs(float(q[0])), 0.5)
-        errors.append(worst)
-    test.assertGreater(errors[0], 1.0e-5, "iterative baseline unexpectedly tight; the comparison is meaningless")
-    test.assertLess(errors[1], 1.0e-6)
-    test.assertLess(errors[1], 0.01 * errors[0], f"iterative {errors[0]:.2e} vs eliminated {errors[1]:.2e}")
+    for basis, bound in (("world", 1.0e-6), ("eig", 4.0e-6)):
+        errors = []
+        for enabled in (False, True):
+            builder = _build_four_bar()
+            builder.set_joint_mimic(1, 0, coeffs=(0.0, -1.0))
+            model = builder.finalize(device=device)
+            solver = SolverSteel(
+                model,
+                solve_mode="serial",
+                iterations=1,
+                baumgarte=0.1,
+                enable_bilateral_preelimination=enabled,
+                closure_row_basis=basis,
+            )
+            test.assertEqual(solver._preelim_active, enabled)
+            state_0, state_1 = model.state(), model.state()
+            control = model.control()
+            targets = model.joint_target_q.numpy().copy()
+            targets[0] = 0.6
+            control.joint_target_q.assign(targets)
+            worst = 0.0
+            for _ in range(480):
+                solver.step(state_0, state_1, control, None, DT)
+                state_0, state_1 = state_1, state_0
+                q = state_0.joint_q.numpy()
+                worst = max(worst, abs(float(q[1] + q[0])))
+            test.assertGreater(abs(float(q[0])), 0.5)
+            errors.append(worst)
+        with test.subTest(closure_row_basis=basis):
+            test.assertGreater(
+                errors[0], 1.0e-5, "iterative baseline unexpectedly tight; the comparison is meaningless"
+            )
+            test.assertLess(errors[1], bound)
+            test.assertLess(errors[1], 0.01 * errors[0], f"iterative {errors[0]:.2e} vs eliminated {errors[1]:.2e}")
 
 
 def test_preelimination_with_free_body_in_world(test, device):
@@ -3856,6 +3899,118 @@ def test_non_root_free_joint_conserves_momentum(test, device, **solver_kwargs):
             np.testing.assert_array_less(fine, np.maximum(0.35 * coarse, 1.0e-4), err_msg=f"coarse drift {coarse}")
 
 
+def _build_jointless_parent_loop(device, world_parent=False, worlds=2):
+    """Build a hanging parallelogram whose second pivot is a massless link without a joint; return the model.
+
+    The root link hangs from the world and carries the coupler and a side branch; the follower hangs from the
+    jointless link, whose body index lies inside the articulation's bodies, and a BALL closure joins the coupler
+    to it. With ``world_parent`` the follower hangs from the world at the link's pose instead, and the link is
+    left out. Each world is a copy spaced 2 m along x.
+    """
+    template = newton.ModelBuilder()
+    inertia = wp.mat33(0.01, 0.0, 0.0, 0.0, 0.02, 0.0, 0.0, 0.0, 0.03)
+    pivot_xform = wp.transform(wp.vec3(0.4, 0.0, 1.0), wp.quat_identity())
+    root = template.add_link(mass=1.0, inertia=inertia, com=wp.vec3(0.0, 0.0, -0.2))
+    pivot = -1 if world_parent else template.add_link(mass=0.0, xform=pivot_xform)
+    coupler = template.add_link(mass=0.5, inertia=inertia, com=wp.vec3(0.2, 0.0, 0.0))
+    branch = template.add_link(mass=0.3, inertia=inertia, com=wp.vec3(0.0, 0.0, -0.1))
+    follower = template.add_link(mass=1.0, inertia=inertia, com=wp.vec3(0.0, 0.0, -0.2))
+
+    def revolute(parent, child, parent_xform):
+        return template.add_joint_revolute(parent, child, axis=newton.Axis.Y, parent_xform=parent_xform)
+
+    def offset(x, z):
+        return wp.transform(wp.vec3(x, 0.0, z), wp.quat_identity())
+
+    template.add_articulation(
+        [
+            revolute(-1, root, offset(0.0, 1.0)),
+            revolute(root, coupler, offset(0.0, -0.4)),
+            revolute(root, branch, offset(0.0, -0.1)),
+            revolute(pivot, follower, pivot_xform if world_parent else wp.transform_identity()),
+        ]
+    )
+    template.add_joint_ball(coupler, follower, parent_xform=offset(0.4, 0.0), child_xform=offset(0.0, -0.4))
+    builder = newton.ModelBuilder()
+    builder.replicate(template, worlds, spacing=(2.0, 0.0, 0.0))
+    model = builder.finalize(device=device)
+    model.joint_q.assign(np.linspace(-0.2, 0.3, model.joint_coord_count, dtype=np.float32))
+    return model
+
+
+@contextlib.contextmanager
+def _nan_filled_empty_arrays():
+    """Fill every float array that ``wp.empty`` and ``wp.empty_like`` return with NaN, so unwritten entries show."""
+    empty, empty_like = wp.empty, wp.empty_like
+
+    def poison(array):
+        if getattr(array.dtype, "_wp_scalar_type_", array.dtype) in (wp.float16, wp.float32, wp.float64):
+            array.fill_(float("nan"))
+        return array
+
+    with (
+        mock.patch.object(wp, "empty", lambda *args, **kwargs: poison(empty(*args, **kwargs))),
+        mock.patch.object(wp, "empty_like", lambda *args, **kwargs: poison(empty_like(*args, **kwargs))),
+    ):
+        yield
+
+
+def test_jointless_parent_is_a_world_fixed_frame(test, device, capture=False, **solver_kwargs):
+    """Step a link hanging from a link without a joint like the same link hanging from the world at its pose.
+
+    No articulation joint places the jointless link, so the solver must not read uninitialized memory for its
+    velocity or acceleration: the solver allocates its buffers while ``wp.empty`` returns NaN-filled arrays.
+    The jointless link is given a nonzero input velocity, which no child may inherit. The trajectories match
+    exactly (bodies to roundoff on the parallel tree), and the jointless link keeps its pose and input velocity.
+    """
+    steps = 50
+    results = []
+    for world_parent in (False, True):
+        model = _build_jointless_parent_loop(device, world_parent=world_parent)
+        with _nan_filled_empty_arrays():
+            solver = SolverSteel(model, iterations=8, **solver_kwargs)
+        test.assertTrue(solver._connect_count)
+        state_0, state_1 = model.state(), model.state()
+        newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+        if not world_parent:
+            link_qd = np.array([1.0, 0.0, 0.5, 0.3, -0.2, 0.4], dtype=np.float32)
+            body_qd = state_0.body_qd.numpy().reshape(2, -1, 6)
+            body_qd[:, 1] = link_qd
+            for state in (state_0, state_1):
+                state.body_qd.assign(body_qd.reshape(-1, 6))
+        control = model.control()
+
+        def step(solver=solver, state_0=state_0, state_1=state_1, control=control):
+            solver.step(state_0, state_1, control, None, 1.0 / 240.0)
+            # Copy back instead of swapping so a captured graph's pointers stay valid.
+            for name in ("body_q", "body_qd", "joint_q", "joint_qd"):
+                wp.copy(getattr(state_0, name), getattr(state_1, name))
+
+        if capture:
+            # The capture records the first step without running it; every replay reads the solver's buffers.
+            with wp.ScopedCapture(device) as recorded:
+                step()
+            for _ in range(steps):
+                wp.capture_launch(recorded.graph)
+        else:
+            for _ in range(steps):
+                step()
+        body_q, body_qd = state_0.body_q.numpy().reshape(2, -1, 7), state_0.body_qd.numpy().reshape(2, -1, 6)
+        if not world_parent:
+            initial = model.body_q.numpy().reshape(2, -1, 7)
+            np.testing.assert_array_equal(body_q[:, 1], initial[:, 1])
+            np.testing.assert_array_equal(body_qd[:, 1], np.broadcast_to(link_qd, body_qd[:, 1].shape))
+            # Drop the jointless link, so both models list the same moving bodies.
+            body_q, body_qd = np.delete(body_q, 1, axis=1), np.delete(body_qd, 1, axis=1)
+        results.append((state_0.joint_q.numpy(), state_0.joint_qd.numpy(), body_q, body_qd))
+    # The parallel tree may plan only one of the two models, which reorders its body pose and velocity sums.
+    body_atol = 1e-6 if solver_kwargs.get("parallel_tree") else 0.0
+    for name, jointless, world in zip(("joint_q", "joint_qd", "body_q", "body_qd"), *results, strict=True):
+        test.assertTrue(np.all(np.isfinite(jointless)), name)
+        atol = body_atol if name.startswith("body") else 0.0
+        np.testing.assert_allclose(jointless, world, rtol=0.0, atol=atol, err_msg=name)
+
+
 class TestSteelJointMotion(unittest.TestCase):
     pass
 
@@ -3883,6 +4038,33 @@ add_function_test(
     test_non_root_free_joint_conserves_momentum,
     devices=get_cuda_test_devices(),
     parallel_tree=True,
+)
+add_function_test(
+    TestSteelJointMotion,
+    "test_jointless_parent_is_a_world_fixed_frame",
+    test_jointless_parent_is_a_world_fixed_frame,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestSteelJointMotion,
+    "test_jointless_parent_is_a_world_fixed_frame_parallel_tree",
+    test_jointless_parent_is_a_world_fixed_frame,
+    devices=get_cuda_test_devices(),
+    parallel_tree=True,
+)
+add_function_test(
+    TestSteelJointMotion,
+    "test_jointless_parent_is_a_world_fixed_frame_captured",
+    test_jointless_parent_is_a_world_fixed_frame,
+    devices=get_cuda_test_devices(),
+    capture=True,
+)
+add_function_test(
+    TestSteelJointMotion,
+    "test_jointless_parent_is_a_world_fixed_frame_reuse_kinematics",
+    test_jointless_parent_is_a_world_fixed_frame,
+    devices=get_cuda_test_devices(),
+    reuse_kinematics=True,
 )
 add_function_test(
     TestSteelJointMotion,
@@ -4252,14 +4434,23 @@ def test_revolute_loop_spatial_loop_stays_rigid(test, device):
 
 
 def test_revolute_loop_pre_eliminates_five_rows(test, device):
-    """Pre-eliminate all five rows of a REVOLUTE closure."""
-    gap, misalignment, _, solver = _run_closure(
-        *_build_square_loop("revolute"), device, enable_bilateral_preelimination=True
-    )
-    test.assertTrue(solver._preelim_active)
-    test.assertEqual(int(solver._preelim_nB.numpy()[0]), 5)
-    test.assertLess(gap, 1.0e-4)
-    test.assertLess(misalignment, 0.01)
+    """Pre-eliminate every live row of a REVOLUTE closure.
+
+    No hinge of the square moves the closure's anchor along y, so that point row is null: the default rows drop it and
+    pre-eliminate the other four, both hinge rows included. World-axis rows keep a weak y row once the square sags and
+    pre-eliminate all five.
+    """
+    for basis, live in (("default", 4), ("world", 5)):
+        with test.subTest(basis=basis):
+            kwargs = {} if basis == "default" else {"closure_row_basis": basis}
+            gap, misalignment, _, solver = _run_closure(
+                *_build_square_loop("revolute"), device, enable_bilateral_preelimination=True, **kwargs
+            )
+            test.assertTrue(solver._preelim_active)
+            test.assertEqual(int(solver._preelim_nB.numpy()[0]), live)
+            test.assertTrue(np.all(solver._connect_row_inv_norm.numpy()[0, 3:5] > 0.0), "both hinge rows are live")
+            test.assertLess(gap, 1.0e-4)
+            test.assertLess(misalignment, 0.01)
 
 
 def _check_revolute_loop_axis_edit(test, device, captured):
@@ -4877,6 +5068,506 @@ def test_closure_rows_do_not_depend_on_the_launch_shape(test, device):
             np.testing.assert_array_equal(qd, reference[1])
 
 
+def _two_ladders_with_a_weld(device):
+    """Three copies of a 3-unit and a 2-unit closure ladder, the small one welded between its tips (BALL, REVOLUTE and
+    FIXED closures in two articulation size groups)."""
+    template = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    _add_closure_ladder(template, units=3)
+    tips = _add_closure_ladder(template, units=2)
+    template.add_joint_fixed(
+        tips[0][1],
+        tips[1][1],
+        parent_xform=wp.transform(wp.vec3(0.2, 0.0, 0.3), wp.quat_identity()),
+        child_xform=wp.transform(wp.vec3(0.2, 0.0, 0.0), wp.quat_identity()),
+    )
+    builder = newton.ModelBuilder()
+    builder.replicate(template, 3, spacing=(1.0, 0.0, 0.0))
+    return builder.finalize(device=device)
+
+
+def _step_ladders(model, solver, steps=6):
+    """Step ``model`` from a seeded random velocity; return the final ``joint_q`` and ``joint_qd``."""
+    state, out = model.state(), model.state()
+    state.joint_qd.assign(np.random.default_rng(5).uniform(-0.5, 0.5, model.joint_dof_count).astype(np.float32))
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    control = model.control()
+    for _ in range(steps):
+        solver.step(state, out, control, None, 1.0 / 120.0)
+        state, out = out, state
+    return state.joint_q.numpy(), state.joint_qd.numpy()
+
+
+def test_sparse_direct_closure_rows_do_not_depend_on_their_packing(test, device):
+    """Closures packed several per warp in the sparse direct row builder step bitwise like one closure per warp.
+
+    Each closure gets the next power of two of its support size in lanes, and its shuffle reductions stay within those
+    lanes. The lanes a closure gives up held zeros, so the reductions add the same terms in the same order.
+    """
+    from newton._src.solvers.steel import closure_direct_sparse  # noqa: PLC0415
+
+    # The sparse direct solve takes one articulation per world: one ladder, welded between two units' tips.
+    template = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    tips = _add_closure_ladder(template, units=3)
+    template.add_joint_fixed(
+        tips[0][1],
+        tips[1][1],
+        parent_xform=wp.transform(wp.vec3(0.2, 0.0, 0.3), wp.quat_identity()),
+        child_xform=wp.transform(wp.vec3(0.2, 0.0, 0.0), wp.quat_identity()),
+    )
+    builder = newton.ModelBuilder()
+    builder.replicate(template, 5, spacing=(1.0, 0.0, 0.0))
+    model = builder.finalize(device=device)
+
+    def run(basis, packed):
+        closure_direct_sparse.get_ds_rows_kernel.cache_clear()
+        lanes = closure_direct_sparse.rows_lanes if packed else (lambda KJ: 32)
+        try:
+            with mock.patch.object(closure_direct_sparse, "rows_lanes", lanes):
+                with kernel_overrides(_SPARSE_DIRECT):
+                    solver = SolverSteel(
+                        model,
+                        iterations=8,
+                        update_mass_matrix_interval=1,
+                        articulation_constraint_max=64,
+                        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+                        closure_row_basis=basis,
+                    )
+                test.assertTrue(solver._closure_ds_active)
+                if packed:
+                    test.assertLess(lanes(solver._closure_direct_sparse.KJ), 32, "the closures must share warps")
+                return _step_ladders(model, solver)
+        finally:
+            closure_direct_sparse.get_ds_rows_kernel.cache_clear()
+
+    for basis in ("eig", "world"):
+        with test.subTest(closure_row_basis=basis):
+            reference = run(basis, packed=False)
+            test.assertTrue(np.all(np.isfinite(reference[1])))
+            q, qd = run(basis, packed=True)
+            np.testing.assert_array_equal(q, reference[0])
+            np.testing.assert_array_equal(qd, reference[1])
+
+
+def test_closure_rebasis_on_the_support_matches_the_full_walk(test, device):
+    """The eigenbasis rebasis of the dense closure rows on each closure's support DOFs steps bitwise like a pass over
+    every DOF of the articulation.
+
+    Off the support every row entry is zero, and so is a DOF's entry on both ancestor walks when both take the
+    anchors' midpoint; skipping them adds the same nonzero terms in the same order.
+    """
+    model = _two_ladders_with_a_weld(device)
+
+    def make():
+        return SolverSteel(
+            model,
+            iterations=8,
+            update_mass_matrix_interval=1,
+            articulation_constraint_max=64,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        )
+
+    support = make()
+    test.assertFalse(support._closure_ds_active)
+    reference = _step_ladders(model, support)
+    test.assertTrue(np.all(np.isfinite(reference[1])))
+    sup_len = support._connect_sup_len.numpy()
+    shared = support._connect_sup_dof.numpy() & 1
+    test.assertTrue(np.all(support._connect_at_midpoint.numpy() == 1))
+    test.assertGreater(int(shared.sum()), 0, "the closures must have DOFs on both ancestor walks")
+
+    # Every DOF of the closure's articulation, none marked shared: the full walk.
+    full = make()
+    n_dofs = np.asarray(full._model_plan.articulation_dof_count)[full._connect_art.numpy()]
+    test.assertTrue(np.all(sup_len < n_dofs), "the support must be smaller than the articulation")
+    full._connect_sup_off = wp.array(np.cumsum(n_dofs) - n_dofs, dtype=wp.int32, device=device)
+    full._connect_sup_len = wp.array(n_dofs, dtype=wp.int32, device=device)
+    full._connect_sup_dof = wp.array(np.concatenate([2 * np.arange(n) for n in n_dofs]), dtype=wp.int32, device=device)
+    q, qd = _step_ladders(model, full)
+    np.testing.assert_array_equal(q, reference[0])
+    np.testing.assert_array_equal(qd, reference[1])
+
+
+def _quat_mul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Product of two xyzw quaternions."""
+    return np.concatenate([a[3] * b[:3] + b[3] * a[:3] + np.cross(a[:3], b[:3]), [a[3] * b[3] - a[:3] @ b[:3]]])
+
+
+def _rotation_vector(q: np.ndarray) -> np.ndarray:
+    """Rotation vector [rad] of the xyzw quaternion ``q``."""
+    q = -q if q[3] < 0.0 else q
+    s = np.linalg.norm(q[:3])
+    return q[:3] * (2.0 * np.arctan2(s, q[3]) / s) if s > 1.0e-12 else 2.0 * q[:3]
+
+
+def _build_planar_linkage(closure, orientation, offset=0.0, twist=0.0):
+    """A planar linkage in its local xy plane (hinges about local z) on a free base turned by ``orientation``, no gravity.
+
+    A crank and a rocker hang 0.2 m from base pivots 0.4 m apart. ``closure`` ``"ball"`` or ``"revolute"`` (about
+    local z) joins a 0.4 m coupler on the crank to the rocker: a four-bar. ``"fixed"`` splits the coupler into two
+    hinged links and welds the second to the rocker: a five-bar with one DOF. The closure's child anchor is moved
+    ``offset`` [m] along the plane normal and, for a weld, turned ``twist`` [rad] about local x. The linkage can only
+    move in its plane, so the tree reaches neither error.
+    """
+    b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    inertia = wp.mat33(np.eye(3) * 0.01)
+
+    def link(p):
+        return b.add_link(
+            xform=wp.transform(wp.quat_rotate(orientation, wp.vec3(*p)), orientation), mass=1.0, inertia=inertia
+        )
+
+    def hinge(parent, child, p):
+        return b.add_joint_revolute(
+            parent, child, axis=wp.vec3(0.0, 0.0, 1.0), parent_xform=wp.transform(wp.vec3(*p), wp.quat_identity())
+        )
+
+    base = b.add_link(
+        xform=wp.transform(wp.vec3(0.0, 0.0, 0.0), orientation), mass=2.0, inertia=wp.mat33(np.eye(3) * 0.05)
+    )
+    joints = [b.add_joint_free(child=base)]
+    crank = link((0.0, 0.0, 0.0))
+    joints.append(hinge(base, crank, (0.0, 0.0, 0.0)))
+    tip_body, tip = link((0.0, -0.2, 0.0)), (0.4, 0.0, 0.0)
+    joints.append(hinge(crank, tip_body, (0.0, -0.2, 0.0)))
+    if closure == "fixed":
+        second = link((0.2, -0.3, 0.0))
+        joints.append(hinge(tip_body, second, (0.2, -0.1, 0.0)))
+        tip_body, tip = second, (0.2, 0.1, 0.0)
+    rocker = link((0.4, 0.0, 0.0))
+    joints.append(hinge(base, rocker, (0.4, 0.0, 0.0)))
+    b.add_articulation(joints)
+    x_p = wp.transform(wp.vec3(*tip), wp.quat_identity())
+    x_c = wp.transform(wp.vec3(0.0, -0.2, offset), wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), twist))
+    if closure == "ball":
+        loop = b.add_joint_ball(tip_body, rocker, parent_xform=x_p, child_xform=x_c)
+    elif closure == "revolute":
+        loop = b.add_joint_revolute(tip_body, rocker, axis=wp.vec3(0.0, 0.0, 1.0), parent_xform=x_p, child_xform=x_c)
+    else:
+        loop = b.add_joint_fixed(tip_body, rocker, parent_xform=x_p, child_xform=x_c)
+    return b, loop
+
+
+def _closure_step_misses(model, solver, loop, state_0, state_1, dt):
+    """Step once; return the closure's Baumgarte misses ``dt * (v_child - v_parent) + beta * gap`` [m] and
+    ``dt * (omega_parent - omega_child) + beta * r`` [rad] (``r`` the weld rotation), with the solved velocities at
+    the start pose and both anchors' point velocities taken at their midpoint, as the closure rows take them."""
+    beta = solver.baumgarte
+    q_0 = wp.clone(state_0.joint_q)
+    body_q = state_0.body_q.numpy().astype(np.float64)
+    solver.step(state_0, state_1, model.control(), None, dt)
+    moved = model.state()
+    newton.eval_fk(model, q_0, state_1.joint_qd, moved)
+    body_qd = moved.body_qd.numpy().astype(np.float64)
+    com = model.body_com.numpy().astype(np.float64)
+    parent, child, x_p, x_c, _axis = _closure_frames(model, loop)
+    p_a = body_q[parent, :3] + _rotate(body_q[parent, 3:], x_p[:3])
+    p_b = body_q[child, :3] + _rotate(body_q[child, 3:], x_c[:3])
+    mid = 0.5 * (p_a + p_b)
+
+    def point_velocity(body):
+        return body_qd[body, :3] + np.cross(
+            body_qd[body, 3:], mid - body_q[body, :3] - _rotate(body_q[body, 3:], com[body])
+        )
+
+    point = dt * (point_velocity(child) - point_velocity(parent)) + beta * (p_b - p_a)
+    q_a = _quat_mul(body_q[parent, 3:], x_p[3:])
+    q_b = _quat_mul(body_q[child, 3:], x_c[3:])
+    weld = _rotation_vector(_quat_mul(q_a, np.concatenate([-q_b[:3], q_b[3:]])))
+    angular = dt * (body_qd[parent, 3:] - body_qd[child, 3:]) + beta * weld
+    return point, angular
+
+
+def _split(v, normal):
+    """Return the component of ``v`` along the unit ``normal`` and the norm of the rest."""
+    along = float(v @ normal)
+    return along, float(np.linalg.norm(v - along * normal))
+
+
+_TILTS = (1.0e-3, 1.0e-2, 1.0e-1)
+_BETA = 0.2
+_DT = 1.0 / 240.0
+
+
+def _tilted_linkage_misses(device, closure, orientation, overrides, offset=0.0, twist=0.0, **solver_kwargs):
+    """One step from rest of :func:`_build_planar_linkage`; return the point and angular misses and the plane normal."""
+    builder, loop = _build_planar_linkage(closure, orientation, offset, twist)
+    model = builder.finalize(device=device)
+    with kernel_overrides(overrides or {}):
+        solver = SolverSteel(model, iterations=32, baumgarte=_BETA, **solver_kwargs)
+    state_0, state_1 = model.state(), model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+    point, angular = _closure_step_misses(model, solver, loop, state_0, state_1, _DT)
+    return point, angular, np.array(wp.quat_rotate(orientation, wp.vec3(0.0, 0.0, 1.0)), dtype=np.float64)
+
+
+def check_tilted_closure_point_rows(test, device, closure, overrides=None):
+    """A planar linkage tilted by a small angle out of a world-axis plane, with an out-of-plane anchor error ``dn``.
+
+    The tree cannot reach ``dn``, so each step leaves ``beta * dn`` of it (the miss along the plane normal), and the
+    in-plane miss is zero. World-axis rows give the plane normal's dominant world axis a row of norm about
+    ``tilt * |J|`` that normalization turns into a copy of an in-plane row with the target ``dn / tan(tilt)``: the
+    least-squares compromise of the sparse direct solve misses by ``0.5 * beta * dn / tan(tilt)`` in plane, and a serial
+    sweep, which ends on that row, by about twice that. The default basis drops the null row at every tilt.
+    """
+    dn = 1.0e-4
+    for tilt in _TILTS:
+        orientation = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), tilt)
+        for basis in ("default", "world"):
+            with test.subTest(tilt=tilt, basis=basis):
+                kwargs = {} if basis == "default" else {"closure_row_basis": basis}
+                point, _, normal = _tilted_linkage_misses(device, closure, orientation, overrides, offset=dn, **kwargs)
+                along, in_plane = _split(point, normal)
+                if basis == "world":
+                    test.assertGreater(in_plane, 0.4 * _BETA * dn / np.tan(tilt))
+                else:
+                    test.assertLess(in_plane, 1.0e-2 * _BETA * dn)
+                    test.assertAlmostEqual(along, _BETA * dn, delta=1.0e-2 * _BETA * dn)
+
+
+def test_tilted_ball_closure_keeps_out_of_plane_error_out_of_plane(test, device, overrides=None):
+    """A tilted planar four-bar with a BALL closure turns no out-of-plane anchor error into an in-plane miss."""
+    check_tilted_closure_point_rows(test, device, "ball", overrides)
+
+
+def test_tilted_weld_closure_keeps_out_of_plane_error_out_of_plane(test, device, overrides=None):
+    """A tilted planar five-bar welded shut turns no out-of-plane anchor or rotation error into an in-plane miss.
+
+    The point rows behave like a BALL closure's (see :func:`check_tilted_closure_point_rows`). For the rotation rows
+    the plane normal sits ``tilt`` off world x, so the weak world-axis rotation row (about world z) is the last of its
+    group, and its target is a rotation error ``dr`` about an in-plane axis divided by ``tan(tilt)``. The tree can
+    only turn the weld about the plane normal: each step leaves ``beta * dr`` about the in-plane axis and should leave
+    nothing about the normal.
+    """
+    check_tilted_closure_point_rows(test, device, "fixed", overrides)
+    dr = 1.0e-4
+    for tilt in _TILTS:
+        # Local z (the plane normal) to (cos(tilt), 0, sin(tilt)); local x to (sin(tilt), 0, -cos(tilt)).
+        orientation = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.5 * np.pi - tilt)
+        for basis in ("default", "world"):
+            with test.subTest(tilt=tilt, basis=basis, rows="rotation"):
+                kwargs = {} if basis == "default" else {"closure_row_basis": basis}
+                _, angular, normal = _tilted_linkage_misses(device, "fixed", orientation, overrides, twist=dr, **kwargs)
+                about_normal, in_plane = _split(angular, normal)
+                if basis == "world":
+                    test.assertGreater(abs(about_normal), 0.4 * _BETA * dr / np.tan(tilt))
+                else:
+                    test.assertLess(abs(about_normal), 1.0e-2 * _BETA * dr)
+                    test.assertAlmostEqual(in_plane, _BETA * dr, delta=1.0e-2 * _BETA * dr)
+
+
+def test_tumbling_revolute_closure_keeps_out_of_plane_error_out_of_plane(test, device, overrides=None):
+    """A free planar four-bar closed by a REVOLUTE joint tumbles through every tilt; its in-plane rows stay solved.
+
+    The closure's anchors are ``dn`` apart along the hinge axis, which the tree cannot reach. With the default rows the
+    in-plane miss of every step is what the same tumble shows without ``dn``, the convergence of the sweep; world-axis
+    rows turn ``dn`` into in-plane misses of up to ``0.5 * beta * dn / tan(tilt)`` at the small tilts the tumble passes
+    through.
+    """
+    dn = 1.0e-4
+
+    def worst_in_plane(offset, **kwargs):
+        builder, loop = _build_planar_linkage("revolute", wp.quat_identity(), offset)
+        model = builder.finalize(device=device)
+        with kernel_overrides(overrides or {}):
+            solver = SolverSteel(model, iterations=32, baumgarte=_BETA, **kwargs)
+        state_0, state_1 = model.state(), model.state()
+        qd = model.joint_qd.numpy()
+        qd[3:6] = (2.0, 0.6, 0.0)  # the free base's angular velocity [rad/s]: about 1 rad of tumble
+        state_0.joint_qd.assign(qd)
+        newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+        worst = 0.0
+        for _ in range(120):
+            normal = _rotate(state_0.body_q.numpy()[0, 3:].astype(np.float64), np.array([0.0, 0.0, 1.0]))
+            point, _ = _closure_step_misses(model, solver, loop, state_0, state_1, _DT)
+            worst = max(worst, _split(point, normal)[1])
+            state_0, state_1 = state_1, state_0
+        return worst
+
+    reference = worst_in_plane(0.0)
+    test.assertLess(worst_in_plane(dn), reference + 1.0e-3 * _BETA * dn)
+    test.assertGreater(worst_in_plane(dn, closure_row_basis="world"), 10.0 * _BETA * dn)
+
+
+def test_revolute_closure_keeps_an_unreachable_hinge_error_out_of_its_live_hinge_row(test, device, overrides=None):
+    """A REVOLUTE closure whose loop turns only one hinge normal leaves an authored misalignment about the other alone.
+
+    A fixed root carries the closure's parent on a hinge about y and, on a second hinge about y, a link that turns
+    the child about x; the REVOLUTE closure joins parent and child about y, and every joint axis and both anchors
+    pass through the origin. The loop can turn the child about y and about ``x' = Ry(psi) x``, ``psi`` the second
+    hinge's angle, but not about ``z' = Ry(psi) z``: a Sarrus linkage's cut hinge sees the same. The child's
+    anchor frame is turned ``dr`` about its z axis, a hinge misalignment about ``z'`` that the tree cannot correct.
+
+    The parent frame's two hinge normals (x and z) both read the one live rate about ``x'``, with weights ``cos psi``
+    and ``sin psi``; normalized, they are two copies of one row whose targets are ``-dr * tan(psi)`` and
+    ``dr / tan(psi)``, and their compromise turns the child about ``x'`` by up to ``beta * dr / tan(psi)`` per step.
+    In the hinge rows' eigenbasis the ``z'`` row is null and inert, and the ``x'`` row has no error, so the child does
+    not turn about ``x'``.
+    """
+    dr = 1.0e-4
+    for psi in (0.05, 0.3):
+        for basis in ("default", "world"):
+            with test.subTest(psi=psi, basis=basis):
+                b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                inertia = wp.mat33(np.eye(3) * 0.01)
+                y_axis = wp.vec3(0.0, 1.0, 0.0)
+                root = b.add_link(mass=1.0, inertia=inertia)
+                parent = b.add_link(mass=1.0, inertia=inertia)
+                link = b.add_link(mass=1.0, inertia=inertia)
+                child = b.add_link(mass=1.0, inertia=inertia)
+                joints = [
+                    b.add_joint_fixed(-1, root),
+                    b.add_joint_revolute(root, parent, axis=y_axis),
+                    b.add_joint_revolute(root, link, axis=y_axis),
+                    b.add_joint_revolute(link, child, axis=wp.vec3(1.0, 0.0, 0.0)),
+                ]
+                b.add_articulation(joints)
+                b.add_joint_revolute(
+                    parent,
+                    child,
+                    axis=y_axis,
+                    child_xform=wp.transform(wp.vec3(0.0), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), dr)),
+                )
+                b.joint_q[1] = psi
+                model = b.finalize(device=device)
+                kwargs = {} if basis == "default" else {"closure_row_basis": basis}
+                with kernel_overrides(overrides or {}):
+                    solver = SolverSteel(model, iterations=32, baumgarte=_BETA, **kwargs)
+                state_0, state_1 = model.state(), model.state()
+                newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+                solver.step(state_0, state_1, model.control(), None, _DT)
+                turn = abs(float(state_1.joint_qd.numpy()[2])) * _DT  # about x' this step [rad]
+                if basis == "world":
+                    test.assertGreater(turn, 0.4 * _BETA * dr / np.tan(psi))
+                else:
+                    test.assertLess(turn, 1.0e-2 * _BETA * dr)
+
+
+def _flat_parallelogram_coupler_rate(device, closure, overrides, **solver_kwargs):
+    """One step from rest of a nearly flat unit parallelogram four-bar; return the coupler's angular speed [rad/s].
+
+    A base fixed to the world and turned 0.7 rad about (1, 1, 1) carries a 1 m crank and a 1 m rocker on hinges 1 m
+    apart, both at 0.001 rad from the base line, and a 1 m coupler hinged on the crank and closed to the rocker's tip
+    by ``closure`` (``"ball"`` or ``"revolute"``), whose child anchor sits 1e-4 m off along the plane normal. The
+    closure's point rows then have singular values of about 2.449, 7.07e-4 and 0 (the plane normal). No gravity, and
+    the anchors meet in plane, so nothing should move the coupler.
+    """
+    crank_angle, offset = 1.0e-3, 1.0e-4
+    b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    inertia = wp.mat33(np.diag([0.01, 0.09, 0.09]))
+    z_axis = wp.vec3(0.0, 0.0, 1.0)
+    turn = wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 1.0, 1.0)), 0.7)
+    base = b.add_link(mass=1.0, inertia=inertia)
+    crank = b.add_link(mass=1.0, inertia=inertia)
+    coupler = b.add_link(mass=1.0, inertia=inertia)
+    rocker = b.add_link(mass=1.0, inertia=inertia)
+    tip = wp.transform(wp.vec3(1.0, 0.0, 0.0), wp.quat_identity())
+    joints = [
+        b.add_joint_fixed(-1, base, parent_xform=wp.transform(wp.vec3(0.0), turn)),
+        b.add_joint_revolute(base, crank, axis=z_axis),
+        b.add_joint_revolute(crank, coupler, axis=z_axis, parent_xform=tip),
+        b.add_joint_revolute(base, rocker, axis=z_axis, parent_xform=tip),
+    ]
+    b.add_articulation(joints)
+    x_c = wp.transform(wp.vec3(1.0, 0.0, offset), wp.quat_identity())
+    if closure == "ball":
+        b.add_joint_ball(coupler, rocker, parent_xform=tip, child_xform=x_c)
+    else:
+        b.add_joint_revolute(coupler, rocker, axis=z_axis, parent_xform=tip, child_xform=x_c)
+    b.joint_q[0:3] = [crank_angle, -crank_angle, crank_angle]
+    model = b.finalize(device=device)
+    with kernel_overrides(overrides or {}):
+        solver = SolverSteel(model, iterations=32, baumgarte=_BETA, **solver_kwargs)
+    state_0, state_1 = model.state(), model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+    solver.step(state_0, state_1, model.control(), None, _DT)
+    return float(np.linalg.norm(state_1.body_qd.numpy()[coupler, 3:]))
+
+
+def test_flat_parallelogram_closure_keeps_its_weak_live_row(test, device, overrides=None):
+    """A weak live closure row is kept and the null row next to it dropped, in a rotated, nearly flat four-bar.
+
+    The closure's point rows (see :func:`_flat_parallelogram_coupler_rate`) have a live direction at about 3e-4 of
+    the largest and a null one. A float32 Gram matrix rounds at about 1e-7 of its largest eigenvalue, more than the
+    weak direction's 5e-7, so its eigenbasis mixes the two: the null row comes out at about 1.2e-5 of the largest,
+    above the 1e-5 relative floor, and is normalized into a third live row carrying the out-of-plane offset. That
+    turned the coupler at 0.1 to 0.7 rad/s, depending on the closure path and the build's rounding. A Jacobi rotation
+    of the two smaller rows, from their sums once turned into the eigenbasis, puts the null row near float32 rounding
+    of the largest, where it is inert.
+    """
+    for closure in ("ball", "revolute"):
+        with test.subTest(closure=closure):
+            test.assertLess(_flat_parallelogram_coupler_rate(device, closure, overrides), 1.0e-2)
+
+
+def test_weak_closure_row_next_to_a_kinematic_column_stays_live(test, device, overrides=None):
+    """A weak live closure row stays live when a large kinematic column lies along the weak row next to it.
+
+    Four hinges carry a world BALL closure's anchor; in the closure's frame their columns at the anchor are 100 x
+    (responding), 0.01 y (responding), 0.003 z (responding) and 100 y (the first hinge, on a kinematic body). All three
+    point rows are live: the responding parts are 100, 0.01 and 0.003. Both weak rows sit below float32 rounding of the
+    Gram matrix, so its eigenbasis mixes them and the second rotation separates them, which moves the kinematic
+    column's large share from both turned rows into the y row. Rotating sums that hold that share, rather than summing
+    the final rows, cancelled the z row's 1e-5 squared norm under the absolute 1e-8 floor in some orientations.
+    """
+    origins = [np.array(v) for v in ((-100.0, 0.0, 0.0), (0.0, 0.0, -100.0), (-0.01, 0.0, 0.0), (0.0, -0.003, 0.0))]
+    axes = [(0.0, 0.0, 1.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (1.0, 0.0, 0.0)]
+    anchor = wp.vec3(0.3, -0.2, 1.0)
+    turns = (
+        ((0.48, -0.24, 0.96), 1.02),
+        ((0.02, 1.55, 0.55), 1.08),
+        ((-0.24, 1.0, -0.89), 2.05),
+        ((-2.83, 1.02, -0.96), 2.52),
+        ((0.23, -2.49, 0.69), 0.7),
+        ((-2.03, -0.91, 0.71), 2.9),
+        ((1.59, -1.19, 0.35), 0.8),
+    )
+    for turn_axis, turn_angle in turns:
+        with test.subTest(turn_axis=turn_axis, turn_angle=turn_angle):
+            b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            turn = wp.quat_from_axis_angle(wp.normalize(wp.vec3(*turn_axis)), turn_angle)
+            links = [b.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.1), is_kinematic=i == 0) for i in range(4)]
+            joints = [
+                b.add_joint_revolute(
+                    -1,
+                    links[0],
+                    axis=wp.vec3(*axes[0]),
+                    parent_xform=wp.transform(wp.quat_rotate(turn, wp.vec3(*origins[0])) + anchor, turn),
+                )
+            ]
+            for i in range(1, 4):
+                joints.append(
+                    b.add_joint_revolute(
+                        links[i - 1],
+                        links[i],
+                        axis=wp.vec3(*axes[i]),
+                        parent_xform=wp.transform(wp.vec3(*(origins[i] - origins[i - 1])), wp.quat_identity()),
+                    )
+                )
+            b.add_articulation(joints)
+            b.add_joint_ball(
+                -1,
+                links[3],
+                parent_xform=wp.transform(anchor, wp.quat_identity()),
+                child_xform=wp.transform(wp.vec3(*(-origins[3])), wp.quat_identity()),
+            )
+            model = b.finalize(device=device)
+            with kernel_overrides(overrides or {}):
+                solver = SolverSteel(model, iterations=8, baumgarte=_BETA)
+            state_0, state_1 = model.state(), model.state()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+            solver.step(state_0, state_1, model.control(), None, _DT)
+            test.assertEqual(int((solver._connect_row_inv_norm.numpy()[0, :3] > 0.0).sum()), 3)
+
+
+def test_closure_row_basis_rejects_unknown_values(test, device):
+    """Construction rejects a closure row basis other than "eig" and "world"."""
+    model = _build_four_bar().finalize(device=device)
+    test.assertEqual(SolverSteel(model).closure_row_basis, "eig")
+    for value in ("auto", "hinge"):
+        with test.assertRaisesRegex(ValueError, "closure_row_basis"):
+            SolverSteel(model, closure_row_basis=value)
+
+
 _SPARSE_DIRECT = {"closure_direct_factor": "sparse", "closure_direct_eps": 1.0e-3}
 
 
@@ -4983,15 +5674,22 @@ def test_sparse_direct_closure_solve_matches_the_serial_sweep(test, device):
     1e-4 rad and 1e-2 rad/s on velocities of 0.5 rad/s, and both keep the closure gaps at float32 rounding. The
     reference uses plain sweeps: Nesterov sweeps (the CUDA default) converge further toward the unregularized
     solution, whose velocities differ from ``eps = 1e-3`` by up to 5e-2 rad/s after sixty steps on this ladder.
+    Both use world-axis closure rows. With the default rows the ladder keeps live closure rows just above the
+    absolute row floor (see :func:`test_sparse_direct_closure_solve_matches_with_the_articulated_body_solve`), and
+    sixty steps then depend on float32 rounding: builds of the same eigenbasis that differ only in arithmetic order
+    part from the serial sweep by anywhere from 6e-4 to 3e-2 rad/s.
     """
-    _, model, serial = _sparse_ladder_run(device, steps=60, overrides={}, iterations=256, nesterov_momentum=False)
-    _, _, sparse = _sparse_ladder_run(device, steps=60)
+    world = {"closure_row_basis": "world"}
+    _, model, serial = _sparse_ladder_run(
+        device, steps=60, overrides={}, iterations=256, nesterov_momentum=False, **world
+    )
+    _, _, sparse = _sparse_ladder_run(device, steps=60, **world)
     np.testing.assert_allclose(sparse.joint_q.numpy(), serial.joint_q.numpy(), rtol=0.0, atol=5.0e-4)
     np.testing.assert_allclose(sparse.joint_qd.numpy(), serial.joint_qd.numpy(), rtol=0.0, atol=2.0e-2)
     gaps = _float64_closure_gaps(model, sparse.joint_q.numpy())
     test.assertLess(gaps.max(), 1.0e-6)
     # Deterministic: no atomics on the data path.
-    _, _, again = _sparse_ladder_run(device, steps=60)
+    _, _, again = _sparse_ladder_run(device, steps=60, **world)
     np.testing.assert_array_equal(again.joint_qd.numpy(), sparse.joint_qd.numpy())
 
 
@@ -5000,10 +5698,18 @@ def test_sparse_direct_closure_solve_matches_with_the_articulated_body_solve(tes
 
     Only the unconstrained velocity comes from the mass solve; the closure system is factored by the sparse solve
     either way. Twenty steps agree to 1e-4 rad/s; later the ladder's motion amplifies float32 differences for the
-    serial sweep as much as for the direct solve.
+    serial sweep as much as for the direct solve. Both runs use world-axis rows. With the default rows the ladder
+    keeps live closure rows of norm 1.0e-4 to 3e-4 before normalization, just above the absolute row floor
+    (``|J|^2 > 1e-8``), and others cross that floor from step to step; normalization scales such a row's target by
+    up to 1e4, so float32 differences between the two mass solves grow, and on the block solve the runs part by
+    about 7e-5 rad within twenty steps. This is the floor, not the eigenbasis: those rows are about 7e-4 of their
+    group's largest, and with the floor at 1e-6 (which drops them) the block solve agrees to 2e-7 rad.
     """
-    _, _, cholesky = _sparse_ladder_run(device, steps=20)
-    solver, _, ab = _sparse_ladder_run(device, steps=20, overrides={**_SPARSE_DIRECT, "mass_solve": "articulated_body"})
+    world = {"closure_row_basis": "world"}
+    _, _, cholesky = _sparse_ladder_run(device, steps=20, **world)
+    solver, _, ab = _sparse_ladder_run(
+        device, steps=20, overrides={**_SPARSE_DIRECT, "mass_solve": "articulated_body"}, **world
+    )
     test.assertTrue(solver._articulated_body_sizes)
     np.testing.assert_allclose(ab.joint_q.numpy(), cholesky.joint_q.numpy(), rtol=0.0, atol=1.0e-5)
     np.testing.assert_allclose(ab.joint_qd.numpy(), cholesky.joint_qd.numpy(), rtol=0.0, atol=1.0e-4)
@@ -5260,7 +5966,8 @@ def test_sparse_direct_closure_solve_keeps_folded_scissors_unshifted(test, devic
 
 
 def test_sparse_direct_closure_solve_rejects_mimic_rows(test, device):
-    """A MuJoCo joint equality or a joint-owned mimic on the closure ladder raises instead of being dropped."""
+    """A MuJoCo joint equality or a joint-owned mimic on the closure ladder raises without the elim compact rows that
+    sweep it (instead of being dropped)."""
     for kind in ("equality", "joint_mimic"):
         with test.subTest(kind=kind):
             template = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
@@ -5350,7 +6057,7 @@ def _build_landing_four_bar(device, worlds=2, heights=None):
     return model
 
 
-def _four_bar_drop(device, overrides, iterations, steps=240, rest=40, worlds=2, heights=None):
+def _four_bar_drop(device, overrides, iterations, steps=240, rest=40, worlds=2, heights=None, nesterov_momentum=None):
     """Drop the floating four-bar; return the solver, the body origins [m] per step and the resting impulses.
 
     Per world: ``"contact"`` the last step's normal rows; ``"closure"`` the loop-closure rows and ``"parent_f"`` the
@@ -5365,6 +6072,7 @@ def _four_bar_drop(device, overrides, iterations, steps=240, rest=40, worlds=2, 
             update_mass_matrix_interval=1,
             articulation_constraint_max=256,
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            nesterov_momentum=nesterov_momentum,
         )
     state_0, state_1 = model.state(), model.state()
     newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
@@ -5400,7 +6108,10 @@ def test_sparse_direct_contact_elim_matches_the_serial_sweep(test, device):
 
     The serial sweep at 256 iterations solves closure and contact rows together; elim solves the closures directly and
     sweeps the contact rows with responses through the closure factor. Through the landing the body origins agree to
-    2 mm (the serial sweep at 64 iterations is 0.5 mm off) and at rest to 0.1 mm. The four feet share the weight
+    2 mm (the serial sweep at 64 iterations is 0.5 mm off) and at rest to 0.2 mm, the sag of the direct solve's
+    regularization (``closure_direct_eps = 1e-4``) under the resting load: it scales with ``eps`` (about 1 mm at
+    ``1e-3``), and world-axis closure rows about halve it only because the tilted loop's out-of-plane row is a near copy of
+    an in-plane one, which counts that direction twice. The four feet share the weight
     indeterminately, so only their total impulse is compared (to 2%), and every foot must carry load: every contact
     row of every world is solved, including the first one past the closure rows. At rest the closure rows' impulses
     (1%) and ``body_parent_f`` (5%), medians over the resting steps, match too: they carry the closure's reaction to
@@ -5412,7 +6123,7 @@ def test_sparse_direct_contact_elim_matches_the_serial_sweep(test, device):
     np.testing.assert_array_equal(buf.status.numpy(), 0)
     deviation = np.linalg.norm(elim - serial, axis=2).max(axis=1)
     test.assertLess(deviation.max(), 2.0e-3)
-    test.assertLess(deviation[-1], 1.0e-4)
+    test.assertLess(deviation[-1], 2.0e-4)
     for w, (a, b) in enumerate(zip(elim_last["contact"], serial_last["contact"], strict=True)):
         test.assertEqual(len(a), 4, msg=f"world {w}")
         test.assertTrue(np.all(a > 0.0), msg=f"world {w}: {a}")
@@ -5423,6 +6134,226 @@ def test_sparse_direct_contact_elim_matches_the_serial_sweep(test, device):
         test.assertLess(np.linalg.norm(a - b), 1.0e-2 * np.linalg.norm(b), msg=f"world {w}: {a} vs {b}")
     f_elim, f_serial = elim_last["parent_f"], serial_last["parent_f"]
     test.assertLess(np.linalg.norm(f_elim - f_serial), 5.0e-2 * np.linalg.norm(f_serial))
+
+
+def test_sparse_direct_contact_elim_with_nesterov_matches_the_serial_sweep(test, device):
+    """elim with ``nesterov_momentum=True``: the accelerated compact sweep converges faster on the four-bar landing.
+
+    The landing of :func:`test_sparse_direct_contact_elim_matches_the_serial_sweep` with 8 contact sweeps, measured
+    against the same direct solve converged with 256 sweeps, so the comparison isolates the sweep's convergence from
+    how the direct solve and the serial sweep differ (that test bounds the latter). With momentum the body origins stay
+    within 0.15 mm through the landing and 0.05 mm at rest (on an RTX PRO 6000: 0.083 / 0.025 mm on the dense solve,
+    0.028 / 0.028 mm on the block solve), below 0.6x and 0.5x of the plain sweep's deviations at the same count
+    (0.17 / 0.094 and 0.23 / 0.089 mm). Two worlds per warp keep their own momentum history and land where one world per
+    warp does, and every foot carries load.
+    """
+    converged = {**_SPARSE_ELIM, "closure_direct_contact_sweeps": 256}
+    _, reference, _ = _four_bar_drop(device, converged, iterations=2)
+
+    def landing(g, nesterov):
+        overrides = {**_SPARSE_ELIM, "closure_direct_contact_sweeps": 8, "closure_compact_worlds_per_warp": g}
+        solver, bodies, last = _four_bar_drop(device, overrides, iterations=2, nesterov_momentum=nesterov)
+        test.assertEqual(solver._nesterov_momentum, nesterov)
+        np.testing.assert_array_equal(solver._closure_direct_sparse.status.numpy(), 0)
+        return bodies, last, np.linalg.norm(bodies - reference, axis=2).max(axis=1)
+
+    _, _, plain = landing(1, False)
+    bodies, last, accelerated = landing(1, True)
+    test.assertLess(accelerated.max(), 1.5e-4)
+    test.assertLess(accelerated[-1], 5.0e-5)
+    test.assertLess(accelerated.max(), 0.6 * plain.max())
+    test.assertLess(accelerated[-1], 0.5 * plain[-1])
+    for w, a in enumerate(last["contact"]):
+        test.assertEqual(len(a), 4, msg=f"world {w}")
+        test.assertTrue(np.all(a > 0.0), msg=f"world {w}: {a}")
+    packed, _, _ = landing(2, True)
+    np.testing.assert_allclose(packed, bodies, rtol=0.0, atol=1.0e-6)
+
+
+def _joint_rows_scene(device, case):
+    """A driven four-bar (BALL closure) with joint-limit or mimic rows; ``case`` picks them.
+
+    ``"limit"``: a pendulum branch under gravity driven past its 0.4 rad upper limit (fixed base). ``"mimic"``: one
+    branch driven, a sibling branch mimics it with ``q2 = 0.05 - 0.5 q1`` (two-sided compact row). ``"fourbar_limit"``:
+    the rocker meets a 0.25 rad limit while the driven crank swings. ``"fourbar_mimic"``: a branch mimics the crank with
+    ``q2 = 0.9 q_crank``. The four-bar cases float without gravity, so the linear momentum is checked too.
+    Returns the model, the (follower, leader, c0, c1) of the mimic row or None.
+    """
+    floating = case.startswith("fourbar")
+    b = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, 0.0 if floating else -9.81))
+    y = wp.vec3(0.0, 1.0, 0.0)
+    z0 = 0.6
+
+    def rod(x, z, length=0.2, mass=0.5):
+        i = mass * length * length / 12.0
+        return b.add_link(
+            xform=wp.transform(wp.vec3(x, 0.0, z), wp.quat_identity()),
+            mass=mass,
+            inertia=wp.mat33(np.diag([i, i, 1e-4])),
+        )
+
+    joints = []
+    if floating:
+        base = b.add_link(
+            xform=wp.transform(wp.vec3(0.2, 0.0, z0), wp.quat_identity()),
+            mass=2.0,
+            inertia=wp.mat33(np.diag([0.01, 0.03, 0.03])),
+        )
+        joints.append(b.add_joint_free(base))
+        parent, off = base, np.array([-0.2, 0.0, 0.0])
+    else:
+        parent, off = -1, np.array([0.0, 0.0, z0])
+
+    def pivot(x):
+        return wp.transform(wp.vec3(*(off + np.array([x, 0.0, 0.0]))), wp.quat_identity())
+
+    half = wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity())
+    crank = rod(0.0, z0 - 0.1)
+    j_crank = b.add_joint_revolute(
+        parent, crank, axis=y, parent_xform=pivot(0.0), child_xform=half, target_ke=200.0, target_kd=5.0
+    )
+    coupler = rod(0.2, z0 - 0.2, length=0.4, mass=0.4)
+    j_coupler = b.add_joint_revolute(
+        crank,
+        coupler,
+        axis=y,
+        parent_xform=wp.transform(wp.vec3(0.0, 0.0, -0.1), wp.quat_identity()),
+        child_xform=wp.transform(wp.vec3(-0.2, 0.0, 0.0), wp.quat_identity()),
+    )
+    rocker = rod(0.4, z0 - 0.1)
+    upper = 0.25 if case == "fourbar_limit" else MAXVAL
+    j_rocker = b.add_joint_revolute(
+        parent, rocker, axis=y, parent_xform=pivot(0.4), child_xform=half, limit_lower=-MAXVAL, limit_upper=upper
+    )
+    joints += [j_crank, j_coupler, j_rocker]
+    branches = {}
+    if case in ("limit", "mimic", "fourbar_mimic"):
+        lim = 0.4 if case == "limit" else MAXVAL
+        branches["p1"] = b.add_joint_revolute(
+            parent,
+            rod(-0.3, z0 - 0.1),
+            axis=y,
+            parent_xform=pivot(-0.3),
+            child_xform=half,
+            limit_lower=-lim,
+            limit_upper=lim,
+            target_ke=20.0,
+            target_kd=0.5,
+        )
+        branches["p2"] = b.add_joint_revolute(
+            parent, rod(0.7, z0 - 0.1), axis=y, parent_xform=pivot(0.7), child_xform=half
+        )
+        joints += [branches["p1"], branches["p2"]]
+    b.add_articulation(joints)
+    b.add_joint_ball(
+        coupler,
+        rocker,
+        parent_xform=wp.transform(wp.vec3(0.2, 0.0, 0.0), wp.quat_identity()),
+        child_xform=wp.transform(wp.vec3(0.0, 0.0, -0.1), wp.quat_identity()),
+    )
+    mimic = None
+    if case == "mimic":
+        mimic = (branches["p2"], branches["p1"], 0.05, -0.5)
+    elif case == "fourbar_mimic":
+        mimic = (branches["p2"], j_crank, 0.0, 0.9)
+    if mimic is not None:
+        b.set_joint_mimic(mimic[0], mimic[1], coeffs=mimic[2:])
+    model = b.finalize(device=device)
+    targets, qs = model.joint_target_q.numpy(), model.joint_q_start.numpy()
+    targets[qs[j_crank]] = 0.0 if case == "limit" else 0.6
+    if branches:
+        targets[qs[branches["p1"]]] = 1.0 if case == "limit" else 0.8
+    model.joint_target_q.assign(targets)
+    return model, mimic
+
+
+def _joint_rows_run(device, case, overrides, iterations, steps=360, nesterov_momentum=False):
+    """Step a :func:`_joint_rows_scene`; returns joint q per step, limit penetration [rad], mimic error [rad] after
+    the first 0.25 s, the closure gap [m] and the linear momentum [kg m/s] per step, and the solver."""
+    model, mimic = _joint_rows_scene(device, case)
+    with kernel_overrides(overrides):
+        solver = SolverSteel(
+            model,
+            iterations=iterations,
+            enable_joint_limits=True,
+            update_mass_matrix_interval=1,
+            nesterov_momentum=nesterov_momentum,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        )
+    solver._default_angular_damping.fill_(0.0)
+    state_0, state_1 = model.state(), model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+    control = model.control()
+    qs, ds = model.joint_q_start.numpy(), model.joint_qd_start.numpy()
+    lower, upper = model.joint_limit_lower.numpy(), model.joint_limit_upper.numpy()
+    limited = [
+        (qs[j], lower[ds[j]], upper[ds[j]])
+        for j in range(model.joint_count)
+        if model.joint_type.numpy()[j] == newton.JointType.REVOLUTE and model.joint_articulation.numpy()[j] >= 0
+    ]
+    mass = model.body_mass.numpy().astype(np.float64)
+    traj, pen, mim, gap, mom = [], [], [], [], []
+    for step in range(steps):
+        state_0.clear_forces()
+        solver.step(state_0, state_1, control, None, 1.0 / 240.0)
+        state_0, state_1 = state_1, state_0
+        q = state_0.joint_q.numpy()
+        traj.append(q.copy())
+        p = 0.0
+        for i, lo, hi in limited:
+            if abs(hi) < MAXVAL:
+                p = max(p, q[i] - hi)
+            if abs(lo) < MAXVAL:
+                p = max(p, lo - q[i])
+        pen.append(p)
+        if mimic is not None and step >= 60:
+            f, lead, c0, c1 = mimic
+            mim.append(abs(q[qs[f]] - c1 * q[qs[lead]] - c0))
+        gap.append(_loop_anchor_gap(model, state_0))
+        mom.append(np.linalg.norm((mass[:, None] * state_0.body_qd.numpy()[:, :3]).sum(axis=0)))
+    return np.asarray(traj), np.asarray(pen), np.asarray(mim), np.asarray(gap), np.asarray(mom), solver
+
+
+_SPARSE_JOINT_ROWS = {**_SPARSE_ELIM, "closure_direct_contact_sweeps": 64}
+
+
+def test_sparse_direct_joint_rows_match_the_serial_sweep(test, device):
+    """Joint-limit and mimic rows on the sparse direct solve follow a converged serial sweep.
+
+    The direct solve factors the loop closure and sweeps the limit and mimic rows (with contacts, in elim's compact
+    rows) using responses through the closure factor; ``closure_direct_mimic="factor"`` factors the mimic rows with the
+    closure instead, and ``nesterov_momentum=True`` accelerates the compact sweep. Against 256 plain serial
+    iterations: trajectories within 5e-4 rad, limits held to float32 rounding,
+    mimic rows as exact as the serial sweep's, the same linear momentum (the floating cases' only leak is the implicit
+    drives', shared by both). A limit pushing through the four-bar loads the closure; with ``closure_direct_eps =
+    1e-4`` its compliance in the regularized factor leaves the loop open by about 2e-5 m (serial: 2e-7 m), while the
+    other cases keep it at float32 rounding.
+    """
+    for case in ("limit", "mimic", "fourbar_limit", "fourbar_mimic"):
+        traj, pen, mim, _gap, mom, _ = _joint_rows_run(device, case, {}, iterations=256)
+        modes = ["sweep", "factor", "sweep_nesterov"] if case.endswith("mimic") else ["sweep", "sweep_nesterov"]
+        for mode in modes:
+            with test.subTest(case=case, mimic=mode):
+                overrides = {**_SPARSE_JOINT_ROWS, "closure_direct_mimic": mode.split("_")[0]}
+                d_traj, d_pen, d_mim, d_gap, d_mom, solver = _joint_rows_run(
+                    device, case, overrides, iterations=2, nesterov_momentum=mode == "sweep_nesterov"
+                )
+                buf = solver._closure_direct_sparse
+                np.testing.assert_array_equal(buf.status.numpy(), 0)
+                test.assertEqual(buf.mimic_factor, mode == "factor" and case.endswith("mimic"))
+                np.testing.assert_allclose(d_traj, traj, rtol=0.0, atol=5.0e-4)
+                test.assertLess(d_pen.max(), pen.max() + 1.0e-5)
+                if case.endswith("mimic"):
+                    test.assertLess(d_mim.max(), max(mim.max(), 1.0e-6) * 2.0)
+                test.assertLess(d_gap.max(), 5.0e-5 if case == "fourbar_limit" else 1.0e-6)
+                if case.startswith("fourbar"):  # floating, no gravity: only those conserve momentum
+                    np.testing.assert_allclose(d_mom, mom, rtol=1.0e-3, atol=1.0e-5)
+    # The limit is reached and held in the limit cases, and their rows really ran through the compact sweep.
+    traj, pen, _, _, _, solver = _joint_rows_run(device, "limit", _SPARSE_JOINT_ROWS, iterations=2, steps=240)
+    model, _ = _joint_rows_scene(device, "limit")
+    p1 = model.joint_q_start.numpy()[3]  # crank, coupler, rocker, then the limited branch
+    test.assertAlmostEqual(float(traj[-1, p1]), 0.4, delta=1.0e-4)
+    test.assertTrue(solver._ds_joint_rows)
 
 
 def _contact_ladder(device, offsets, constraint_max=128):
@@ -5595,7 +6526,6 @@ def test_sparse_direct_contact_elim_rejects_unsupported_options_at_construction(
     """
     model = _build_landing_four_bar(device)
     for options in (
-        {"nesterov_momentum": True},
         {"friction_mode": "bisection", "friction_anchor_beta": 0.0},
         {"enable_joint_velocity_limits": True},
     ):
@@ -5710,11 +6640,139 @@ def test_dense_direct_closure_solve_is_as_accurate_as_the_block_solve(test, devi
     test.assertLess(dense.mean() / block.mean(), 1.25)
 
 
+def _pattern_and_full_triangle(test, counts):
+    """A ``closure_direct_sparse.launch_solve`` that runs the dense kernel on the whole triangle, then on the pattern.
+
+    Both launches start from the same inputs and must write the same bits; the pattern launch runs last, so the step
+    continues from it. ``counts`` tallies the compared solves and contact-response rows.
+    """
+    from newton._src.solvers.steel import closure_direct_sparse  # noqa: PLC0415
+
+    buffers = ("Jw", "qrow", "swrow", "kdiag", "cY", "status")
+    arrays = ("_v_out", "_impulses", "_diag")
+    original = closure_direct_sparse.launch_solve
+
+    def run(s, rhs, n, dt):
+        buf = s._closure_direct_sparse
+        test.assertTrue(buf.dense)
+        before = {k: getattr(buf, k).numpy().copy() for k in buffers}
+        before.update({k: getattr(s, k).numpy().copy() for k in arrays})
+        out = {}
+        for pattern in (False, True):
+            for k in buffers:
+                getattr(buf, k).assign(before[k])
+            for k in arrays:
+                getattr(s, k).assign(before[k])
+            buf.dense_pattern = pattern
+            original(s, rhs, n, dt)
+            out[pattern] = {k: getattr(buf, k).numpy() for k in buffers}
+            out[pattern].update({k: getattr(s, k).numpy() for k in arrays})
+        for k in (*buffers, *arrays):
+            np.testing.assert_array_equal(out[True][k].view(np.uint32), out[False][k].view(np.uint32), err_msg=k)
+        counts["solves"] += 1
+        counts["contact_rows"] += int(np.abs(out[True]["cY"]).sum(axis=-1).astype(bool).sum())
+
+    return run
+
+
+def test_dense_direct_closure_solve_stores_only_the_fill_pattern(test, device):
+    """The dense kernel keeps only the factor's fill pattern and writes what the whole triangle writes, bit for bit.
+
+    Entries of the factor of ``P K P^T`` outside the fill pattern of its symbolic elimination are exact zeros, so the
+    kernel skips them without changing an output bit. Both kernels run from the same inputs at every solve, with elim
+    contacts (closure rows, impulses, velocity, contact responses and diagonals): the landing four-bar's 240-step
+    landing, whose 9-DOF factor is full, and 60 steps of the closure ladder on the ground (20 DOFs). The ladder's
+    factor keeps 108 of the triangle's 210 entries in the plan's elimination order, which fills in nothing; the
+    ladder runs in the reverse order, which does fill in, so the skipped entries include fill-free ones and the kept
+    ones include fill.
+    """
+    from newton._src.solvers.steel import closure_direct_dense, closure_direct_sparse  # noqa: PLC0415
+
+    counts = {"solves": 0, "contact_rows": 0}
+    overrides = {**_SPARSE_ELIM, "closure_direct_eps": 1.0e-3, "closure_direct_contact_sweeps": 4}
+    with mock.patch.object(closure_direct_sparse, "launch_solve", _pattern_and_full_triangle(test, counts)):
+        _four_bar_drop(device, overrides, iterations=2)
+    test.assertEqual(counts["solves"], 240)
+    test.assertGreater(counts["contact_rows"], 0)
+
+    model, solver = _contact_ladder(device, offsets=[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)])
+    buf = solver._closure_direct_sparse
+    test.assertTrue(buf.dense)
+    test.assertEqual(buf.D, 20)
+    test.assertEqual(sum(len(col) for col in closure_direct_dense.factor_pattern(buf.dense_key)), 108)
+    key = list(buf.dense_key)
+    key[9] = tuple(reversed(key[9]))  # the elimination order
+    buf.dense_key = tuple(key)
+    entries = sum(len(col) for col in closure_direct_dense.factor_pattern(buf.dense_key))
+    test.assertGreater(entries, 108)
+    test.assertLess(entries, 210)
+    state_0, state_1 = model.state(), model.state()
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    control = model.control()
+    pipe = newton.CollisionPipeline(model)
+    contacts = pipe.contacts()
+    counts.update(solves=0, contact_rows=0)
+    with mock.patch.object(closure_direct_sparse, "launch_solve", _pattern_and_full_triangle(test, counts)):
+        for _ in range(60):
+            state_0.clear_forces()
+            pipe.collide(state_0, contacts)
+            solver.step(state_0, state_1, control, contacts, 1.0 / 120.0)
+            state_0, state_1 = state_1, state_0
+    test.assertEqual(counts["solves"], 60)
+    test.assertGreater(counts["contact_rows"], 0)
+
+
+def test_dense_direct_closure_solve_is_chosen_by_factor_size_and_world_count(test, device):
+    """By default the dense kernel takes small factors at any world count and larger ones only at large counts.
+
+    The closure ladder of 6 units (30 DOFs) has a sparse factor of 195 entries and takes the dense kernel at 2 worlds;
+    the 12-unit scissor (29 DOFs) has a full factor of 435 entries and keeps the block solve at 2 worlds, as it would
+    up to 4,095. ``closure_direct_dense_max_dofs`` overrides the choice either way.
+    """
+    from newton._src.solvers.steel import closure_direct_dense  # noqa: PLC0415
+
+    def dense(model, overrides=None, constraint_max=128):
+        with kernel_overrides({**_SPARSE_DIRECT, **(overrides or {})}):
+            buf = SolverSteel(model, iterations=2, articulation_constraint_max=constraint_max)._closure_direct_sparse
+        return buf.dense, buf.D, buf.dense_entries, buf.dense_lanes
+
+    ladder = _build_closure_ladder(device, offsets=[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)], units=6)
+    test.assertEqual(dense(ladder), (True, 30, 195, 4))
+    test.assertFalse(dense(ladder, {"closure_direct_dense_max_dofs": 24})[0])
+    scissor = _build_scissor_linkage(device, 12, angle=float(np.radians(35.0)), worlds=2)
+    test.assertEqual(dense(scissor), (False, 29, 435, 4))
+    test.assertTrue(dense(scissor, {"closure_direct_dense_max_dofs": 32})[0])
+    test.assertFalse(closure_direct_dense.dense_chosen(29, 435, 4095))
+    test.assertTrue(closure_direct_dense.dense_chosen(29, 435, 4096))
+    test.assertEqual(closure_direct_dense.dense_lanes(435, 16384), 2)
+
+
+def _checked_sweep(test, original, solver, G, *args):
+    """Run ``original`` (``closure_direct_compact.launch_sweeps``) and require one tiled launch of ``ceil(W / G)`` warps.
+
+    The launch's ``dim`` is recorded from ``wp.launch_tiled`` itself, so a sweep that ignores the packing (one warp per
+    world, or another number of worlds per warp) fails here even when its results match.
+    """
+    dims = []
+    launch_tiled = wp.launch_tiled
+
+    def recorded(*a, **kw):
+        dims.append(list(kw["dim"] if "dim" in kw else a[1]))
+        return launch_tiled(*a, **kw)
+
+    with mock.patch.object(wp, "launch_tiled", recorded):
+        original(solver, *args)
+    W = solver._closure_direct_sparse.W
+    test.assertEqual(dims, [[-(-W // G)]], msg=f"G={G} sweep launch over {W} worlds")
+
+
 def _packed_sweeps(test, G, record=None):
     """A ``closure_direct_compact.launch_sweeps`` that runs every sweep unpacked and with ``G`` worlds per warp.
 
     Both launches start from the same velocities and impulses; the packed one runs last, so the step continues from
     it. ``record`` collects the per-world velocity changes and impulses of both launches and the status counters.
+    Each sweep must be one tiled launch of ``ceil(W / g)`` warps for ``W`` worlds at ``g`` worlds per warp, so a
+    sweep that ignores the packing fails here rather than solving the same rows one world per warp.
     """
     from newton._src.solvers.steel import closure_direct_compact  # noqa: PLC0415
 
@@ -5730,7 +6788,7 @@ def _packed_sweeps(test, G, record=None):
                 getattr(s, k).assign(v)
             buf.status.assign(status)
             buf.compact_g = g
-            original(s, rhs, iterations, friction_start_iteration)
+            _checked_sweep(test, original, s, g, rhs, iterations, friction_start_iteration)
             out[g] = {k: getattr(s, k).numpy().astype(np.float64) for k in before}
             out[g]["_v_out"] -= before["_v_out"]
             out[g]["status"] = buf.status.numpy()
@@ -5748,7 +6806,8 @@ def test_packed_contact_sweep_matches_the_unpacked_sweep(test, device):
     per warp (8 lanes each) and with 16 (2 lanes each). A contact row's support is at most 8 DOFs, one per lane at 8
     lanes, so the sub-warp sums add the same nonzero terms in the same order: velocities, impulses and status are
     bitwise equal. At 2 lanes the sums group the terms differently and agree to float32 rounding: velocity changes
-    to 1e-5 and impulses to 1e-4, relative to their largest entry, with equal status.
+    to 1e-5 and impulses to 1e-4, relative to their largest entry, with equal status. Every packed sweep launches
+    ``ceil(W / G)`` warps.
     """
     from newton._src.solvers.steel import closure_direct_compact  # noqa: PLC0415
 
@@ -5778,20 +6837,27 @@ def test_packed_contact_sweep_handles_partial_warps_and_uneven_contacts(test, de
     last warp holds two worlds. Each world's trajectory and last impulses equal the unpacked run's bitwise (each
     world's support fits its 8 lanes), and a packed run repeats bitwise (``RUN_TO_RUN``), also at 16 worlds per warp
     (2 lanes each), where the sums differ from the unpacked run's in rounding: the landing amplifies that to 0.11 mm
-    at its peak (step 109), and the four-bars come to rest within 3.3e-6 m of the unpacked run.
+    at its peak (step 109), and the four-bars come to rest within 3.3e-6 m of the unpacked run. Every sweep is one
+    launch of ``ceil(6 / G)`` warps: 6 unpacked, 2 at G = 4 and 1 at G = 16.
     """
     from newton._src.solvers.steel import closure_direct_compact  # noqa: PLC0415
 
     heights = [0.0, 0.15, 0.03, 0.3, 0.08, 0.2]
     overrides = {**_SPARSE_ELIM, "closure_direct_eps": 1.0e-3, "closure_direct_contact_sweeps": 4}
     counts = []
+    swept = []
     original = closure_direct_compact.launch_sweeps
 
-    def count(s, *args):
-        counts.append(s._constraint_count.numpy() - s._closure_direct_sparse.cbase.numpy())
-        original(s, *args)
+    def sweeps(G, rows=None):
+        def run(s, *args):
+            if rows is not None:
+                rows.append(s._constraint_count.numpy() - s._closure_direct_sparse.cbase.numpy())
+            _checked_sweep(test, original, s, G, *args)
+            swept.append(G)
 
-    with mock.patch.object(closure_direct_compact, "launch_sweeps", count):
+        return run
+
+    with mock.patch.object(closure_direct_compact, "launch_sweeps", sweeps(1, counts)):
         _, unpacked, unpacked_last = _four_bar_drop(device, overrides, 2, worlds=6, heights=heights)
     rows = np.maximum(np.asarray(counts), 0)
     # The test's premise: warp mates (worlds 0-3, 4-5 at G = 4) differ in contact count, and some have none.
@@ -5799,10 +6865,13 @@ def test_packed_contact_sweep_handles_partial_warps_and_uneven_contacts(test, de
     test.assertTrue(any(((m == 0).any(axis=1) & (m > 0).any(axis=1)).any() for m in mates))
     test.assertTrue(any(((m.min(axis=1) > 0) & (m.min(axis=1) != m.max(axis=1))).any() for m in mates))
     for G in (4, 16):
-        packed = [
-            _four_bar_drop(device, {**overrides, "closure_compact_worlds_per_warp": G}, 2, worlds=6, heights=heights)
-            for _ in range(2)
-        ]
+        with mock.patch.object(closure_direct_compact, "launch_sweeps", sweeps(G)):
+            packed = [
+                _four_bar_drop(
+                    device, {**overrides, "closure_compact_worlds_per_warp": G}, 2, worlds=6, heights=heights
+                )
+                for _ in range(2)
+            ]
         test.assertEqual(packed[0][0]._closure_direct_sparse.compact_g, G)
         others = {"repeat": packed[1][1:]}
         if G == 4:
@@ -5815,6 +6884,7 @@ def test_packed_contact_sweep_handles_partial_warps_and_uneven_contacts(test, de
         apart = np.linalg.norm(packed[0][1] - unpacked, axis=2)
         test.assertLess(apart.max(), 5.0e-4)
         test.assertLess(apart[-1].max(), 2.0e-5)
+    test.assertEqual(sorted(set(swept)), [1, 4, 16])
 
 
 def test_packed_contact_sweep_sizes_shared_memory_from_the_device(test, device):
@@ -5868,6 +6938,8 @@ for _name in (
     "test_world_parent_closure_rows_are_translation_invariant",
     "test_second_root_closure_rows_are_translation_invariant",
     "test_closure_rows_do_not_depend_on_the_launch_shape",
+    "test_sparse_direct_closure_rows_do_not_depend_on_their_packing",
+    "test_closure_rebasis_on_the_support_matches_the_full_walk",
 ):
     add_function_test(TestSteelRevoluteLoop, _name, globals()[_name], devices=get_cuda_test_devices())
 
@@ -5890,13 +6962,16 @@ def _on_the_block_solve(func):
 
 
 def _on_the_dense_solve(func):
-    """``func`` with the dense per-thread solve for articulations of up to 32 DOFs."""
+    """``func`` with the dense per-thread solve for articulations of up to 32 DOFs, whatever their size or world count."""
 
     @functools.wraps(func)
     def run(*args, **kwargs):
         from newton._src.solvers.steel import closure_direct_dense  # noqa: PLC0415
 
-        with mock.patch.object(closure_direct_dense, "DENSE_MAX_DOFS", 32):
+        with (
+            mock.patch.object(closure_direct_dense, "DENSE_MAX_DOFS", 32),
+            mock.patch.object(closure_direct_dense, "DENSE_WORLDS_BY_ENTRIES", ((528, 1),)),
+        ):
             return func(*args, **kwargs)
 
     return run
@@ -5913,11 +6988,15 @@ for _name in (
     "test_sparse_direct_closure_solve_sizes_shared_memory_from_the_device",
     "test_sparse_direct_closure_solve_rejects_mimic_rows",
     "test_sparse_direct_contact_elim_matches_the_serial_sweep",
+    "test_sparse_direct_contact_elim_with_nesterov_matches_the_serial_sweep",
+    "test_sparse_direct_joint_rows_match_the_serial_sweep",
     "test_sparse_direct_contact_responses_match_float64",
     "test_sparse_direct_contact_elim_is_translation_invariant",
     "test_sparse_direct_contact_elim_rejects_unsupported_options_at_construction",
     "test_dense_direct_closure_solve_matches_the_block_solve",
     "test_dense_direct_closure_solve_is_as_accurate_as_the_block_solve",
+    "test_dense_direct_closure_solve_stores_only_the_fill_pattern",
+    "test_dense_direct_closure_solve_is_chosen_by_factor_size_and_world_count",
     "test_packed_contact_sweep_matches_the_unpacked_sweep",
     "test_packed_contact_sweep_handles_partial_warps_and_uneven_contacts",
     "test_packed_contact_sweep_sizes_shared_memory_from_the_device",
@@ -5932,6 +7011,8 @@ for _name in (
     "test_sparse_direct_closure_solve_matches_with_the_articulated_body_solve",
     "test_sparse_direct_closure_solve_keeps_moving_scissors_finite",
     "test_sparse_direct_contact_elim_matches_the_serial_sweep",
+    "test_sparse_direct_contact_elim_with_nesterov_matches_the_serial_sweep",
+    "test_sparse_direct_joint_rows_match_the_serial_sweep",
     "test_sparse_direct_contact_responses_match_float64",
     "test_sparse_direct_contact_elim_is_translation_invariant",
 ):
@@ -5941,8 +7022,8 @@ for _name in (
         _on_the_block_solve(globals()[_name]),
         devices=get_cuda_test_devices(),
     )
-# The 12-unit scissors (29 DOFs) take the block solve by default; run them on the dense solve too, up to its 32-DOF
-# override.
+# The 12-unit scissors (29 DOFs, a full factor of 435 entries) take the block solve by default at these world counts;
+# run them on the dense solve too.
 for _name in (
     "test_sparse_direct_closure_solve_refactors_a_flat_scissor",
     "test_sparse_direct_closure_solve_keeps_folded_scissors_unshifted",
@@ -6448,6 +7529,38 @@ add_function_test(
     test_velocity_terms_theta_keeps_loop_and_contact_targets,
     devices=get_cuda_test_devices(),
 )
+
+
+class TestSteelClosureRowBasis(unittest.TestCase):
+    pass
+
+
+for _name in (
+    "test_tilted_ball_closure_keeps_out_of_plane_error_out_of_plane",
+    "test_tilted_weld_closure_keeps_out_of_plane_error_out_of_plane",
+    "test_tumbling_revolute_closure_keeps_out_of_plane_error_out_of_plane",
+    "test_revolute_closure_keeps_an_unreachable_hinge_error_out_of_its_live_hinge_row",
+    "test_flat_parallelogram_closure_keeps_its_weak_live_row",
+    "test_weak_closure_row_next_to_a_kinematic_column_stays_live",
+    "test_closure_row_basis_rejects_unknown_values",
+):
+    add_function_test(TestSteelClosureRowBasis, _name, globals()[_name], devices=get_test_devices())
+for _name in (
+    "test_tilted_ball_closure_keeps_out_of_plane_error_out_of_plane",
+    "test_tilted_weld_closure_keeps_out_of_plane_error_out_of_plane",
+    "test_tumbling_revolute_closure_keeps_out_of_plane_error_out_of_plane",
+    "test_revolute_closure_keeps_an_unreachable_hinge_error_out_of_its_live_hinge_row",
+    "test_flat_parallelogram_closure_keeps_its_weak_live_row",
+    "test_weak_closure_row_next_to_a_kinematic_column_stays_live",
+):
+    add_function_test(
+        TestSteelClosureRowBasis,
+        _name.replace("test_", "test_sparse_direct_", 1),
+        globals()[_name],
+        devices=get_cuda_test_devices(),
+        overrides=_SPARSE_DIRECT,
+    )
+
 
 if __name__ == "__main__":
     unittest.main()

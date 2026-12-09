@@ -41,10 +41,16 @@ import warp as wp
 from .closure_direct_symbolic import SparseCholeskyPlan
 from .friction_patches import WARP_DETERMINISM_OFF
 from .kernels import (
+    CONNECT_BASIS_WORLD,
     CONNECT_MAX_ROWS,
+    CONNECT_PHI_MAX,
+    CONNECT_ROW_REL_TOL,
     PGS_CONSTRAINT_TYPE_CONNECT,
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_FRICTION,
+    PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
+    PGS_CONSTRAINT_TYPE_MIMIC,
+    SYM3_EIG_SWEEPS,
     _closure_anchor_parts,
     _connect_rotation_rows,
     _walk_has_free_dof,
@@ -55,7 +61,22 @@ wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 
 SOLVE_THREADS = 512
 WHOLE_W = 16  # a level that is a single supernode at least this wide runs with the whole block
-ROWS_WPB = 4  # closures (warps) per block of the row builder
+ROWS_WPB = 4  # warps per block of the row builder
+
+
+def rows_lanes(KJ: int) -> int:
+    """Lanes per closure of the row builder: the next power of two of the support size ``KJ``, a whole warp above 16.
+
+    A warp packs ``32 // rows_lanes(KJ)`` closures; their shuffle reductions stay within each closure's lanes.
+    """
+    if KJ > 16:
+        return 32
+    w = 1
+    while w < KJ:
+        w *= 2
+    return w
+
+
 GEOM_FLOATS = 8  # per closure row: e (3), phi, target, angular, unused (2)
 CLOSURE_FLOATS = 8  # per closure: rel_a (3), rel_b (3), prescribed, valid
 # Static shared memory Warp reserves in every kernel; the solve's dynamic shared memory gets the rest of the device's
@@ -102,13 +123,28 @@ def _set_dynamic_smem(kernel: wp.Kernel, nbytes: int) -> wp.Kernel:
 class DirectSparseBuffers:
     """Static plan tables of the group's articulation and the per-world buffers of the sparse direct solve."""
 
+    def closure_tables(self, solver):
+        """(start, slot, geometry) arrays of the factored rows: per-world tables when mimic rows are factored."""
+        if self.mimic_factor:
+            return self.f_start, self.f_slot, self.f_geom
+        return self.world_closure_start, solver._connect_slot, self.geom_closure
+
     def __init__(self, solver):
         model = solver.model
         device = model.device
         if not solver._jy_world_aliased:
             raise NotImplementedError("closure_direct_factor='sparse' needs one articulation per world")
-        if solver._mimic_count:
-            raise NotImplementedError("closure_direct_factor='sparse' does not build mimic rows")
+        # Mimic rows: "sweep" builds them as compact rows swept with the contacts (responses through the
+        # closure factor); "factor" adds each as a one-row closure of the static pattern, factored with the loops.
+        self.mimic_mode = str(solver._kernel_overrides.get("closure_direct_mimic", "sweep"))
+        if self.mimic_mode not in ("sweep", "factor"):
+            raise ValueError("closure_direct_mimic must be one of ['factor', 'sweep']")
+        self.n_mimic = int(solver._mimic_count)
+        if self.n_mimic and self.mimic_mode == "sweep" and solver._closure_ds_contacts != "elim":
+            raise NotImplementedError(
+                "closure_direct_factor='sparse' sweeps mimic rows only with closure_direct_contacts='elim' "
+                "(or closure_direct_mimic='factor')"
+            )
         size = solver._size_groups[0]
         W = solver._world_count
         M_D = solver._articulation_constraint_max
@@ -206,6 +242,53 @@ class DirectSparseBuffers:
                 k = int(world_closure_start[w]) + kl
                 if local_closure(k) != locs[kl]:
                     raise NotImplementedError("closure_direct_factor='sparse': closures differ between worlds")
+        # Mimic rows: local follower/leader DOFs, the same list in every world.
+        self.KL_real = KL
+        self.mimic_factor = self.n_mimic > 0 and self.mimic_mode == "factor"
+        self.MPW = 0
+        mim_local0 = mim_local1 = mim_depth1 = mim_kl = np.zeros(1, dtype=np.int32)
+        two_sided_mimic = False
+        if self.n_mimic:
+            m_world = solver._mimic_world.numpy()
+            m_d0 = solver._mimic_dof0.numpy()
+            m_d1 = solver._mimic_dof1.numpy()
+            art_dof0 = dof_start[g2a]  # group index == world index
+            mim_local0 = (m_d0 - art_dof0[m_world]).astype(np.int32)
+            mim_local1 = (m_d1 - art_dof0[m_world]).astype(np.int32)
+            mcounts = np.bincount(m_world, minlength=W)
+            self.MPW = int(mcounts[0])
+            if np.any(mcounts != self.MPW):
+                raise NotImplementedError("closure_direct_factor='sparse': every world needs the same mimic rows")
+            mim_kl = np.zeros(self.n_mimic, dtype=np.int32)
+            per_world = {}
+            for k in range(self.n_mimic):
+                w = int(m_world[k])
+                mim_kl[k] = KL + len(per_world.setdefault(w, []))
+                per_world[w].append((int(mim_local0[k]), int(mim_local1[k])))
+            ref = per_world[0]
+            for w in check_worlds:
+                if per_world[w] != ref:
+                    raise NotImplementedError("closure_direct_factor='sparse': mimic rows differ between worlds")
+            # Leader on the follower's root path: one side, at its depth; else a second side.
+            mim_depth1 = np.full(self.n_mimic, -1, dtype=np.int32)
+            ancestors = {}
+            for d in range(D):
+                chain, a = [], d
+                while a >= 0:
+                    chain.append(a)
+                    a = int(parent[a])
+                ancestors[d] = chain
+            for k in range(self.n_mimic):
+                chain = ancestors[int(mim_local0[k])]
+                if int(mim_local1[k]) in chain:
+                    mim_depth1[k] = chain.index(int(mim_local1[k]))
+                else:
+                    two_sided_mimic = True
+            if self.mimic_factor:
+                for l0, l1 in ref:
+                    locs.append((sorted({l0, l1}), [0, 0], False, 1))
+                KL = len(locs)
+        self.two_sided_mimic = two_sided_mimic and not self.mimic_factor
         supports = [np.asarray(s, dtype=np.int64) for s, _, _, _ in locs]
         self.plan = plan = SparseCholeskyPlan(parent, supports)
         KJ = max(1, plan.KJ)
@@ -214,7 +297,9 @@ class DirectSparseBuffers:
         if KL >= 4096:
             raise NotImplementedError("closure_direct_factor='sparse': at most 4095 closures per world")
         self.KJ = KJ
-        self.MAXR = int(rows_np[:KL].max())
+        rows_all = np.array([r for _, _, _, r in locs], dtype=np.int32)
+        self.MAXR = int(rows_all.max())
+        self.KL = KL
         sup_dof = np.full((KL, KJ), 0, dtype=np.int32)
         sup_side = np.zeros((KL, KJ), dtype=np.int32)
         sup_count = np.zeros(KL, dtype=np.int32)
@@ -222,7 +307,7 @@ class DirectSparseBuffers:
             sup_count[kl] = len(s)
             sup_dof[kl, : len(s)] = s
             sup_side[kl, : len(s)] = side
-        self.mid = np.array([m for _, _, m, _ in locs], dtype=bool)
+        self.mid = np.array([m for _, _, m, _ in locs[: self.KL_real]], dtype=bool)
         self.mid_local = wp.array(self.mid.astype(np.int32), dtype=wp.int32, device=device)
 
         def i32(x):
@@ -233,7 +318,15 @@ class DirectSparseBuffers:
         self.sup_dof = i32(sup_dof.reshape(-1))
         self.sup_side = i32(sup_side.reshape(-1))
         self.sup_count = i32(sup_count)
-        self.rows_local = i32(rows_np[:KL])
+        self.rows_local = i32(rows_all)
+        self.mim_local0, self.mim_local1 = i32(mim_local0), i32(mim_local1)
+        self.mim_depth1, self.mim_kl = i32(mim_depth1), i32(mim_kl)
+        # Closure tables the solve and sweep read (start, slot, valid flag in column 7): the solver's own unless mimic
+        # rows are factored, then per-world tables of KL entries (closures, then mimic rows) refreshed every step.
+        if self.mimic_factor:
+            self.f_start = i32(np.arange(W, dtype=np.int64) * KL)
+            self.f_slot = wp.full(W * KL, -1, dtype=wp.int32, device=device)
+            self.f_geom = wp.zeros((W * KL, CLOSURE_FLOATS), dtype=wp.float32, device=device)
         self.ancestors = i32(plan.ancestors)
         self.ancestors_flat = i32(plan.ancestors.reshape(-1))
         self.na = i32(plan.na)
@@ -341,8 +434,8 @@ class DirectSparseBuffers:
         if self.compact:
             from .closure_direct_compact import self_contacts_possible  # noqa: PLC0415
 
-            self.sides = 2 if self_contacts_possible(solver, a0) else 1
-            self.C = max(1, M_D - int(rows_np[:KL].sum()))
+            self.sides = 2 if (self_contacts_possible(solver, a0) or self.two_sided_mimic) else 1
+            self.C = max(1, M_D - int(rows_all.sum()))
         # Worlds per warp of the compact contact sweep (closure_direct_compact.py).
         self.compact_g = 1
         if self.compact:
@@ -387,20 +480,33 @@ class DirectSparseBuffers:
         self.timing_enabled = bool(solver._kernel_overrides.get("closure_ds_timing", False))
         self.timing = wp.zeros(max(W * 4, 160) if self.timing_enabled else 1, dtype=wp.int64, device=device)
         # Small mechanisms: a few threads per world with a dense factor in registers (closure_direct_dense.py), same
-        # outputs. ``closure_direct_dense_max_dofs`` sets the largest articulation it takes (0: always the block solve).
+        # outputs. By default the size of that factor and the world count choose it; ``closure_direct_dense_max_dofs``
+        # instead gives it every articulation of at most that many DOFs (0: always the block solve).
         from . import closure_direct_dense  # noqa: PLC0415
 
-        dense_max = int(
-            solver._kernel_overrides.get("closure_direct_dense_max_dofs", closure_direct_dense.DENSE_MAX_DOFS)
-        )
-        self.dense = closure_direct_dense.dense_supported(self, dense_max)
+        dense_max = solver._kernel_overrides.get("closure_direct_dense_max_dofs")
+        dense_max = None if dense_max is None else int(dense_max)
+        self.dense = False
+        self.dense_key = None
+        self.dense_entries = 0
+        if not self.timing_enabled and 0 < D <= max(closure_direct_dense.DENSE_MAX_DOFS, dense_max or 0):
+            # the dense kernel's static plan, read on the host here rather than inside a graph capture
+            self.dense_key = closure_direct_dense.plan_key(self)
+            self.dense_entries = sum(len(c) for c in closure_direct_dense.factor_pattern(self.dense_key))
+            self.dense = closure_direct_dense.dense_chosen(D, self.dense_entries, W, dense_max)
+        if not self.dense:
+            self.dense_key = None
         self.dense_threads = int(solver._kernel_overrides.get("closure_dd_threads", closure_direct_dense.DENSE_THREADS))
         if self.dense_threads < 32 or self.dense_threads > 1024 or self.dense_threads % 32:
             raise ValueError("closure_dd_threads must be a multiple of 32 between 32 and 1024")
-        self.dense_lanes = int(solver._kernel_overrides.get("closure_dd_lanes", closure_direct_dense.DENSE_LANES))
+        self.dense_lanes = int(
+            solver._kernel_overrides.get("closure_dd_lanes", closure_direct_dense.dense_lanes(self.dense_entries, W))
+        )
         if self.dense_lanes not in (1, 2, 4, 8, 16, 32):
             raise ValueError("closure_dd_lanes must be one of 1, 2, 4, 8, 16, 32")
-        self.dense_key = None
+        # The dense kernel stores only the factor's fill pattern; False stores the whole triangle (same outputs bit
+        # for bit), the reference the tests compare it with.
+        self.dense_pattern = True
         self.info = {
             "n": D,
             "nnz": p.nnz,
@@ -417,13 +523,13 @@ class DirectSparseBuffers:
             "midpoint": int(self.mid.sum()),
             "compact_rows": self.C if self.compact else 0,
             "compact_sides": self.sides if self.compact else 0,
+            "mimic_rows_per_world": self.MPW,
+            "mimic_mode": self.mimic_mode if self.n_mimic else "none",
             "y_warps": self.yw,
             "y_rows_per_warp": self.yr,
             "compact_worlds_per_warp": self.compact_g,
             "dense": self.dense,
         }
-        if self.dense:  # the dense kernel's static plan, read on the host here rather than inside a graph capture
-            self.dense_key = closure_direct_dense.plan_key(self)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -649,6 +755,7 @@ def ds_connect_geometry(
     target = float(0.0)
     angular = float(0.0)
     if r < 3:
+        # World axes; under "eig" the rows kernel rotates each row group into its eigenbasis.
         e[r] = 1.0
         phi = delta[r]
         if prescribed:
@@ -683,14 +790,169 @@ def ds_connect_geometry(
         geom_closure[k, 7] = 1.0 if match else 2.0
 
 
+_SYM3_EIG_C = r"""
+// Eigenvectors of the symmetric 3x3 matrix g (xx, yy, zz, xy, xz, yz) as rows of E, by decreasing eigenvalue
+// (cyclic Jacobi, SYM3_EIG_SWEEPS sweeps; each row's largest component made positive). Same algorithm as
+// kernels._sym3_eig_rows.
+#define SYM3_EIG(g, E) do { \
+    float a_[3][3] = {{g[0], g[3], g[4]}, {g[3], g[1], g[5]}, {g[4], g[5], g[2]}}; \
+    float V_[3][3] = {{1.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, {0.f, 0.f, 1.f}}; \
+    for (int sw_ = 0; sw_ < SYM3_EIG_SWEEPS_; sw_++) { \
+        for (int pr_ = 0; pr_ < 3; pr_++) { \
+            const int p_ = pr_ == 2 ? 1 : 0, q_ = pr_ == 0 ? 1 : 2; \
+            const float apq_ = a_[p_][q_]; \
+            if (apq_ == 0.0f || fabsf(apq_) <= 1.0e-30f * (fabsf(a_[p_][p_]) + fabsf(a_[q_][q_]))) continue; \
+            const float th_ = (a_[q_][q_] - a_[p_][p_]) / (2.0f * apq_); \
+            const float t_ = fabsf(th_) > 1.0e15f ? 0.5f / th_ : copysignf(1.0f, th_) / (fabsf(th_) + sqrtf(th_ * th_ + 1.0f)); \
+            const float c_ = 1.0f / sqrtf(t_ * t_ + 1.0f), s_ = t_ * c_; \
+            for (int k_ = 0; k_ < 3; k_++) { const float x_ = a_[k_][p_], y_ = a_[k_][q_]; a_[k_][p_] = c_ * x_ - s_ * y_; a_[k_][q_] = s_ * x_ + c_ * y_; } \
+            for (int k_ = 0; k_ < 3; k_++) { const float x_ = a_[p_][k_], y_ = a_[q_][k_]; a_[p_][k_] = c_ * x_ - s_ * y_; a_[q_][k_] = s_ * x_ + c_ * y_; } \
+            for (int k_ = 0; k_ < 3; k_++) { const float x_ = V_[k_][p_], y_ = V_[k_][q_]; V_[k_][p_] = c_ * x_ - s_ * y_; V_[k_][q_] = s_ * x_ + c_ * y_; } \
+        } \
+    } \
+    int o_[3] = {0, 1, 2}; \
+    if (a_[o_[1]][o_[1]] > a_[o_[0]][o_[0]]) { int t2_ = o_[0]; o_[0] = o_[1]; o_[1] = t2_; } \
+    if (a_[o_[2]][o_[2]] > a_[o_[1]][o_[1]]) { int t2_ = o_[1]; o_[1] = o_[2]; o_[2] = t2_; } \
+    if (a_[o_[1]][o_[1]] > a_[o_[0]][o_[0]]) { int t2_ = o_[0]; o_[0] = o_[1]; o_[1] = t2_; } \
+    for (int r_ = 0; r_ < 3; r_++) { \
+        float x0_ = V_[0][o_[r_]], x1_ = V_[1][o_[r_]], x2_ = V_[2][o_[r_]]; \
+        int b_ = 0; float m_ = fabsf(x0_); \
+        if (fabsf(x1_) > m_) { b_ = 1; m_ = fabsf(x1_); } \
+        if (fabsf(x2_) > m_) { b_ = 2; } \
+        const float sg_ = ((b_ == 0 ? x0_ : (b_ == 1 ? x1_ : x2_)) < 0.0f) ? -1.0f : 1.0f; \
+        E[r_][0] = sg_ * x0_; E[r_][1] = sg_ * x1_; E[r_][2] = sg_ * x2_; \
+    } \
+} while (0)
+"""
+
+
 @cache
-def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int) -> wp.Kernel:
+def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
+    """Return the rows kernel; ``EIG`` 1 rotates every row group into the eigenbasis of its Gram matrix (as
+    :func:`~newton._src.solvers.steel.kernels.rebasis_connect_rows_for_size`) and adds the relative row floor on the
+    rows' responding (not kinematic) DOFs; 0 keeps the world-axis rows and their absolute floor only."""
     WPB = ROWS_WPB
-    SL = (KJ + 31) // 32
+    W = rows_lanes(KJ)
+    CPW = 32 // W
+    SL = (KJ + W - 1) // W
+    eig_block = ""
+    if EIG:
+        eig_block = f"""
+    // Eigenbasis of each row group: point rows 0-2 (and a FIXED closure's rotation rows 3-5). The geometry kernel wrote
+    // them along the world axes, so (phi, target) of the group are world vectors and rotate with E.
+    // Then one Jacobi rotation of the two smaller rows, from the Gram matrix of those rows turned into the eigenbasis,
+    // so a weak live row and a null one are told apart (see kernels.rebasis_connect_rows_for_size).
+    for (int grp = 0; grp < (rows == 6 ? 2 : 1); grp++) {{
+        float g6[6] = {{0.f, 0.f, 0.f, 0.f, 0.f, 0.f}};
+        #pragma unroll
+        for (int sl = 0; sl < {SL}; sl++) {{
+            const float sp = (side[sl] & 1) ? 1.0f : 0.0f, sc = (side[sl] & 2) ? 1.0f : 0.0f;
+            // Only the DOFs that respond: a direction reachable only through kinematic DOFs is a null row.
+            const float x0 = fr[sl] * (grp ? (sp - sc) * ang[sl][0] : sp * pa[sl][0] - sc * pb[sl][0]);
+            const float x1 = fr[sl] * (grp ? (sp - sc) * ang[sl][1] : sp * pa[sl][1] - sc * pb[sl][1]);
+            const float x2 = fr[sl] * (grp ? (sp - sc) * ang[sl][2] : sp * pa[sl][2] - sc * pb[sl][2]);
+            g6[0] += x0 * x0; g6[1] += x1 * x1; g6[2] += x2 * x2; g6[3] += x0 * x1; g6[4] += x0 * x2; g6[5] += x1 * x2;
+        }}
+        for (int q = 0; q < 6; q++) for (int o = {W // 2}; o > 0; o >>= 1) g6[q] += __shfl_xor_sync(gmask, g6[q], o);
+        float Eg[3][3];
+        SYM3_EIG(g6, Eg);
+        float m11 = 0.f, m22 = 0.f, m12 = 0.f;
+        #pragma unroll
+        for (int sl = 0; sl < {SL}; sl++) {{
+            const float sp = (side[sl] & 1) ? 1.0f : 0.0f, sc = (side[sl] & 2) ? 1.0f : 0.0f;
+            const float x0 = fr[sl] * (grp ? (sp - sc) * ang[sl][0] : sp * pa[sl][0] - sc * pb[sl][0]);
+            const float x1 = fr[sl] * (grp ? (sp - sc) * ang[sl][1] : sp * pa[sl][1] - sc * pb[sl][1]);
+            const float x2 = fr[sl] * (grp ? (sp - sc) * ang[sl][2] : sp * pa[sl][2] - sc * pb[sl][2]);
+            const float y1 = Eg[1][0] * x0 + Eg[1][1] * x1 + Eg[1][2] * x2;
+            const float y2 = Eg[2][0] * x0 + Eg[2][1] * x1 + Eg[2][2] * x2;
+            m11 += y1 * y1; m22 += y2 * y2; m12 += y1 * y2;
+        }}
+        for (int o = {W // 2}; o > 0; o >>= 1) {{
+            m11 += __shfl_xor_sync(gmask, m11, o);
+            m22 += __shfl_xor_sync(gmask, m22, o);
+            m12 += __shfl_xor_sync(gmask, m12, o);
+        }}
+        {{
+            const float th2 = 0.5f * atan2f(2.0f * m12, m11 - m22);
+            const float c2 = cosf(th2), s2 = sinf(th2);
+            for (int q = 0; q < 3; q++) {{
+                const float u = Eg[1][q], v = Eg[2][q];
+                Eg[1][q] = c2 * u + s2 * v;
+                Eg[2][q] = -s2 * u + c2 * v;
+            }}
+        }}
+        const int b0 = 3 * grp;
+        const float p0 = ph[b0], p1 = ph[b0 + 1], p2 = ph[b0 + 2];
+        const float t0 = tg[b0], t1 = tg[b0 + 1], t2 = tg[b0 + 2];
+        for (int i = 0; i < 3; i++) {{
+            ed[b0 + i][0] = Eg[i][0]; ed[b0 + i][1] = Eg[i][1]; ed[b0 + i][2] = Eg[i][2];
+            ph[b0 + i] = Eg[i][0] * p0 + Eg[i][1] * p1 + Eg[i][2] * p2;
+            tg[b0 + i] = Eg[i][0] * t0 + Eg[i][1] * t1 + Eg[i][2] * t2;
+        }}
+    }}
+"""
+    if EIG and MAXR >= 5:
+        eig_block += f"""
+    // A REVOLUTE closure's two hinge rows in the eigenbasis of their 2x2 Gram (one Jacobi rotation in the hinge-normal
+    // plane): a hinge normal that no joint of the loop turns is then an exactly null row however the parent turns.
+    if (rows == 5) {{
+        // Two passes, as the 3x3 groups: the second rotation diagonalizes the Gram matrix of the turned rows.
+        float th = 0.0f;
+        for (int pass = 0; pass < 2; pass++) {{
+            const float c1 = cosf(th), s1 = sinf(th);
+            float h00 = 0.f, h11 = 0.f, h01 = 0.f;
+            #pragma unroll
+            for (int sl = 0; sl < {SL}; sl++) {{
+                const float sp = (side[sl] & 1) ? 1.0f : 0.0f, sc = (side[sl] & 2) ? 1.0f : 0.0f;
+                const float w3 = ed[3][0] * ang[sl][0] + ed[3][1] * ang[sl][1] + ed[3][2] * ang[sl][2];
+                const float w4 = ed[4][0] * ang[sl][0] + ed[4][1] * ang[sl][1] + ed[4][2] * ang[sl][2];
+                const float r3 = fr[sl] * (sp - sc) * w3, r4 = fr[sl] * (sp - sc) * w4;
+                const float x3 = c1 * r3 + s1 * r4, x4 = -s1 * r3 + c1 * r4;
+                h00 += x3 * x3; h11 += x4 * x4; h01 += x3 * x4;
+            }}
+            for (int o = {W // 2}; o > 0; o >>= 1) {{
+                h00 += __shfl_xor_sync(gmask, h00, o);
+                h11 += __shfl_xor_sync(gmask, h11, o);
+                h01 += __shfl_xor_sync(gmask, h01, o);
+            }}
+            th += 0.5f * atan2f(2.0f * h01, h00 - h11);
+        }}
+        const float c = cosf(th), s = sinf(th);
+        float e3[3], e4[3];
+        for (int q = 0; q < 3; q++) {{ e3[q] = c * ed[3][q] + s * ed[4][q]; e4[q] = -s * ed[3][q] + c * ed[4][q]; }}
+        for (int q = 0; q < 3; q++) {{ ed[3][q] = e3[q]; ed[4][q] = e4[q]; }}
+        const float p3 = ph[3], p4 = ph[4], t3 = tg[3], t4 = tg[4];
+        ph[3] = c * p3 + s * p4; ph[4] = -s * p3 + c * p4;
+        tg[3] = c * t3 + s * t4; tg[4] = -s * t3 + c * t4;
+    }}
+"""
+    # A row's entry on a support DOF is e . (point velocity at the parent's lever arm), minus e . (at the child's),
+    # or e . omega on both sides for a rotation row, for the sides the DOF moves; with world axes this is the
+    # arithmetic of populate_connect_J_for_size.
+    row_value = """
+            float vp, vc;
+            if (angr[r]) {
+                vp = ed[r][0] * ang[sl][0] + ed[r][1] * ang[sl][1] + ed[r][2] * ang[sl][2];
+                vc = vp;
+            } else {
+                vp = ed[r][0] * pa[sl][0] + ed[r][1] * pa[sl][1] + ed[r][2] * pa[sl][2];
+                vc = ed[r][0] * pb[sl][0] + ed[r][1] * pb[sl][1] + ed[r][2] * pb[sl][2];
+            }
+            float x = 0.0f;
+            if (side[sl] & 1) x += vp;
+            if (side[sl] & 2) x -= vc;"""
+
+    def scaled(v: str) -> str:
+        # Under EIG an inert row is written as zeros (not scaled by zero), so a non-finite row stays inert; the
+        # world-axis rows keep their arithmetic.
+        return f"(inv != 0.0f ? {v} * inv : 0.0f)" if EIG else f"{v} * inv"
+
     snippet = f"""
 #if defined(__CUDA_ARCH__)
-    const int lane = threadIdx.x & 31;
-    const int k = blk * {WPB} + (threadIdx.x >> 5);
+    // {CPW} closures per warp, {W} lanes each (shuffles masked to the closure's lanes).
+    const int lane = (threadIdx.x & 31) & {W - 1};
+    const int k = (blk * {WPB} + (threadIdx.x >> 5)) * {CPW} + ((threadIdx.x & 31) / {W});
+    const unsigned gmask = {"0xFFFFFFFFu" if W == 32 else f"(0x{(1 << W) - 1:X}u << ((threadIdx.x & 31) & ~{W - 1}))"};
     if (k >= n_closures) return;
     if (geom_closure.data[k * {CLOSURE_FLOATS} + 7] == 0.0f) return;
     const int rows = connect_rows.data[k];
@@ -701,71 +963,98 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int) -> wp.Kernel:
     const int base = connect_slot.data[k];
     const int ns = sup_count.data[kl];
     const float* gc = &geom_closure.data[k * {CLOSURE_FLOATS}];
-    float lin[{SL}][3], ca[{SL}][3], cb[{SL}][3], ang[{SL}][3];
+    // Per support DOF: the point velocity per unit rate at the parent's (pa) and child's (pb) lever arm, and the
+    // angular velocity (ang).
+    float pa[{SL}][3], pb[{SL}][3], ang[{SL}][3];
     int side[{SL}];
+    float fr[{SL}];  // 1 for a DOF that responds, 0 for a kinematic one
     #pragma unroll
     for (int sl = 0; sl < {SL}; sl++) {{
-        const int a = lane + 32 * sl;
+        const int a = lane + {W} * sl;
         side[sl] = 0;
-        for (int q = 0; q < 3; q++) {{ lin[sl][q] = 0.0f; ang[sl][q] = 0.0f; }}
+        fr[sl] = 0.0f;
+        float lin[3] = {{0.f, 0.f, 0.f}};
+        for (int q = 0; q < 3; q++) ang[sl][q] = 0.0f;
         if (a < ns) {{
             const int d = sup_dof.data[kl * {KJ} + a];
             side[sl] = sup_side.data[kl * {KJ} + a];
+            fr[sl] = kinematic_dof_mask.data[dof0 + d] == 0 ? 1.0f : 0.0f;
             const float* Sd = (const float*)&joint_S_s.data[dof0 + d];
-            lin[sl][0] = Sd[0]; lin[sl][1] = Sd[1]; lin[sl][2] = Sd[2];
+            lin[0] = Sd[0]; lin[1] = Sd[1]; lin[2] = Sd[2];
             ang[sl][0] = Sd[3]; ang[sl][1] = Sd[4]; ang[sl][2] = Sd[5];
         }}
-        ca[sl][0] = ang[sl][1] * gc[2] - ang[sl][2] * gc[1];
-        ca[sl][1] = ang[sl][2] * gc[0] - ang[sl][0] * gc[2];
-        ca[sl][2] = ang[sl][0] * gc[1] - ang[sl][1] * gc[0];
-        cb[sl][0] = ang[sl][1] * gc[5] - ang[sl][2] * gc[4];
-        cb[sl][1] = ang[sl][2] * gc[3] - ang[sl][0] * gc[5];
-        cb[sl][2] = ang[sl][0] * gc[4] - ang[sl][1] * gc[3];
+        pa[sl][0] = lin[0] + (ang[sl][1] * gc[2] - ang[sl][2] * gc[1]);
+        pa[sl][1] = lin[1] + (ang[sl][2] * gc[0] - ang[sl][0] * gc[2]);
+        pa[sl][2] = lin[2] + (ang[sl][0] * gc[1] - ang[sl][1] * gc[0]);
+        pb[sl][0] = lin[0] + (ang[sl][1] * gc[5] - ang[sl][2] * gc[4]);
+        pb[sl][1] = lin[1] + (ang[sl][2] * gc[3] - ang[sl][0] * gc[5]);
+        pb[sl][2] = lin[2] + (ang[sl][0] * gc[4] - ang[sl][1] * gc[3]);
     }}
-    float* Jrow = &Jw.data[((size_t)world * {MAXR} * n_local + (size_t)kl * {MAXR}) * {KJ}];
+    float ed[{MAXR}][3], ph[{MAXR}], tg[{MAXR}];
+    bool angr[{MAXR}];
     for (int r = 0; r < {MAXR}; r++) {{
-        float v[{SL}];
-        float s = 0.0f;
         const float* g = &geom_row.data[(size_t)(k * {CONNECT_MAX_ROWS} + r) * {GEOM_FLOATS}];
         const bool live = r < rows;
-        const float e0 = live ? g[0] : 0.0f, e1 = live ? g[1] : 0.0f, e2 = live ? g[2] : 0.0f;
-        const bool angular = live && g[5] != 0.0f;
+        ed[r][0] = live ? g[0] : 0.0f; ed[r][1] = live ? g[1] : 0.0f; ed[r][2] = live ? g[2] : 0.0f;
+        ph[r] = live ? g[3] : 0.0f; tg[r] = live ? g[4] : 0.0f;
+        angr[r] = live && g[5] != 0.0f;
+    }}
+{eig_block}
+    // Squared row norms, then the floor: |J|^2 > 1e-8 and, with EIG, the norm on the responding DOFs above rel_tol
+    // times the largest of the row's group (point rows 0-2; a FIXED closure's rotation rows 3-5; a REVOLUTE closure's
+    // hinge rows 3-4).
+    float sq[{MAXR}], sqf[{MAXR}];
+    for (int r = 0; r < {MAXR}; r++) {{
+        float s = 0.0f, sf = 0.0f;
         #pragma unroll
-        for (int sl = 0; sl < {SL}; sl++) {{
-            float vp, vc;
-            if (angular) {{
-                vp = e0 * ang[sl][0] + e1 * ang[sl][1] + e2 * ang[sl][2];
-                vc = vp;
-            }} else {{
-                vp = e0 * (lin[sl][0] + ca[sl][0]) + e1 * (lin[sl][1] + ca[sl][1]) + e2 * (lin[sl][2] + ca[sl][2]);
-                vc = e0 * (lin[sl][0] + cb[sl][0]) + e1 * (lin[sl][1] + cb[sl][1]) + e2 * (lin[sl][2] + cb[sl][2]);
-            }}
-            float x = 0.0f;
-            if (side[sl] & 1) x += vp;
-            if (side[sl] & 2) x -= vc;
-            v[sl] = x;
+        for (int sl = 0; sl < {SL}; sl++) {{{row_value}
             s += x * x;
+            if ({EIG}) sf += fr[sl] * x * x;
         }}
-        for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xFFFFFFFF, s, o);
-        const float inv = s > 1.0e-8f ? 1.0f / sqrtf(s) : 0.0f;
+        for (int o = {W // 2}; o > 0; o >>= 1) s += __shfl_xor_sync(gmask, s, o);
+        if ({EIG}) for (int o = {W // 2}; o > 0; o >>= 1) sf += __shfl_xor_sync(gmask, sf, o);
+        sq[r] = s;
+        sqf[r] = sf;
+    }}
+    const float tol2 = rel_tol * rel_tol;
+    float* Jrow = &Jw.data[((size_t)world * {MAXR} * n_local + (size_t)kl * {MAXR}) * {KJ}];
+    for (int r = 0; r < {MAXR}; r++) {{
+        const bool live = r < rows;
+        const float s = sq[r];
+        float inv = s > 1.0e-8f ? 1.0f / sqrtf(s) : 0.0f;
+        if ({EIG}) {{
+            float gmax = sqf[r];
+            if (r < 3) {{
+                for (int i = 0; i < 3 && i < {MAXR}; i++) gmax = fmaxf(gmax, sqf[i]);
+            }} else if (rows == 6) {{
+                for (int i = 3; i < 6 && i < {MAXR}; i++) gmax = fmaxf(gmax, sqf[i]);
+            }} else if (rows == 5) {{
+                for (int i = 3; i < 5 && i < {MAXR}; i++) gmax = fmaxf(gmax, sqf[i]);
+            }}
+            if (!(sqf[r] > tol2 * gmax)) inv = 0.0f;
+        }}
         #pragma unroll
         for (int sl = 0; sl < {SL}; sl++) {{
-            const int a = lane + 32 * sl;
-            if (a < {KJ}) Jrow[r * {KJ} + a] = v[sl] * inv;
+            const int a = lane + {W} * sl;{row_value}
+            if (a < {KJ}) Jrow[r * {KJ} + a] = {scaled("x")};
         }}
         if (live && lane == 0) {{
             const size_t wr = (size_t)world * {M_D} + base + r;
             world_row_type.data[wr] = {PGS_CONSTRAINT_TYPE_CONNECT};
             world_row_parent.data[wr] = -1;
             world_row_mu.data[wr] = 0.0f;
-            world_phi.data[wr] = g[3] * inv;
-            world_target_velocity.data[wr] = g[4] * inv;
+            world_phi.data[wr] = fminf(fmaxf({scaled("ph[r]")}, -{CONNECT_PHI_MAX}f), {CONNECT_PHI_MAX}f);
+            world_target_velocity.data[wr] = {scaled("tg[r]")};
             connect_row_inv_norm.data[k * {CONNECT_MAX_ROWS} + r] = inv;
+            float* dr = (float*)&connect_row_dir.data[k * {CONNECT_MAX_ROWS} + r];
+            dr[0] = ed[r][0]; dr[1] = ed[r][1]; dr[2] = ed[r][2];
         }}
     }}
     if (lane == 0 && gc[7] != 1.0f) atomicAdd(&status.data[1], 1);
 #endif
 """
+    if EIG:
+        snippet = _SYM3_EIG_C.replace("SYM3_EIG_SWEEPS_", str(SYM3_EIG_SWEEPS)) + snippet
 
     @wp.func_native(snippet)
     def ds_rows_native(
@@ -782,9 +1071,11 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int) -> wp.Kernel:
         sup_dof: wp.array[int],
         sup_side: wp.array[int],
         joint_S_s: wp.array[wp.spatial_vector],
+        kinematic_dof_mask: wp.array[int],
         geom_row: wp.array2d[float],
         geom_closure: wp.array2d[float],
         status: wp.array[int],
+        rel_tol: float,
         Jw: wp.array2d[float],
         world_row_type: wp.array2d[int],
         world_row_parent: wp.array2d[int],
@@ -792,6 +1083,7 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int) -> wp.Kernel:
         world_phi: wp.array2d[float],
         world_target_velocity: wp.array2d[float],
         connect_row_inv_norm: wp.array2d[float],
+        connect_row_dir: wp.array2d[wp.vec3],
     ): ...
 
     def ds_rows(
@@ -807,9 +1099,11 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int) -> wp.Kernel:
         sup_dof: wp.array[int],
         sup_side: wp.array[int],
         joint_S_s: wp.array[wp.spatial_vector],
+        kinematic_dof_mask: wp.array[int],
         geom_row: wp.array2d[float],
         geom_closure: wp.array2d[float],
         status: wp.array[int],
+        rel_tol: float,
         Jw: wp.array2d[float],
         world_row_type: wp.array2d[int],
         world_row_parent: wp.array2d[int],
@@ -817,6 +1111,7 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int) -> wp.Kernel:
         world_phi: wp.array2d[float],
         world_target_velocity: wp.array2d[float],
         connect_row_inv_norm: wp.array2d[float],
+        connect_row_dir: wp.array2d[wp.vec3],
     ):
         blk, _lane = wp.tid()
         ds_rows_native(
@@ -833,9 +1128,11 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int) -> wp.Kernel:
             sup_dof,
             sup_side,
             joint_S_s,
+            kinematic_dof_mask,
             geom_row,
             geom_closure,
             status,
+            rel_tol,
             Jw,
             world_row_type,
             world_row_parent,
@@ -843,9 +1140,10 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int) -> wp.Kernel:
             world_phi,
             world_target_velocity,
             connect_row_inv_norm,
+            connect_row_dir,
         )
 
-    name = f"closure_ds_rows_{KJ}_{MAXR}_{M_D}"
+    name = f"closure_ds_rows_{KJ}_{MAXR}_{M_D}_{EIG}"
     ds_rows.__name__ = name
     ds_rows.__qualname__ = name
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(ds_rows)
@@ -857,6 +1155,8 @@ def launch_connect_rows(solver, state_in, state_aug) -> None:
     model = solver.model
     nk = solver._connect_count
     size = buf.size
+    eig = int(solver._connect_basis != CONNECT_BASIS_WORLD)
+    rel_tol = CONNECT_ROW_REL_TOL if eig else 0.0
     wp.launch(
         ds_connect_geometry,
         dim=nk * CONNECT_MAX_ROWS,
@@ -892,9 +1192,10 @@ def launch_connect_rows(solver, state_in, state_aug) -> None:
         outputs=[buf.geom_row, buf.geom_closure, solver._connect_at_midpoint],
         device=model.device,
     )
+    rows_per_block = ROWS_WPB * (32 // rows_lanes(buf.KJ))
     wp.launch_tiled(
-        get_ds_rows_kernel(buf.KJ, buf.MAXR, buf.M_D),
-        dim=[(nk + ROWS_WPB - 1) // ROWS_WPB],
+        get_ds_rows_kernel(buf.KJ, buf.MAXR, buf.M_D, eig),
+        dim=[(nk + rows_per_block - 1) // rows_per_block],
         inputs=[
             nk,
             buf.KL,
@@ -908,9 +1209,11 @@ def launch_connect_rows(solver, state_in, state_aug) -> None:
             buf.sup_dof,
             buf.sup_side,
             state_aug._joint_S_s,
+            solver._kinematic_dof_mask,
             buf.geom_row,
             buf.geom_closure,
             buf.status,
+            float(rel_tol),
         ],
         outputs=[
             buf.Jw,
@@ -920,9 +1223,140 @@ def launch_connect_rows(solver, state_in, state_aug) -> None:
             solver._phi,
             solver._target_velocity,
             solver._connect_row_inv_norm,
+            solver._connect_row_dir,
         ],
         block_dim=32 * ROWS_WPB,
         device=model.device,
+    )
+
+
+@wp.kernel
+def ds_pack_closure_tables(
+    connect_art: wp.array[int],
+    art_to_world: wp.array[int],
+    closure_local: wp.array[int],
+    connect_slot: wp.array[int],
+    geom_closure: wp.array2d[float],
+    n_local: int,
+    # outputs
+    f_slot: wp.array[int],
+    f_geom: wp.array2d[float],
+):
+    """Copy each loop closure's slot and valid flag into the per-world factored-row tables."""
+    k = wp.tid()
+    i = art_to_world[connect_art[k]] * n_local + closure_local[k]
+    f_slot[i] = connect_slot[k]
+    f_geom[i, 7] = geom_closure[k, 7]
+
+
+@wp.kernel
+def ds_factor_mimic_rows(
+    mimic_slot: wp.array[int],
+    mimic_world: wp.array[int],
+    mimic_kl: wp.array[int],
+    mimic_local0: wp.array[int],
+    mimic_local1: wp.array[int],
+    mimic_q0: wp.array[int],
+    mimic_q1: wp.array[int],
+    mimic_equality: wp.array[int],
+    mimic_owner: wp.array[int],
+    equality_polycoef: wp.array2d[float],
+    joint_mimic_coeffs: wp.array[wp.vec2],
+    joint_q: wp.array[float],
+    n_local: int,
+    maxr: int,
+    kj: int,
+    # outputs
+    world_row_type: wp.array2d[int],
+    world_row_parent: wp.array2d[int],
+    world_row_mu: wp.array2d[float],
+    world_phi: wp.array2d[float],
+    world_target_velocity: wp.array2d[float],
+    Jw: wp.array2d[float],
+    f_slot: wp.array[int],
+    f_geom: wp.array2d[float],
+):
+    """Mimic rows as one-row closures of the factor (``closure_direct_mimic="factor"``): ``J = e_f - c1 e_l`` on the
+    support ``sorted(f, l)``, written every step (the solve scales the row by ``sqrt(w)`` in place)."""
+    k = wp.tid()
+    slot = mimic_slot[k]
+    world = mimic_world[k]
+    kl = mimic_kl[k]
+    i = world * n_local + kl
+    f_slot[i] = slot
+    if slot < 0:
+        f_geom[i, 7] = 0.0
+        return
+    f_geom[i, 7] = 1.0
+    equality = mimic_equality[k]
+    c = wp.vec2(0.0, 0.0)
+    if equality >= 0:
+        c = wp.vec2(equality_polycoef[equality, 0], equality_polycoef[equality, 1])
+    else:
+        c = joint_mimic_coeffs[mimic_owner[k]]
+    world_row_type[world, slot] = PGS_CONSTRAINT_TYPE_MIMIC
+    world_row_parent[world, slot] = -1
+    world_row_mu[world, slot] = 0.0
+    world_phi[world, slot] = joint_q[mimic_q0[k]] - c[1] * joint_q[mimic_q1[k]] - c[0]
+    world_target_velocity[world, slot] = 0.0
+    base = kl * maxr * kj
+    a0 = int(0)
+    if mimic_local0[k] > mimic_local1[k]:
+        a0 = 1
+    Jw[world, base + a0] = 1.0
+    Jw[world, base + 1 - a0] = -c[1]
+
+
+def launch_factor_mimic_rows(solver, state_in) -> None:
+    """Refresh the factored-row tables: closures from their slots, mimic rows built as one-row closures."""
+    buf = solver._closure_direct_sparse
+    device = solver.model.device
+    if solver._connect_count:
+        wp.launch(
+            ds_pack_closure_tables,
+            dim=solver._connect_count,
+            inputs=[
+                solver._connect_art,
+                solver._art_to_world,
+                buf.closure_local,
+                solver._connect_slot,
+                buf.geom_closure,
+                buf.KL,
+            ],
+            outputs=[buf.f_slot, buf.f_geom],
+            device=device,
+        )
+    wp.launch(
+        ds_factor_mimic_rows,
+        dim=solver._mimic_count,
+        inputs=[
+            solver._mimic_slot,
+            solver._mimic_world,
+            buf.mim_kl,
+            buf.mim_local0,
+            buf.mim_local1,
+            solver._mimic_q0,
+            solver._mimic_q1,
+            solver._mimic_equality,
+            solver._mimic_owner,
+            solver._equality_polycoef,
+            solver._joint_mimic_coeffs,
+            state_in.joint_q,
+            buf.KL,
+            buf.MAXR,
+            buf.KJ,
+        ],
+        outputs=[
+            solver._row_type,
+            solver._row_parent,
+            solver._row_mu,
+            solver._phi,
+            solver._target_velocity,
+            buf.Jw,
+            buf.f_slot,
+            buf.f_geom,
+        ],
+        device=device,
     )
 
 
@@ -973,6 +1407,8 @@ def get_ds_solve_kernel(
 
     CONTACT = int(PGS_CONSTRAINT_TYPE_CONTACT)
     FRICTION = int(PGS_CONSTRAINT_TYPE_FRICTION)
+    LIMIT = int(PGS_CONSTRAINT_TYPE_JOINT_LIMIT)
+    MIMIC = int(PGS_CONSTRAINT_TYPE_MIMIC)
     # Contact rows (CMODE 1, "elim"): their responses Y = K^-1 J^T through the closure factor, after the closure solve.
     contact_common = f"""
     const int ccnt = min(constraint_count.data[world], {M_D});
@@ -1030,7 +1466,7 @@ def get_ds_solve_kernel(
             for (int g = warp; g * {R} < nc; g += {YW}) {{
                 {each("const int r{k} = g * " + str(R) + " + {k};")}
                 {each("const int t{k} = r{k} < nc ? row_type.data[wrow + cb + r{k}] : -1;")}
-                {each("const bool ok{k} = t{k} == " + str(CONTACT) + " || t{k} == " + str(FRICTION) + ";")}
+                {each("const bool ok{k} = t{k} == " + str(CONTACT) + " || t{k} == " + str(FRICTION) + " || t{k} == " + str(LIMIT) + " || t{k} == " + str(MIMIC) + ";")}
                 if (lane == 0) {{ {each("if (r{k} < nc && !ok{k}) atomicAdd(&status.data[6], 1);")} }}
                 {each("const float* Jr{k} = Jc + (size_t)(ok{k} ? r{k} : 0) * " + str(KS) + ";")}
                 {each("const int hd{k} = ok{k} ? Hc[r{k}] : 0;")}
@@ -1123,7 +1559,7 @@ def get_ds_solve_kernel(
         if (warp < {YW}) {{
             for (int r = warp; r < nc; r += {YW}) {{
                 const int t = row_type.data[wrow + cb + r];
-                if (t != {CONTACT} && t != {FRICTION}) {{
+                if (t != {CONTACT} && t != {FRICTION} && t != {LIMIT} && t != {MIMIC}) {{
                     if (lane == 0) atomicAdd(&status.data[6], 1);
                     continue;
                 }}
@@ -1190,7 +1626,7 @@ def get_ds_solve_kernel(
     {{{head}
         for (int r = 0; r < nc; r++) {{
             const int t = row_type.data[wrow + cb + r];
-            if (t != {CONTACT} && t != {FRICTION}) {{
+            if (t != {CONTACT} && t != {FRICTION} && t != {LIMIT} && t != {MIMIC}) {{
                 if (tid == 0) atomicAdd(&status.data[6], 1);
                 continue;
             }}
@@ -2154,9 +2590,7 @@ def launch_solve(solver, rhs: wp.array, iterations: int, dt: float) -> None:
         kernel,
         dim=[buf.W],
         inputs=[
-            buf.world_closure_start,
-            solver._connect_slot,
-            buf.geom_closure,
+            *buf.closure_tables(solver),
             buf.rows_local,
             buf.sup_count,
             buf.sup_dof,

@@ -1216,12 +1216,7 @@ def parse_usd(
         visual_shape_cfg_for_prim.is_visible = is_site or visuals.is_viewport_drawn(prim)
         material_props = visuals.get_material_props_cached(prim)
         shape_color = material_props.get("color")
-        shape_visual_kwargs: dict[str, Any] = {}
-        shape_custom_attrs = usd.get_custom_attribute_values(
-            prim, builder_custom_attr_shape, context={"builder": builder}
-        )
-        if shape_custom_attrs:
-            shape_visual_kwargs["custom_attributes"] = shape_custom_attrs
+        shape_visual_kwargs = {}
         if material_props.get("opacity") is not None:
             shape_visual_kwargs["opacity"] = material_props["opacity"]
         # A textured mesh resolves no scalar color on purpose, so the texture is not tinted;
@@ -1342,7 +1337,6 @@ def parse_usd(
                             cfg=visual_shape_cfg_for_prim,
                             color=None,
                             label=subset_path,
-                            custom_attributes=shape_custom_attrs or None,
                         )
                         path_shape_map[subset_path] = subset_shape_id
                         path_shape_scale[subset_path] = scale
@@ -2323,7 +2317,6 @@ def parse_usd(
                     else:
                         has_effective_inertia = True
                         inertia_tensor = wp.mat33(ixx, ixy, ixz, ixy, iyy, iyz, ixz, iyz, izz)
-            mass_compute_failed = False
 
             # Mass that the body's current inertia corresponds to.
             inertia_mass_basis = builder.body_mass[body_id]
@@ -2337,14 +2330,6 @@ def parse_usd(
                     cmp_mass, cmp_i_diag, cmp_com, cmp_principal_axes = rigid_body_api.ComputeMassProperties(
                         mass_properties.get_collision_mass_information
                     )
-                    if cmp_mass < 0.0:
-                        # Genuine mass-computer failure (colliders not discoverable,
-                        # e.g. shapes created by schema resolvers are not real USD
-                        # prims). Distinct from the blocked-attrs workaround above,
-                        # where real colliders exist and the accumulated-property
-                        # fallback must preserve upstream's mass-precedence scaling
-                        # rather than trigger the PhysX small-sphere inertia.
-                        mass_compute_failed = True
                 if cmp_mass < 0.0 or not math.isfinite(cmp_mass):
                     # ComputeMassProperties failed to discover colliders (e.g. shapes
                     # created by schema resolvers are not real USD prims) or aggregated
@@ -2437,19 +2422,7 @@ def parse_usd(
                     )
                 # When mass is authored but inertia is not, scale the accumulated
                 # inertia to be consistent with the authored mass.
-                if not has_effective_inertia and mass > 0.0 and mass_compute_failed:
-                    radius = 0.1 / linear_unit if linear_unit > 0.0 else 0.1
-                    inertia_val = 0.4 * mass * radius * radius
-                    inertia = wp.mat33(np.eye(3, dtype=np.float32) * inertia_val)
-                    builder.body_inertia[body_id] = inertia
-                    builder.body_inv_inertia[body_id] = wp.inverse(inertia)
-                    if verbose:
-                        logger.info(
-                            "Applied PhysX small-sphere fallback inertia for body %s: diagonal elements = %s.",
-                            body_path,
-                            inertia_val,
-                        )
-                elif not has_effective_inertia and inertia_mass_basis > 0.0 and mass > 0.0:
+                if not has_effective_inertia and inertia_mass_basis > 0.0 and mass > 0.0:
                     scale = mass / inertia_mass_basis
                     builder.body_inertia[body_id] = wp.mat33(np.array(builder.body_inertia[body_id]) * scale)
                     builder.body_inv_inertia[body_id] = wp.inverse(builder.body_inertia[body_id])
@@ -3055,7 +3028,7 @@ def parse_usd(
     # that couples a follower joint to a leader (reference) joint with a gearing ratio.
     # PhysX convention: jointPos + gearing * refJointPos + offset = 0
     # Newton/URDF convention: joint0 = coef0 + coef1 * joint1
-    # Therefore: coef1 = -gearing, coef0 = -offset
+    # Therefore: coef1 = -gearing, coef0 = -offset, with PhysX degrees converted to radians.
     for joint_path, joint_idx in path_joint_map.items():
         joint_prim = stage.GetPrimAtPath(joint_path)
         if not joint_prim or not joint_prim.IsValid():
@@ -3116,7 +3089,15 @@ def parse_usd(
             offset_attr = joint_prim.GetAttribute(f"physxMimicJoint:{axis_instance}:offset")
             offset = float(offset_attr.Get()) if offset_attr and offset_attr.HasValue() else 0.0
 
-            _set_imported_mimic(joint_idx, leader_idx, -offset, -gearing)
+            # PhysX authors angular coordinates in degrees. Only prismatic joints are linear:
+            # PhysX accepts a generic joint in a mimic only with all translations locked.
+            # Scale the equation into Newton coordinates: gearing * follower_scale / leader_scale.
+            follower_scale = 1.0 if joint_prim.IsA(UsdPhysics.PrismaticJoint) else DegreesToRadian
+            leader_prim = stage.GetPrimAtPath(leader_path)
+            leader_scale = 1.0 if leader_prim.IsA(UsdPhysics.PrismaticJoint) else DegreesToRadian
+            _set_imported_mimic(
+                joint_idx, leader_idx, -offset * follower_scale, -gearing * follower_scale / leader_scale
+            )
 
             if verbose:
                 logger.info(
@@ -3181,7 +3162,8 @@ def parse_usd(
         _set_imported_mimic(joint_idx, leader_idx, coef0, coef1)
 
     # Parse Newton actuator prims from the USD stage.
-    from ..actuators.input_processors.base import InputProcessorBase  # noqa: PLC0415
+    from ..actuators.command_interfaces.base import CommandInterfaceBase  # noqa: PLC0415
+    from ..actuators.sensors.base import ActuatorSensorBase  # noqa: PLC0415
     from ..actuators.usd_parser import _parse_actuator_prim  # noqa: PLC0415
 
     actuator_count = 0
@@ -3226,21 +3208,30 @@ def parse_usd(
         coord_index = path_to_coord.get(target_path)
         pos_index = coord_index if coord_index is not None and coord_index != dof_index else None
 
-        input_processor_specs = []
+        command_interface_spec = None
         clamping_specs = []
+        sensor_spec = None
         for comp_class, comp_kwargs in parsed.component_specs:
-            if issubclass(comp_class, InputProcessorBase):
-                proc_kwargs = dict(comp_kwargs)
+            if issubclass(comp_class, ActuatorSensorBase):
+                sensor_kwargs = dict(comp_kwargs)
                 for name in comp_class.JOINT_PARAMS:
-                    path = proc_kwargs.get(name)
+                    path = sensor_kwargs.get(name)
                     if isinstance(path, str):
                         if path not in path_joint_map:
                             raise ValueError(
                                 f"Actuator prim {prim.GetPath()}: '{name}' references '{path}', "
                                 "which is not a known joint"
                             )
-                        proc_kwargs[name] = path_joint_map[path]
-                input_processor_specs.append((comp_class, proc_kwargs))
+                        sensor_kwargs[name] = path_joint_map[path]
+                resolved_sensor = comp_class.resolve_arguments(sensor_kwargs)
+                sensor_spec = (comp_class, {k: v for k, v in sensor_kwargs.items() if k in resolved_sensor})
+            elif issubclass(comp_class, CommandInterfaceBase):
+                if command_interface_spec is not None:
+                    raise ValueError(
+                        f"Actuator prim {prim.GetPath()} applies more than one command interface schema "
+                        f"({command_interface_spec[0].__name__} and {comp_class.__name__}); an actuator has at most one"
+                    )
+                command_interface_spec = (comp_class, dict(comp_kwargs))
             else:
                 clamping_specs.append((comp_class, comp_kwargs))
 
@@ -3250,7 +3241,8 @@ def parse_usd(
             index=dof_index,
             clamping=clamping_specs if clamping_specs else None,
             pos_index=pos_index,
-            input_processors=input_processor_specs,
+            command_interface=command_interface_spec,
+            sensor=sensor_spec,
             **drive_kwargs,
         )
         actuator_count += 1

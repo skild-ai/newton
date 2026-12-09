@@ -459,7 +459,11 @@ python -m newton.examples --describe robot_omniwheel
         <img width="320" src="https://raw.githubusercontent.com/newton-physics/newton/main/docs/images/examples/example_tendon_3d_routing.jpg" alt="Tendon 3D Routing">
       </a>
     </td>
-    <td align="center" width="33%"></td>
+    <td align="center" width="33%">
+      <a href="https://github.com/newton-physics/newton/blob/main/newton/examples/tendon/example_tendon_arm.py">
+        <img width="320" src="https://raw.githubusercontent.com/newton-physics/newton/main/docs/images/examples/example_tendon_arm.jpg" alt="Four-tendon arm pressing a pad">
+      </a>
+    </td>
   </tr>
   <tr>
     <td align="center" width="33%">
@@ -468,7 +472,7 @@ python -m newton.examples --describe robot_omniwheel
     <td align="center" width="33%">
       <code>python -m newton.examples tendon_3d_routing</code>
     </td>
-    <td align="center" width="33%"></td>
+    <td align="center" width="33%"><code>python -m newton.examples tendon_arm</code></td>
   </tr>
   <tr>
     <td colspan="3"><h3>Cloth Examples</h3></td>
@@ -741,6 +745,26 @@ python -m newton.examples --describe robot_omniwheel
     </td>
     <td align="center" width="33%">
       <code>python -m newton.examples sensor_imu</code>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="33%">
+      <a href="https://github.com/newton-physics/newton/blob/main/newton/examples/sensors/example_sensor_tactile.py">
+        <img width="320" src="https://raw.githubusercontent.com/newton-physics/newton/main/docs/images/examples/example_sensor_tactile.jpg" alt="Sensor Tactile">
+      </a>
+    </td>
+    <td align="center" width="33%">
+    </td>
+    <td align="center" width="33%">
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="33%">
+      <code>python -m newton.examples sensor_tactile</code>
+    </td>
+    <td align="center" width="33%">
+    </td>
+    <td align="center" width="33%">
     </td>
   </tr>
   <tr>
@@ -1136,9 +1160,6 @@ python -m newton.examples --describe robot_omniwheel
       </a>
     </td>
     <td align="center" width="33%">
-      <a href="https://github.com/skild-ai/newton/blob/main/newton/examples/steel/example_steel_magnetic_door.py">
-        <img width="320" src="https://raw.githubusercontent.com/skild-ai/newton/main/docs/images/examples/example_steel_magnetic_door.jpg" alt="Steel Magnetic Door">
-      </a>
     </td>
   </tr>
   <tr>
@@ -1149,7 +1170,6 @@ python -m newton.examples --describe robot_omniwheel
       <code>python -m newton.examples steel_determinism_arms</code>
     </td>
     <td align="center" width="33%">
-      <code>python -m newton.examples steel_magnetic_door</code>
     </td>
   </tr>
   <tr>
@@ -1178,34 +1198,6 @@ python -m newton.examples --describe robot_omniwheel
     </td>
     <td align="center" width="33%">
       <code>python -m newton.examples steel_plate_rack</code>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="33%">
-      <a href="https://github.com/skild-ai/newton/blob/main/newton/examples/robot/example_steel_pelican_bicycle.py">
-        <img width="320" src="https://raw.githubusercontent.com/skild-ai/newton/main/docs/images/examples/example_steel_pelican_bicycle.jpg" alt="Steel Pelican Bicycle">
-      </a>
-    </td>
-    <td align="center" width="33%">
-      <a href="https://github.com/skild-ai/newton/blob/main/newton/examples/robot/example_steel_cup_unpacking.py">
-        <img width="320" src="https://raw.githubusercontent.com/skild-ai/newton/main/docs/images/examples/example_steel_cup_unpacking.jpg" alt="Steel Cup Unpacking">
-      </a>
-    </td>
-    <td align="center" width="33%">
-      <a href="https://github.com/skild-ai/newton/blob/main/newton/examples/robot/example_steel_toy_well.py">
-        <img width="320" src="https://raw.githubusercontent.com/skild-ai/newton/main/docs/images/examples/example_steel_toy_well.jpg" alt="Steel Toy Well">
-      </a>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="33%">
-      <code>python -m newton.examples steel_pelican_bicycle</code>
-    </td>
-    <td align="center" width="33%">
-      <code>python -m newton.examples steel_cup_unpacking</code>
-    </td>
-    <td align="center" width="33%">
-      <code>python -m newton.examples steel_toy_well</code>
     </td>
   </tr>
   <tr>

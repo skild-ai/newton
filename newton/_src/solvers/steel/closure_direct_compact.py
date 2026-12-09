@@ -27,6 +27,7 @@ from functools import cache
 import numpy as np
 import warp as wp
 
+from ...core.types import MAXVAL
 from ...geometry.flags import ShapeFlags
 from .closure_direct_sparse import CLOSURE_FLOATS, WARP_STATIC_SMEM, smem_limit
 from .friction import FRICTION_PAIR_CUDA, contact_tangent_basis
@@ -34,9 +35,16 @@ from .friction_patches import WARP_DETERMINISM_OFF, FrictionPatches
 from .kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_FRICTION,
+    PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
+    PGS_CONSTRAINT_TYPE_MIMIC,
+    ROW_SLOTS_COUNT,
+    SweepField,
     _contact_points_world,
     contact_restitution_fires,
     contact_row_points,
+    joint_limit_effective_gap,
+    reserve_world_rows,
+    warp_momentum,
 )
 
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
@@ -369,6 +377,162 @@ def ds_compact_contact_rows(
 
 
 @wp.func
+def _compact_clear_row(world: int, rc: int, stride: int, cJ: wp.array3d[float]):
+    for s in range(stride):
+        cJ[world, rc, s] = 0.0
+
+
+@wp.kernel
+def ds_compact_joint_limit_rows(
+    articulation_dof_start: wp.array[int],
+    art_to_world: wp.array[int],
+    group_to_art: wp.array[int],
+    limit_q_index: wp.array[int],
+    joint_limit_lower: wp.array[float],
+    joint_limit_upper: wp.array[float],
+    joint_q: wp.array[float],
+    activation_gap: wp.array[float],
+    joint_qd: wp.array[float],
+    activation_speed_scale: float,
+    dt: float,
+    max_constraints: int,
+    n_dofs: int,
+    cbase: wp.array[int],
+    capacity: int,
+    stride: int,
+    # outputs
+    world_slot_counter: wp.array[int],
+    world_row_type: wp.array2d[int],
+    world_row_parent: wp.array2d[int],
+    world_row_mu: wp.array2d[float],
+    world_phi: wp.array2d[float],
+    world_target_velocity: wp.array2d[float],
+    row_slot_mode: int,
+    element_row_cursor: wp.array[int],
+    cJ: wp.array3d[float],
+    chead: wp.array2d[int],
+    status: wp.array[int],
+):
+    """``build_joint_limit_rows`` in the compact layout: each active bound is a row with head = its DOF, ``J = +-1``.
+
+    Same candidate order (lower then upper bound of each limited DOF, in DOF order) and the same row metadata, so the
+    rows are interchangeable with the dense ones; only ``J`` is stored differently (depth 0 of the DOF's own path).
+    """
+    group_idx = wp.tid()
+    art = group_to_art[group_idx]
+    world = art_to_world[art]
+    dof_start = articulation_dof_start[art]
+    for local_dof in range(n_dofs):
+        dof = dof_start + local_dof
+        q_index = limit_q_index[dof]
+        if q_index < 0:
+            continue
+        q = joint_q[q_index]
+        gap = joint_limit_effective_gap(activation_gap[dof], activation_speed_scale, dt, joint_qd[dof])
+        for side in range(2):
+            bound = joint_limit_lower[dof]
+            phi = q - bound
+            active = wp.abs(bound) < MAXVAL and q <= bound + gap
+            sign = 1.0
+            if side == 1:
+                bound = joint_limit_upper[dof]
+                phi = bound - q
+                active = wp.abs(bound) < MAXVAL and q >= bound - gap
+                sign = -1.0
+            if not active:
+                continue
+            slot = reserve_world_rows(row_slot_mode, world_slot_counter, world, 1, element_row_cursor, art)
+            if row_slot_mode == ROW_SLOTS_COUNT or slot >= max_constraints:
+                continue
+            world_row_type[world, slot] = PGS_CONSTRAINT_TYPE_JOINT_LIMIT
+            world_row_parent[world, slot] = -1
+            world_row_mu[world, slot] = 0.0
+            world_phi[world, slot] = phi
+            world_target_velocity[world, slot] = 0.0
+            rc = slot - cbase[world]
+            if rc < 0 or rc >= capacity:
+                wp.atomic_add(status, STATUS_COMPACT_OVERFLOW, 1)
+                continue
+            _compact_clear_row(world, rc, stride, cJ)
+            cJ[world, rc, 0] = sign
+            chead[world, rc] = local_dof + 1
+
+
+@wp.func
+def _mimic_coefficients(
+    k: int,
+    mimic_equality: wp.array[int],
+    mimic_owner: wp.array[int],
+    equality_polycoef: wp.array2d[float],
+    joint_mimic_coeffs: wp.array[wp.vec2],
+):
+    equality = mimic_equality[k]
+    if equality >= 0:
+        return wp.vec2(equality_polycoef[equality, 0], equality_polycoef[equality, 1])
+    return joint_mimic_coeffs[mimic_owner[k]]
+
+
+@wp.kernel
+def ds_compact_mimic_rows(
+    mimic_slot: wp.array[int],
+    mimic_world: wp.array[int],
+    mimic_local0: wp.array[int],
+    mimic_local1: wp.array[int],
+    mimic_depth1: wp.array[int],
+    mimic_q0: wp.array[int],
+    mimic_q1: wp.array[int],
+    mimic_equality: wp.array[int],
+    mimic_owner: wp.array[int],
+    equality_polycoef: wp.array2d[float],
+    joint_mimic_coeffs: wp.array[wp.vec2],
+    joint_q: wp.array[float],
+    cbase: wp.array[int],
+    capacity: int,
+    stride: int,
+    side_stride: int,
+    # outputs
+    world_row_type: wp.array2d[int],
+    world_row_parent: wp.array2d[int],
+    world_row_mu: wp.array2d[float],
+    world_phi: wp.array2d[float],
+    world_target_velocity: wp.array2d[float],
+    cJ: wp.array3d[float],
+    chead: wp.array2d[int],
+    status: wp.array[int],
+):
+    """``populate_mimic_J_for_size`` in the compact layout: ``J = e_follower - c1 e_leader``.
+
+    The follower DOF is side a's head (depth 0). The leader is at depth ``mimic_depth1`` of the follower's path when
+    it is an ancestor, else side b's head (two-sided layout).
+    """
+    k = wp.tid()
+    slot = mimic_slot[k]
+    if slot < 0:
+        return
+    world = mimic_world[k]
+    c = _mimic_coefficients(k, mimic_equality, mimic_owner, equality_polycoef, joint_mimic_coeffs)
+    world_row_type[world, slot] = PGS_CONSTRAINT_TYPE_MIMIC
+    world_row_parent[world, slot] = -1
+    world_row_mu[world, slot] = 0.0
+    world_phi[world, slot] = joint_q[mimic_q0[k]] - c[1] * joint_q[mimic_q1[k]] - c[0]
+    world_target_velocity[world, slot] = 0.0
+    rc = slot - cbase[world]
+    if rc < 0 or rc >= capacity:
+        wp.atomic_add(status, STATUS_COMPACT_OVERFLOW, 1)
+        return
+    _compact_clear_row(world, rc, stride, cJ)
+    cJ[world, rc, 0] = 1.0
+    packed = mimic_local0[k] + 1
+    depth = mimic_depth1[k]
+    if depth >= 0:
+        cJ[world, rc, depth] = -c[1]
+    else:
+        cJ[world, rc, side_stride] = -c[1]
+        packed = packed | ((mimic_local1[k] + 1) << 16)
+    chead[world, rc] = packed
+
+
+@wp.func
 def compact_row_dot(
     world: int,
     rc: int,
@@ -440,7 +604,19 @@ def ds_compact_contact_restitution(
 
 @cache
 def get_compact_pgs_kernel(
-    D: int, C: int, KS: int, KZ: int, NA: int, M_D: int, SIDES: int, KL: int, MAXR: int, KJ: int, CF: int, G: int = 1
+    D: int,
+    C: int,
+    KS: int,
+    KZ: int,
+    NA: int,
+    M_D: int,
+    SIDES: int,
+    KL: int,
+    MAXR: int,
+    KJ: int,
+    CF: int,
+    G: int = 1,
+    NES: bool = False,
 ) -> wp.Kernel:
     """Projected Gauss-Seidel over a world's compact contact rows, ``G`` worlds per warp.
 
@@ -465,6 +641,8 @@ def get_compact_pgs_kernel(
     E = (D + L - 1) // L
     CONTACT = int(PGS_CONSTRAINT_TYPE_CONTACT)
     FRICTION = int(PGS_CONSTRAINT_TYPE_FRICTION)
+    LIMIT = int(PGS_CONSTRAINT_TYPE_JOINT_LIMIT)
+    MIMIC = int(PGS_CONSTRAINT_TYPE_MIMIC)
 
     def lanes(template: str) -> str:
         return "\n".join(
@@ -488,6 +666,18 @@ def get_compact_pgs_kernel(
         for k in range(SIDES)
     )
     mask = "0xFFFFFFFFu" if G == 1 else f"(0x{(1 << L) - 1:X}u << (sub * {L}))"
+    # nesterov_momentum: Steel's Nesterov momentum with gradient restart on the impulses and their affine velocity
+    # image v = v0 + sum_r Y_r lambda_r, both kept in this world's shared memory.
+    mom_decl, mom_step = warp_momentum(
+        NES,
+        [
+            SweepField("s_lam[i]", "nc", C, True, patch_rows=("(s_meta[i] & 0xFF)", "((s_meta[{row}] >> 8) - 1)")),
+            SweepField("s_v[i]", str(D), D),
+        ],
+        lanes=L,
+        iteration="iter",
+        restart="iter == friction_start_iteration",
+    )
     snippet = f"""
 #if defined(__CUDA_ARCH__)
 {FRICTION_PAIR_CUDA}
@@ -538,8 +728,10 @@ def get_compact_pgs_kernel(
         return warp_sum(acc);
     }};
 {decl}
+{mom_decl}
     for (int iter = 0; iter < iterations; iter++) {{
         int iteration_changed = 0;
+{mom_step}
         {{
 {prefetch_first}
         }}
@@ -552,7 +744,8 @@ def get_compact_pgs_kernel(
             const int meta = s_meta[i];
             const int row_type_i = meta & 0xFF;
             const int parent_idx = (meta >> 8) - 1;
-            if (row_type_i != {CONTACT} && row_type_i != {FRICTION}) continue;
+            if (row_type_i != {CONTACT} && row_type_i != {FRICTION} && row_type_i != {LIMIT} && row_type_i != {MIMIC})
+                continue;
             if (row_type_i == {FRICTION} && iter < friction_start_iteration) {{
                 s_lam[i] = 0.0f;
                 __syncwarp(MASK);
@@ -591,7 +784,8 @@ def get_compact_pgs_kernel(
                     iteration_changed = 1;
                     for (int d = lane; d < {D}; d += {L}) s_v[d] += Ys[d] * sib_delta;
                 }}
-            }} else if (new_impulse < 0.0f) {{
+            }} else if (row_type_i != {MIMIC} && new_impulse < 0.0f) {{
+                // Contact normal and joint-limit rows are unilateral; mimic rows are bilateral.
                 new_impulse = 0.0f;
             }}
             const float delta_impulse = new_impulse - old_impulse;
@@ -733,7 +927,7 @@ def get_compact_pgs_kernel(
             impulses,
         )
 
-    name = f"closure_ds_compact_pgs_{D}_{C}_{KS}_{KZ}_{NA}_{M_D}_{SIDES}_{KL}_{MAXR}_{KJ}_g{G}"
+    name = f"closure_ds_compact_pgs_{D}_{C}_{KS}_{KZ}_{NA}_{M_D}_{SIDES}_{KL}_{MAXR}_{KJ}_g{G}{'_nes' if NES else ''}"
     compact_pgs.__name__ = name
     compact_pgs.__qualname__ = name
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(compact_pgs)
@@ -784,6 +978,87 @@ def launch_rows(solver, state_in, state_aug, contacts, contact_build_threads: in
     )
 
 
+def launch_joint_limit_rows(solver, state_in, limit_q_index, dt: float, mode: int) -> None:
+    """Joint-limit rows in the compact layout (one reservation pass of ``_reserve_rows``)."""
+    buf = solver._closure_direct_sparse
+    model = solver.model
+    size = buf.size
+    wp.launch(
+        ds_compact_joint_limit_rows,
+        dim=solver._n_arts_by_size[size],
+        inputs=[
+            solver._articulation_dof_start,
+            solver._art_to_world,
+            solver._group_to_art[size],
+            limit_q_index,
+            model.joint_limit_lower,
+            model.joint_limit_upper,
+            state_in.joint_q,
+            solver._joint_limit_gap,
+            solver._v_hat,
+            solver._joint_limit_activation_speed_scale,
+            float(dt),
+            solver._articulation_constraint_max,
+            size,
+            buf.cbase,
+            buf.C,
+            buf.KS,
+        ],
+        outputs=[
+            solver._slot_counter,
+            solver._row_type,
+            solver._row_parent,
+            solver._row_mu,
+            solver._phi,
+            solver._target_velocity,
+            mode,
+            solver._row_cursor,
+            buf.cJ,
+            buf.chead,
+            buf.status,
+        ],
+        device=model.device,
+    )
+
+
+def launch_mimic_rows(solver, state_in) -> None:
+    """Mimic rows in the compact layout (``closure_direct_mimic="sweep"``)."""
+    buf = solver._closure_direct_sparse
+    wp.launch(
+        ds_compact_mimic_rows,
+        dim=solver._mimic_count,
+        inputs=[
+            solver._mimic_slot,
+            solver._mimic_world,
+            buf.mim_local0,
+            buf.mim_local1,
+            buf.mim_depth1,
+            solver._mimic_q0,
+            solver._mimic_q1,
+            solver._mimic_equality,
+            solver._mimic_owner,
+            solver._equality_polycoef,
+            solver._joint_mimic_coeffs,
+            state_in.joint_q,
+            buf.cbase,
+            buf.C,
+            buf.KS,
+            buf.KZ,
+        ],
+        outputs=[
+            solver._row_type,
+            solver._row_parent,
+            solver._row_mu,
+            solver._phi,
+            solver._target_velocity,
+            buf.cJ,
+            buf.chead,
+            buf.status,
+        ],
+        device=solver.model.device,
+    )
+
+
 def launch_restitution(solver, dt: float) -> None:
     """Rebound targets of the impacting compact contact rows."""
     buf = solver._closure_direct_sparse
@@ -830,6 +1105,7 @@ def launch_sweeps(solver, rhs: wp.array, iterations: int, friction_start_iterati
         buf.KJ,
         CLOSURE_FLOATS,
         buf.compact_g,
+        solver._nesterov_momentum,
     )
     wp.launch_tiled(
         kernel,
@@ -853,9 +1129,7 @@ def launch_sweeps(solver, rhs: wp.array, iterations: int, friction_start_iterati
             float(solver._relaxation),
             int(solver._regularization_enabled),
             int(min(friction_start_iteration, iterations)),
-            buf.world_closure_start,
-            solver._connect_slot,
-            buf.geom_closure,
+            *buf.closure_tables(solver),
             buf.rows_local,
             buf.sup_count,
             buf.sup_dof,

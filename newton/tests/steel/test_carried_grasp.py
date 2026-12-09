@@ -132,7 +132,10 @@ def _twist_deg(
     )
     matching = "latest" if warmstart else "disabled"
     pipeline = newton.CollisionPipeline(
-        model, contact_matching=matching, contact_matching_body_frame=warmstart, deterministic=deterministic
+        model,
+        contact_matching=matching,
+        contact_matching_body_frame=warmstart,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN if deterministic else wp.DeterministicMode.NOT_GUARANTEED,
     )
     contacts = pipeline.contacts()
     control = model.control()

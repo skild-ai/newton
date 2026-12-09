@@ -32,6 +32,8 @@ def _get_pgs_solve_sparse_kernel(
     free_body_constraint_max: int = 0,
     free_row_dofs: int = 0,
     nesterov_momentum: bool = False,
+    use_int16_dof: bool = False,
+    worlds_per_block: int = 2,
 ) -> wp.Kernel:
     """Build a CUDA sweep over factored articulations and physical free bodies.
 
@@ -48,15 +50,28 @@ def _get_pgs_solve_sparse_kernel(
     without them. Free-body rows follow the articulated rows in every sweep with
     their own response, capacity, friction law and impulse buffer.
 
-    Launch with ``ceil(world_count / 2)`` tiles and 64 threads per tile.
+    Launch with ``ceil(world_count / worlds_per_block)`` tiles and ``32 * worlds_per_block`` threads per tile.
     """
     M, D, S = int(max_constraints), int(max_world_dofs), int(max_row_dofs)
     F = int(free_body_constraint_max)
     P = int(free_row_dofs)
-    if M <= 0 or D <= 0 or S <= 0 or S > D or F < 0 or P < 0 or P > S:
-        raise ValueError("sparse PGS requires positive capacities and max_row_dofs <= max_world_dofs")
-    W = 2
+    W = int(worlds_per_block)
+    if M <= 0 or D <= 0 or S <= 0 or S > D or F < 0 or P < 0 or P > S or W not in (2, 4):
+        raise ValueError(
+            "sparse PGS requires positive capacities, max_row_dofs <= max_world_dofs, and worlds_per_block in (2, 4)"
+        )
     Q = (S + 31) // 32
+    # int16 row DOFs hold world-local DOF indices (< 32768); -1 sign-extends in C++ loads.
+    # uint8 row_free_count holds 0 or 6 (free-free contacts use the matrix-free path), so it cannot overflow.
+    dof_wp_type = wp.int16 if use_int16_dof else int
+    free_count_storage = (
+        f"    __shared__ unsigned char free_count_storage[{W * M}];\n"
+        f"    unsigned char* free_count = free_count_storage + slot * {M};"
+        if P > 0
+        else ""
+    )
+    free_count_load = "        free_count[i] = row_free_count.data[offset + i];" if P > 0 else ""
+    row_free_pred = "false" if P == 0 else "entry < static_cast<int>(free_count[row])"
     contact_type = int(PGS_CONSTRAINT_TYPE_CONTACT)
     friction_type = int(PGS_CONSTRAINT_TYPE_FRICTION)
     limit_type = int(PGS_CONSTRAINT_TYPE_JOINT_LIMIT)
@@ -246,6 +261,7 @@ def _get_pgs_solve_sparse_kernel(
     float* rhs = rhs_storage + slot * {M};
     float* diagonal = diagonal_storage + slot * {M};
     unsigned char* type = type_storage + slot * {M};
+{free_count_storage}
 {mf_storage}
 
     for (int d = lane; d < {D}; d += 32) delta[d] = 0.0f;
@@ -254,6 +270,7 @@ def _get_pgs_solve_sparse_kernel(
         rhs[i] = rhs_bias.data[offset + i] + row_incident.data[offset + i];
         diagonal[i] = world_diag.data[offset + i];
         type[i] = static_cast<unsigned char>(world_row_type.data[offset + i]);
+{free_count_load}
     }}
 {mf_initialize}
     __syncwarp(MASK);
@@ -280,13 +297,13 @@ def _get_pgs_solve_sparse_kernel(
             #pragma unroll
             for (int q = 0; q < {Q}; ++q) {{
                 const int entry = lane + q * 32;
-                const int index = entry < {S} ? row_dof.data[row_base + row * {S} + entry] : -1;
+                const int index = entry < {S} ? static_cast<int>(row_dof.data[row_base + row * {S} + entry]) : -1;
                 const float value = index >= 0 ? row_factor.data[row_base + row * {S} + entry] : 0.0f;
                 const float sibling_value = friction && index >= 0
                     ? row_factor.data[row_base + sibling * {S} + entry] : 0.0f;
                 float response = value;
                 float sibling_response = sibling_value;
-                if ({str(bool(P)).lower()} && index >= 0 && world_free_dof_mask.data[world * {D} + index] != 0) {{
+                if ({str(bool(P)).lower()} && index >= 0 && {row_free_pred}) {{
                     const int width = row_free_response.shape[2];
                     response = row_free_response.data[(offset + row) * width + entry];
                     if (friction)
@@ -371,14 +388,14 @@ def _get_pgs_solve_sparse_kernel(
         rhs_bias: wp.array2d[float],
         world_diag: wp.array2d[float],
         world_impulses: wp.array2d[float],
-        row_dof: wp.array3d[int],
+        row_dof: wp.array3d[dof_wp_type],
         row_factor: wp.array3d[float],
         row_free_response: wp.array3d[float],
         row_incident: wp.array2d[float],
         world_row_type: wp.array2d[int],
         world_row_parent: wp.array2d[int],
         world_row_mu: wp.array2d[float],
-        world_free_dof_mask: wp.array2d[int],
+        row_free_count: wp.array2d[wp.uint8],
         world_dof_indices: wp.array2d[int],
         v_hat: wp.array[float],
         mf_constraint_count: wp.array[int],
@@ -400,14 +417,14 @@ def _get_pgs_solve_sparse_kernel(
         rhs_bias: wp.array2d[float],
         world_diag: wp.array2d[float],
         world_impulses: wp.array2d[float],
-        row_dof: wp.array3d[int],
+        row_dof: wp.array3d[dof_wp_type],
         row_factor: wp.array3d[float],
         row_free_response: wp.array3d[float],
         row_incident: wp.array2d[float],
         world_row_type: wp.array2d[int],
         world_row_parent: wp.array2d[int],
         world_row_mu: wp.array2d[float],
-        world_free_dof_mask: wp.array2d[int],
+        row_free_count: wp.array2d[wp.uint8],
         world_dof_indices: wp.array2d[int],
         v_hat: wp.array[float],
         mf_constraint_count: wp.array[int],
@@ -438,7 +455,7 @@ def _get_pgs_solve_sparse_kernel(
                 world_row_type,
                 world_row_parent,
                 world_row_mu,
-                world_free_dof_mask,
+                row_free_count,
                 world_dof_indices,
                 v_hat,
                 mf_constraint_count,
@@ -454,6 +471,13 @@ def _get_pgs_solve_sparse_kernel(
                 factor_velocity_delta,
             )
 
-    solve.__name__ = f"pgs_solve_sparse_{M}_{D}_{S}_{F}_{P}"
+    name_suffix = ""
+    if use_int16_dof:
+        name_suffix += "_i16"
+    if W != 2:
+        name_suffix += f"_w{W}"
+    if nesterov_momentum:
+        name_suffix += "_mom"
+    solve.__name__ = f"pgs_solve_sparse_{M}_{D}_{S}_{F}_{P}{name_suffix}"
     solve.__qualname__ = solve.__name__
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(solve)

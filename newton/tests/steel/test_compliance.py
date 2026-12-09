@@ -25,7 +25,7 @@ from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_FRICTION,
     PROPAGATION_COLOR_TAIL,
-    compute_world_contact_bias,
+    prepare_world_dense_rows,
 )
 from newton.geometry import HydroelasticSDF
 from newton.solvers import SolverSteel
@@ -78,7 +78,7 @@ def run_native_hydro_fixture(*, device, articulated=True, response="immediate"):
         pipeline = newton.CollisionPipeline(
             model,
             rigid_contact_max=512,
-            deterministic=True,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
             sdf_hydroelastic_config=HydroelasticSDF.Config(
                 reduce_contacts=True, moment_matching=True, anchor_contact=True, buffer_fraction=1.0
             ),
@@ -1462,7 +1462,7 @@ def _stack_scene(device, g, velocity_iterations=2):
         reduce_contacts=True,
         rigid_contact_max=128,
         broad_phase="nxn",
-        deterministic=True,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
         contact_matching="latest",
     )
     solver = newton.solvers.SolverSteel(
@@ -1510,7 +1510,7 @@ def _resting_box(device, g, rate, frames, articulated=False, **solver_kwargs):
         reduce_contacts=True,
         rigid_contact_max=32,
         broad_phase="nxn",
-        deterministic=True,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
         contact_matching="latest",
     )
     solver = newton.solvers.SolverSteel(model, iterations=12, contact_regularization=g, **solver_kwargs)
@@ -1629,7 +1629,7 @@ def test_regularization_indeterminate_split(test: unittest.TestCase, device):
         reduce_contacts=True,
         rigid_contact_max=256,
         broad_phase="nxn",
-        deterministic=True,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
         contact_matching="latest",
     )
     solver = newton.solvers.SolverSteel(
@@ -1701,20 +1701,29 @@ def test_exact_surface_contact_is_regularized(test: unittest.TestCase, device):
     """Treat a zero-gap contact as active and only a strictly positive gap as speculative."""
     row_w = wp.zeros((1, 1), dtype=wp.float32, device=device)
     wp.launch(
-        compute_world_contact_bias,
+        prepare_world_dense_rows,
         dim=1,
         inputs=[
             wp.array([1], dtype=wp.int32, device=device),
+            1,
             wp.zeros((1, 1), dtype=wp.float32, device=device),
             wp.full((1, 1), PGS_CONSTRAINT_TYPE_CONTACT, dtype=wp.int32, device=device),
             wp.zeros((1, 1), dtype=wp.float32, device=device),
+            wp.full((1, 1), wp.inf, dtype=wp.float32, device=device),
+            0.0,
             0.2,
             0.2,
             1.0,
             0.5,
             DT,
+            0,
         ],
-        outputs=[wp.zeros((1, 1), dtype=wp.float32, device=device), row_w],
+        outputs=[
+            wp.zeros((1, 1), dtype=wp.float32, device=device),
+            wp.zeros((1, 1), dtype=wp.float32, device=device),
+            row_w,
+            wp.zeros((1, 1), dtype=wp.float32, device=device),
+        ],
         device=device,
     )
     test.assertEqual(float(row_w.numpy()[0, 0]), 0.5)
@@ -1739,7 +1748,7 @@ def test_restitution_rows_stay_rigid(test: unittest.TestCase, device):
             reduce_contacts=True,
             rigid_contact_max=32,
             broad_phase="nxn",
-            deterministic=True,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
             contact_matching="latest",
         )
         contacts = pipeline.contacts()

@@ -81,6 +81,7 @@ ROW_FIELDS = (
     "mf_gamma",
     "momentum_scratch",
     "split_previous_velocity",
+    "world_symmetric_momentum",
 )
 
 # Fields in the order of ``SolverSteel._colored_sweep_inputs``, which fills them.
@@ -158,6 +159,7 @@ class RowArgs:
     mf_gamma: wp.array2d[float]
     momentum_scratch: wp.array2d[float]
     split_previous_velocity: wp.array[float]
+    world_symmetric_momentum: wp.array[int]
 
 
 @wp.struct
@@ -320,6 +322,7 @@ class SplitSweep:
     history: wp.array2d[wp.vec2]
     age: wp.array[int]
     anchor_sq: wp.array[float]
+    world_symmetric_momentum: wp.array[int]
 
 
 # Dot product, squared correction and lookahead, primal motion, squared angular correction and displacement.
@@ -470,16 +473,32 @@ def get_split_momentum(warps: int, propagation: bool, torsion: bool, ordered: bo
 
 
 @cache
-def get_advance_split_sweep(propagation: bool, torsion: bool, ordered: bool, patch_anchors: bool) -> wp.Kernel:
+def get_advance_split_sweep(
+    propagation: bool, torsion: bool, ordered: bool, patch_anchors: bool, symmetric_momentum: bool = False
+) -> wp.Kernel:
     advance = get_split_momentum(1, propagation, torsion, ordered, patch_anchors)
 
     @wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
-    def advance_split_sweep(histories: wp.array[SplitSweep], iteration: int, friction_transition: bool):
+    def advance_split_sweep(
+        histories: wp.array[SplitSweep],
+        iteration: int,
+        friction_transition: bool,
+        sym_friction_transition: bool,
+        iterations: int,
+    ):
         world, lane = wp.tid()
+        step_iter = iteration
+        trans = friction_transition
+        if wp.static(symmetric_momentum):
+            if histories[0].world_symmetric_momentum[world] != 0:
+                if (iteration & 1) != 0 or (iteration > 0 and iteration + 1 >= iterations):
+                    return
+                step_iter = iteration >> 1
+                trans = sym_friction_transition
         age = int(0)
-        if iteration > 0:
+        if step_iter > 0:
             age = histories[0].age[world]
-        age = advance(world, lane, iteration, age, friction_transition, histories[0])
+        age = advance(world, lane, step_iter, age, trans, histories[0])
         if lane == 0:
             histories[0].age[world] = age
 
@@ -498,6 +517,7 @@ def get_fused_iteration_kernel(
     torsion: bool = False,
     ordered: bool = False,
     patch_anchors: bool = False,
+    symmetric_momentum: bool = False,
 ) -> wp.Kernel:
     """Build the fused loop kernel for one solver configuration.
 
@@ -528,7 +548,7 @@ def get_fused_iteration_kernel(
             rows.drive_vel_multiplier, rows.drive_impulse_multiplier, rows.drive_max_impulse, rows.drive_vel_limit,
             rows.velocity_limit_slot, rows.velocity_limit_sign, rows.mf_constraint_count, rows.mf_contact_rows_end, rows.mf_meta, rows.mf_impulses, rows.mf_J_a,
             rows.mf_J_b, rows.mf_MiJt_a, rows.mf_MiJt_b, rows.mf_row_mu, rows.row_w, rows.mf_row_w,
-            rows.torsion_group, rows.torsion_row_radius, rows.dense_gamma, rows.mf_gamma, rows.momentum_scratch, rows.split_previous_velocity, 1, omega, regularize,
+            rows.torsion_group, rows.torsion_row_radius, rows.dense_gamma, rows.mf_gamma, rows.momentum_scratch, rows.split_previous_velocity, rows.world_symmetric_momentum, 1, omega, regularize,
             freeze_drive_rows, phase, friction_start_iteration, iteration, v_out,
         )  # fmt: skip
 
@@ -563,9 +583,25 @@ def get_fused_iteration_kernel(
         for i in range(iterations):
             g = iteration_offset + i
             if wp.static(momentum):
-                momentum_age = wp.static(advance_momentum)(
-                    world, t, i, momentum_age, g == friction_start_iteration, histories[0]
-                )
+                if wp.static(symmetric_momentum):
+                    if histories[0].world_symmetric_momentum[world] != 0:
+                        if (i & 1) == 0 and (i == 0 or i + 1 < iterations):
+                            momentum_age = wp.static(advance_momentum)(
+                                world,
+                                t,
+                                i >> 1,
+                                momentum_age,
+                                g == friction_start_iteration or (i > 0 and g - 1 == friction_start_iteration),
+                                histories[0],
+                            )
+                    else:
+                        momentum_age = wp.static(advance_momentum)(
+                            world, t, i, momentum_age, g == friction_start_iteration, histories[0]
+                        )
+                else:
+                    momentum_age = wp.static(advance_momentum)(
+                        world, t, i, momentum_age, g == friction_start_iteration, histories[0]
+                    )
             # row phases 3 (internal rows) and 4 (dense and free-body contacts)
             if warp_id == 0:
                 if wp.static(has_phase3):

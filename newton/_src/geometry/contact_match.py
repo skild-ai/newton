@@ -111,6 +111,11 @@ from ..core.reset import reset_world_selected
 from ..core.types import Devicelike
 from .contact_sort import SORT_KEY_SENTINEL
 from .sdf_planar_recovery import MeshRecoveryData, empty_mesh_recovery, pair_was_recovered
+from .utils import WARP_DETERMINISM_OFF
+
+# Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
+# option, which rejects some of them.
+wp.set_module_options(WARP_DETERMINISM_OFF)
 
 if TYPE_CHECKING:
     from .contact_sort import ContactSorter
@@ -285,7 +290,7 @@ def _match_contacts_kernel(data: _MatchData):
         data.match_index[tid] = MATCH_NOT_FOUND
         return
 
-    n_old = wp.min(data.prev_count[0], data.prev_keys.shape[0])
+    n_old = data.prev_count[0]
     if n_old == 0:
         data.match_index[tid] = MATCH_NOT_FOUND
         return

@@ -168,10 +168,15 @@ def _prepare(
     free_rigid_route_body: wp.array[wp.int32],
     angular_friction_mode: wp.array[wp.int32],
     recovery_phi: wp.array[float],
+    key_shift: int,
+    clean_from: wp.array[int],
     frame: _PatchFrame,
     patches: FrictionPatches,
 ):
     c = wp.tid()
+    # Rows from clean_from on still hold the reset values below: only rows under a contact count are written.
+    if c >= count[0] and c >= clean_from[0]:
+        return
     frame.indices[c] = c
     frame.keys[c] = wp.int64(0x7FFFFFFFFFFFFFFF)
     frame.owner[c] = -1
@@ -230,7 +235,7 @@ def _prepare(
         sa = sb
         sb = t
         n = -n
-    frame.keys[c] = (wp.int64(ka) << wp.int64(32)) | wp.int64(kb)
+    frame.keys[c] = (wp.int64(ka) << wp.int64(key_shift)) | wp.int64(kb)
     frame.body_a[c] = a
     frame.body_b[c] = b
     frame.shape_a[c] = sa
@@ -270,6 +275,11 @@ def _prepare(
     if b >= 0:
         r = wp.min(r, body_radius[b])
     frame.radius[c] = wp.max(r, 1.0e-4)
+
+
+@wp.kernel
+def _mark_clean_from(count: wp.array[int], clean_from: wp.array[int]):
+    clean_from[0] = count[0]
 
 
 @wp.func
@@ -1267,12 +1277,23 @@ def _store_history(
     frame: _PatchFrame,
     prev: _PatchFrame,
     previous_q: wp.array[wp.transform],
+    count: wp.array[wp.int32],
 ):
-    """Carry contact history and input poses, independent of solver velocity passes."""
+    """Carry contact history and input poses, independent of solver velocity passes.
+
+    Rows past this step's contact count hold only the sorted sentinel key, and the next step reads the previous
+    frame through its sorted keys, so those rows copy nothing but the key (and drop a stale valid flag).
+    """
     c = wp.tid()
     if c < previous_q.shape[0]:
         previous_q[c] = q[c]
     if c >= frame.valid.shape[0]:
+        return
+    if c >= count[0]:
+        if prev.keys[c] != wp.int64(0x7FFFFFFFFFFFFFFF):
+            prev.keys[c] = wp.int64(0x7FFFFFFFFFFFFFFF)
+        if prev.valid[c] != 0:
+            prev.valid[c] = 0
         return
     normal = frame.normal[c]
     if frame.valid[c] != 0 and frame.body_a[c] >= 0:
@@ -1508,6 +1529,14 @@ class _FrictionPatchState:
         self._flood_tiles = min(pair_capacity, 1024)
         self._no_frozen_bodies = wp.zeros(0, dtype=int, device=device)
         self._no_route_bodies = wp.zeros(0, dtype=wp.int32, device=device)
+        # Every row is reset by the first build; later builds reset only rows a contact count reached.
+        self._clean_from = wp.full(1, capacity, dtype=int, device=device)
+        # Pair keys pack two body/shape ids of key_bits each, so the sort skips bits that are always zero.
+        # The sentinel's low 2 * key_bits bits are all ones, above every packed key.
+        ids = model.body_count + model.shape_body.shape[0] + 2
+        key_bits = max(int(ids).bit_length(), 1)
+        self._key_shift = key_bits if 2 * key_bits <= 62 else 32
+        self._sort_end_bit = 2 * key_bits if 2 * key_bits <= 62 else None
 
     def update_geometry(self, model):
         """Refresh body radii and retire history whose geometry changed, on the device."""
@@ -1631,12 +1660,15 @@ class _FrictionPatchState:
                 angular_mu[2] if angular_mu is not None else self._no_route_bodies,
                 angular_mu[3] if angular_mu is not None else model.shape_material_friction_mode,
                 recovery_phi,
+                self._key_shift,
+                self._clean_from,
                 self.current,
                 self.view,
             ],
             device=model.device,
         )
-        wp.utils.radix_sort_pairs(self.current.keys, self.current.indices, self.capacity)
+        wp.launch(_mark_clean_from, dim=1, inputs=[contacts.rigid_contact_count, self._clean_from], device=model.device)
+        wp.utils.radix_sort_pairs(self.current.keys, self.current.indices, self.capacity, 0, self._sort_end_bit)
         if frozen_bodies is not None:
             wp.launch(
                 _check_frozen_carry,
@@ -1741,11 +1773,18 @@ class _FrictionPatchState:
             device=src_q.device,
         )
 
-    def store(self, state):
+    def store(self, state, contacts=None):
+        """Carry this step's patch history; without ``contacts`` every capacity row is copied."""
+        if contacts is not None:
+            count = contacts.rigid_contact_count
+        else:
+            if getattr(self, "_full_count", None) is None:
+                self._full_count = wp.full(1, self.capacity, dtype=wp.int32, device=state.body_q.device)
+            count = self._full_count
         wp.launch(
             _store_history,
             dim=max(self.capacity, self.previous_q.shape[0]),
-            inputs=[state.body_q, self.current, self.previous, self.previous_q],
+            inputs=[state.body_q, self.current, self.previous, self.previous_q, count],
             device=state.body_q.device,
         )
 

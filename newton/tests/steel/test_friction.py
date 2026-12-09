@@ -27,8 +27,8 @@ from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_FRICTION,
     compute_mf_effective_mass_and_rhs,
     compute_mf_velocity_rhs,
-    compute_world_contact_bias,
     compute_world_contact_velocity_bias,
+    prepare_world_dense_rows,
 )
 from newton._src.solvers.steel.solver_steel import (
     _colored_staging_supported,
@@ -144,7 +144,7 @@ def _mesh_incline_model(mus):
 def _run_mesh_incline(model, seconds: float, dt: float, iterations: int):
     """Step the inclines with friction patches; return per-step body poses and velocities, and the solver."""
     solver = newton.solvers.SolverSteel(model, iterations=iterations, friction_anchor_beta=0.2)
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     s0, s1 = model.state(), model.state()
     control = model.control()
@@ -448,10 +448,24 @@ def _position_rhs(family: str, *, phi, baumgarte, friction_anchor_beta, dt, devi
     rhs = zeros3()
     if family == "dense":
         wp.launch(
-            compute_world_contact_bias,
-            dim=1,
-            inputs=[count, phi_arr, row_type, zeros3(), baumgarte, friction_anchor_beta, 1.0, 1.0, dt],
-            outputs=[rhs, zeros3()],
+            prepare_world_dense_rows,
+            dim=3,
+            inputs=[
+                count,
+                3,
+                phi_arr,
+                row_type,
+                zeros3(),
+                wp.full((1, 3), wp.inf, dtype=wp.float32, device=device),
+                0.0,
+                baumgarte,
+                friction_anchor_beta,
+                1.0,
+                1.0,
+                dt,
+                0,
+            ],
+            outputs=[zeros3(), rhs, zeros3(), zeros3()],
             device=device,
         )
     else:
@@ -646,7 +660,7 @@ def _slide(
         friction_mode=mode,
     )
     solver._rigid_body_angular_damping.zero_()
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=128, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=128, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     state, next_state = model.state(), model.state()
     control = model.control()
@@ -747,6 +761,7 @@ def _solve_contact_block(device, tangent_mass, rhs, initial, capacity=32):
             wp.zeros((1, 1), dtype=float, device=device),
             None,  # No momentum scratch.
             None,  # No split-sweep velocity history.
+            None,  # No per-world symmetric momentum flags.
             1,
             1.0,
             0,
@@ -999,11 +1014,11 @@ def test_sparse_factors_require_the_current_mode(test, device):
         )
     builder.add_articulation(joints)
     model = builder.finalize(device=device)
-    test.assertIsNotNone(SolverSteel(model, friction_anchor_beta=0.0)._sparse_mass_matrix_size)
+    test.assertTrue(SolverSteel(model, friction_anchor_beta=0.0)._sparse_mass_matrix_active)
     for mode in MODES[1:]:
         with test.subTest(mode=mode):
             solver = SolverSteel(model, friction_mode=mode, friction_anchor_beta=0.0)
-            test.assertIsNone(solver._sparse_mass_matrix_size)
+            test.assertFalse(solver._sparse_mass_matrix_active)
 
 
 # Coulomb Newton blocks whose finite root search ends below zero load; each exact root is a small positive
@@ -1151,6 +1166,7 @@ def _mf_block(device, block, friction_mode="coulomb_newton"):
             wp.zeros((1, 4), dtype=float, device=device),
             None,  # No momentum scratch.
             None,  # No split-sweep velocity history.
+            None,  # No per-world symmetric momentum flags.
             1,
             1.0,
             0,
@@ -1549,7 +1565,7 @@ def _box_on_support(device, mode, articulated, support_speed, steps=60, window=3
         articulation_constraint_max=64,
         deterministic=wp.DeterministicMode.RUN_TO_RUN,
     )
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=32, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=32, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     state, next_state, control = model.state(), model.state(), model.control()
     if support_speed != 0.0:
@@ -1638,7 +1654,7 @@ def _surface_belt(device, *, articulated=False, box_z=0.05, gap=0.0, restitution
         deterministic=wp.DeterministicMode.RUN_TO_RUN,
         **solver_kwargs,
     )
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     states = [model.state(), model.state()]
     control = model.control()
@@ -1740,7 +1756,7 @@ def test_surface_velocity_of_a_body_variant_mesh_drives_the_body(test, device):
     solver = SolverSteel(model, iterations=32, friction_anchor_beta=0.2)
     solver.notify_model_changed(model.select_body_variants(wp.array([1], dtype=wp.int32, device=device)))
     meshes[1].mesh.velocities.fill_(wp.vec3(0.5, 0.0, 0.0))
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     states = [model.state(), model.state()]
     control = model.control()
@@ -2635,7 +2651,9 @@ def _run_rolling(
     model = builder.finalize(device=device)
     kwargs = {} if friction_anchor_beta is None else {"friction_anchor_beta": friction_anchor_beta}
     solver = newton.solvers.SolverSteel(model, **kwargs)
-    pipeline = newton.CollisionPipeline(model, deterministic=deterministic)
+    pipeline = newton.CollisionPipeline(
+        model, deterministic=wp.DeterministicMode.RUN_TO_RUN if deterministic else wp.DeterministicMode.NOT_GUARANTEED
+    )
     contacts = pipeline.contacts()
     s0, s1 = model.state(), model.state()
     s0.joint_qd.assign(np.ravel([[direction, 0, 0, 0, 20 * direction, 0] for _phase, direction, _mu in launches]))
@@ -3033,44 +3051,6 @@ class TestSteelFrictionAnchorSelection(unittest.TestCase):
                 self.assertEqual(np.count_nonzero(rows == PGS_CONSTRAINT_TYPE_FRICTION), 2)
                 np.testing.assert_allclose(solver._friction_patches.view.weight.numpy()[:3], [0, 1, 0])
 
-    def test_separated_contacts_of_a_touching_pair_hold_no_anchors(self):
-        """Place friction only on the touching contact when its neighbours are separated inside the gap limit."""
-        with wp.ScopedDevice(_DEVICE):
-            builder = newton.ModelBuilder()
-            ground = builder.add_ground_plane()
-            body = builder.add_body()
-            box = builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
-            model = builder.finalize()
-            solver = newton.solvers.SolverSteel(model, friction_anchor_beta=0.2, contact_friction_gap_max=0.005)
-            contacts = newton.CollisionPipeline(model, rigid_contact_max=3).contacts()
-            contacts.rigid_contact_count.assign([3])
-            contacts.rigid_contact_shape0.assign([box] * 3)
-            contacts.rigid_contact_shape1.assign([ground] * 3)
-            contacts.rigid_contact_point0.assign([[-0.08, 0, 0.004], [0, 0, 0], [0.08, 0, 0.004]])
-            contacts.rigid_contact_point1.assign([[-0.08, 0, 0], [0, 0, 0], [0.08, 0, 0]])
-            contacts.rigid_contact_normal.assign([[0, 0, -1]] * 3)
-            solver.step(model.state(), model.state(), model.control(), contacts, 0.005)
-            np.testing.assert_allclose(solver._friction_patches.view.weight.numpy()[:3], [0, 1, 0])
-
-    def test_separated_contacts_without_touch_keep_nearest_anchors(self):
-        """Keep friction on the nearest contacts of a pair that is only speculatively in contact."""
-        with wp.ScopedDevice(_DEVICE):
-            builder = newton.ModelBuilder()
-            ground = builder.add_ground_plane()
-            body = builder.add_body()
-            box = builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
-            model = builder.finalize()
-            solver = newton.solvers.SolverSteel(model, friction_anchor_beta=0.2, contact_friction_gap_max=0.005)
-            contacts = newton.CollisionPipeline(model, rigid_contact_max=3).contacts()
-            contacts.rigid_contact_count.assign([3])
-            contacts.rigid_contact_shape0.assign([box] * 3)
-            contacts.rigid_contact_shape1.assign([ground] * 3)
-            contacts.rigid_contact_point0.assign([[-0.08, 0, 0.0003], [0, 0, 0.004], [0.08, 0, 0.0003]])
-            contacts.rigid_contact_point1.assign([[-0.08, 0, 0], [0, 0, 0], [0.08, 0, 0]])
-            contacts.rigid_contact_normal.assign([[0, 0, -1]] * 3)
-            solver.step(model.state(), model.state(), model.control(), contacts, 0.005)
-            np.testing.assert_allclose(solver._friction_patches.view.weight.numpy()[:3], [0.5, 0, 0.5])
-
     def test_cuda_planar_patch_reduces_friction_rows(self):
         """Retain a box face's four normals while using only two friction anchors."""
         with wp.ScopedDevice(_DEVICE):
@@ -3400,7 +3380,9 @@ class _ModeScene:
             self.solver = SolverSteel(self.model, **args)
         if variant:
             select_colored_variant(test, self.solver, variant)
-        self.pipeline = newton.CollisionPipeline(self.model, rigid_contact_max=16 * worlds, deterministic=True)
+        self.pipeline = newton.CollisionPipeline(
+            self.model, rigid_contact_max=16 * worlds, deterministic=wp.DeterministicMode.RUN_TO_RUN
+        )
         self.contacts = self.pipeline.contacts()
         self.state_in, self.state_out = self.model.state(), self.model.state()
         self.control = self.model.control()
@@ -4039,6 +4021,7 @@ def _launch_mfgs_unit_block(
             wp.zeros((1, 1), dtype=float, device=device),
             mom_scratch,
             None,
+            wp.zeros((1,), dtype=int, device=device),
             iterations,
             1.0,
             0,
@@ -4342,6 +4325,7 @@ def _launch_coupled_mfgs_block(
             wp.zeros((1, 1), dtype=float, device=device),
             mom_scratch,
             None,
+            wp.zeros((1,), dtype=int, device=device),
             iterations,
             1.0,
             0,

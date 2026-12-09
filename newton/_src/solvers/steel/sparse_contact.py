@@ -21,25 +21,213 @@ from .kernels import (
 wp.set_module_options(WARP_DETERMINISM_OFF)
 
 
+@wp.kernel(enable_backward=False)
+def apply_sparse_factor_velocity(
+    group_to_art: wp.array[int],
+    art_to_world: wp.array[int],
+    articulation_world_dof_offset: wp.array[int],
+    articulation_dof_start: wp.array[int],
+    permutation: wp.array[int],
+    column_offsets: wp.array[int],
+    column_entries: wp.array[int],
+    entry_rows: wp.array[int],
+    inverse_factor: wp.array2d[float],
+    factor_velocity_delta: wp.array2d[float],
+    v_hat: wp.array[float],
+    v_out: wp.array[float],
+):
+    """Decode the factor-coordinate impulse via the factor's CSC ancestor lists."""
+    group, column = wp.tid()
+    art = group_to_art[group]
+    world = art_to_world[art]
+    offset = articulation_world_dof_offset[art]
+    delta = float(0.0)
+    for position in range(column_offsets[column], column_offsets[column + 1]):
+        entry = column_entries[position]
+        delta += inverse_factor[group, entry] * factor_velocity_delta[world, offset + entry_rows[entry]]
+    dof = articulation_dof_start[art] + permutation[column]
+    v_out[dof] = v_hat[dof] + delta
+
+
 @cache
 def _get_sparse_contact_response_kernel(
-    dof_count: int, *, lanes_per_contact: int = 8, warps_per_block: int = 4
+    max_dof_count: int,
+    *,
+    mask_words: int = 1,
+    multi_topology: bool = False,
+    lanes_per_contact: int = 8,
+    warps_per_block: int = 4,
+    use_int16_dof: bool = False,
 ) -> wp.Kernel:
-    """Project contact rows with a lane group per contact and no global Jacobian.
-
-    Contact directions share endpoint geometry, support and inverse-factor
-    loads. Each endpoint Jacobian is evaluated once in shared scratch. Free
-    bodies retain their physical coordinates and existing mass metric.
-
-    All input/output arrays must be contiguous for the native flat accesses.
-    Launch total_num_workers * lanes_per_contact threads in blocks of
-    warps_per_block * 32. The CPU implementation uses one lane per group.
-    """
-    n, lanes, warps = int(dof_count), int(lanes_per_contact), int(warps_per_block)
-    if not 1 <= n <= 64 or lanes not in (8, 16, 32) or not 1 <= warps <= 32:
-        raise ValueError("Invalid sparse contact dimensions or lane group")
+    """Generalized sparse contact response builder for up to 128 DOFs, multi-topology, and int16 DOFs."""
+    n, mw, lanes, warps = int(max_dof_count), int(mask_words), int(lanes_per_contact), int(warps_per_block)
+    if not 1 <= n <= 128 or mw not in (1, 2) or lanes not in (8, 16, 32) or not 1 <= warps <= 32:
+        raise ValueError("Invalid generalized sparse contact response parameters")
     groups = warps * 32 // lanes
     scratch_size = max(n, 6) + 6
+    dof_wp_type = wp.int16 if use_int16_dof else int
+    dof_cast = "static_cast<short>" if use_int16_dof else "static_cast<int>"
+
+    if mw == 1:
+        mask_decls = """
+    unsigned long long mask_a0 = 0, mask_b0 = 0;
+    if (body_a >= 0 && art_a >= 0) mask_a0 = body_dof_mask_words.data[body_a];
+    if (body_b >= 0 && art_b >= 0) mask_b0 = body_dof_mask_words.data[body_b];"""
+        art_mask_block = """
+            unsigned long long mask0 = 0;
+            if (art == art_a) mask0 |= mask_a0;
+            if (art == art_b) mask0 |= mask_b0;
+            for (int node = lane; node < n_art; node += stride) {
+                const unsigned long long bit = 1ull << node;
+                if ((mask0 & bit) == 0) continue;
+                const int physical = permutation_flat.data[perm_base + node];
+                const auto motion = joint_S_s.data[start + physical];
+                const float velocity = v_hat.data[start + physical];
+#pragma unroll
+                for (int row = 0; row < 3; ++row) {
+                    if (row >= row_count) continue;
+                    float value = 0.0f;
+                    if (art == art_a && (mask_a0 & bit) != 0)
+                        value += jacobian_value(motion, angular_a_shared, row);
+                    if (art == art_b && (mask_b0 & bit) != 0)
+                        value -= jacobian_value(motion, angular_b_shared, row);
+                    jacobian[row * $PLANE + node] = value;
+                    incident.c[row] += value * velocity;
+                }
+            }
+#if defined(__CUDA_ARCH__)
+            __syncwarp(MASK);
+#endif
+            for (int node = lane; node < n_art; node += stride) {
+                const unsigned long long bit = 1ull << node;
+                if ((mask0 & bit) == 0) continue;
+                auto value = wp::vec3(0.0f);
+                const int begin = factor_row_offsets_flat.data[roff_base + node];
+                const int first = node - (factor_row_offsets_flat.data[roff_base + node + 1] - begin) + 1;
+                unsigned long long pending = mask0 & (~0ull << first) & (~0ull >> (63 - node));
+                while (pending != 0) {
+                    const int column = first_bit(pending);
+                    const int entry = begin + column - first;
+                    const float factor = inverse_factor_flat.data[factor_base + entry];
+#pragma unroll
+                    for (int row = 0; row < 3; ++row) {
+                        if (row < row_count) value.c[row] += factor * jacobian[row * $PLANE + column];
+                    }
+                    pending &= pending - 1;
+                }
+                const int index = count + bit_count(mask0 & (bit - 1ull));
+#pragma unroll
+                for (int row = 0; row < 3; ++row) {
+                    if (row >= row_count) continue;
+                    const int response_offset = (row_offset + row) * support_capacity;
+                    row_dof.data[response_offset + index] = $DOF_CAST(offset + node);
+                    row_factor.data[response_offset + index] = value.c[row];
+                    norm.c[row] += value.c[row] * value.c[row];
+                }
+            }
+            count += bit_count(mask0);"""
+    else:
+        mask_decls = """
+    unsigned long long mask_a0 = 0, mask_a1 = 0, mask_b0 = 0, mask_b1 = 0;
+    if (body_a >= 0 && art_a >= 0) {
+        mask_a0 = body_dof_mask_words.data[body_a * 2];
+        mask_a1 = body_dof_mask_words.data[body_a * 2 + 1];
+    }
+    if (body_b >= 0 && art_b >= 0) {
+        mask_b0 = body_dof_mask_words.data[body_b * 2];
+        mask_b1 = body_dof_mask_words.data[body_b * 2 + 1];
+    }"""
+        art_mask_block = """
+            unsigned long long mask0 = 0, mask1 = 0;
+            if (art == art_a) { mask0 |= mask_a0; mask1 |= mask_a1; }
+            if (art == art_b) { mask0 |= mask_b0; mask1 |= mask_b1; }
+            const int pop0 = bit_count(mask0);
+            for (int node = lane; node < n_art; node += stride) {
+                const int word = node >> 6;
+                const unsigned long long bit = 1ull << (node & 63);
+                if (((word == 0 ? mask0 : mask1) & bit) == 0) continue;
+                const int physical = permutation_flat.data[perm_base + node];
+                const auto motion = joint_S_s.data[start + physical];
+                const float velocity = v_hat.data[start + physical];
+#pragma unroll
+                for (int row = 0; row < 3; ++row) {
+                    if (row >= row_count) continue;
+                    float value = 0.0f;
+                    if (art == art_a && ((word == 0 ? mask_a0 : mask_a1) & bit) != 0)
+                        value += jacobian_value(motion, angular_a_shared, row);
+                    if (art == art_b && ((word == 0 ? mask_b0 : mask_b1) & bit) != 0)
+                        value -= jacobian_value(motion, angular_b_shared, row);
+                    jacobian[row * $PLANE + node] = value;
+                    incident.c[row] += value * velocity;
+                }
+            }
+#if defined(__CUDA_ARCH__)
+            __syncwarp(MASK);
+#endif
+            for (int node = lane; node < n_art; node += stride) {
+                const int word = node >> 6;
+                const unsigned long long bit = 1ull << (node & 63);
+                if (((word == 0 ? mask0 : mask1) & bit) == 0) continue;
+                auto value = wp::vec3(0.0f);
+                const int begin = factor_row_offsets_flat.data[roff_base + node];
+                const int first = node - (factor_row_offsets_flat.data[roff_base + node + 1] - begin) + 1;
+                if (first < 64) {
+                    const int hi0 = node < 63 ? node : 63;
+                    unsigned long long p0 = mask0 & (~0ull << first) & (~0ull >> (63 - hi0));
+                    while (p0 != 0) {
+                        const int column = first_bit(p0);
+                        const int entry = begin + column - first;
+                        const float factor = inverse_factor_flat.data[factor_base + entry];
+#pragma unroll
+                        for (int row = 0; row < 3; ++row) {
+                            if (row < row_count) value.c[row] += factor * jacobian[row * $PLANE + column];
+                        }
+                        p0 &= p0 - 1;
+                    }
+                }
+                if (node >= 64) {
+                    const int lo1 = first > 64 ? first - 64 : 0;
+                    const int hi1 = node - 64;
+                    unsigned long long p1 = mask1 & (~0ull << lo1) & (~0ull >> (63 - hi1));
+                    while (p1 != 0) {
+                        const int column = 64 + first_bit(p1);
+                        const int entry = begin + column - first;
+                        const float factor = inverse_factor_flat.data[factor_base + entry];
+#pragma unroll
+                        for (int row = 0; row < 3; ++row) {
+                            if (row < row_count) value.c[row] += factor * jacobian[row * $PLANE + column];
+                        }
+                        p1 &= p1 - 1;
+                    }
+                }
+                const int index = count + (
+                    word == 0 ? bit_count(mask0 & (bit - 1ull)) : pop0 + bit_count(mask1 & (bit - 1ull))
+                );
+#pragma unroll
+                for (int row = 0; row < 3; ++row) {
+                    if (row >= row_count) continue;
+                    const int response_offset = (row_offset + row) * support_capacity;
+                    row_dof.data[response_offset + index] = $DOF_CAST(offset + node);
+                    row_factor.data[response_offset + index] = value.c[row];
+                    norm.c[row] += value.c[row] * value.c[row];
+                }
+            }
+            count += pop0 + bit_count(mask1);"""
+
+    if multi_topology:
+        topo_lookup = """
+            const int topo = art_sparse_topo_id.data[art];
+            const int n_art = topo_dof_count.data[topo];
+            const int perm_base = topo_perm_offset.data[topo];
+            const int roff_base = topo_roff_offset.data[topo];
+            const long long factor_base = art_linv_offset.data[art];"""
+    else:
+        topo_lookup = """
+            const int n_art = $N;
+            const int perm_base = 0;
+            const int roff_base = 0;
+            const long long factor_base = art_linv_offset.data[art];"""
+
     snippet = """
 #if defined(__CUDA_ARCH__)
     const int lane = tid & ($LANES - 1);
@@ -99,16 +287,13 @@ def _get_sparse_contact_response_kernel(
             angular_wrenches.data[row][1], angular_wrenches.data[row][2]);
         return wp::dot(direction, linear) + wp::dot(angular_wrench, angular);
     };
-    unsigned long long mask_a = 0, mask_b = 0;
-    if (body_a >= 0 && art_a >= 0) mask_a = body_dof_mask.data[body_a];
-    if (body_b >= 0 && art_b >= 0) mask_b = body_dof_mask.data[body_b];
+$MASK_DECLS
     const int row_offset = world * row_dof.shape[1] + slot;
     const int support_capacity = row_dof.shape[2];
     int count = 0;
+    int free_count = 0;
     auto norm = wp::vec3(0.0f);
     auto incident = wp::vec3(0.0f);
-    // Physical blocks remain a short prefix; ordinary free/free contacts use
-    // native MF storage, so production rows have at most one such block.
     int first_endpoint = 0;
     if (art_b >= 0 && is_free_rigid.data[art_b] != 0
         && (art_a < 0 || is_free_rigid.data[art_a] == 0)) first_endpoint = 1;
@@ -169,71 +354,19 @@ def _get_sparse_contact_response_kernel(
                     if (row >= row_count) continue;
                     const int response_offset = (row_offset + row) * support_capacity;
                     const float value = jacobian[row * $PLANE + node];
-                    row_dof.data[response_offset + count + node] = offset + node;
+                    row_dof.data[response_offset + count + node] = $DOF_CAST(offset + node);
                     row_factor.data[response_offset + count + node] = value;
-                    row_free_response.data[(row_offset + row) * row_free_response.shape[2] + count + node] = response.c[row];
+                    const int free_offset = (row_offset + row) * row_free_response.shape[2];
+                    row_free_response.data[free_offset + count + node] = response.c[row];
                     norm.c[row] += value * response.c[row];
                 }
             }
             count += 6;
+            free_count += 6;
         } else {
-            unsigned long long mask = 0;
-            if (art == art_a) mask |= mask_a;
-            if (art == art_b) mask |= mask_b;
-            for (int node = lane; node < $N; node += stride) {
-                const unsigned long long bit = 1ull << node;
-                if ((mask & bit) == 0) continue;
-                const int physical = permutation.data[node];
-                const auto motion = joint_S_s.data[start + physical];
-                const float velocity = v_hat.data[start + physical];
-#pragma unroll
-                for (int row = 0; row < 3; ++row) {
-                    if (row >= row_count) continue;
-                    float value = 0.0f;
-                    if (art == art_a && (mask_a & bit) != 0)
-                        value += jacobian_value(motion, angular_a_shared, row);
-                    if (art == art_b && (mask_b & bit) != 0)
-                        value -= jacobian_value(motion, angular_b_shared, row);
-                    jacobian[row * $PLANE + node] = value;
-                    incident.c[row] += value * velocity;
-                }
-            }
-#if defined(__CUDA_ARCH__)
-            __syncwarp(MASK);
-#endif
-            const long long factor_base = (long long)group * inverse_factor.shape[1];
-            for (int node = lane; node < $N; node += stride) {
-                const unsigned long long bit = 1ull << node;
-                if ((mask & bit) == 0) continue;
-                auto value = wp::vec3(0.0f);
-                const int begin = factor_row_offsets.data[node];
-                const int first = node - (factor_row_offsets.data[node + 1] - begin) + 1;
-                // Reverse DFS packs this row's columns into [first, node].
-                // Visit only supporting columns, including bit 63 without a shift by 64.
-                unsigned long long pending = mask & (~0ull << first) & (~0ull >> (63 - node));
-                while (pending != 0) {
-                    const int column = first_bit(pending);
-                    const int entry = begin + column - first;
-                    const float factor = inverse_factor.data[factor_base + entry];
-#pragma unroll
-                    for (int row = 0; row < 3; ++row) {
-                        if (row < row_count) value.c[row] += factor * jacobian[row * $PLANE + column];
-                    }
-                    pending &= pending - 1;
-                }
-                const int index = count + bit_count(mask & (bit - 1ull));
-#pragma unroll
-                for (int row = 0; row < 3; ++row) {
-                    if (row >= row_count) continue;
-                    const int response_offset = (row_offset + row) * support_capacity;
-                    row_dof.data[response_offset + index] = offset + node;
-                    row_factor.data[response_offset + index] = value.c[row];
-                    norm.c[row] += value.c[row] * value.c[row];
-                }
-            }
-            count += bit_count(mask);
+$TOPO_LOOKUP
+$ART_MASK_BLOCK
         }
-        // The next endpoint reuses the same group-local Jacobian storage.
 #if defined(__CUDA_ARCH__)
         __syncwarp(MASK);
 #endif
@@ -243,7 +376,7 @@ def _get_sparse_contact_response_kernel(
         if (row >= row_count) continue;
         const int response_offset = (row_offset + row) * support_capacity;
         for (int index = count + lane; index < support_capacity; index += stride) {
-            row_dof.data[response_offset + index] = -1;
+            row_dof.data[response_offset + index] = $DOF_CAST(-1);
             row_factor.data[response_offset + index] = 0.0f;
         }
 #if defined(__CUDA_ARCH__)
@@ -255,16 +388,21 @@ def _get_sparse_contact_response_kernel(
         if (lane == 0) {
             row_incident.data[row_offset + row] = incident.c[row];
             diagonal.data[row_offset + row] = norm.c[row];
+            row_free_count.data[row_offset + row] = static_cast<unsigned char>(free_count);
         }
     }
 """
     snippet = (
-        snippet.replace("$STORAGE", str(groups * 3 * scratch_size))
+        snippet.replace("$MASK_DECLS", mask_decls)
+        .replace("$TOPO_LOOKUP", topo_lookup)
+        .replace("$ART_MASK_BLOCK", art_mask_block)
+        .replace("$STORAGE", str(groups * 3 * scratch_size))
         .replace("$LANES", str(lanes))
         .replace("$SCRATCH", str(3 * scratch_size))
         .replace("$PLANE", str(scratch_size))
         .replace("$JACOBIAN", str(max(n, 6)))
         .replace("$N", str(n))
+        .replace("$DOF_CAST", dof_cast)
     )
 
     @wp.func_native(snippet)
@@ -285,16 +423,22 @@ def _get_sparse_contact_response_kernel(
         is_free_rigid: wp.array[int],
         articulation_world_dof_offset: wp.array[int],
         articulation_dof_start: wp.array[int],
-        body_dof_mask: wp.array[wp.uint64],
+        body_dof_mask_words: wp.array2d[wp.uint64],
         joint_S_s: wp.array[wp.spatial_vector],
-        permutation: wp.array[int],
-        factor_row_offsets: wp.array[int],
-        inverse_factor: wp.array2d[float],
+        art_sparse_topo_id: wp.array[int],
+        topo_dof_count: wp.array[int],
+        topo_perm_offset: wp.array[int],
+        topo_roff_offset: wp.array[int],
+        art_linv_offset: wp.array[wp.int64],
+        permutation_flat: wp.array[int],
+        factor_row_offsets_flat: wp.array[int],
+        inverse_factor_flat: wp.array[float],
         free_inverse_factor: wp.array3d[float],
         v_hat: wp.array[float],
-        row_dof: wp.array3d[int],
+        row_dof: wp.array3d[dof_wp_type],
         row_factor: wp.array3d[float],
         row_free_response: wp.array3d[float],
+        row_free_count: wp.array2d[wp.uint8],
         row_incident: wp.array2d[float],
         diagonal: wp.array2d[float],
     ): ...
@@ -321,21 +465,27 @@ def _get_sparse_contact_response_kernel(
         articulation_world_dof_offset: wp.array[int],
         articulation_dof_start: wp.array[int],
         articulation_origin: wp.array[wp.vec3],
-        body_dof_mask: wp.array[wp.uint64],
+        body_dof_mask_words: wp.array2d[wp.uint64],
         joint_S_s: wp.array[wp.spatial_vector],
         shape_body: wp.array[int],
         body_q: wp.array[wp.transform],
         contact_shared_anchor: int,
         contact_friction_shared_anchor: int,
         friction_patches: FrictionPatches,
-        permutation: wp.array[int],
-        factor_row_offsets: wp.array[int],
-        inverse_factor: wp.array2d[float],
+        art_sparse_topo_id: wp.array[int],
+        topo_dof_count: wp.array[int],
+        topo_perm_offset: wp.array[int],
+        topo_roff_offset: wp.array[int],
+        art_linv_offset: wp.array[wp.int64],
+        permutation_flat: wp.array[int],
+        factor_row_offsets_flat: wp.array[int],
+        inverse_factor_flat: wp.array[float],
         free_inverse_factor: wp.array3d[float],
         v_hat: wp.array[float],
-        row_dof: wp.array3d[int],
+        row_dof: wp.array3d[dof_wp_type],
         row_factor: wp.array3d[float],
         row_free_response: wp.array3d[float],
+        row_free_count: wp.array2d[wp.uint8],
         row_incident: wp.array2d[float],
         diagonal: wp.array2d[float],
     ):
@@ -343,7 +493,6 @@ def _get_sparse_contact_response_kernel(
         worker = tid // lanes
         total_contacts = wp.min(contact_count[0], contact_point0.shape[0])
         for c in range(worker, total_contacts, total_num_workers):
-            # A normal row and, for point friction or a surviving patch anchor, two friction rows.
             row_count = contact_base_rows(contact_slots_needed[c])
             if contact_path[c] != 0 or contact_slot[c] < 0 or row_count <= 0:
                 continue
@@ -378,7 +527,6 @@ def _get_sparse_contact_response_kernel(
                         direction = tangent0
                     elif row == 2:
                         direction = tangent1
-                    # Shared anchors and patch friction move the row's points as in the dense builder.
                     row_point_a, row_point_b = contact_row_points(
                         c,
                         row,
@@ -388,7 +536,6 @@ def _get_sparse_contact_response_kernel(
                         contact_friction_shared_anchor,
                         friction_patches,
                     )
-                    # J = [direction, (point - origin) x direction] dot motion.
                     wrench_a = wp.vec3(0.0)
                     wrench_b = wp.vec3(0.0)
                     if art_a >= 0 and articulation_response_dof_count[art_a] > 0:
@@ -416,27 +563,78 @@ def _get_sparse_contact_response_kernel(
                 is_free_rigid,
                 articulation_world_dof_offset,
                 articulation_dof_start,
-                body_dof_mask,
+                body_dof_mask_words,
                 joint_S_s,
-                permutation,
-                factor_row_offsets,
-                inverse_factor,
+                art_sparse_topo_id,
+                topo_dof_count,
+                topo_perm_offset,
+                topo_roff_offset,
+                art_linv_offset,
+                permutation_flat,
+                factor_row_offsets_flat,
+                inverse_factor_flat,
                 free_inverse_factor,
                 v_hat,
                 row_dof,
                 row_factor,
                 row_free_response,
+                row_free_count,
                 row_incident,
                 diagonal,
             )
 
-    contact_kernel.__name__ = f"populate_sparse_contact_response_{n}_{lanes}_{warps}"
+    tag = f"n{n}_mw{mw}_mt{int(multi_topology)}_l{lanes}_w{warps}_{'i16' if use_int16_dof else 'i32'}"
+    contact_kernel.__name__ = f"populate_sparse_contact_response_{tag}"
     contact_kernel.__qualname__ = contact_kernel.__name__
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(contact_kernel)
 
 
-@wp.func_native(
-    """
+@cache
+def _get_build_sparse_joint_limit_rows_kernel(*, mask_words: int = 1, use_int16_dof: bool = False) -> wp.Kernel:
+    """Build ordered limit rows and sparse responses supporting 1- or 2-word masks, row_free_count and int16 DOFs."""
+    mw = int(mask_words)
+    if mw not in (1, 2):
+        raise ValueError("mask_words must be 1 or 2")
+    dof_wp_type = wp.int16 if use_int16_dof else int
+    dof_cast = "static_cast<short>" if use_int16_dof else "static_cast<int>"
+    if mw == 1:
+        support_loop = """
+            const unsigned long long support_mask0 = dof_mask_words.data[selected_dof];
+            float norm = 0.0f;
+            for (int node = lane; node < dofs; node += width) {
+                const unsigned long long bit = 1ull << node;
+                if ((support_mask0 & bit) == 0) continue;
+                const int index = bit_count(support_mask0 & (bit - 1ull));
+                const int entry = factor_lookup.data[node * dofs + column];
+                const float value = entry >= 0 ? sign * inverse_factor.data[factor_base + entry] : 0.0f;
+                row_dof.data[response_offset + index] = $DOF_CAST(articulation_world_dof_offset.data[art] + node);
+                row_factor.data[response_offset + index] = value;
+                norm += value * value;
+            }
+            const int support_count = bit_count(support_mask0);"""
+    else:
+        support_loop = """
+            const int mask_stride = dof_mask_words.shape[1];
+            const unsigned long long support_mask0 = dof_mask_words.data[selected_dof * mask_stride];
+            const unsigned long long support_mask1 =
+                mask_stride > 1 ? dof_mask_words.data[selected_dof * mask_stride + 1] : 0ull;
+            const int pop0 = bit_count(support_mask0);
+            float norm = 0.0f;
+            for (int node = lane; node < dofs; node += width) {
+                const int word = node >> 6;
+                const unsigned long long bit = 1ull << (node & 63);
+                if (((word == 0 ? support_mask0 : support_mask1) & bit) == 0) continue;
+                const int index = word == 0 ? bit_count(support_mask0 & (bit - 1ull))
+                    : pop0 + bit_count(support_mask1 & (bit - 1ull));
+                const int entry = factor_lookup.data[node * dofs + column];
+                const float value = entry >= 0 ? sign * inverse_factor.data[factor_base + entry] : 0.0f;
+                row_dof.data[response_offset + index] = $DOF_CAST(articulation_world_dof_offset.data[art] + node);
+                row_factor.data[response_offset + index] = value;
+                norm += value * value;
+            }
+            const int support_count = pop0 + bit_count(support_mask1);"""
+
+    snippet = """
     const int group = tid >> 5;
     if (group >= group_to_art.shape[0]) return;
 #if defined(__CUDA_ARCH__)
@@ -478,7 +676,6 @@ def _get_sparse_contact_response_kernel(
             gap = side == 0 ? position - bound : bound - position;
             float reach = activation_gap.data[dof];
             if (activation_speed_scale > 0.0f) reach += activation_speed_scale * dt * fabsf(v_hat.data[dof]);
-            // |bound| >= MAXVAL (1e10) is the builder's unlimited axis: no row.
             active = fabsf(bound) < 1.0e10f && (side == 0 ? position <= bound + reach : position >= bound - reach);
         }
 #if defined(__CUDA_ARCH__)
@@ -489,7 +686,6 @@ def _get_sparse_contact_response_kernel(
             if (row_slot_mode == $ROW_SLOTS_ATOMIC) {
                 first_slot = atomicAdd(&slot_counter.data[world], active_count);
             } else {
-                // One warp owns the articulation; see reserve_world_row_slots.
                 first_slot = element_row_cursor.data[art];
                 element_row_cursor.data[art] = first_slot + active_count;
             }
@@ -506,13 +702,10 @@ def _get_sparse_contact_response_kernel(
             element_row_cursor.data[art] = first_slot + active;
         }
 #endif
-        // Visit the ballot in lane order, matching the existing lower/upper DOF order.
-        // A COUNT pass only advances the cursor.
         unsigned pending = row_slot_mode == $ROW_SLOTS_COUNT ? 0u : active_mask;
         int rank = 0;
         while (pending != 0) {
             const int row = first_slot + rank;
-            // The reservation above still counts every over-capacity row.
             if (row >= capacity) break;
 #if defined(__CUDA_ARCH__)
             const int source = __ffs(pending) - 1;
@@ -526,23 +719,11 @@ def _get_sparse_contact_response_kernel(
 #endif
             const float sign = selected_side == 0 ? 1.0f : -1.0f;
             const int column = inverse_permutation.data[selected_dof];
-            const unsigned long long support_mask = dof_mask.data[selected_dof];
             const int row_offset = world * capacity + row;
             const int response_offset = row_offset * support_capacity;
-            float norm = 0.0f;
-            for (int node = lane; node < dofs; node += width) {
-                const unsigned long long bit = 1ull << node;
-                if ((support_mask & bit) == 0) continue;
-                const int index = bit_count(support_mask & (bit - 1ull));
-                const int entry = factor_lookup.data[node * dofs + column];
-                const float value = entry >= 0 ? sign * inverse_factor.data[factor_base + entry] : 0.0f;
-                row_dof.data[response_offset + index] = articulation_world_dof_offset.data[art] + node;
-                row_factor.data[response_offset + index] = value;
-                norm += value * value;
-            }
-            const int support_count = bit_count(support_mask);
+$SUPPORT_LOOP
             for (int index = support_count + lane; index < support_capacity; index += width) {
-                row_dof.data[response_offset + index] = -1;
+                row_dof.data[response_offset + index] = $DOF_CAST(-1);
                 row_factor.data[response_offset + index] = 0.0f;
             }
 #if defined(__CUDA_ARCH__)
@@ -556,144 +737,122 @@ def _get_sparse_contact_response_kernel(
                 row_mu.data[row_offset] = 0.0f;
                 phi.data[row_offset] = selected_gap;
                 target_velocity.data[row_offset] = 0.0f;
+                row_free_count.data[row_offset] = 0;
             }
             pending &= pending - 1;
             ++rank;
         }
     }
-""".replace("$LIMIT_TYPE", str(PGS_CONSTRAINT_TYPE_JOINT_LIMIT))
-    .replace("$ROW_SLOTS_ATOMIC", str(ROW_SLOTS_ATOMIC))
-    .replace("$ROW_SLOTS_COUNT", str(ROW_SLOTS_COUNT))
-)
-def _build_sparse_joint_limit_rows(
-    tid: int,
-    group_to_art: wp.array[int],
-    art_to_world: wp.array[int],
-    articulation_world_dof_offset: wp.array[int],
-    articulation_dof_start: wp.array[int],
-    limit_q_index: wp.array[int],
-    joint_limit_lower: wp.array[float],
-    joint_limit_upper: wp.array[float],
-    joint_q: wp.array[float],
-    activation_gap: wp.array[float],
-    activation_speed_scale: float,
-    dt: float,
-    dof_mask: wp.array[wp.uint64],
-    inverse_permutation: wp.array[int],
-    factor_lookup: wp.array2d[int],
-    inverse_factor: wp.array2d[float],
-    v_hat: wp.array[float],
-    slot_counter: wp.array[int],
-    row_type: wp.array2d[int],
-    row_parent: wp.array2d[int],
-    row_mu: wp.array2d[float],
-    phi: wp.array2d[float],
-    target_velocity: wp.array2d[float],
-    row_dof: wp.array3d[int],
-    row_factor: wp.array3d[float],
-    row_incident: wp.array2d[float],
-    diagonal: wp.array2d[float],
-    row_slot_mode: int,
-    element_row_cursor: wp.array[int],
-): ...
-
-
-@wp.kernel(enable_backward=False)
-def build_sparse_joint_limit_rows(
-    group_to_art: wp.array[int],
-    art_to_world: wp.array[int],
-    articulation_world_dof_offset: wp.array[int],
-    articulation_dof_start: wp.array[int],
-    limit_q_index: wp.array[int],
-    joint_limit_lower: wp.array[float],
-    joint_limit_upper: wp.array[float],
-    joint_q: wp.array[float],
-    activation_gap: wp.array[float],
-    activation_speed_scale: float,
-    dt: float,
-    dof_mask: wp.array[wp.uint64],
-    inverse_permutation: wp.array[int],
-    factor_lookup: wp.array2d[int],
-    inverse_factor: wp.array2d[float],
-    v_hat: wp.array[float],
-    slot_counter: wp.array[int],
-    row_type: wp.array2d[int],
-    row_parent: wp.array2d[int],
-    row_mu: wp.array2d[float],
-    phi: wp.array2d[float],
-    target_velocity: wp.array2d[float],
-    row_dof: wp.array3d[int],
-    row_factor: wp.array3d[float],
-    row_incident: wp.array2d[float],
-    diagonal: wp.array2d[float],
-    row_slot_mode: int,
-    element_row_cursor: wp.array[int],
-):
-    """Build ordered limit rows and sparse responses with one warp per articulation.
-
-    Launch ``32 * group_count`` threads in blocks divisible by 32. Active row
-    reservations include over-capacity demand; writes stay within row capacity.
-    Reservations retain each articulation's lower/upper DOF order.
-    """
-    _build_sparse_joint_limit_rows(
-        wp.tid(),
-        group_to_art,
-        art_to_world,
-        articulation_world_dof_offset,
-        articulation_dof_start,
-        limit_q_index,
-        joint_limit_lower,
-        joint_limit_upper,
-        joint_q,
-        activation_gap,
-        activation_speed_scale,
-        dt,
-        dof_mask,
-        inverse_permutation,
-        factor_lookup,
-        inverse_factor,
-        v_hat,
-        slot_counter,
-        row_type,
-        row_parent,
-        row_mu,
-        phi,
-        target_velocity,
-        row_dof,
-        row_factor,
-        row_incident,
-        diagonal,
-        row_slot_mode,
-        element_row_cursor,
+"""
+    snippet = (
+        snippet.replace("$SUPPORT_LOOP", support_loop)
+        .replace("$LIMIT_TYPE", str(PGS_CONSTRAINT_TYPE_JOINT_LIMIT))
+        .replace("$ROW_SLOTS_ATOMIC", str(ROW_SLOTS_ATOMIC))
+        .replace("$ROW_SLOTS_COUNT", str(ROW_SLOTS_COUNT))
+        .replace("$DOF_CAST", dof_cast)
     )
 
+    @wp.func_native(snippet)
+    def limit_native(
+        tid: int,
+        group_to_art: wp.array[int],
+        art_to_world: wp.array[int],
+        articulation_world_dof_offset: wp.array[int],
+        articulation_dof_start: wp.array[int],
+        limit_q_index: wp.array[int],
+        joint_limit_lower: wp.array[float],
+        joint_limit_upper: wp.array[float],
+        joint_q: wp.array[float],
+        activation_gap: wp.array[float],
+        activation_speed_scale: float,
+        dt: float,
+        dof_mask_words: wp.array2d[wp.uint64],
+        inverse_permutation: wp.array[int],
+        factor_lookup: wp.array2d[int],
+        inverse_factor: wp.array2d[float],
+        v_hat: wp.array[float],
+        slot_counter: wp.array[int],
+        row_type: wp.array2d[int],
+        row_parent: wp.array2d[int],
+        row_mu: wp.array2d[float],
+        phi: wp.array2d[float],
+        target_velocity: wp.array2d[float],
+        row_dof: wp.array3d[dof_wp_type],
+        row_factor: wp.array3d[float],
+        row_free_count: wp.array2d[wp.uint8],
+        row_incident: wp.array2d[float],
+        diagonal: wp.array2d[float],
+        row_slot_mode: int,
+        element_row_cursor: wp.array[int],
+    ): ...
 
-@wp.kernel(enable_backward=False)
-def apply_sparse_factor_velocity(
-    group_to_art: wp.array[int],
-    art_to_world: wp.array[int],
-    articulation_world_dof_offset: wp.array[int],
-    articulation_dof_start: wp.array[int],
-    permutation: wp.array[int],
-    factor_lookup: wp.array2d[int],
-    inverse_factor: wp.array2d[float],
-    factor_velocity_delta: wp.array2d[float],
-    v_hat: wp.array[float],
-    v_out: wp.array[float],
-):
-    """Decode the factor-coordinate impulse once per world after its sweeps."""
-    group, column = wp.tid()
-    art = group_to_art[group]
-    world = art_to_world[art]
-    delta = float(0.0)
-    for row in range(column, permutation.shape[0]):
-        entry = factor_lookup[row, column]
-        if entry >= 0:
-            delta += (
-                inverse_factor[group, entry] * factor_velocity_delta[world, articulation_world_dof_offset[art] + row]
-            )
-    dof = articulation_dof_start[art] + permutation[column]
-    v_out[dof] = v_hat[dof] + delta
+    def limit_kernel(  # pragma: no cover - compiled by wp.kernel
+        group_to_art: wp.array[int],
+        art_to_world: wp.array[int],
+        articulation_world_dof_offset: wp.array[int],
+        articulation_dof_start: wp.array[int],
+        limit_q_index: wp.array[int],
+        joint_limit_lower: wp.array[float],
+        joint_limit_upper: wp.array[float],
+        joint_q: wp.array[float],
+        activation_gap: wp.array[float],
+        activation_speed_scale: float,
+        dt: float,
+        dof_mask_words: wp.array2d[wp.uint64],
+        inverse_permutation: wp.array[int],
+        factor_lookup: wp.array2d[int],
+        inverse_factor: wp.array2d[float],
+        v_hat: wp.array[float],
+        slot_counter: wp.array[int],
+        row_type: wp.array2d[int],
+        row_parent: wp.array2d[int],
+        row_mu: wp.array2d[float],
+        phi: wp.array2d[float],
+        target_velocity: wp.array2d[float],
+        row_dof: wp.array3d[dof_wp_type],
+        row_factor: wp.array3d[float],
+        row_free_count: wp.array2d[wp.uint8],
+        row_incident: wp.array2d[float],
+        diagonal: wp.array2d[float],
+        row_slot_mode: int,
+        element_row_cursor: wp.array[int],
+    ):
+        limit_native(
+            wp.tid(),
+            group_to_art,
+            art_to_world,
+            articulation_world_dof_offset,
+            articulation_dof_start,
+            limit_q_index,
+            joint_limit_lower,
+            joint_limit_upper,
+            joint_q,
+            activation_gap,
+            activation_speed_scale,
+            dt,
+            dof_mask_words,
+            inverse_permutation,
+            factor_lookup,
+            inverse_factor,
+            v_hat,
+            slot_counter,
+            row_type,
+            row_parent,
+            row_mu,
+            phi,
+            target_velocity,
+            row_dof,
+            row_factor,
+            row_free_count,
+            row_incident,
+            diagonal,
+            row_slot_mode,
+            element_row_cursor,
+        )
+
+    limit_kernel.__name__ = f"build_sparse_joint_limit_rows_mw{mw}_{'i16' if use_int16_dof else 'i32'}"
+    limit_kernel.__qualname__ = limit_kernel.__name__
+    return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(limit_kernel)
 
 
 @wp.kernel(enable_backward=False)
