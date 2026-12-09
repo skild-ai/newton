@@ -4121,9 +4121,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         The MJCF importer keeps a position actuator's ``dampratio`` unresolved, as a positive
         ``model.mujoco.actuator_biasprm[:, 2]``. Like MuJoCo's compiler and :class:`~newton.solvers.SolverMuJoCo`,
         each driven DOF gets ``kd = 2 * dampratio * sqrt(ke / w)``, where ``w`` is the DOF's diagonal entry of the
-        inverse joint-space inertia (armature included) at MuJoCo's ``qpos0``, with kinematic DOFs held fixed. The
-        placeholder is then consumed (``biasprm[2] = -kd``), as SolverMuJoCo does, so a later solver built on
-        the same model keeps these gains and respects later ``joint_target_kd`` edits.
+        inverse joint-space inertia (including joint and joint-actuator armature) at MuJoCo's ``qpos0``, with kinematic
+        DOFs held fixed. Consuming the selected row's placeholder (``biasprm[2] = -kd``) lets a later solver
+        keep these gains and respect subsequent ``joint_target_kd`` edits.
         """
         model = self.model
         attrs = getattr(model, "mujoco", None)
@@ -4148,22 +4148,23 @@ class SolverSteel(SolverBase, CouplingInterface):
         kd = model.joint_target_kd.numpy()
         kinematic = self._kinematic_dof_mask_host
 
-        drives: list[tuple[int, int, float]] = []
-        for row in range(row_count):
-            ratio = float(biasprm[row, 2])
-            if (
-                ratio <= 0.0
-                or int(ctrl_source[row]) != int(SolverMuJoCo.CtrlSource.JOINT_TARGET)
-                or int(trntype[row]) != int(SolverMuJoCo.TrnType.JOINT)
-                or (ctrl_type is not None and int(ctrl_type[row]) == int(SolverMuJoCo.CtrlType.VELOCITY))
-                # Position-like actuators only (gain kp, bias -kp), as MuJoCo's compiler requires.
-                or abs(float(gainprm[row, 0]) + float(biasprm[row, 1])) > 1e-12 * max(1.0, abs(float(gainprm[row, 0])))
-            ):
-                continue
+        # SolverMuJoCo rebuilds at most one position and one velocity target per DOF, using the last source row.
+        targets: dict[tuple[int, bool], int] = {}
+        for row in np.flatnonzero(
+            (ctrl_source == SolverMuJoCo.CtrlSource.JOINT_TARGET) & (trntype == SolverMuJoCo.TrnType.JOINT)
+        ):
             dof = int(trnid[row, 0])
-            if dof < 0 or dof >= model.joint_dof_count:
-                continue
-            drives.append((row, dof, ratio))
+            if 0 <= dof < model.joint_dof_count:
+                velocity = ctrl_type is not None and ctrl_type[row] == SolverMuJoCo.CtrlType.VELOCITY
+                targets[dof, velocity] = row
+
+        drives: list[tuple[int, int, float]] = []
+        for (dof, velocity), row in targets.items():
+            ratio = float(biasprm[row, 2])
+            kp = float(gainprm[row, 0])
+            # Position-like actuators only (gain kp, bias -kp), as MuJoCo's compiler requires.
+            if not velocity and ratio > 0.0 and abs(kp + float(biasprm[row, 1])) <= 1e-12 * max(1.0, abs(kp)):
+                drives.append((row, dof, ratio))
         if not drives:
             return
 
@@ -4184,6 +4185,35 @@ class SolverSteel(SolverBase, CouplingInterface):
         state = model.state()
         eval_fk(model, wp.array(q0, dtype=float, device=model.device), model.joint_qd, state)
         mass_matrix = eval_mass_matrix(model, state).numpy().astype(np.float64)
+        # eval_mass_matrix includes joint armature. Each joint actuator also contributes gear² times its armature
+        # before inversion, even when another joint in the same articulation is the one with a damping ratio.
+        actuator_armature = getattr(attrs, "actuator_armature", None)
+        if actuator_armature is not None:
+            armature = actuator_armature.numpy()
+            gear_array = getattr(attrs, "actuator_gear", None)
+            gear = gear_array.numpy()[:, 0] if gear_array is not None else None
+            active_target_rows = set(targets.values())
+            joint_transmission = (trntype == SolverMuJoCo.TrnType.JOINT) | (
+                trntype == SolverMuJoCo.TrnType.JOINT_IN_PARENT
+            )
+            for row in np.flatnonzero((armature != 0.0) & joint_transmission):
+                dof = int(trnid[row, 0])
+                if not 0 <= dof < model.joint_dof_count or (
+                    ctrl_source[row] == SolverMuJoCo.CtrlSource.JOINT_TARGET and row not in active_target_rows
+                ):
+                    continue
+                joint = int(np.searchsorted(joint_qd_start, dof, side="right")) - 1
+                art = int(joint_articulation[joint])
+                if art < 0:
+                    continue
+                end = (
+                    int(joint_qd_start[joint + 1]) if joint_type[joint] in (JointType.BALL, JointType.FREE) else dof + 1
+                )
+                indices = np.arange(dof, end) - joint_qd_start[articulation_start[art]]
+                # The MJCF importer already folds scalar joint-target gear into armature and sets its gear to one.
+                mass_matrix[art, indices, indices] += float(armature[row]) * (
+                    float(gear[row]) ** 2 if gear is not None else 1.0
+                )
         # Per articulation: its first DOF and the diagonal of the inverse inertia over dynamic DOFs.
         inverse_weight: dict[int, tuple[int, np.ndarray]] = {}
 

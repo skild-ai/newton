@@ -65,6 +65,39 @@ def test_coupled_chain_with_gear_matches_native_compile_in_every_world(test, dev
     np.testing.assert_allclose(model.joint_target_kd.numpy().reshape(2, 2), [expected, expected], rtol=1e-5)
 
 
+def test_actuator_armature_in_coupled_chain(test, device):
+    """Include armature from geared joint transmissions before inverting the coupled mass matrix."""
+    for actuator in (
+        '<position joint="j2" kp="30" kv="5" gear="2" armature="1"/>',
+        '<motor joint="j2" gear="-2" armature="1"/>',
+    ):
+        with test.subTest(actuator=actuator):
+            xml = _CHAIN.replace('<position joint="j2" kp="30" dampratio="0.5" gear="2"/>', actuator)
+            model = _model(xml, device, worlds=2)
+            SolverSteel(model)
+            np.testing.assert_allclose(model.joint_target_kd.numpy()[::2], _native_kv(xml)[0], rtol=1e-5)
+
+
+def test_shared_target_damping_is_independent_of_solver_order(test, device):
+    """Resolve actuator armature and duplicate position drives identically in either construction order."""
+    from newton.solvers import SolverMuJoCo  # noqa: PLC0415
+
+    fixed = _FLOATING.replace("<freejoint/>", "")
+    for xml, gear in (
+        (fixed.replace('dampratio="0.7"', 'dampratio="0.7" armature="1"'), 1.0),
+        (fixed.replace('dampratio="0.7"', 'dampratio="0.7" armature="1" gear="2"'), 2.0),
+        (fixed.replace("</actuator>", '<position name="second" joint="j1" kp="100" dampratio="0.2"/></actuator>'), 1.0),
+    ):
+        expected = _native_kv(xml)[-1] * gear**2
+        for order in ((SolverSteel, SolverMuJoCo), (SolverMuJoCo, SolverSteel)):
+            with test.subTest(xml=xml, first=order[0].__name__):
+                model = _model(xml, device)
+                for solver in order:
+                    solver(model)
+                    np.testing.assert_allclose(model.joint_target_kd.numpy(), expected, rtol=1e-5)
+                    np.testing.assert_allclose(model.mujoco.actuator_biasprm.numpy()[-1, 2], -expected, rtol=1e-5)
+
+
 def test_hinges_combined_into_one_joint_keep_their_own_ratio(test, device):
     model = _model(_COMBINED, device)
     test.assertEqual(model.joint_count, 1)
@@ -166,6 +199,11 @@ for _name, _func in (
     ),
     ("test_resolved_drive_steps_like_explicit_damping", test_resolved_drive_steps_like_explicit_damping),
     ("test_kinematic_root_is_held_fixed", test_kinematic_root_is_held_fixed),
+    ("test_actuator_armature_in_coupled_chain", test_actuator_armature_in_coupled_chain),
+    (
+        "test_shared_target_damping_is_independent_of_solver_order",
+        test_shared_target_damping_is_independent_of_solver_order,
+    ),
     ("test_authored_damping_wins", test_authored_damping_wins),
     ("test_massless_joint_is_rejected", test_massless_joint_is_rejected),
 ):
