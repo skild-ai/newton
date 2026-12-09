@@ -6051,17 +6051,17 @@ def _sym3_eig_rows(G: wp.mat33) -> wp.mat33:
 
 @wp.func
 def _rotate_rows(E: wp.mat33, v: wp.vec3) -> wp.vec3:
-    """Return ``E v``, where a non-finite component sums only the nonzero weights of its row.
+    """Return ``E v``, where a zero weight drops its component of ``v``.
 
     So a NaN along a direction that a row does not weigh, such as an inert world axis, stays out of that row.
     """
-    r = E * v
+    r = wp.vec3(0.0)
     for i in range(3):
-        if not wp.isfinite(r[i]):
-            r[i] = 0.0
-            for j in range(3):
-                if E[i, j] != 0.0:
-                    r[i] += E[i, j] * v[j]
+        w = wp.vec3(E[i, 0], E[i, 1], E[i, 2])
+        x = wp.vec3(
+            wp.where(w[0] != 0.0, v[0], 0.0), wp.where(w[1] != 0.0, v[1], 0.0), wp.where(w[2] != 0.0, v[2], 0.0)
+        )
+        r[i] = wp.dot(w, x)
     return r
 
 

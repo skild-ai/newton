@@ -766,10 +766,8 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
     // them along the world axes, so (phi, target) of the group are world vectors and rotate with E.
     // Then one Jacobi rotation of the two smaller rows, from the Gram matrix of those rows turned into the eigenbasis,
     // so a weak live row and a null one are told apart (see kernels.rebasis_connect_rows_for_size).
-    // A non-finite rotated value sums only the nonzero weights of its row, as kernels._rotate_rows.
-    auto live_dot = [](const float* w, float a, float b, float c) {{
-        return (w[0] != 0.0f ? w[0] * a : 0.0f) + (w[1] != 0.0f ? w[1] * b : 0.0f) + (w[2] != 0.0f ? w[2] * c : 0.0f);
-    }};
+    // A zero weight drops its component of (phi, target), as kernels._rotate_rows.
+    auto live = [](float w, float x) {{ return w != 0.0f ? x : 0.0f; }};
     for (int grp = 0; grp < (rows == 6 ? 2 : 1); grp++) {{
         float g6[6] = {{0.f, 0.f, 0.f, 0.f, 0.f, 0.f}};
         #pragma unroll
@@ -819,10 +817,9 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
         const float t0 = tg[b0], t1 = tg[b0 + 1], t2 = tg[b0 + 2];
         for (int i = 0; i < 3; i++) {{
             ed[b0 + i][0] = Eg[i][0]; ed[b0 + i][1] = Eg[i][1]; ed[b0 + i][2] = Eg[i][2];
-            ph[b0 + i] = Eg[i][0] * p0 + Eg[i][1] * p1 + Eg[i][2] * p2;
-            tg[b0 + i] = Eg[i][0] * t0 + Eg[i][1] * t1 + Eg[i][2] * t2;
-            if (!wp::isfinite(ph[b0 + i])) ph[b0 + i] = live_dot(Eg[i], p0, p1, p2);
-            if (!wp::isfinite(tg[b0 + i])) tg[b0 + i] = live_dot(Eg[i], t0, t1, t2);
+            const float* w = Eg[i];
+            ph[b0 + i] = w[0] * live(w[0], p0) + w[1] * live(w[1], p1) + w[2] * live(w[2], p2);
+            tg[b0 + i] = w[0] * live(w[0], t0) + w[1] * live(w[1], t1) + w[2] * live(w[2], t2);
         }}
     }}
 """
@@ -857,13 +854,8 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
         for (int q = 0; q < 3; q++) {{ e3[q] = c * ed[3][q] + s * ed[4][q]; e4[q] = -s * ed[3][q] + c * ed[4][q]; }}
         for (int q = 0; q < 3; q++) {{ ed[3][q] = e3[q]; ed[4][q] = e4[q]; }}
         const float p3 = ph[3], p4 = ph[4], t3 = tg[3], t4 = tg[4];
-        ph[3] = c * p3 + s * p4; ph[4] = -s * p3 + c * p4;
-        tg[3] = c * t3 + s * t4; tg[4] = -s * t3 + c * t4;
-        const float h3[3] = {{c, s, 0.0f}}, h4[3] = {{-s, c, 0.0f}};
-        if (!wp::isfinite(ph[3])) ph[3] = live_dot(h3, p3, p4, 0.0f);
-        if (!wp::isfinite(ph[4])) ph[4] = live_dot(h4, p3, p4, 0.0f);
-        if (!wp::isfinite(tg[3])) tg[3] = live_dot(h3, t3, t4, 0.0f);
-        if (!wp::isfinite(tg[4])) tg[4] = live_dot(h4, t3, t4, 0.0f);
+        ph[3] = c * live(c, p3) + s * live(s, p4); ph[4] = -s * live(s, p3) + c * live(c, p4);
+        tg[3] = c * live(c, t3) + s * live(s, t4); tg[4] = -s * live(s, t3) + c * live(c, t4);
     }}
 """
     # A row's entry on a support DOF is e . (point velocity at the parent's lever arm), minus e . (at the child's),
