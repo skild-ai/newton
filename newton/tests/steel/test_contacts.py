@@ -4845,6 +4845,37 @@ def test_nesterov_momentum_keeps_a_split_mimic_star_stable(test, device):
     test.assertGreater(spread(False, 150)[0], 1.0)
 
 
+def test_nesterov_momentum_mimic_coupling_tolerates_a_singular_mass_matrix(test, device):
+    """Pair the sweeps of a star whose articulation also holds a massless slider outside its rows."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    inertia = wp.mat33(np.eye(3, dtype=np.float32) * 1.0e-3)
+    joints = []
+    for i in range(8):
+        massless = i == 7
+        link = builder.add_link(
+            mass=0.0 if massless else 1.0, inertia=wp.mat33(0.0) if massless else inertia, lock_inertia=True
+        )
+        joints.append(builder.add_joint_prismatic(parent=-1, child=link, axis=(1.0, 0.0, 0.0), armature=0.0))
+    builder.add_articulation(joints)
+    for joint in joints[1:7]:
+        builder.set_joint_mimic(joint, joints[0])
+    model = builder.finalize(device=device)
+
+    # The mass matrix has no inverse, so the six rows count as fully coupled.
+    solver = SolverSteel(model, iterations=16, nesterov_momentum=True)
+    test.assertTrue(solver._symmetric_momentum)
+    test.assertEqual(solver._world_symmetric_momentum.numpy().tolist(), [1])
+    s0, s1 = model.state(), model.state()
+    s0.joint_qd.assign(np.array([1.0, -1.0, 0.5, -0.5, 0.25, -0.25, 0.75, 0.0], dtype=np.float32))
+    newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+    for _ in range(8):
+        solver.step(s0, s1, model.control(), None, 1.0 / 60.0)
+        s0, s1 = s1, s0
+    qd = s0.joint_qd.numpy()
+    test.assertTrue(np.isfinite(qd).all())
+    test.assertLess(float(np.max(np.abs(qd[1:7] - qd[0]))), 1.0e-3)
+
+
 def test_nesterov_momentum_mimic_star_is_per_world(test, device):
     """A mimic star in one world must not change an independent chain world's numerical result."""
     inertia = wp.mat33(np.eye(3, dtype=np.float32) * 1.0e-3)
@@ -5132,6 +5163,7 @@ for _name in (
     "test_nesterov_momentum_keeps_a_mass_ratio_stack_standing",
     "test_nesterov_momentum_keeps_a_large_mimic_star_stable",
     "test_nesterov_momentum_keeps_a_split_mimic_star_stable",
+    "test_nesterov_momentum_mimic_coupling_tolerates_a_singular_mass_matrix",
     "test_nesterov_momentum_mimic_star_is_per_world",
     "test_nesterov_momentum_tracks_runtime_equality_enabled",
     "test_nesterov_momentum_deferred_rebuild_cadence_is_per_world",

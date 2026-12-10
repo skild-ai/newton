@@ -31,7 +31,13 @@ from ...sim import (
     State,
     StateFlags,
 )
-from ...sim.articulation import eval_fk, eval_jacobian, eval_mass_matrix
+from ...sim.articulation import (
+    eval_articulation_body_inertia_about_root,
+    eval_articulation_motion_subspace,
+    eval_fk,
+    eval_jacobian,
+    eval_mass_matrix,
+)
 from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT, ShapeFrictionMode
 from ...utils.deprecation import warn_deprecation
 from ..coupled.interface import CouplingInterface
@@ -5720,7 +5726,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         """Return the coupled row pairs of the articulations with ``MIMIC_STAR_MIN_ROWS`` or more mimic rows.
 
         A pair's weight is ``|D_ij| / sqrt(D_ii D_jj)`` for ``D = J H^-1 J^T`` at the model's initial configuration and
-        coefficients, in units of ``1 / MIMIC_COUPLING_SCALE``.
+        coefficients, in units of ``1 / MIMIC_COUPLING_SCALE``. Rows of an articulation whose ``H`` is singular count
+        as fully coupled.
         """
         pairs: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
         order = np.argsort(row_art, kind="stable")
@@ -5728,43 +5735,105 @@ class SolverSteel(SolverBase, CouplingInterface):
         candidates = counts >= MIMIC_STAR_MIN_ROWS
         # Only Nesterov momentum reads the coupling.
         if self._nesterov_momentum and np.any(candidates):
+            device = model.device
             mask = np.zeros(model.articulation_count, dtype=bool)
             mask[arts[candidates]] = True
+            mask_device = wp.array(mask, dtype=wp.bool, device=device)
             state = model.state()
             eval_fk(model, model.joint_q, model.joint_qd, state)
-            mass_matrix = eval_mass_matrix(
-                model, state, mask=wp.array(mask, dtype=wp.bool, device=model.device)
-            ).numpy()
-            # The solve's armature replaces the authored one: kinematic DOFs carry a large one.
-            armature_delta = self._joint_armature_device.numpy()[: model.joint_dof_count].astype(
-                np.float64
-            ) - model.joint_armature.numpy().astype(np.float64)
+            # H = sum over bodies of J_b^T I_b J_b, from per-DOF motion subspaces and per-body inertias about the root.
+            joint_S_s = wp.zeros(max(model.joint_dof_count, 1), dtype=wp.spatial_vector, device=device)
+            body_I = wp.zeros((max(model.body_count, 1), 6, 6), dtype=float, device=device)
+            wp.launch(
+                eval_articulation_motion_subspace,
+                dim=model.joint_count,
+                inputs=[
+                    model.joint_articulation,
+                    mask_device,
+                    model.joint_type,
+                    model.joint_parent,
+                    model.joint_child,
+                    model.joint_q_start,
+                    model.joint_qd_start,
+                    model.joint_X_p,
+                    model.joint_axis,
+                    model.joint_q,
+                    model.joint_dof_dim,
+                    state.body_q,
+                    model.body_com,
+                ],
+                outputs=[joint_S_s],
+                device=device,
+            )
+            wp.launch(
+                eval_articulation_body_inertia_about_root,
+                dim=(model.joint_count, 6),
+                inputs=[
+                    model.joint_articulation,
+                    model.articulation_start,
+                    mask_device,
+                    model.joint_child,
+                    model.body_inertia,
+                    model.body_mass,
+                    model.body_com,
+                    state.body_q,
+                ],
+                outputs=[body_I],
+                device=device,
+            )
+            motion = joint_S_s.numpy().astype(np.float64)
+            body_inertia = body_I.numpy().astype(np.float64)
+            body_q = state.body_q.numpy()
+            armature = self._joint_armature_device.numpy().astype(np.float64)
             articulation_start = model.articulation_start.numpy()
             joint_qd_start = model.joint_qd_start.numpy()
+            joint_child = model.joint_child.numpy()
+            joint_ancestor = model.joint_ancestor.numpy()
             tree_end = self._model_plan.articulation_joint_end
-            # Replicated worlds share one evaluation.
+            # Identical articulations reuse one host solve.
             weights_by_key: dict[bytes, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
             for art, start, count in zip(arts[candidates], first[candidates], counts[candidates], strict=True):
                 rows = order[start : start + count]
-                dof_start = int(joint_qd_start[articulation_start[art]])
-                dof_count = int(joint_qd_start[tree_end[art]]) - dof_start
+                joint_start, joint_end = int(articulation_start[art]), int(tree_end[art])
+                dof_start = int(joint_qd_start[joint_start])
+                dof_count = int(joint_qd_start[joint_end]) - dof_start
                 local0, local1 = dof0[rows] - dof_start, dof1[rows] - dof_start
                 if min(local0.min(), local1.min()) < 0 or max(local0.max(), local1.max()) >= dof_count:
                     continue
-                h = mass_matrix[art, :dof_count, :dof_count].astype(np.float64) + np.diag(
-                    armature_delta[dof_start : dof_start + dof_count]
-                )
+                # Motion subspaces about the root body origin, as the composite rigid body algorithm takes them.
+                dofs = slice(dof_start, dof_start + dof_count)
+                origin = body_q[joint_child[joint_start], :3].astype(np.float64)
+                subspace = motion[dofs].copy()
+                subspace[:, :3] += np.cross(subspace[:, 3:], origin)
+                # path[k, d]: DOF d moves the child body of tree joint k.
+                path = np.zeros((joint_end - joint_start, dof_count))
+                for k in range(joint_end - joint_start):
+                    a = joint_start + k
+                    while a >= joint_start:
+                        path[k, joint_qd_start[a] - dof_start : joint_qd_start[a + 1] - dof_start] = 1.0
+                        a = int(joint_ancestor[a])
+                jacobian_bodies = path[:, None, :] * subspace.T[None, :, :]
+                inertia = body_inertia[joint_child[joint_start:joint_end]]
+                h = np.einsum("bki,bkl,blj->ij", jacobian_bodies, inertia, jacobian_bodies)
+                h[np.diag_indices(dof_count)] += armature[dofs]
                 key = b"".join(a.tobytes() for a in (h, local0, local1, coefficient[rows]))
                 if key not in weights_by_key:
-                    jacobian = np.zeros((count, dof_count))
-                    jacobian[np.arange(count), local0] = 1.0
-                    jacobian[np.arange(count), local1] -= coefficient[rows]
-                    delassus = jacobian @ np.linalg.solve(h, jacobian.T)
-                    scale = np.sqrt(np.clip(np.diag(delassus), 0.0, None))
                     row0, row1 = np.triu_indices(count, 1)
-                    norm = scale[row0] * scale[row1]
-                    cosine = np.divide(np.abs(delassus[row0, row1]), norm, out=np.zeros_like(norm), where=norm > 0.0)
-                    weight = np.rint(np.minimum(cosine, 1.0) * MIMIC_COUPLING_SCALE).astype(np.int64)
+                    weight = np.full(row0.shape, MIMIC_COUPLING_SCALE, dtype=np.int64)
+                    try:
+                        factor = np.linalg.cholesky(h)
+                    except np.linalg.LinAlgError:
+                        factor = None
+                    if factor is not None:
+                        jacobian = np.zeros((count, dof_count))
+                        jacobian[np.arange(count), local0] = 1.0
+                        jacobian[np.arange(count), local1] -= coefficient[rows]
+                        response = np.linalg.solve(factor, jacobian.T)
+                        delassus = response.T @ response
+                        scale = np.sqrt(np.diag(delassus))
+                        norm = scale[row0] * scale[row1]
+                        cosine = np.divide(np.abs(delassus[row0, row1]), norm, out=np.ones_like(norm), where=norm > 0.0)
+                        weight = np.rint(np.minimum(cosine, 1.0) * MIMIC_COUPLING_SCALE).astype(np.int64)
                     keep = weight > 0
                     weights_by_key[key] = (row0[keep], row1[keep], weight[keep])
                 row0, row1, weight = weights_by_key[key]
