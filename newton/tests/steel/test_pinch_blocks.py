@@ -28,7 +28,12 @@ def _gripper(b, x, y, z, *, opening=0.012, squeeze=0.006, pad=0.006, fingers=(-1
     """A hand welded to the world at (x, y, z) with prismatic fingers along +-y whose pad faces are driven to
     ``opening - squeeze`` from the centre (inside the held object's surface, so they squeeze it); with ``tip`` each
     finger ends in a sphere of radius ``pad`` touching at one point. Returns the finger bodies."""
-    hand = b.add_link(xform=wp.transform(wp.vec3(x, y, z + 0.06), wp.quat_identity()), mass=0.65, label=f"{label}_hand")
+    hand = b.add_link(
+        xform=wp.transform(wp.vec3(x, y, z + 0.06), wp.quat_identity()),
+        mass=0.65,
+        inertia=wp.mat33(np.eye(3) * 1.0e-3),
+        label=f"{label}_hand",
+    )
     joints = [b.add_joint_fixed(-1, hand, parent_xform=wp.transform(wp.vec3(x, y, z + 0.06), wp.quat_identity()))]
     bodies = []
     for side in fingers:
@@ -143,7 +148,11 @@ def scene_flat_pads(b):
 
 def _pusher(b, x, y, z, *, press=0.004, mass=0.3, pad=0.006):
     """A pad on a vertical prismatic joint from a hand welded at (x, y, z + 0.06), driven ``press`` below z."""
-    hand = b.add_link(xform=wp.transform(wp.vec3(x, y, z + 0.06), wp.quat_identity()), mass=0.65)
+    hand = b.add_link(
+        xform=wp.transform(wp.vec3(x, y, z + 0.06), wp.quat_identity()),
+        mass=0.65,
+        inertia=wp.mat33(np.eye(3) * 1.0e-3),
+    )
     joints = [b.add_joint_fixed(-1, hand, parent_xform=wp.transform(wp.vec3(x, y, z + 0.06), wp.quat_identity()))]
     pusher = b.add_link(xform=wp.transform(wp.vec3(x, y, z - press), wp.quat_identity()), mass=mass,
                         inertia=wp.mat33(np.eye(3) * 1e-4))  # fmt: skip
@@ -170,7 +179,11 @@ def scene_press_on_table(b):
 def scene_tripod(b):
     """Three fingers 120 degrees apart around a light free cylinder: one block. No two normals are more than 120
     degrees apart, but together they press from all sides (the convex hull of the normals holds the origin)."""
-    hand = b.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.16), wp.quat_identity()), mass=0.65)
+    hand = b.add_link(
+        xform=wp.transform(wp.vec3(0.0, 0.0, 0.16), wp.quat_identity()),
+        mass=0.65,
+        inertia=wp.mat33(np.eye(3) * 1.0e-3),
+    )
     joints = [b.add_joint_fixed(-1, hand, parent_xform=wp.transform(wp.vec3(0.0, 0.0, 0.16), wp.quat_identity()))]
     radius, squeeze = 0.01, 0.002
     fingers = []
@@ -398,7 +411,11 @@ def _box_on_ground(device, press=0.004):
     b = newton.ModelBuilder()
     b.rigid_gap = 0.002
     z = 0.01
-    hand = b.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, z + 0.06), wp.quat_identity()), mass=0.65)
+    hand = b.add_link(
+        xform=wp.transform(wp.vec3(0.0, 0.0, z + 0.06), wp.quat_identity()),
+        mass=0.65,
+        inertia=wp.mat33(np.eye(3) * 1.0e-3),
+    )
     lift = newton.ModelBuilder.JointDofConfig(axis=(0.0, 0.0, -1.0), limit_lower=-0.05, limit_upper=0.05,
                                               target_q=press, target_ke=2500.0, target_kd=30.0, armature=0.01,
                                               effort_limit=35.0, actuator_mode=newton.JointTargetMode.POSITION)  # fmt: skip
