@@ -744,5 +744,55 @@ add_function_test(
 )
 
 
+def test_convex_contact_shallow_bevelled_support(test, device):
+    """Give a hull resting on a wide hull with shallow rim bevels its whole face, not one contact."""
+    # A 1.5 m x 0.7 m slab hull whose top rim drops along a 6 mm bevel. A bevel flatter than the
+    # 2 deg support tilt makes the tilted samples land on the rim, below the top; a 5 cm box hull
+    # just above the top (inside the contact gap) must still get one contact per bottom corner.
+    top = 0.034
+    hx, hy, width = 0.75, 0.35, 0.006
+    cube = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]) * 0.025
+    for bevel_deg, swap in ((0.5, False), (1.5, False), (0.5, True)):
+        drop = width * math.tan(math.radians(bevel_deg))
+        slab = [[sx * hx, sy * hy, 0.0] for sx in (-1, 1) for sy in (-1, 1)]
+        slab += [[sx * (hx - width), sy * (hy - width), top] for sx in (-1, 1) for sy in (-1, 1)]
+        slab += [[sx * hx, sy * (hy - width), top - drop] for sx in (-1, 1) for sy in (-1, 1)]
+        slab += [[sx * (hx - width), sy * hy, top - drop] for sx in (-1, 1) for sy in (-1, 1)]
+        slab_mesh = newton.Mesh(np.array(slab), [0, 1, 2], compute_inertia=False).compute_convex_hull()
+        cube_mesh = newton.Mesh(cube, [0, 1, 2], compute_inertia=False).compute_convex_hull()
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        cfg = builder.ShapeConfig(margin=0.0, gap=0.005)
+        separation = 5.0e-4
+        body = builder.add_body(
+            xform=wp.transform(
+                wp.vec3(0.1, 0.0, top + 0.025 + separation), wp.quat_from_axis_angle(wp.vec3(0, 0, 1), 0.3)
+            )
+        )
+        if swap:
+            builder.add_shape_convex_hull(body, mesh=cube_mesh, cfg=cfg)
+        builder.add_shape_convex_hull(-1, mesh=slab_mesh, cfg=cfg)
+        if not swap:
+            builder.add_shape_convex_hull(body, mesh=cube_mesh, cfg=cfg)
+        model = builder.finalize(device=device)
+        state = model.state()
+        with test.subTest(bevel_deg=bevel_deg, swap=swap):
+            pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
+            contacts = pipeline.contacts()
+            pipeline.collide(state, contacts)
+            count = int(contacts.rigid_contact_count.numpy()[0])
+            test.assertEqual(count, 4)
+            distances = wp.empty(contacts.rigid_contact_max, dtype=float, device=device)
+            newton.eval_rigid_contact_kinematics(model, state, contacts, out_distance=distances)
+            np.testing.assert_allclose(distances.numpy()[:count], separation, atol=1.0e-6)
+
+
+add_function_test(
+    TestConvexContactWitness,
+    "test_convex_contact_shallow_bevelled_support",
+    test_convex_contact_shallow_bevelled_support,
+    devices=get_test_devices(),
+)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
