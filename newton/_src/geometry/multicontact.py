@@ -36,11 +36,18 @@ MAX_CLIP_VERTEX_MERGE_DISTANCE = 0.0031622776601683794
 TILT_ANGLE_RAD = wp.static(2.0 * math.pi / 180.0)
 SIN_TILT_ANGLE = wp.static(math.sin(TILT_ANGLE_RAD))
 COS_TILT_ANGLE = wp.static(math.cos(TILT_ANGLE_RAD))
-# A face whose rim is bevelled flatter than the tilt above hides behind the bevel: the tilted
-# samples land on the rim, below the face. Such a feature is sampled again at this tilt.
-FINE_TILT_ANGLE_RAD = wp.static(0.05 * math.pi / 180.0)
-SIN_FINE_TILT_ANGLE = wp.static(math.sin(FINE_TILT_ANGLE_RAD))
-COS_FINE_TILT_ANGLE = wp.static(math.cos(FINE_TILT_ANGLE_RAD))
+
+# Precomputed cos/sin for 5 evenly spaced pentagonal angles (0, 72, 144, 216, 288 deg).
+PENT_COS_0 = wp.static(1.0)
+PENT_SIN_0 = wp.static(0.0)
+PENT_COS_1 = wp.static(math.cos(2.0 * math.pi / 5.0))
+PENT_SIN_1 = wp.static(math.sin(2.0 * math.pi / 5.0))
+PENT_COS_2 = wp.static(math.cos(4.0 * math.pi / 5.0))
+PENT_SIN_2 = wp.static(math.sin(4.0 * math.pi / 5.0))
+PENT_COS_3 = wp.static(math.cos(6.0 * math.pi / 5.0))
+PENT_SIN_3 = wp.static(math.sin(6.0 * math.pi / 5.0))
+PENT_COS_4 = wp.static(math.cos(8.0 * math.pi / 5.0))
+PENT_SIN_4 = wp.static(math.sin(8.0 * math.pi / 5.0))
 
 COS_DEEPEST_CONTACT_THRESHOLD_ANGLE = wp.static(math.cos(0.1 * math.pi / 180.0))
 
@@ -66,6 +73,7 @@ FACE_CLIP_DEPTH_TOLERANCE = wp.constant(1.0e-4)
 # Sampled support points of one shape (one row per sample) and their contact distances.
 _SamplePoints = wp.types.matrix(shape=(5, 3), dtype=wp.float32)
 _SampleDistances = wp.types.vector(length=5, dtype=wp.float32)
+_SampleIndices = wp.types.vector(length=5, dtype=int)
 
 
 @wp.func
@@ -1008,41 +1016,229 @@ def add_contact_feature_point(
 
 
 @wp.func
-def point_in_sample_polygon(polygon: wp.array[wp.vec2f], count: int, query: wp.vec2) -> bool:
-    """Whether a point lies in or on a convex polygon of support samples, given in angular order."""
-    if count < 3:
-        return False
-    positive = bool(False)
-    negative = bool(False)
-    for i in range(count):
-        area = signed_area(polygon[i], polygon[(i + 1) % count], query)
-        if area > 0.0:
-            positive = True
-        elif area < 0.0:
-            negative = True
-    return not (positive and negative)
+def point_in_contact_polygon(
+    point: wp.vec2,
+    polygon: wp.array[wp.vec2],
+    count: int,
+) -> bool:
+    """Test a projected point against a convex polygon of either winding, within EPS [m]."""
+    side = float(0.0)
+    inside = count >= 3
+    for k in range(count):
+        start = polygon[k]
+        edge = polygon[(k + 1) % count] - start
+        cross = edge[0] * (point[1] - start[1]) - edge[1] * (point[0] - start[0])
+        if cross * cross > EPS * EPS * wp.length_sq(edge):
+            if side == 0.0:
+                side = wp.sign(cross)
+            elif cross * side < 0.0:
+                inside = False
+    return inside
 
 
 @wp.func
-def fine_feature_explains_coarse(
-    tracker: IncrementalPlaneTracker,
+def coarse_has_face_and_off_plane_inside(
+    face_tracker: IncrementalPlaneTracker,
     coarse_points: _SamplePoints,
     coarse_projected: wp.array[wp.vec2f],
     coarse_count: int,
     other_projected: wp.array[wp.vec2f],
     other_count: int,
 ) -> bool:
-    """Accept a fine face only if every coarse sample off its plane lies outside the other shape's footprint.
+    """Return True if coarse samples already capture the flat face (>=3 points) plus off-plane geometry inside other.
 
-    Off-plane samples far from the contact (a bevelled rim) cannot touch the other shape; one inside
-    its footprint is real geometry the fine tilt cannot see, which the coarse path must keep.
+    When the other shape is flat and coarse samples already contain both a full supporting face
+    and a recessed vertex inside the other shape's footprint (e.g. a box hull with one corner
+    raised by 20 um resting on a slab), the vertex-face fallback emits exact contacts for all of
+    them. Replacing the feature with only the flat face would drop the raised vertex.
     """
+    if other_count < 3:
+        return False
+    on_plane_inside = int(0)
+    off_plane_inside = int(0)
     for i in range(coarse_count):
-        offset = wp.dot(tracker.normal, coarse_points[i] - tracker.reference_point)
-        if offset * offset > EPS * EPS * tracker.largest_area_sq:
-            if point_in_sample_polygon(other_projected, other_count, coarse_projected[i]):
-                return False
-    return True
+        if point_in_contact_polygon(coarse_projected[i], other_projected, other_count):
+            offset = wp.dot(face_tracker.normal, coarse_points[i] - face_tracker.reference_point)
+            if offset * offset > EPS * EPS * face_tracker.largest_area_sq:
+                off_plane_inside += 1
+            else:
+                on_plane_inside += 1
+    return on_plane_inside >= 3 and off_plane_inside > 0
+
+
+@wp.func
+def extract_convex_mesh_supporting_face(
+    geom: Any,
+    local_dir: wp.vec3,
+    local_anchor: wp.vec3,
+    rotation: wp.quat,
+    translation: wp.vec3,
+    center: wp.vec3,
+    tangent_x: wp.vec3,
+    tangent_y: wp.vec3,
+    scratch: wp.array[wp.vec2f],
+):
+    """Extract a convex mesh's flat supporting face through ``local_anchor`` aligned with ``local_dir``.
+
+    Perturbed support sampling at TILT_ANGLE_RAD jumps past a flat face onto shallow rim bevels
+    flatter than the tilt. Reading the mesh topology directly finds the true supporting face
+    regardless of bevel angle or normal error up to TILT_ANGLE_RAD.
+
+    Returns ``(count, points, tracker)`` in A's local frame, or ``count == 0`` if no aligned
+    supporting face exists.
+    """
+    points = _SamplePoints()
+    tracker = IncrementalPlaneTracker()
+    if geom.shape_type != int(GeoType.CONVEX_MESH):
+        return 0, points, tracker
+
+    mesh = wp.mesh_get(unpack_mesh_ptr(geom.auxiliary))
+    vertex_count = mesh.points.shape[0]
+    tri_count = mesh.indices.shape[0] // 3
+    if vertex_count < 3 or tri_count < 1:
+        return 0, points, tracker
+
+    # Find the mesh triangle through local_anchor whose normal is most aligned with local_dir.
+    best_alignment = float(COS_TILT_ANGLE)
+    best_area_sq = float(0.0)
+    found_face = bool(False)
+    plane_normal = wp.vec3(0.0)
+    plane_point = wp.vec3(0.0)
+
+    for t in range(tri_count):
+        i0 = int(mesh.indices[3 * t])
+        i1 = int(mesh.indices[3 * t + 1])
+        i2 = int(mesh.indices[3 * t + 2])
+        p0 = wp.cw_mul(mesh.points[i0], geom.scale)
+        p1 = wp.cw_mul(mesh.points[i1], geom.scale)
+        p2 = wp.cw_mul(mesh.points[i2], geom.scale)
+        n = wp.cross(p1 - p0, p2 - p0)
+        area_sq = wp.dot(n, n)
+        if area_sq <= 1.0e-20:
+            continue
+        unit_n = n * (1.0 / wp.sqrt(area_sq))
+        dot_val = wp.dot(unit_n, local_dir)
+        if dot_val < 0.0:
+            unit_n = -unit_n
+            dot_val = -dot_val
+        if dot_val < COS_TILT_ANGLE:
+            continue
+        if wp.abs(wp.dot(unit_n, local_anchor - p0)) > EPS:
+            continue
+        if (
+            not found_face
+            or dot_val > best_alignment + 1.0e-6
+            or (wp.abs(dot_val - best_alignment) <= 1.0e-6 and area_sq > best_area_sq)
+        ):
+            found_face = True
+            best_alignment = dot_val
+            best_area_sq = area_sq
+            plane_normal = unit_n
+            plane_point = p0
+
+    if not found_face:
+        return 0, points, tracker
+
+    # Certify that the face plane supports the entire hull and gather coplanar vertices.
+    coplanar_count = int(0)
+    raw_points = _SamplePoints()
+    raw_2d_x = _SampleDistances()
+    raw_2d_y = _SampleDistances()
+    best_idx = _SampleIndices(-1, -1, -1, -1, -1)
+    best_dot = _SampleDistances(-1.0e30, -1.0e30, -1.0e30, -1.0e30, -1.0e30)
+
+    for i in range(vertex_count):
+        p = wp.cw_mul(mesh.points[i], geom.scale)
+        signed_off = wp.dot(p - plane_point, plane_normal)
+        if signed_off > EPS:
+            return 0, points, tracker
+        if signed_off >= -EPS:
+            p_a_frame = wp.quat_rotate(rotation, p) + translation
+            projected = p_a_frame - center
+            px = wp.dot(tangent_x, projected)
+            py = wp.dot(tangent_y, projected)
+            if coplanar_count < 5:
+                raw_points[coplanar_count] = p_a_frame
+                raw_2d_x[coplanar_count] = px
+                raw_2d_y[coplanar_count] = py
+            coplanar_count += 1
+
+            d0 = px * PENT_COS_0 + py * PENT_SIN_0
+            if best_idx[0] < 0 or d0 > best_dot[0]:
+                best_dot[0] = d0
+                best_idx[0] = i
+            d1 = px * PENT_COS_1 + py * PENT_SIN_1
+            if best_idx[1] < 0 or d1 > best_dot[1]:
+                best_dot[1] = d1
+                best_idx[1] = i
+            d2 = px * PENT_COS_2 + py * PENT_SIN_2
+            if best_idx[2] < 0 or d2 > best_dot[2]:
+                best_dot[2] = d2
+                best_idx[2] = i
+            d3 = px * PENT_COS_3 + py * PENT_SIN_3
+            if best_idx[3] < 0 or d3 > best_dot[3]:
+                best_dot[3] = d3
+                best_idx[3] = i
+            d4 = px * PENT_COS_4 + py * PENT_SIN_4
+            if best_idx[4] < 0 or d4 > best_dot[4]:
+                best_dot[4] = d4
+                best_idx[4] = i
+
+    if coplanar_count < 3:
+        return 0, points, tracker
+
+    count = int(0)
+    if coplanar_count <= 5:
+        # Order the <= 5 face vertices CCW via Jarvis march so every corner (even obtuse) is kept.
+        start = int(0)
+        for i in range(1, coplanar_count):
+            if raw_2d_x[i] < raw_2d_x[start] or (raw_2d_x[i] == raw_2d_x[start] and raw_2d_y[i] < raw_2d_y[start]):
+                start = i
+        cur = start
+        for _step in range(5):
+            pt_3d = raw_points[cur]
+            pt_2d = wp.vec2(raw_2d_x[cur], raw_2d_y[cur])
+            count, added = add_contact_feature_point(scratch, points, count, pt_2d, pt_3d, EPS)
+            if added:
+                points[count - 1] = pt_3d
+                tracker = update_incremental_plane_tracker(tracker, pt_3d, count - 1, True)
+            nxt = int(-1)
+            nxt_dist_sq = float(0.0)
+            for j in range(coplanar_count):
+                du = raw_2d_x[j] - raw_2d_x[cur]
+                dv = raw_2d_y[j] - raw_2d_y[cur]
+                dist_sq = du * du + dv * dv
+                if dist_sq <= EPS * EPS:
+                    continue
+                if nxt < 0:
+                    nxt = j
+                    nxt_dist_sq = dist_sq
+                    continue
+                cross = (raw_2d_x[nxt] - raw_2d_x[cur]) * dv - (raw_2d_y[nxt] - raw_2d_y[cur]) * du
+                if cross < -FACE_CLIP_MIN_DOUBLE_AREA or (cross <= FACE_CLIP_MIN_DOUBLE_AREA and dist_sq > nxt_dist_sq):
+                    nxt = j
+                    nxt_dist_sq = dist_sq
+            if nxt < 0 or nxt == start:
+                break
+            ds_u = raw_2d_x[nxt] - raw_2d_x[start]
+            ds_v = raw_2d_y[nxt] - raw_2d_y[start]
+            if ds_u * ds_u + ds_v * ds_v <= EPS * EPS:
+                break
+            cur = nxt
+    else:
+        # > 5 coplanar vertices: keep the 5 pentagonal extreme vertices in angular order.
+        for e in range(5):
+            idx = best_idx[e]
+            p = wp.cw_mul(mesh.points[idx], geom.scale)
+            p_a_frame = wp.quat_rotate(rotation, p) + translation
+            projected = p_a_frame - center
+            pt_2d = wp.vec2(wp.dot(tangent_x, projected), wp.dot(tangent_y, projected))
+            count, added = add_contact_feature_point(scratch, points, count, pt_2d, p_a_frame, EPS)
+            if added:
+                points[count - 1] = p_a_frame
+                tracker = update_incremental_plane_tracker(tracker, p_a_frame, count - 1, True)
+
+    return count, points, tracker
 
 
 def create_build_manifold(
@@ -1125,45 +1321,6 @@ def create_build_manifold(
             # A zero axial perturbation must choose an endpoint as well.
             point[2] = geom.scale[1] if direction[2] >= 0.0 else -geom.scale[1]
         return point
-
-    @wp.func
-    def sample_feature_fine(
-        geom: Any,
-        local_normal: wp.vec3,
-        local_tangent_x: wp.vec3,
-        local_tangent_y: wp.vec3,
-        local_feature_normal: wp.vec3,
-        rotation: wp.quat,
-        translation: wp.vec3,
-        center: wp.vec3,
-        tangent_x: wp.vec3,
-        tangent_y: wp.vec3,
-        planar: bool,
-        scratch: wp.array[wp.vec2f],
-        provider: Any,
-    ):
-        """Sample a shape's contact feature at the fine tilt, in A's frame.
-
-        The coarse samples of a wide face with shallow bevels land on the bevelled rim; at a tilt below
-        the bevel they land on the face itself. Returns the sample count, the points and their plane.
-        """
-        points = _SamplePoints()
-        tracker = IncrementalPlaneTracker()
-        count = int(0)
-        for e in range(5):
-            angle = float(e) * wp.static(2.0 * math.pi / 5.0)
-            c = wp.cos(angle) * SIN_FINE_TILT_ANGLE
-            s = wp.sin(angle) * SIN_FINE_TILT_ANGLE
-            direction = local_normal * COS_FINE_TILT_ANGLE + c * local_tangent_x + s * local_tangent_y
-            point = wp.quat_rotate(rotation, support_contact_feature(geom, direction, local_feature_normal, provider))
-            point = point + translation
-            projected = point - center
-            point_2d = wp.vec2(wp.dot(tangent_x, projected), wp.dot(tangent_y, projected))
-            count, added = add_contact_feature_point(scratch, points, count, point_2d, point, EPS)
-            if added:
-                points[count - 1] = point
-                tracker = update_incremental_plane_tracker(tracker, point, count - 1, planar)
-        return count, points, tracker
 
     @wp.func
     def edge_spans_witness(
@@ -1464,26 +1621,6 @@ def create_build_manifold(
         return chosen_count
 
     @wp.func
-    def point_in_contact_polygon(
-        point: wp.vec2,
-        polygon: wp.array[wp.vec2],
-        count: int,
-    ) -> bool:
-        """Test a projected point against a convex polygon of either winding, within EPS [m]."""
-        side = float(0.0)
-        inside = count >= 3
-        for k in range(count):
-            start = polygon[k]
-            edge = polygon[(k + 1) % count] - start
-            cross = edge[0] * (point[1] - start[1]) - edge[1] * (point[0] - start[0])
-            if cross * cross > EPS * EPS * wp.length_sq(edge):
-                if side == 0.0:
-                    side = wp.sign(cross)
-                elif cross * side < 0.0:
-                    inside = False
-        return inside
-
-    @wp.func
     def write_vertex_face_contacts(
         vertex_points: _SamplePoints,
         vertex_polygon: wp.array[wp.vec2],
@@ -1642,18 +1779,6 @@ def create_build_manifold(
                 if face_clip_count > 0:
                     return face_clip_count
 
-        # Precomputed cos/sin for 5 evenly spaced pentagonal angles (0, 72, 144, 216, 288 deg).
-        PENT_COS_0 = float(1.0)
-        PENT_SIN_0 = float(0.0)
-        PENT_COS_1 = wp.static(math.cos(2.0 * math.pi / 5.0))
-        PENT_SIN_1 = wp.static(math.sin(2.0 * math.pi / 5.0))
-        PENT_COS_2 = wp.static(math.cos(4.0 * math.pi / 5.0))
-        PENT_SIN_2 = wp.static(math.sin(4.0 * math.pi / 5.0))
-        PENT_COS_3 = wp.static(math.cos(6.0 * math.pi / 5.0))
-        PENT_SIN_3 = wp.static(math.sin(6.0 * math.pi / 5.0))
-        PENT_COS_4 = wp.static(math.cos(8.0 * math.pi / 5.0))
-        PENT_SIN_4 = wp.static(math.sin(8.0 * math.pi / 5.0))
-
         a_count = int(0)
         b_count = int(0)
 
@@ -1753,67 +1878,75 @@ def create_build_manifold(
 
         feature_a_flat = not planar_a or contact_feature_supports_anchor(plane_tracker_a, p_a)
         feature_b_flat = not planar_b or contact_feature_supports_anchor(plane_tracker_b, p_b)
-        # A face bevelled at its rim flatter than the tilt looks curved to the coarse samples. Sample it
-        # again at the fine tilt and keep that only if it is a flat face through the witness; a rounded
-        # hull's fine samples stay at its witness vertex and change nothing.
-        if planar_b and not feature_b_flat:
-            fine_scratch = wp.zeros(shape=(5,), dtype=wp.vec2f)
-            fine_count, fine_points, fine_tracker = sample_feature_fine(
-                geom_b,
-                local_normal_b,
-                local_ta_b,
-                local_tb_b,
-                local_feature_normal_b,
-                relative_orientation_b,
-                relative_position_b,
-                center,
-                tangent_a,
-                tangent_b,
-                planar_b,
-                fine_scratch,
-                data_provider,
-            )
-            if (
-                fine_count >= 3
-                and fine_tracker.largest_area_sq > 0.0
-                and contact_feature_supports_anchor(fine_tracker, p_b)
-                and fine_feature_explains_coarse(fine_tracker, points_b, b_buffer, b_count, a_buffer, a_count)
-            ):
-                for i in range(fine_count):
-                    b_buffer[i] = fine_scratch[i]
-                b_count = fine_count
-                points_b = fine_points
-                plane_tracker_b = fine_tracker
-                feature_b_flat = True
-        if planar_a and not feature_a_flat:
-            fine_scratch = wp.zeros(shape=(5,), dtype=wp.vec2f)
-            fine_count, fine_points, fine_tracker = sample_feature_fine(
-                geom_a,
-                normal,
-                tangent_a,
-                tangent_b,
-                feature_normal_a,
-                wp.quat_identity(),
-                wp.vec3(0.0),
-                center,
-                tangent_a,
-                tangent_b,
-                planar_a,
-                fine_scratch,
-                data_provider,
-            )
-            if (
-                fine_count >= 3
-                and fine_tracker.largest_area_sq > 0.0
-                and contact_feature_supports_anchor(fine_tracker, p_a)
-                and fine_feature_explains_coarse(fine_tracker, points_a, a_buffer, a_count, b_buffer, b_count)
-            ):
-                for i in range(fine_count):
-                    a_buffer[i] = fine_scratch[i]
-                a_count = fine_count
-                points_a = fine_points
-                plane_tracker_a = fine_tracker
-                feature_a_flat = True
+        # A convex mesh face bordered by shallow rim bevels (< TILT_ANGLE_RAD) looks non-planar to
+        # perturbed support samples because tilted queries jump onto the bevelled rim. Recover the
+        # true supporting face directly from the mesh topology unless the coarse samples already
+        # capture both the face and off-plane geometry inside a flat opposing feature.
+        coarse_a_flat = feature_a_flat
+        coarse_b_flat = feature_b_flat
+        need_face_b = geom_b.shape_type == int(GeoType.CONVEX_MESH) and not coarse_b_flat
+        need_face_a = geom_a.shape_type == int(GeoType.CONVEX_MESH) and not coarse_a_flat
+        if need_face_b or need_face_a:
+            face_scratch = wp.zeros(shape=(5,), dtype=wp.vec2f)
+            if need_face_b:
+                local_anchor_b = wp.quat_rotate_inv(relative_orientation_b, p_b - relative_position_b)
+                mesh_face_count, mesh_face_points, mesh_face_tracker = extract_convex_mesh_supporting_face(
+                    geom_b,
+                    local_normal_b,
+                    local_anchor_b,
+                    relative_orientation_b,
+                    relative_position_b,
+                    center,
+                    tangent_a,
+                    tangent_b,
+                    face_scratch,
+                )
+                if (
+                    mesh_face_count >= 3
+                    and mesh_face_tracker.largest_area_sq > 0.0
+                    and contact_feature_supports_anchor(mesh_face_tracker, p_b)
+                    and not (
+                        coarse_a_flat
+                        and coarse_has_face_and_off_plane_inside(
+                            mesh_face_tracker, points_b, b_buffer, b_count, a_buffer, a_count
+                        )
+                    )
+                ):
+                    for i in range(mesh_face_count):
+                        b_buffer[i] = face_scratch[i]
+                    b_count = mesh_face_count
+                    points_b = mesh_face_points
+                    plane_tracker_b = mesh_face_tracker
+                    feature_b_flat = True
+            if need_face_a:
+                mesh_face_count, mesh_face_points, mesh_face_tracker = extract_convex_mesh_supporting_face(
+                    geom_a,
+                    normal,
+                    p_a,
+                    wp.quat_identity(),
+                    wp.vec3(0.0),
+                    center,
+                    tangent_a,
+                    tangent_b,
+                    face_scratch,
+                )
+                if (
+                    mesh_face_count >= 3
+                    and mesh_face_tracker.largest_area_sq > 0.0
+                    and contact_feature_supports_anchor(mesh_face_tracker, p_a)
+                    and not (
+                        coarse_b_flat
+                        and coarse_has_face_and_off_plane_inside(
+                            mesh_face_tracker, points_a, a_buffer, a_count, b_buffer, b_count
+                        )
+                    )
+                ):
+                    for i in range(mesh_face_count):
+                        a_buffer[i] = face_scratch[i]
+                    a_count = mesh_face_count
+                    points_a = mesh_face_points
+                    plane_tracker_a = mesh_face_tracker
+                    feature_a_flat = True
         if a_count < 2 or b_count < 2 or not feature_a_flat or not feature_b_flat:
             count_out = 0
             include_deepest = True

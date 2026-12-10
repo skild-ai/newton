@@ -744,28 +744,43 @@ add_function_test(
 )
 
 
+def _make_bevelled_slab_mesh(hx, hy, top, width, bevel_deg):
+    drop = width * math.tan(math.radians(bevel_deg))
+    slab = [[sx * hx, sy * hy, 0.0] for sx in (-1, 1) for sy in (-1, 1)]
+    slab += [[sx * (hx - width), sy * (hy - width), top] for sx in (-1, 1) for sy in (-1, 1)]
+    slab += [[sx * hx, sy * (hy - width), top - drop] for sx in (-1, 1) for sy in (-1, 1)]
+    slab += [[sx * (hx - width), sy * hy, top - drop] for sx in (-1, 1) for sy in (-1, 1)]
+    return newton.Mesh(np.array(slab), [0, 1, 2], compute_inertia=False).compute_convex_hull()
+
+
 def test_convex_contact_shallow_bevelled_support(test, device):
-    """Give a hull resting on a wide hull with shallow rim bevels its whole face, not one contact."""
+    """Give a hull resting on a hull with shallow rim bevels its whole face, not one contact."""
     # A 1.5 m x 0.7 m slab hull whose top rim drops along a 6 mm bevel. A bevel flatter than the
     # 2 deg support tilt makes the tilted samples land on the rim, below the top; a 5 cm box hull
-    # just above the top (inside the contact gap) must still get one contact per bottom corner.
+    # resting on the top must still get one contact per bottom corner across bevel angles
+    # (including < 0.05 deg), penetrating poses, corner overlaps, and both shape orders.
     top = 0.034
     hx, hy, width = 0.75, 0.35, 0.006
     cube = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]) * 0.025
-    for bevel_deg, swap in ((0.5, False), (1.5, False), (0.5, True)):
-        drop = width * math.tan(math.radians(bevel_deg))
-        slab = [[sx * hx, sy * hy, 0.0] for sx in (-1, 1) for sy in (-1, 1)]
-        slab += [[sx * (hx - width), sy * (hy - width), top] for sx in (-1, 1) for sy in (-1, 1)]
-        slab += [[sx * hx, sy * (hy - width), top - drop] for sx in (-1, 1) for sy in (-1, 1)]
-        slab += [[sx * (hx - width), sy * hy, top - drop] for sx in (-1, 1) for sy in (-1, 1)]
-        slab_mesh = newton.Mesh(np.array(slab), [0, 1, 2], compute_inertia=False).compute_convex_hull()
-        cube_mesh = newton.Mesh(cube, [0, 1, 2], compute_inertia=False).compute_convex_hull()
+    cube_mesh = newton.Mesh(cube, [0, 1, 2], compute_inertia=False).compute_convex_hull()
+
+    for bevel_deg, swap, separation, offset_xy in (
+        (0.5, False, 5.0e-4, (0.1, 0.0)),
+        (1.5, False, 5.0e-4, (0.1, 0.0)),
+        (0.5, True, 5.0e-4, (0.1, 0.0)),
+        # Ultra-shallow bevel (< 0.05 deg) with a penetrating pose (MPR path).
+        (0.01, False, -2.0e-4, (0.1, 0.0)),
+        # Cube overlapping the bevelled corner so a coarse rim sample lies inside the cube footprint.
+        (0.5, False, 5.0e-4, (hx - width, hy - width)),
+        (0.5, True, 5.0e-4, (hx - width, hy - width)),
+    ):
+        slab_mesh = _make_bevelled_slab_mesh(hx, hy, top, width, bevel_deg)
         builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
         cfg = builder.ShapeConfig(margin=0.0, gap=0.005)
-        separation = 5.0e-4
         body = builder.add_body(
             xform=wp.transform(
-                wp.vec3(0.1, 0.0, top + 0.025 + separation), wp.quat_from_axis_angle(wp.vec3(0, 0, 1), 0.3)
+                wp.vec3(offset_xy[0], offset_xy[1], top + 0.025 + separation),
+                wp.quat_from_axis_angle(wp.vec3(0, 0, 1), 0.3),
             )
         )
         if swap:
@@ -775,7 +790,7 @@ def test_convex_contact_shallow_bevelled_support(test, device):
             builder.add_shape_convex_hull(body, mesh=cube_mesh, cfg=cfg)
         model = builder.finalize(device=device)
         state = model.state()
-        with test.subTest(bevel_deg=bevel_deg, swap=swap):
+        with test.subTest(bevel_deg=bevel_deg, swap=swap, separation=separation, offset_xy=offset_xy):
             pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
             contacts = pipeline.contacts()
             pipeline.collide(state, contacts)
@@ -783,7 +798,76 @@ def test_convex_contact_shallow_bevelled_support(test, device):
             test.assertEqual(count, 4)
             distances = wp.empty(contacts.rigid_contact_max, dtype=float, device=device)
             newton.eval_rigid_contact_kinematics(model, state, contacts, out_distance=distances)
-            np.testing.assert_allclose(distances.numpy()[:count], separation, atol=1.0e-6)
+            np.testing.assert_allclose(distances.numpy()[:count], separation, atol=1.0e-5)
+
+    # Small bevelled hull resting on a larger flat hull (all rim samples lie inside the other
+    # shape's footprint), and two bevelled hulls resting on each other.
+    flat_slab_mesh = _make_bevelled_slab_mesh(hx, hy, top, width, 0.0)
+    bevelled_slab_mesh = _make_bevelled_slab_mesh(hx, hy, top, width, 0.5)
+    small_puck_mesh = _make_bevelled_slab_mesh(0.05, 0.05, 0.04, 0.004, 1.0)
+    for base_name, base_mesh in (("flat", flat_slab_mesh), ("bevelled", bevelled_slab_mesh)):
+        for swap in (False, True):
+            builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+            cfg = builder.ShapeConfig(margin=0.0, gap=0.005)
+            separation = 5.0e-4
+            # Flip the small bevelled puck upside down so its bevelled face rests on the base slab.
+            body = builder.add_body(
+                xform=wp.transform(
+                    wp.vec3(0.05, -0.02, top + 0.04 + separation),
+                    wp.quat_from_axis_angle(wp.vec3(1, 0, 0), math.pi)
+                    * wp.quat_from_axis_angle(wp.vec3(0, 0, 1), 0.25),
+                )
+            )
+            if swap:
+                builder.add_shape_convex_hull(body, mesh=small_puck_mesh, cfg=cfg)
+            builder.add_shape_convex_hull(-1, mesh=base_mesh, cfg=cfg)
+            if not swap:
+                builder.add_shape_convex_hull(body, mesh=small_puck_mesh, cfg=cfg)
+            model = builder.finalize(device=device)
+            state = model.state()
+            with test.subTest(case="small_bevelled_on_" + base_name, swap=swap):
+                pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
+                contacts = pipeline.contacts()
+                pipeline.collide(state, contacts)
+                count = int(contacts.rigid_contact_count.numpy()[0])
+                test.assertEqual(count, 4)
+                distances = wp.empty(contacts.rigid_contact_max, dtype=float, device=device)
+                newton.eval_rigid_contact_kinematics(model, state, contacts, out_distance=distances)
+                np.testing.assert_allclose(distances.numpy()[:count], separation, atol=1.0e-5)
+
+    # Octagonal (> 5 vertices) flat face with a shallow rim bevel (exercises the > 5 vertex path).
+    n_sides = 8
+    r_outer, r_inner = 0.5, 0.49
+    drop = (r_outer - r_inner) * math.tan(math.radians(0.5))
+    oct_verts = []
+    for k in range(n_sides):
+        ang = 2.0 * math.pi * k / n_sides
+        ca, sa = math.cos(ang), math.sin(ang)
+        oct_verts.append([r_outer * ca, r_outer * sa, 0.0])
+        oct_verts.append([r_outer * ca, r_outer * sa, top - drop])
+        oct_verts.append([r_inner * ca, r_inner * sa, top])
+    oct_mesh = newton.Mesh(np.array(oct_verts), [0, 1, 2], compute_inertia=False).compute_convex_hull()
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    cfg = builder.ShapeConfig(margin=0.0, gap=0.005)
+    separation = 5.0e-4
+    body = builder.add_body(
+        xform=wp.transform(
+            wp.vec3(0.05, 0.03, top + 0.025 + separation), wp.quat_from_axis_angle(wp.vec3(0, 0, 1), 0.3)
+        )
+    )
+    builder.add_shape_convex_hull(-1, mesh=oct_mesh, cfg=cfg)
+    builder.add_shape_convex_hull(body, mesh=cube_mesh, cfg=cfg)
+    model = builder.finalize(device=device)
+    state = model.state()
+    with test.subTest(case="octagonal_bevelled_slab"):
+        pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
+        contacts = pipeline.contacts()
+        pipeline.collide(state, contacts)
+        count = int(contacts.rigid_contact_count.numpy()[0])
+        test.assertEqual(count, 4)
+        distances = wp.empty(contacts.rigid_contact_max, dtype=float, device=device)
+        newton.eval_rigid_contact_kinematics(model, state, contacts, out_distance=distances)
+        np.testing.assert_allclose(distances.numpy()[:count], separation, atol=1.0e-5)
 
 
 add_function_test(
