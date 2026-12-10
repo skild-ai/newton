@@ -1251,11 +1251,9 @@ class _SteelModelPlan:
             articulation_joint_end[:] = tree_ends
             articulation_dof_start[:] = joint_qd_start[first_joints]
             articulation_dof_count[:] = joint_qd_start[tree_ends] - joint_qd_start[first_joints]
-            free_rigid = (
-                (tree_count == 1)
-                & (joint_type[first_joints] == int(JointType.FREE))
-                & (joint_parent[first_joints] == -1)
-            )
+            single = np.flatnonzero(tree_count == 1)
+            single_joint = first_joints[single]
+            free_rigid = single[(joint_type[single_joint] == int(JointType.FREE)) & (joint_parent[single_joint] == -1)]
             is_free_rigid[free_rigid] = 1
             free_rigid_body_indices = joint_child[first_joints[free_rigid]]
 
@@ -7971,11 +7969,16 @@ class SolverSteel(SolverBase, CouplingInterface):
         tree_articulation = np.repeat(np.arange(model.articulation_count, dtype=np.int64), counts)
         tree_joint = np.arange(int(counts.sum()), dtype=np.int64)
         tree_joint += np.repeat(starts - (np.cumsum(counts) - counts), counts)
+        placed = joint_child[tree_joint] >= 0
+        tree_joint, tree_articulation = tree_joint[placed], tree_articulation[placed]
         tree_child = joint_child[tree_joint]
-        placed = tree_child >= 0
-        # Joints ascend, so the last tree joint of a body wins as in a sequential fill.
-        body_to_joint[tree_child[placed]] = tree_joint[placed]
-        body_to_articulation[tree_child[placed]] = tree_articulation[placed]
+        if tree_child.size and np.bincount(tree_child).max() > 1:
+            # A body under several tree joints keeps the last one, as a sequential fill does.
+            _, last = np.unique(tree_child[::-1], return_index=True)
+            keep = np.sort(tree_child.size - 1 - last)
+            tree_joint, tree_articulation, tree_child = tree_joint[keep], tree_articulation[keep], tree_child[keep]
+        body_to_joint[tree_child] = tree_joint
+        body_to_articulation[tree_child] = tree_articulation
 
         body_has_response_dofs = np.zeros(body_count, dtype=np.int32)
         body_response_dof_mask = np.zeros(body_count, dtype=np.uint32)
@@ -8008,10 +8011,16 @@ class SolverSteel(SolverBase, CouplingInterface):
                 bodies, ancestor_joint = bodies[alive], ancestor_joint[alive]
                 response_start, response_end = response_start[alive], response_end[alive]
         else:
+            # Report the first revisited joint of the lowest body on a cycle.
             body = int(bodies[0])
+            joint = int(body_to_joint[body])
+            visited_joints: set[int] = set()
+            while joint not in visited_joints:
+                visited_joints.add(joint)
+                joint = int(joint_ancestor[joint])
             raise ValueError(
                 "SolverSteel: cyclic joint ancestry while building body response maps "
-                f"(body {body}, articulation {int(body_to_articulation[body])}, joint {int(ancestor_joint[0])})."
+                f"(body {body}, articulation {int(body_to_articulation[body])}, joint {joint})."
             )
         body_has_response_dofs[response_dof_total > 0] = 1
         body_response_dof_mask[:] = mask64.astype(np.uint32)

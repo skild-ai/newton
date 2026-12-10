@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import weakref
 from functools import cached_property
 from typing import TYPE_CHECKING
 
@@ -24,6 +25,10 @@ _PAIR_CHUNK_SIZE = 262144
 # Column sentinels for per-shape sums: a value matching every partner, and one matching none.
 _ANY = -2
 _NONE = -3
+# Mask-independent filter pairs of each topology, see _ShapeContactPairs._candidate_filters.
+_CANDIDATE_FILTERS: weakref.WeakKeyDictionary[_ShapeContactPairs, tuple[np.ndarray, np.ndarray]] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 class _ShapeContactPairs:
@@ -53,9 +58,12 @@ class _ShapeContactPairs:
             active &= shape_mask
         return active
 
-    @cached_property
     def _candidate_filters(self) -> tuple[np.ndarray, np.ndarray]:
         """Filter pairs that would collide if both shapes were active; independent of the active mask."""
+        # Cached outside the instance: recordings serialize the instance attributes.
+        cached = _CANDIDATE_FILTERS.get(self)
+        if cached is not None:
+            return cached
         first = (self.filter_pairs >> 32).astype(np.int32)
         second = (self.filter_pairs & 0xFFFFFFFF).astype(np.int32)
         world_a, world_b = self.shape_world[first], self.shape_world[second]
@@ -65,10 +73,12 @@ class _ShapeContactPairs:
             & ((world_a == world_b) | (world_a == -1) | (world_b == -1))
             & np.where(group_a > 0, (group_a == group_b) | (group_b < 0), group_a != group_b)
         )
-        return first[keep], second[keep]
+        cached = (first[keep], second[keep])
+        _CANDIDATE_FILTERS[self] = cached
+        return cached
 
     def _active_filters(self, active: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        first, second = self._candidate_filters
+        first, second = self._candidate_filters()
         keep = active[first] & active[second]
         return first[keep], second[keep]
 
