@@ -5056,7 +5056,7 @@ def test_nesterov_momentum_drives_gripper_mimic_linkage(test, device):
     pairs = [(q_start[joint], coefficient) for joint, coefficient in followers]
 
     def squeeze_mimic_error(momentum: bool) -> float:
-        solver = SolverSteel(model, iterations=8, nesterov_momentum=momentum)
+        solver = SolverSteel(model, iterations=8, enable_joint_limits=False, nesterov_momentum=momentum)
         pipeline = newton.CollisionPipeline(model)
         contacts = pipeline.contacts()
         s0, s1 = model.state(), model.state()
