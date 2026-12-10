@@ -687,6 +687,40 @@ def test_propagation_interval(test, device):
 add_function_test(TestSteelRod, "test_propagation_interval", test_propagation_interval, devices=get_cuda_test_devices())
 
 
+def test_propagation_interval_inextensible_default_and_warning(test, device):
+    """Inextensible rods warn on propagation_interval > 1, and cable.solver.make_solver defaults them to 1."""
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from newton.examples.cable.solver import make_solver  # noqa: PLC0415
+
+    inext_builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    inext_builder.add_rod(
+        rod=newton.Rod.create_straight(
+            start=(0.0, 0.0, 1.0), direction=(1.0, 0.0, 0.0), length=0.4, segment_count=4, radius=0.01
+        ),
+        inextensible=True,
+    )
+    inext_model = inext_builder.finalize(device=device)
+    with test.assertWarnsRegex(newton.NewtonWarning, "propagation_interval=3"):
+        newton.solvers.SolverSteel(inext_model, propagation_interval=3, **_PROPAGATION)
+
+    args = SimpleNamespace(solver="steel", solve_mode="colored", contact_response="propagation")
+    inext_solver = make_solver(inext_model, args, iterations=8)
+    test.assertEqual(inext_solver.propagation_interval, 1)
+
+    ext_model, _tip = _clamped_rod(device)
+    ext_solver = make_solver(ext_model, args, iterations=8)
+    test.assertEqual(ext_solver.propagation_interval, 3)
+
+
+add_function_test(
+    TestSteelRod,
+    "test_propagation_interval_inextensible_default_and_warning",
+    test_propagation_interval_inextensible_default_and_warning,
+    devices=get_cuda_test_devices(),
+)
+
+
 def _pushed_cable_penetration(device, momentum, iterations=8, steps=60, dt=1.0 / 120.0, speed=0.6):
     """Deepest penetration of a kinematic capsule driven sideways through a 40-link cable lying on the ground."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))

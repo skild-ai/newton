@@ -122,6 +122,15 @@ def contact_budget(model, per_body, *, minimum=64):
     return 32 * math.ceil(max(minimum, per_body * bodies) / 32)
 
 
+def _has_inextensible_rods(model) -> bool:
+    """Whether ``model`` has any 3-DOF inextensible rod joints (``JointType.ROD`` with zero linear DOFs)."""
+    if not getattr(model, "_has_rod_joints", False) or model.joint_count == 0:
+        return False
+    jtype = model.joint_type.numpy()
+    dof_dim = model.joint_dof_dim.numpy()
+    return bool(((jtype == int(newton.JointType.ROD)) & (dof_dim[:, 0] == 0)).any())
+
+
 def make_solver(
     model,
     args,
@@ -132,7 +141,7 @@ def make_solver(
     same_articulation_contacts=None,
     parallel_tree=False,
     enable_joint_limits=False,
-    propagation_interval=3,
+    propagation_interval=None,
     deterministic=False,
     **vbd_options,
 ):
@@ -144,6 +153,9 @@ def make_solver(
             # per-contact state (its fallback estimate sizes it for every shape pair touching at once).
             model.rigid_contact_max = 0
         propagation = getattr(args, "contact_response", "propagation") == "propagation"
+        if propagation_interval is None:
+            # Inextensible rod links are rigidly coupled through the tree, so propagate every iteration.
+            propagation_interval = 1 if _has_inextensible_rods(model) else 3
         # ``contact_rows`` is the rows one world holds: three per contact of the world's budget (a normal and two
         # tangents) and six per clamped body. The propagation response solves contacts and rod clamps as body
         # rows; the generalized rows then carry only joint limits and drives.

@@ -61,7 +61,8 @@ def _mark(
     row_type: wp.array2d[int],
     row_parent: wp.array2d[int],
     body_art: wp.array[int],
-    dof_art: wp.array2d[int],
+    art_offset: wp.array[int],
+    art_dofs: wp.array[int],
     J: wp.array3d[float],
     Y: wp.array3d[float],
     tau: float,
@@ -110,14 +111,16 @@ def _mark(
         ga = 1.0
         gb = 1.0
     else:
-        for d in range(J.shape[2]):
-            art = dof_art[world, d]
-            if art >= 0:
-                jy = J[world, r, d] * Y[world, r, d]
-                if art == aa:
-                    ga += jy
-                elif art == ab:
-                    gb += jy
+        oa = art_offset[aa]
+        na = art_dofs[aa]
+        for k in range(na):
+            d = oa + k
+            ga += J[world, r, d] * Y[world, r, d]
+        ob = art_offset[ab]
+        nb = art_dofs[ab]
+        for k in range(nb):
+            d = ob + k
+            gb += J[world, r, d] * Y[world, r, d]
     body_a[world, r] = ba
     body_b[world, r] = bb
     n = normal[c]
@@ -396,15 +399,18 @@ def _build(
 
 
 # The residual of block row a at the world velocity, and the velocity change Y dlambda, each DOF one lane's sum in row
-# order (deterministic run to run).
+# order (deterministic run to run). FREE_MEMBERS controls whether free-body member rows (MF_ROW ids) are compiled in.
 _RESIDUAL = """
+#if FREE_MEMBERS
             if (ra < MF) {
+#endif
                 const float* Ja = J.data + jy + (size_t)ra * D;
                 u = rhs.data[(size_t)world * rhs.shape[1] + ra];
                 for (int d = 0; d < D; ++d) {
                     const int gd = dofs[d];
                     if (gd >= 0) u += Ja[d] * v_out.data[gd];
                 }
+#if FREE_MEMBERS
             } else {
                 const int m = ra - MF;
                 u = mf_rhs.data[(size_t)world * mf_rhs.shape[1] + m];
@@ -414,6 +420,7 @@ _RESIDUAL = """
                     if (db >= 0) { const int gd = dofs[db + k]; if (gd >= 0) u += mfJb[m * 6 + k] * v_out.data[gd]; }
                 }
             }
+#endif
 """
 _APPLY = """
         for (int d = lane; d < D; d += 32) {
@@ -424,13 +431,17 @@ _APPLY = """
                 const float da = s_x[a] - s_l0[a];
                 if (da == 0.0f) continue;
                 const int ra = rowid[base + a];
+#if FREE_MEMBERS
                 if (ra < MF) {
+#endif
                     dv += Y.data[jy + (size_t)ra * D + d] * da;
+#if FREE_MEMBERS
                 } else {
                     const int m = ra - MF, fa = mfda[m], fb = mfdb[m];
                     if (fa >= 0 && d >= fa && d < fa + 6) dv += mfYa[m * 6 + d - fa] * da;
                     if (fb >= 0 && d >= fb && d < fb + 6) dv += mfYb[m * 6 + d - fb] * da;
                 }
+#endif
             }
             v_out.data[gd] += dv;
         }
@@ -441,6 +452,7 @@ _SETUP = """
     const int* dofs = world_dof_indices.data + (size_t)world * world_dof_indices.shape[1];
     // The table is prepared once per step for the position solve; velocity iterations solve the rigid law.
     if (!regularize) creg_scale = 0.0f;
+#if FREE_MEMBERS
     // The free-body rows a block holds (MF_ROW ids): their J, Y = H^-1 J^T on six DOFs, DOF starts and impulses.
     const int MF = MF_BASE;
     const size_t mfo = (size_t)world * mf_rhs.shape[1];
@@ -451,30 +463,17 @@ _SETUP = """
     const int* mfda = mf_dof_a.data + mfo;
     const int* mfdb = mf_dof_b.data + mfo;
     float* mflam = mf_impulses.data + mfo;
+#endif
 """.replace("MF_BASE", str(MF_ROW))
 _LAM_REF = "return row >= MF ? mflam[row - MF] : lam[row];"
-
-
-def _dense_only(snippet):
-    """``snippet`` for blocks of dense rows alone: no free-body member branches in the solve's inner loops."""
-    a = snippet.index("if (ra < MF) {")
-    b = snippet.index("} else {", a)
-    depth, c = 0, b
-    for c in range(b + len("} else "), len(snippet)):
-        depth += {"{": 1, "}": -1}.get(snippet[c], 0)
-        if depth == 0:
-            break
-    return snippet[:a] + snippet[a + len("if (ra < MF) ") : b + 1] + snippet[c + 1 :]
 
 
 @cache
 def _solve_kernel(free_members: bool):
     """The block solve; ``free_members`` compiles in the free-body rows ``_attach`` adds (MF_ROW ids)."""
-    if free_members:
-        snippet = block_solve_snippet(INNER_IMMEDIATE, _RESIDUAL, _APPLY, _SETUP, _LAM_REF)
-    else:
-        setup = _SETUP[: _SETUP.index("    // The free-body rows")]
-        snippet = block_solve_snippet(INNER_IMMEDIATE, _dense_only(_RESIDUAL), _dense_only(_APPLY), setup)
+    flag = f"#define FREE_MEMBERS {1 if free_members else 0}\n"
+    lam_ref = _LAM_REF if free_members else "return lam[row];"
+    snippet = block_solve_snippet(INNER_IMMEDIATE, _RESIDUAL, _APPLY, flag + _SETUP, lam_ref)
 
     @wp.func_native(snippet)
     def solve_native(
@@ -558,22 +557,15 @@ class ImmediateBlock:
         self.search = sr = PinchSearch(self.worlds, self.rows, model.body_count, self.device)
         self.body_a = wp.full((self.worlds, self.rows), -1, dtype=wp.int32, device=self.device)
         self.body_b = wp.full((self.worlds, self.rows), -1, dtype=wp.int32, device=self.device)
-        # Each world DOF's articulation and each body's (-1 for one the solve does not move).
+        # Each body's articulation (-1 for one the solve does not move).
         responding = solver._articulation_response_dof_count.numpy()
         joint_art = model.joint_articulation.numpy()
-        qd_start = model.joint_qd_start.numpy()
-        dof_art_global = np.full(max(int(qd_start[-1]), 1), -1, dtype=np.int32)
         body_art = np.full(max(model.body_count, 1), -1, dtype=np.int32)
         child = model.joint_child.numpy()
         for j in range(model.joint_count):
             art = int(joint_art[j])
-            if art >= 0 and responding[art] > 0:
-                dof_art_global[qd_start[j] : qd_start[j + 1]] = art
-                if child[j] >= 0:
-                    body_art[child[j]] = art
-        indices = solver._world_dof_indices.numpy().reshape(self.worlds, -1)
-        dof_art = np.where(indices >= 0, dof_art_global[np.maximum(indices, 0)], -1).astype(np.int32)
-        self.dof_art = wp.array(dof_art, dtype=wp.int32, device=self.device)
+            if art >= 0 and responding[art] > 0 and child[j] >= 0:
+                body_art[child[j]] = art
         self.body_art = wp.array(body_art, dtype=wp.int32, device=self.device)
         self.any_block = sr.any_block
         # Free-body members (``_attach``): the 3-row free-body contacts. Angular friction rows break that layout.
@@ -603,7 +595,8 @@ class ImmediateBlock:
                     solver._row_type,
                     solver._row_parent,
                     self.body_art,
-                    self.dof_art,
+                    solver._articulation_world_dof_offset,
+                    solver._articulation_response_dof_count,
                     solver._J_world,
                     solver._Y_world,
                     0.0 if geometric else float(sr.tau),

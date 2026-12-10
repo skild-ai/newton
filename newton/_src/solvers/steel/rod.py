@@ -419,7 +419,7 @@ def _cartesian_inertial_wrench(
 
 @wp.kernel
 def _world_twists(
-    integrated: wp.array[int],
+    articulations: wp.array[int],
     skip: wp.array[int],
     active: wp.array[int],
     order: wp.array[int],
@@ -436,50 +436,8 @@ def _world_twists(
     accumulated: wp.array[wp.spatial_vector],
     next_twist: wp.array[wp.spatial_vector],
 ):
-    art = integrated[wp.tid()]
-    if active[art] == 0 or skip[art] != 0:
-        return
-    for slot in range(starts[art], ends[art]):
-        j = slot
-        if order:
-            j = order[slot]
-        p = parent[j]
-        b = child[j]
-        v = wp.spatial_vector()
-        if p >= 0:
-            v = accumulated[p]
-        for d in range(6):
-            k = v_start[j] + d
-            v += S[k] * speed[k]
-        accumulated[b] = v
-        old = pose[b]
-        cx = wp.transform_point(old, com[b])
-        w = wp.spatial_bottom(v)
-        linear = wp.spatial_top(v) + wp.cross(w, cx - orig[art])
-        next_twist[b] = wp.spatial_vector(linear, w)
-
-
-@wp.kernel
-def _carry_twists(
-    carried: wp.array[int],
-    skip: wp.array[int],
-    active: wp.array[int],
-    order: wp.array[int],
-    starts: wp.array[int],
-    ends: wp.array[int],
-    parent: wp.array[int],
-    child: wp.array[int],
-    v_start: wp.array[int],
-    com: wp.array[wp.vec3],
-    orig: wp.array[wp.vec3],
-    S: wp.array[wp.spatial_vector],
-    speed: wp.array[float],
-    pose: wp.array[wp.transform],
-    accumulated: wp.array[wp.spatial_vector],
-    twist: wp.array[wp.spatial_vector],
-):
-    """Each body's COM twist from the step's motion basis (start-of-step pose) and its new joint velocities."""
-    art = carried[wp.tid()]
+    """Each body's COM twist from the step's motion basis (start-of-step pose) and joint velocities."""
+    art = articulations[wp.tid()]
     if active[art] == 0 or skip[art] != 0:
         return
     for slot in range(starts[art], ends[art]):
@@ -494,9 +452,10 @@ def _carry_twists(
         for k in range(v_start[j], v_start[j + 1]):
             v += S[k] * speed[k]
         accumulated[b] = v
-        w = wp.spatial_bottom(v)
         cx = wp.transform_point(pose[b], com[b])
-        twist[b] = wp.spatial_vector(wp.spatial_top(v) + wp.cross(w, cx - orig[art]), w)
+        w = wp.spatial_bottom(v)
+        linear = wp.spatial_top(v) + wp.cross(w, cx - orig[art])
+        next_twist[b] = wp.spatial_vector(linear, w)
 
 
 @wp.kernel
@@ -1120,80 +1079,32 @@ class RodMaterial:
             device=m.device,
         )
 
-    def carry(self, solver, state, augmented, result):
-        """Record the step's body twists (start-of-step basis, new joint velocities) and the state they go with."""
+    def _compute_world_twists(
+        self,
+        solver,
+        state,
+        augmented,
+        articulations,
+        articulations_np,
+        velocity,
+        no_skip,
+        accumulated,
+        out_twist,
+        *,
+        serial_block_dim: bool = False,
+    ):
+        """Compute body COM twists via the chain warp scan where eligible and the serial walk for non-chains."""
         m = solver.model
         chain = getattr(solver, "_rod_chain_any", False)
         if chain:
-            # Chain-shaped trees sum their twists with the warp scan the full-spatial rods use (any joint width).
             from . import rod_tree  # noqa: PLC0415
 
             wp.launch(
                 rod_tree.chain_world_twists_kernel(),
-                dim=rod_tree.chain_launch_dim(len(self.carried_articulations)),
+                dim=rod_tree.chain_launch_dim(len(articulations)),
                 inputs=[
-                    len(self.carried_articulations),
-                    self.carried_articulations,
-                    solver._rod_chain_flag,
-                    solver._dynamics_art_active,
-                    solver._propagation_joint_range,
-                    solver._rod_tree_meta,
-                    augmented._joint_S_s,
-                    result.joint_qd,
-                    state.body_q,
-                    m.body_com,
-                    solver._articulation_origin,
-                ],
-                outputs=[self.carried_twist],
-                block_dim=rod_tree.BLOCK_DIM,
-                device=m.device,
-            )
-        chain_np = getattr(solver, "_rod_chain_flag_np", None)
-        all_chains = chain and chain_np is not None and bool(np.all(chain_np[self.carried_articulations_np] != 0))
-        if not all_chains:
-            self._carry_walk(solver, state, augmented, result, chain)
-        wp.copy(self.carried_q, result.joint_q)
-        wp.copy(self.carried_qd, result.joint_qd)
-
-    def _carry_walk(self, solver, state, augmented, result, chain):
-        """The serial walk of :meth:`carry` for the carried trees that are not chains."""
-        m = solver.model
-        wp.launch(
-            _carry_twists,
-            dim=len(self.carried_articulations),
-            inputs=[
-                self.carried_articulations,
-                solver._rod_chain_flag if chain else self.no_skip_carried,
-                solver._dynamics_art_active,
-                m._fk_joint_order,
-                m.articulation_start,
-                solver._articulation_joint_end,
-                m.joint_parent,
-                m.joint_child,
-                m.joint_qd_start,
-                m.body_com,
-                solver._articulation_origin,
-                augmented._joint_S_s,
-                result.joint_qd,
-                state.body_q,
-            ],
-            outputs=[self.carried_accumulated, self.carried_twist],
-            device=m.device,
-        )
-
-    def integrate(self, solver, state, augmented, result, velocity, dt):
-        m = solver.model
-        chain = getattr(solver, "_rod_chain_any", False)
-        if chain:
-            # Chain-shaped rod trees sum their twists with a warp scan.
-            from . import rod_tree  # noqa: PLC0415
-
-            wp.launch(
-                rod_tree.chain_world_twists_kernel(),
-                dim=rod_tree.chain_launch_dim(len(self.integrated_articulations)),
-                inputs=[
-                    len(self.integrated_articulations),
-                    self.integrated_articulations,
+                    len(articulations),
+                    articulations,
                     solver._rod_chain_flag,
                     solver._dynamics_art_active,
                     solver._propagation_joint_range,
@@ -1204,20 +1115,29 @@ class RodMaterial:
                     m.body_com,
                     solver._articulation_origin,
                 ],
-                outputs=[result.body_qd],
+                outputs=[out_twist],
                 block_dim=rod_tree.BLOCK_DIM,
                 device=m.device,
             )
-        # The walk skips chains; with only chains it is not launched (the chain flags are host-known at setup).
-        chain_np = getattr(solver, "_rod_chain_flag_np", None)
-        all_chains = chain and chain_np is not None and bool(np.all(chain_np[self._integrated_np] != 0))
+        # Cache the host-side all_chains check per articulation array (chain flags are fixed at setup).
+        cache = getattr(self, "_all_chains_cache", None)
+        if cache is None:
+            cache = {}
+            self._all_chains_cache = cache
+        key = (id(solver), id(articulations_np))
+        all_chains = cache.get(key)
+        if all_chains is None:
+            chain_np = getattr(solver, "_rod_chain_flag_np", None)
+            all_chains = bool(chain and chain_np is not None and np.all(chain_np[articulations_np] != 0))
+            cache[key] = all_chains
         if not all_chains:
+            kwargs = {"block_dim": solver._serial_block_dim(len(articulations))} if serial_block_dim else {}
             wp.launch(
                 _world_twists,
-                dim=len(self.integrated_articulations),
+                dim=len(articulations),
                 inputs=[
-                    self.integrated_articulations,
-                    solver._rod_chain_flag if chain else self.no_skip,
+                    articulations,
+                    solver._rod_chain_flag if chain else no_skip,
                     solver._dynamics_art_active,
                     m._fk_joint_order,
                     m.articulation_start,
@@ -1231,10 +1151,41 @@ class RodMaterial:
                     velocity,
                     state.body_q,
                 ],
-                outputs=[self.accumulated, result.body_qd],
-                block_dim=solver._serial_block_dim(len(self.integrated_articulations)),
+                outputs=[accumulated, out_twist],
                 device=m.device,
+                **kwargs,
             )
+
+    def carry(self, solver, state, augmented, result):
+        """Record the step's body twists (start-of-step basis, new joint velocities) and the state they go with."""
+        self._compute_world_twists(
+            solver,
+            state,
+            augmented,
+            self.carried_articulations,
+            self.carried_articulations_np,
+            result.joint_qd,
+            self.no_skip_carried,
+            self.carried_accumulated,
+            self.carried_twist,
+        )
+        wp.copy(self.carried_q, result.joint_q)
+        wp.copy(self.carried_qd, result.joint_qd)
+
+    def integrate(self, solver, state, augmented, result, velocity, dt):
+        m = solver.model
+        self._compute_world_twists(
+            solver,
+            state,
+            augmented,
+            self.integrated_articulations,
+            self._integrated_np,
+            velocity,
+            self.no_skip,
+            self.accumulated,
+            result.body_qd,
+            serial_block_dim=True,
+        )
         if self.all_spatial:
             wp.copy(result.joint_q, state.joint_q)
             wp.copy(result.joint_qd, state.joint_qd)
@@ -1287,11 +1238,11 @@ class RodMaterial:
             )
 
     def reserve_history_snapshot(self):
-        if (self.has_history or getattr(self, "carried", False)) and not self.history_snapshot:
+        if (self.has_history or self.carried) and not self.history_snapshot:
             live = ()
             if self.has_history:
                 live += (self.history.strain, self.history.stress, self.history.initialized)
-            if getattr(self, "carried", False):
+            if self.carried:
                 # A coupled solver's restarted iteration starts from the carried momenta of the step's start.
                 live += (self.carried_q, self.carried_qd, self.carried_twist)
             self.history_snapshot = tuple((field, wp.clone(field)) for field in live)
@@ -1304,7 +1255,7 @@ class RodMaterial:
                 wp.copy(saved, live)
 
     def reset(self, model, world_mask):
-        if getattr(self, "carried", False):
+        if self.carried:
             # A reset state carries no momenta from the previous episode.
             wp.launch(
                 _invalidate_carried,

@@ -87,17 +87,8 @@ def _row_side(
 
 
 @wp.func
-def _row_normal(
-    J_a: wp.array3d[float],
-    J_b: wp.array3d[float],
-    row_contact: wp.array2d[int],
-    cu: wp.array[float],
-    world: int,
-    i: int,
-    side: int,
-):
-    """The unit direction a contact's normal impulse pushes the body on ``side`` (its row's linear part)."""
-    Jx = _row_side(J_a, J_b, row_contact, cu, world, i, side)
+def _unit_linear(Jx: wp.spatial_vector):
+    """The unit direction a contact's normal impulse pushes a body (its row's linear part)."""
     n = wp.vec3(Jx[0], Jx[1], Jx[2])
     length = wp.length(n)
     if length > 0.0:
@@ -139,20 +130,13 @@ def pblock_mark(
     mb = moving(bb, body_to_art)
     if not ma or not mb:
         return
-    if ma and mb:
-        if body_to_art[ba] == body_to_art[bb]:
-            return
-    ga = float(0.0)
-    gb = float(0.0)
-    if ma:
-        Ja = _row_side(J_a, J_b, row_contact, cu, world, i, 0)
-        ga = wp.dot(Ja, _response_apply(body_response, ba, Ja))
-    if mb:
-        Jb = _row_side(J_a, J_b, row_contact, cu, world, i, 1)
-        gb = wp.dot(Jb, _response_apply(body_response, bb, Jb))
-    na = _row_normal(J_a, J_b, row_contact, cu, world, i, 0)
-    nb = _row_normal(J_a, J_b, row_contact, cu, world, i, 1)
-    mark_row(world, i, ba, bb, ga, gb, na, nb, tau, row_flag, side_n, box)
+    if body_to_art[ba] == body_to_art[bb]:
+        return
+    Ja = _row_side(J_a, J_b, row_contact, cu, world, i, 0)
+    Jb = _row_side(J_a, J_b, row_contact, cu, world, i, 1)
+    ga = wp.dot(Ja, _response_apply(body_response, ba, Ja))
+    gb = wp.dot(Jb, _response_apply(body_response, bb, Jb))
+    mark_row(world, i, ba, bb, ga, gb, _unit_linear(Ja), _unit_linear(Jb), tau, row_flag, side_n, box)
 
 
 @wp.func
@@ -351,11 +335,8 @@ def pblock_fast_T(
     if src == dst and has_free != 0 and is_free[art] != 0:
         # A free body's response to a wrench on itself: its own exact response.
         for c in range(6):
-            e = wp.spatial_vector()
-            e[c] = 1.0
-            out = _response_apply(body_response, src, e)
             for k2 in range(6):
-                T[world, j * 6 + c, jb, k2] = out[k2]
+                T[world, j * 6 + c, jb, k2] = body_response[src, k2, c]
         return
     cmax = cache_B.shape[1]
     if cached != 0 and cache_world_flag[world] != 0 and art_eligible[art] != 0:
@@ -367,15 +348,18 @@ def pblock_fast_T(
                     T[world, j * 6 + c, jb, k] = cache_B[world, a, b, k * 6 + c]
             return
     if art < chain_flag.shape[0] and chain_flag[art] != 0 and chain_pos[src] >= 0 and chain_pos[dst] >= 0:
+        if src == dst:
+            for c in range(6):
+                for k2 in range(6):
+                    T[world, j * 6 + c, jb, k2] = body_response[src, k2, c]
+            return
         ps = chain_pos[src]
         pd = chain_pos[dst]
         for c in range(6):
             e = wp.spatial_vector()
             e[c] = 1.0
             out = wp.spatial_vector()
-            if src == dst:
-                out = _response_apply(body_response, src, e)
-            elif pd < ps:
+            if pd < ps:
                 # the target is nearer the root: R_dst G e, G walked from the source up to the target
                 g = e
                 k = ps
@@ -397,13 +381,8 @@ def pblock_fast_T(
     # No closed form for this pair. Its component keeps the plain sweep (pblock_group), but the pinch test still needs
     # defined couplings: a body's own exact response to itself, and none between the two.
     for c in range(6):
-        e = wp.spatial_vector()
-        e[c] = 1.0
-        out = wp.spatial_vector()
-        if src == dst:
-            out = _response_apply(body_response, src, e)
         for k2 in range(6):
-            T[world, j * 6 + c, jb, k2] = out[k2]
+            T[world, j * 6 + c, jb, k2] = body_response[src, k2, c] if src == dst else 0.0
     no_form[world, j] = 1
     no_form[world, jb] = 1
 

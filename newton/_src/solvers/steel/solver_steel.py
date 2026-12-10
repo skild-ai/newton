@@ -4015,6 +4015,17 @@ class SolverSteel(SolverBase, CouplingInterface):
                 if self._rod_material.has_history:
                     self.joint_sigma_prev = self._rod_material.history.stress
                     self.joint_kappa_prev = self._rod_material.history.strain
+                if (
+                    self._rod_material.carried
+                    and articulated_contact_response == "propagation"
+                    and self._propagation_interval > 1
+                ):
+                    warnings.warn(
+                        f"SolverSteel: propagation_interval={self._propagation_interval} with inextensible rod joints "
+                        "(3-DOF rods) can soften constrained contacts (e.g., latches); use propagation_interval=1.",
+                        NewtonWarning,
+                        stacklevel=2,
+                    )
         self._prescribed_articulation = wp.array(
             self._model_plan.prescribed_articulation, dtype=wp.int32, device=model.device
         )
@@ -17933,11 +17944,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._propagation_constraint_count,
                         self._propagation_body_count,
                         self._propagation_body_list,
-                        self._propagation_body_local_slot,
                         self._propagation_row_la,
                         self._propagation_row_lb,
-                        self._propagation_body_a,
-                        self._propagation_body_b,
                         self._propagation_MiJt_a,
                         self._propagation_MiJt_b,
                         self._propagation_J_a,

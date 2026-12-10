@@ -94,11 +94,17 @@ def _panel(base: int, H: wp.array3d[float], arts: wp.array[int], active: wp.arra
         _factor_row(group, base, base + 32 + row, lane, H, L)
 
 
-_SHARED_THREADS = 512
-# 512 threads leave 128 registers each; older Warp builds the kernel without the cap.
+_SHARED_MAX_THREADS = 512
+# Up to 512 threads leave 128 registers each; older Warp builds the kernel without the cap.
 _REGISTER_CAP = {"cuda_max_registers": 128} if "cuda_max_registers" in inspect.signature(wp.kernel).parameters else {}
 # Each thread keeps its entries of the packed lower triangle as float pairs in registers.
 _SHARED_MAX_SIZE = 128
+
+
+def _shared_threads(n: int) -> int:
+    """Warp-aligned block size for an ``n x n`` lower triangle, avoiding idle warps on small articulations."""
+    tri = n * (n + 1) // 2
+    return min(_SHARED_MAX_THREADS, max(32, ((tri + 31) // 32) * 32))
 
 
 @functools.cache
@@ -111,7 +117,8 @@ def _shared_kernel(n: int):
     entries done by the panel kernels, in one launch.
     """
     tri = n * (n + 1) // 2
-    per = (tri + _SHARED_THREADS - 1) // _SHARED_THREADS
+    threads = _shared_threads(n)
+    per = (tri + threads - 1) // threads
 
     def unrolled(body: str) -> str:
         return "\n".join(body.replace("{e}", str(e)).replace("{tri}", str(tri)) for e in range(per))
@@ -119,7 +126,7 @@ def _shared_kernel(n: int):
     snippet = f"""
 #if defined(__CUDA_ARCH__)
     constexpr int N = {n};
-    constexpr int T = {_SHARED_THREADS};
+    constexpr int T = {threads};
     __shared__ float col[N];
     __shared__ float pivot;
     const int tid = threadIdx.x;
@@ -156,10 +163,11 @@ def _shared_kernel(n: int):
         __syncthreads();
         // A pivot that lost definiteness (or is NaN) is floored, so the column's reciprocal stays finite.
         const float diagonal = sqrtf(pivot > 1.0e-20f ? pivot : 1.0e-20f);
+        const float inv_diagonal = 1.0f / diagonal;
 {
         unrolled('''        if (ij[{e}] >= 0 && (ij[{e}] & 0xFFFF) == k) {
             const int i = ij[{e}] >> 16;
-            const float value = i == k ? diagonal : (hi[{e}] + lo[{e}]) / diagonal;
+            const float value = i == k ? diagonal : (hi[{e}] + lo[{e}]) * inv_diagonal;
             col[i] = value;
             l[i * N + k] = value;
             ij[{e}] = -1;
@@ -167,7 +175,7 @@ def _shared_kernel(n: int):
     }
         __syncthreads();
 {
-        unrolled('''        if (ij[{e}] >= 0 && (ij[{e}] & 0xFFFF) > k) {
+        unrolled('''        if (ij[{e}] >= 0) {
             const float a = col[ij[{e}] >> 16], b = col[ij[{e}] & 0xFFFF];
             const float p = a * b;
             const float pe = fmaf(a, b, -p);
@@ -205,12 +213,13 @@ def factor(H, R, arts, active, L, *, single_block=True):
     """
     groups, size, _ = H.shape
     if single_block and size <= _SHARED_MAX_SIZE:
+        threads = _shared_threads(size)
         wp.launch(
             _shared_kernel(size),
-            dim=(groups, _SHARED_THREADS),
+            dim=(groups, threads),
             inputs=[H, R, arts, active],
             outputs=[L],
-            block_dim=_SHARED_THREADS,
+            block_dim=threads,
             device=H.device,
         )
         return

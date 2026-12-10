@@ -319,32 +319,79 @@ def _sweep(
 
 
 _SHARED_DOFS = 11776  # 46 KB of float velocities per block, within the 48 KB static limit with the kernel's own scratch
+_SHARED_DOF_BUCKETS = (128, 256, 512, 1024, 2048, 4096, _SHARED_DOFS)
 
-
-@wp.func_native("""
+_SHARED_V_TEMPLATE = """
 #if defined(__CUDA_ARCH__)
-    __shared__ float s_v[11776];
+    __shared__ float s_v[{n}];
     if (op == 0) return s_v[i];
-    if (op == 1) { s_v[i] = x; return x; }
+    if (op == 1) {{ s_v[i] = x; return x; }}
     s_v[i] += x;
     return s_v[i];
 #else
     return 0.0f;
 #endif
-""")
-def _shared_v(op: int, i: int, x: float) -> float:
-    """The block's world velocities in shared memory: 0 reads, 1 writes, 2 adds."""
+"""
+
+
+@wp.func_native(_SHARED_V_TEMPLATE.format(n=128))
+def _shared_v_128(op: int, i: int, x: float) -> float: ...
+
+
+@wp.func_native(_SHARED_V_TEMPLATE.format(n=256))
+def _shared_v_256(op: int, i: int, x: float) -> float: ...
+
+
+@wp.func_native(_SHARED_V_TEMPLATE.format(n=512))
+def _shared_v_512(op: int, i: int, x: float) -> float: ...
+
+
+@wp.func_native(_SHARED_V_TEMPLATE.format(n=1024))
+def _shared_v_1024(op: int, i: int, x: float) -> float: ...
+
+
+@wp.func_native(_SHARED_V_TEMPLATE.format(n=2048))
+def _shared_v_2048(op: int, i: int, x: float) -> float: ...
+
+
+@wp.func_native(_SHARED_V_TEMPLATE.format(n=4096))
+def _shared_v_4096(op: int, i: int, x: float) -> float: ...
+
+
+@wp.func_native(_SHARED_V_TEMPLATE.format(n=_SHARED_DOFS))
+def _shared_v_11776(op: int, i: int, x: float) -> float: ...
+
+
+_SHARED_V_BY_BUCKET = {
+    128: _shared_v_128,
+    256: _shared_v_256,
+    512: _shared_v_512,
+    1024: _shared_v_1024,
+    2048: _shared_v_2048,
+    4096: _shared_v_4096,
+    _SHARED_DOFS: _shared_v_11776,
+}
+
+
+def _shared_dof_bucket(max_world_dofs: int) -> int:
+    """Smallest static shared-memory bucket holding ``max_world_dofs`` floats, to preserve SM occupancy."""
+    for bucket in _SHARED_DOF_BUCKETS:
+        if max_world_dofs <= bucket:
+            return bucket
+    return _SHARED_DOFS
 
 
 @functools.cache
-def sweep_kernel(lane_steps: int):
+def sweep_kernel(lane_steps: int, shared_dofs: int = _SHARED_DOFS):
     """The sweep with the world's velocities in shared memory and each lane's DOF loop unrolled to ``lane_steps``.
 
     Same arithmetic and order as :func:`_sweep`; the velocities stay in the block's shared memory between
     units instead of global memory, and each lane issues all its coefficient loads of a row at once.
+    ``shared_dofs`` sizes the static shared array so small worlds do not pin occupancy to 46 KB per block.
     """
 
     coeffs = wp.types.vector(length=lane_steps, dtype=float)
+    _shared_v = _SHARED_V_BY_BUCKET[_shared_dof_bucket(int(shared_dofs))]
 
     @wp.func
     def load_side(rows: _Rows, free: bool, w: int, row: int, end: int, base: int, size: int, lane: int):
@@ -375,6 +422,13 @@ def sweep_kernel(lane_steps: int):
             if lane + 32 * step < size:
                 acc += j[step] * y[step]
         return acc
+
+    @wp.func
+    def add_v1(y0: coeffs, d0: float, base: int, size: int, lane: int):
+        for step in range(wp.static(lane_steps)):
+            k = lane + 32 * step
+            if k < size:
+                _shared_v(2, base + k, y0[step] * d0)
 
     @wp.func
     def add_v(y0: coeffs, y1: coeffs, d0: float, d1: float, base: int, size: int, lane: int):
@@ -468,9 +522,9 @@ def sweep_kernel(lane_steps: int):
                 rows.impulse[world, normal] = updated
             dn = updated - old
             if on0:
-                add_v(yn0, yn0, dn, 0.0, base0, size0, lane)
+                add_v1(yn0, dn, base0, size0, lane)
             if on1:
-                add_v(yn1, yn1, dn, 0.0, base1, size1, lane)
+                add_v1(yn1, dn, base1, size1, lane)
             _warp_sync()
         if pair:
             m0 = float(0.0)
@@ -549,7 +603,7 @@ def sweep_kernel(lane_steps: int):
         for i in range(thread, n, _THREADS):
             v[world_dof_indices[w, i]] = _shared_v(0, i, 0.0)
 
-    sweep_shared.__name__ = f"immediate_sweep_shared_{lane_steps}"
+    sweep_shared.__name__ = f"immediate_sweep_shared_{lane_steps}_d{int(shared_dofs)}"
     sweep_shared.__qualname__ = sweep_shared.__name__
     return wp.kernel(enable_backward=False, module="unique")(sweep_shared)
 
@@ -572,6 +626,7 @@ class ImmediateColoring:
         # Worlds whose velocities fit shared memory sweep there, each lane unrolling its share of the widest row.
         widest = int(solver._articulation_response_dof_count.numpy().max(initial=0))
         self.lane_steps = max((widest + 31) // 32, 1)
+        self.shared_dofs = _shared_dof_bucket(int(solver._max_world_dofs))
         self.shared = (
             0 < solver._max_world_dofs <= _SHARED_DOFS
             and getattr(solver, "_world_dof_indices", None) is not None
@@ -640,7 +695,7 @@ class ImmediateColoring:
         if self.shared:
             # The world's velocities fit the block's shared memory: the units read and write them there.
             wp.launch(
-                sweep_kernel(self.lane_steps),
+                sweep_kernel(self.lane_steps, self.shared_dofs),
                 dim=(self.worlds, _THREADS),
                 block_dim=_THREADS,
                 inputs=[

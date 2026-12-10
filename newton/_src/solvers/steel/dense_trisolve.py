@@ -23,7 +23,52 @@ MAX_DOFS = 4096
 
 BLOCK_DIM = 256
 
-_SOURCE = r"""
+# In-place solve of L L^T s = s for n x n lower-triangular L.
+# The single thread updating the next pivot (j == i + 1 forward, k == i - 1 backward) scales it in place,
+# keeping coalesced indexing while needing only one barrier per unknown.
+_TRISOLVE_LOOP = r"""
+    if (n > 0) {
+        if (t == 0) {
+            const float l00 = L[0];
+            s[0] = l00 != 0.0f ? s[0] / l00 : 0.0f;
+        }
+        __syncthreads();
+        // Forward: L z = rhs, one column at a time.
+        for (int i = 0; i < n; ++i) {
+            const float zi = s[i];
+            for (int j = i + 1 + t; j < n; j += nt) {
+                float v = s[j] - L[(size_t)j * n + i] * zi;
+                if (j == i + 1) {
+                    const float lnext = L[(size_t)(i + 1) * n + (i + 1)];
+                    v = lnext != 0.0f ? v / lnext : 0.0f;
+                }
+                s[j] = v;
+            }
+            __syncthreads();
+        }
+        if (t == 0) {
+            const float lnn = L[(size_t)(n - 1) * n + (n - 1)];
+            s[n - 1] = lnn != 0.0f ? s[n - 1] / lnn : 0.0f;
+        }
+        __syncthreads();
+        // Backward: L^T x = z, one row of L at a time.
+        for (int i = n - 1; i >= 0; --i) {
+            const float xi = s[i];
+            for (int k = t; k < i; k += nt) {
+                float v = s[k] - L[(size_t)i * n + k] * xi;
+                if (k == i - 1) {
+                    const float lprev = L[(size_t)(i - 1) * n + (i - 1)];
+                    v = lprev != 0.0f ? v / lprev : 0.0f;
+                }
+                s[k] = v;
+            }
+            __syncthreads();
+        }
+    }
+"""
+
+_SOURCE = (
+    r"""
 #if defined(__CUDA_ARCH__)
     __shared__ float s[TS_MAXN];
     const int art = group_to_art.data[group];
@@ -34,27 +79,13 @@ _SOURCE = r"""
     const float* L = &L_group.data[(size_t)group * n * n];
     for (int i = t; i < n; i += nt) s[i] = joint_tau.data[start + i];
     __syncthreads();
-    // Forward: L z = tau, one column at a time.
-    for (int i = 0; i < n; ++i) {
-        const float lii = L[(size_t)i * n + i];
-        const float zi = lii != 0.0f ? s[i] / lii : 0.0f;
-        __syncthreads();
-        if (t == 0) s[i] = zi;
-        for (int j = i + 1 + t; j < n; j += nt) s[j] -= L[(size_t)j * n + i] * zi;
-        __syncthreads();
-    }
-    // Backward: L^T qdd = z, one row of L at a time.
-    for (int i = n - 1; i >= 0; --i) {
-        const float lii = L[(size_t)i * n + i];
-        const float xi = lii != 0.0f ? s[i] / lii : 0.0f;
-        __syncthreads();
-        if (t == 0) s[i] = xi;
-        for (int k = t; k < i; k += nt) s[k] -= L[(size_t)i * n + k] * xi;
-        __syncthreads();
-    }
+"""
+    + _TRISOLVE_LOOP
+    + r"""
     for (int i = t; i < n; i += nt) joint_qdd.data[start + i] = s[i];
 #endif
 """
+)
 
 
 @functools.cache
@@ -93,7 +124,8 @@ def trisolve_block_kernel() -> wp.Kernel:
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(trisolve_block)
 
 
-_ROWS_SOURCE = r"""
+_ROWS_SOURCE = (
+    r"""
 #if defined(__CUDA_ARCH__)
     __shared__ float s[TS_MAXN];
     const int idx = block / max_constraints;
@@ -108,22 +140,9 @@ _ROWS_SOURCE = r"""
     const size_t row = ((size_t)idx * max_constraints + c) * n;
     for (int i = t; i < n; i += nt) s[i] = J_group.data[row + i];
     __syncthreads();
-    for (int i = 0; i < n; ++i) {
-        const float lii = L[(size_t)i * n + i];
-        const float zi = lii != 0.0f ? s[i] / lii : 0.0f;
-        __syncthreads();
-        if (t == 0) s[i] = zi;
-        for (int j = i + 1 + t; j < n; j += nt) s[j] -= L[(size_t)j * n + i] * zi;
-        __syncthreads();
-    }
-    for (int i = n - 1; i >= 0; --i) {
-        const float lii = L[(size_t)i * n + i];
-        const float xi = lii != 0.0f ? s[i] / lii : 0.0f;
-        __syncthreads();
-        if (t == 0) s[i] = xi;
-        for (int k = t; k < i; k += nt) s[k] -= L[(size_t)i * n + k] * xi;
-        __syncthreads();
-    }
+"""
+    + _TRISOLVE_LOOP
+    + r"""
     for (int i = t; i < n; i += nt) Y_group.data[row + i] = s[i];
     if (write_world != 0) {
         const int off = articulation_world_dof_offset.data[art];
@@ -136,6 +155,7 @@ _ROWS_SOURCE = r"""
     }
 #endif
 """
+)
 
 
 @functools.cache

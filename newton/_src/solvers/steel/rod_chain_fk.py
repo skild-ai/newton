@@ -430,8 +430,19 @@ def or_flags(a: wp.array[int], b: wp.array[int], out: wp.array[int]):
 
 
 _SUFFIX = (
-    _PRELUDE.replace("skip.data[art] != 0", "false")
+    r"""
+#if defined(__CUDA_ARCH__)
+    #define FK_MAX """
+    + str(CHAIN_FK_MAX)
     + r"""
+    const int lane = threadIdx.x & 31;
+    const int slot = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (slot >= nchains) return;
+    const int art = chain_arts.data[slot];
+    if (articulation_active.data[art] == 0) return;
+    const int start = articulation_start.data[art];
+    const int n = articulation_joint_end.data[art] - start;
+    const unsigned FULL = 0xffffffffu;
     // Subtree wrenches: f_k = w_k + f_{k+1} from the tip, on lane 0; a body's accumulator gets its child's.
     __shared__ float s_ff[FK_MAX * 6];
     wp::spatial_vector_t<float>* s_f = reinterpret_cast<wp::spatial_vector_t<float>*>(s_ff);
@@ -465,7 +476,6 @@ def chain_suffix_kernel():
         nchains: int,
         chain_arts: wp.array[int],
         articulation_active: wp.array[int],
-        skip: wp.array[int],
         articulation_start: wp.array[int],
         articulation_joint_end: wp.array[int],
         joint_child: wp.array[int],
@@ -478,7 +488,6 @@ def chain_suffix_kernel():
         nchains: int,
         chain_arts: wp.array[int],
         articulation_active: wp.array[int],
-        skip: wp.array[int],
         articulation_start: wp.array[int],
         articulation_joint_end: wp.array[int],
         joint_child: wp.array[int],
@@ -491,7 +500,6 @@ def chain_suffix_kernel():
             nchains,
             chain_arts,
             articulation_active,
-            skip,
             articulation_start,
             articulation_joint_end,
             joint_child,
@@ -597,7 +605,6 @@ class ChainFK:
             inputs=[
                 self.count,
                 self.arts,
-                active,
                 active,
                 model.articulation_start,
                 articulation_joint_end,

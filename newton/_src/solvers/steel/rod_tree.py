@@ -64,7 +64,8 @@ _PRELUDE = (
             float pm[6], pi[6];
             #pragma unroll
             for (int k = 0; k < 6; ++k) { pm[k] = bcast(m[k], c); pi[k] = bcast(inv[k], c); }
-            const float s = 1.0f / pm[c];
+            const float piv = pm[c];
+            const float s = 1.0f / (fabsf(piv) > 1.0e-20f ? piv : (piv < 0.0f ? -1.0e-20f : 1.0e-20f));
             const float f = (r == c) ? 0.0f : m[c];
             #pragma unroll
             for (int k = 0; k < 6; ++k) {
@@ -76,6 +77,76 @@ _PRELUDE = (
     };
 """
 )
+
+# Shared snippet writing the propagation chain record CR (B, W, S, Q row-major, then e) from X=S, Y=U, Z=D^-1,
+# u_row, s_row_expr, (ex, ey, ez), and lead_guard. Used by both _FACTOR (non-prelude path) and _FACTOR_EPILOGUE.
+def _chain_record_snippet(s_row_expr: str, ex: str, ey: str, ez: str, lead_guard: str) -> str:
+    return f"""
+        // The propagation pass's records. B = T (I - U D^-1 S^T) carries a child's wrench to its parent (T moves
+        // it to the parent's center of mass); its transpose (I - S D^-1 U^T) X carries the parent's twist change
+        // to the child. W = -D^-1 S^T gives the joint's w = D^-1 u from the wrench and Q = -D^-1 U^T X its
+        // acceleration from the parent's twist change. The chain record CR stores B, W, S and Q row-major, then e.
+        {{
+            float wv[6];
+            #pragma unroll
+            for (int b = 0; b < 6; ++b) {{
+                float v = 0.0f;
+                #pragma unroll
+                for (int a = 0; a < 6; ++a) v += u_row[a] * Z[a * 6 + b];
+                wv[b] = v;
+            }}
+            const float ex = {ex}, ey = {ey}, ez = {ez};
+            float brow[6];
+            #pragma unroll
+            for (int col = 0; col < 6; ++col) {{
+                float p = 0.0f;
+                #pragma unroll
+                for (int b = 0; b < 6; ++b) p += wv[b] * X[col * 6 + b];
+                const float bv = ((col == r) ? 1.0f : 0.0f) - p;
+                const float b0 = bcast(bv, 0), b1 = bcast(bv, 1), b2 = bcast(bv, 2);
+                float v = bv;
+                if (r == 3) v += ey * b2 - ez * b1;
+                if (r == 4) v += ez * b0 - ex * b2;
+                if (r == 5) v += ex * b1 - ey * b0;
+                brow[col] = v;
+            }}
+            float wrow[6], qrow[6];
+            {{
+                float g[6];
+                #pragma unroll
+                for (int j = 0; j < 6; ++j) {{
+                    float v = 0.0f, t = 0.0f;
+                    #pragma unroll
+                    for (int b = 0; b < 6; ++b) {{
+                        v += Z[r * 6 + b] * Y[j * 6 + b];
+                        t += Z[r * 6 + b] * X[j * 6 + b];
+                    }}
+                    g[j] = v;
+                    wrow[j] = -t;
+                }}
+                qrow[0] = -g[0];
+                qrow[1] = -g[1];
+                qrow[2] = -g[2];
+                qrow[3] = -(g[3] - ez * g[1] + ey * g[2]);
+                qrow[4] = -(g[4] + ez * g[0] - ex * g[2]);
+                qrow[5] = -(g[5] - ey * g[0] + ex * g[1]);
+            }}
+            {lead_guard} {{
+                // The chain passes' compact record (see CHAIN_REC): B, W, S and Q row-major, then e.
+                float* cr = propagation_tree_CR.data + k * CHAIN_REC;
+                float2* c2 = reinterpret_cast<float2*>(cr + r * 6);
+                c2[0] = make_float2(brow[0], brow[1]); c2[1] = make_float2(brow[2], brow[3]); c2[2] = make_float2(brow[4], brow[5]);
+                c2 = reinterpret_cast<float2*>(cr + 36 + r * 6);
+                c2[0] = make_float2(wrow[0], wrow[1]); c2[1] = make_float2(wrow[2], wrow[3]); c2[2] = make_float2(wrow[4], wrow[5]);
+                c2 = reinterpret_cast<float2*>(cr + 72 + r * 6);
+                c2[0] = make_float2({s_row_expr}[0], {s_row_expr}[1]); c2[1] = make_float2({s_row_expr}[2], {s_row_expr}[3]); c2[2] = make_float2({s_row_expr}[4], {s_row_expr}[5]);
+                c2 = reinterpret_cast<float2*>(cr + 108 + r * 6);
+                c2[0] = make_float2(qrow[0], qrow[1]); c2[1] = make_float2(qrow[2], qrow[3]); c2[2] = make_float2(qrow[4], qrow[5]);
+                if (r == 0) *reinterpret_cast<float4*>(cr + 144) = make_float4(ex, ey, ez, 0.0f);
+            }}
+            __syncwarp(GMASK);
+        }}
+"""
 
 # The factor runs every lane of its warp: lanes past the sixth repeat lanes 0-5 (same tree, same values), so every
 # shuffle and warp sync takes the full mask. A partial mask compiles to a convergence check (MATCH.ANY and a
@@ -216,17 +287,18 @@ _FACTOR = (
             ihat[b] = v;  // S^T I_a S
             d_row[b] = (r < dc && b < dc) ? v + cur.m[b] : ((b == r && r >= dc) ? 1.0f : 0.0f);
         }
+        float diag_saved = 0.0f;
         if (r < dc) {
-            float diag = cur.diag;
+            diag_saved = cur.diag;
             for (int aug_i = 0; aug_i < (pre ? 0 : aug_count); ++aug_i) {
                 const int row_index = art * max_dofs + aug_i;
                 if (aug_row_dof_index.data[row_index] == cur.gd + r) {
                     const float K = aug_row_K.data[row_index];
-                    if (K > 0.0f) diag += K;
+                    if (K > 0.0f) diag_saved += K;
                 }
             }
             #pragma unroll
-            for (int b = 0; b < 6; ++b) if (b == r) d_row[b] += diag;
+            for (int b = 0; b < 6; ++b) if (b == r) d_row[b] += diag_saved;
         }
         gj(d_row, dinv, dc);
         // Lanes past the sixth repeat lanes 0-5 (and, packed, lanes of no tree): only the lead lanes store.
@@ -264,71 +336,9 @@ _FACTOR = (
         }
 
         if (!pre)
-        // The propagation pass's records. B = T (I - U D^-1 S^T) carries a child's wrench to its parent (T moves
-        // it to the parent's center of mass); its transpose (I - S D^-1 U^T) X carries the parent's twist change
-        // to the child. W = -D^-1 S^T gives the joint's w = D^-1 u from the wrench and Q = -D^-1 U^T X its
-        // acceleration from the parent's twist change. The chain record CR stores B, W, S and Q row-major, then e.
-        {
-            float wv[6];
-            #pragma unroll
-            for (int b = 0; b < 6; ++b) {
-                float v = 0.0f;
-                #pragma unroll
-                for (int a = 0; a < 6; ++a) v += u_row[a] * Z[a * 6 + b];
-                wv[b] = v;
-            }
-            const float ex = cur.e[0], ey = cur.e[1], ez = cur.e[2];
-            float brow[6];
-            #pragma unroll
-            for (int col = 0; col < 6; ++col) {
-                float p = 0.0f;
-                #pragma unroll
-                for (int b = 0; b < 6; ++b) p += wv[b] * X[col * 6 + b];
-                const float bv = ((col == r) ? 1.0f : 0.0f) - p;
-                const float b0 = bcast(bv, 0), b1 = bcast(bv, 1), b2 = bcast(bv, 2);
-                float v = bv;
-                if (r == 3) v += ey * b2 - ez * b1;
-                if (r == 4) v += ez * b0 - ex * b2;
-                if (r == 5) v += ex * b1 - ey * b0;
-                brow[col] = v;
-            }
-            float wrow[6], qrow[6];
-            {
-                float g[6];
-                #pragma unroll
-                for (int j = 0; j < 6; ++j) {
-                    float v = 0.0f, t = 0.0f;
-                    #pragma unroll
-                    for (int b = 0; b < 6; ++b) {
-                        v += Z[r * 6 + b] * Y[j * 6 + b];
-                        t += Z[r * 6 + b] * X[j * 6 + b];
-                    }
-                    g[j] = v;
-                    wrow[j] = -t;
-                }
-                qrow[0] = -g[0];
-                qrow[1] = -g[1];
-                qrow[2] = -g[2];
-                qrow[3] = -(g[3] - ez * g[1] + ey * g[2]);
-                qrow[4] = -(g[4] + ez * g[0] - ex * g[2]);
-                qrow[5] = -(g[5] - ey * g[0] + ex * g[1]);
-            }
-            if (lead) {
-            // The chain passes' compact record (see CHAIN_REC): B, W, S and Q row-major, then e.
-            float* cr = propagation_tree_CR.data + k * CHAIN_REC;
-            float2* c2 = reinterpret_cast<float2*>(cr + r * 6);
-            c2[0] = make_float2(brow[0], brow[1]); c2[1] = make_float2(brow[2], brow[3]); c2[2] = make_float2(brow[4], brow[5]);
-            c2 = reinterpret_cast<float2*>(cr + 36 + r * 6);
-            c2[0] = make_float2(wrow[0], wrow[1]); c2[1] = make_float2(wrow[2], wrow[3]); c2[2] = make_float2(wrow[4], wrow[5]);
-            c2 = reinterpret_cast<float2*>(cr + 72 + r * 6);
-            c2[0] = make_float2(cur.s[0], cur.s[1]); c2[1] = make_float2(cur.s[2], cur.s[3]); c2[2] = make_float2(cur.s[4], cur.s[5]);
-            c2 = reinterpret_cast<float2*>(cr + 108 + r * 6);
-            c2[0] = make_float2(qrow[0], qrow[1]); c2[1] = make_float2(qrow[2], qrow[3]); c2[2] = make_float2(qrow[4], qrow[5]);
-            if (r == 0) *reinterpret_cast<float4*>(cr + 144) = make_float4(ex, ey, ez, 0.0f);
-            }
-            __syncwarp(GMASK);
-        }
-
+"""
+    + _chain_record_snippet("cur.s", "cur.e[0]", "cur.e[1]", "cur.e[2]", "if (lead)")
+    + r"""
         if (cur.parent >= 0) {
             // Reduced inertia passed to the parent. With a full-rank joint it is U (D^-1 K I^-1) U^T, with
             // I = S^T I_a S and K = D - I the joint's own terms (material, armature, drives): no subtraction,
@@ -339,19 +349,7 @@ _FACTOR = (
             if (dc == 6) {
                 float krow[6];
                 #pragma unroll
-                for (int b = 0; b < 6; ++b) krow[b] = cur.m[b];
-                {
-                    float diag = cur.diag;
-                    for (int aug_i = 0; aug_i < (pre ? 0 : aug_count); ++aug_i) {
-                        const int row_index = art * max_dofs + aug_i;
-                        if (aug_row_dof_index.data[row_index] == cur.gd + r) {
-                            const float K = aug_row_K.data[row_index];
-                            if (K > 0.0f) diag += K;
-                        }
-                    }
-                    #pragma unroll
-                    for (int b = 0; b < 6; ++b) if (b == r) krow[b] += diag;
-                }
+                for (int b = 0; b < 6; ++b) krow[b] = cur.m[b] + ((b == r) ? diag_saved : 0.0f);
                 // G = D^-1 K (DOF rows).
                 __syncwarp(GMASK);
                 #pragma unroll
@@ -1942,71 +1940,7 @@ _FACTOR_EPILOGUE = (
         Z[r * 6 + b] = (r < dc && b < dc) ? propagation_tree_D_inv.data[jid * 36 + r * 6 + b] : 0.0f;
     __syncwarp(GMASK);
 """
-    + r"""
-        // The propagation pass's records. B = T (I - U D^-1 S^T) carries a child's wrench to its parent (T moves
-        // it to the parent's center of mass); its transpose (I - S D^-1 U^T) X carries the parent's twist change
-        // to the child. W = -D^-1 S^T gives the joint's w = D^-1 u from the wrench and Q = -D^-1 U^T X its
-        // acceleration from the parent's twist change. The chain record CR stores B, W, S and Q row-major, then e.
-        {
-            float wv[6];
-            #pragma unroll
-            for (int b = 0; b < 6; ++b) {
-                float v = 0.0f;
-                #pragma unroll
-                for (int a = 0; a < 6; ++a) v += u_row[a] * Z[a * 6 + b];
-                wv[b] = v;
-            }
-            const float ex = e0, ey = e1, ez = e2;
-            float brow[6];
-            #pragma unroll
-            for (int col = 0; col < 6; ++col) {
-                float p = 0.0f;
-                #pragma unroll
-                for (int b = 0; b < 6; ++b) p += wv[b] * X[col * 6 + b];
-                const float bv = ((col == r) ? 1.0f : 0.0f) - p;
-                const float b0 = bcast(bv, 0), b1 = bcast(bv, 1), b2 = bcast(bv, 2);
-                float v = bv;
-                if (r == 3) v += ey * b2 - ez * b1;
-                if (r == 4) v += ez * b0 - ex * b2;
-                if (r == 5) v += ex * b1 - ey * b0;
-                brow[col] = v;
-            }
-            float wrow[6], qrow[6];
-            {
-                float g[6];
-                #pragma unroll
-                for (int j = 0; j < 6; ++j) {
-                    float v = 0.0f, t = 0.0f;
-                    #pragma unroll
-                    for (int b = 0; b < 6; ++b) {
-                        v += Z[r * 6 + b] * Y[j * 6 + b];
-                        t += Z[r * 6 + b] * X[j * 6 + b];
-                    }
-                    g[j] = v;
-                    wrow[j] = -t;
-                }
-                qrow[0] = -g[0];
-                qrow[1] = -g[1];
-                qrow[2] = -g[2];
-                qrow[3] = -(g[3] - ez * g[1] + ey * g[2]);
-                qrow[4] = -(g[4] + ez * g[0] - ex * g[2]);
-                qrow[5] = -(g[5] - ey * g[0] + ex * g[1]);
-            }
-            // The chain passes' compact record (see CHAIN_REC): B, W, S and Q row-major, then e.
-            float* cr = propagation_tree_CR.data + k * CHAIN_REC;
-            float2* c2 = reinterpret_cast<float2*>(cr + r * 6);
-            c2[0] = make_float2(brow[0], brow[1]); c2[1] = make_float2(brow[2], brow[3]); c2[2] = make_float2(brow[4], brow[5]);
-            c2 = reinterpret_cast<float2*>(cr + 36 + r * 6);
-            c2[0] = make_float2(wrow[0], wrow[1]); c2[1] = make_float2(wrow[2], wrow[3]); c2[2] = make_float2(wrow[4], wrow[5]);
-            c2 = reinterpret_cast<float2*>(cr + 72 + r * 6);
-            c2[0] = make_float2(s_row[0], s_row[1]); c2[1] = make_float2(s_row[2], s_row[3]); c2[2] = make_float2(s_row[4], s_row[5]);
-            c2 = reinterpret_cast<float2*>(cr + 108 + r * 6);
-            c2[0] = make_float2(qrow[0], qrow[1]); c2[1] = make_float2(qrow[2], qrow[3]); c2[2] = make_float2(qrow[4], qrow[5]);
-            if (r == 0) *reinterpret_cast<float4*>(cr + 144) = make_float4(ex, ey, ez, 0.0f);
-            __syncwarp(GMASK);
-        }
-
-"""
+    + _chain_record_snippet("s_row", "e0", "e1", "e2", "")
     + r"""
 #endif
 """
@@ -2031,45 +1965,23 @@ _FACTOR_PRELUDE = r"""
     const int dc = flags & 7;
     const float* SF = propagation_joint_S_flat.data;
     const wp::mat_t<3, 3, wp::float32> R = wp::quat_to_matrix(wp::quat_inverse(body_q_com.data[child].q));
-    // The child's spatial inertia about its center of mass, blockdiag(m I, I_body) (compute_spatial_inertia).
-    wp::mat_t<6, 6, wp::float32> L;
-    {
-        const float mass = body_mass.data[child];
-        const wp::mat_t<3, 3, wp::float32>& Ib = body_inertia.data[child];
-        #pragma unroll
-        for (int r = 0; r < 6; ++r)
-            #pragma unroll
-            for (int col = 0; col < 6; ++col) L.data[r][col] = 0.0f;
-        #pragma unroll
-        for (int a = 0; a < 3; ++a) {
-            L.data[a][a] = mass;
-            #pragma unroll
-            for (int b = 0; b < 3; ++b) L.data[3 + a][3 + b] = Ib.data[a][b];
-        }
-    }
-    // Only the two diagonal 3x3 blocks: the off-diagonal blocks of a block-diagonal inertia stay exactly zero, and
-    // the translational block m I is the same in every frame.
+    // Only the two diagonal 3x3 blocks of blockdiag(m I, R^T I_body R): off-diagonal blocks stay zero, and
+    // the translational block m I is isotropic.
+    const float mass = body_mass.data[child];
+    const wp::mat_t<3, 3, wp::float32>& Ib = body_inertia.data[child];
     float* iw = IW.data + k * 18;
     #pragma unroll
-    for (int r = 0; r < 6; ++r) {
-        const int rb = r >= 3 ? 3 : 0;
-        const int rr = r - rb;
+    for (int rr = 0; rr < 3; ++rr) {
         #pragma unroll
-        for (int col = 0; col < 6; ++col) {
-            const int cb = col >= 3 ? 3 : 0;
-            const int cc = col - cb;
-            if (cb != rb) continue;
-            if (rb == 0) {
-                iw[rr * 3 + cc] = rr == cc ? L.data[0][0] : 0.0f;
-                continue;
-            }
+        for (int cc = 0; cc < 3; ++cc) {
+            iw[rr * 3 + cc] = rr == cc ? mass : 0.0f;
             float v = 0.0f;
             #pragma unroll
             for (int a = 0; a < 3; ++a)
                 #pragma unroll
                 for (int b = 0; b < 3; ++b)
-                    v += R.data[a][rr] * L.data[rb + a][cb + b] * R.data[b][cc];
-            iw[rb * 3 + rr * 3 + cc] = v;
+                    v += R.data[a][rr] * Ib.data[a][b] * R.data[b][cc];
+            iw[9 + rr * 3 + cc] = v;
         }
     }
     const int aug_count = aug_row_counts.data[art];
