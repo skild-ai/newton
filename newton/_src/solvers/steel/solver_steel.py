@@ -5781,8 +5781,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 outputs=[body_I],
                 device=device,
             )
-            motion = joint_S_s.numpy().astype(np.float64)
-            body_inertia = body_I.numpy().astype(np.float64)
+            motion = joint_S_s.numpy()
+            body_inertia = body_I.numpy()
             body_q = state.body_q.numpy()
             armature = self._joint_armature_device.numpy().astype(np.float64)
             articulation_start = model.articulation_start.numpy()
@@ -5826,17 +5826,17 @@ class SolverSteel(SolverBase, CouplingInterface):
                 weight = np.full((len(members), row0.shape[0]), MIMIC_COUPLING_SCALE, dtype=np.int64)
                 member_joint_start = articulation_start[np.array([art for art, _ in members])]
                 # Chunks bound the host memory of the per-body Jacobians.
-                chunk = max(1, (1 << 22) // (joint_count * 6 * dof_count))
+                chunk = max(1, (1 << 20) // (joint_count * 6 * dof_count))
                 for first_member in range(0, len(members), chunk):
                     batch = np.arange(first_member, min(first_member + chunk, len(members)))
                     batch_dofs = joint_qd_start[member_joint_start[batch]][:, None] + np.arange(dof_count)
                     # Motion subspaces about the root body origin, as the composite rigid body algorithm takes them.
                     origin = body_q[joint_child[member_joint_start[batch]], :3].astype(np.float64)
-                    subspace = motion[batch_dofs]
+                    subspace = motion[batch_dofs].astype(np.float64)
                     subspace[..., :3] += np.cross(subspace[..., 3:], origin[:, None, :])
                     children = joint_child[member_joint_start[batch][:, None] + np.arange(joint_count)]
                     jacobian_bodies = path[None, :, None, :] * np.swapaxes(subspace, 1, 2)[:, None, :, :]
-                    momentum = body_inertia[children] @ jacobian_bodies
+                    momentum = body_inertia[children].astype(np.float64) @ jacobian_bodies
                     flat = (batch.shape[0], joint_count * 6, dof_count)
                     h = np.swapaxes(jacobian_bodies.reshape(flat), 1, 2) @ momentum.reshape(flat)
                     h[:, np.arange(dof_count), np.arange(dof_count)] += armature[batch_dofs]
