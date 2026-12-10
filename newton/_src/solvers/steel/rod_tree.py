@@ -78,6 +78,7 @@ _PRELUDE = (
 """
 )
 
+
 # Shared snippet writing the propagation chain record CR (B, W, S, Q row-major, then e) from X=S, Y=U, Z=D^-1,
 # u_row, s_row_expr, (ex, ey, ez), and lead_guard. Used by both _FACTOR (non-prelude path) and _FACTOR_EPILOGUE.
 def _chain_record_snippet(s_row_expr: str, ex: str, ey: str, ez: str, lead_guard: str) -> str:
@@ -147,6 +148,7 @@ def _chain_record_snippet(s_row_expr: str, ex: str, ey: str, ez: str, lead_guard
             __syncwarp(GMASK);
         }}
 """
+
 
 # The factor runs every lane of its warp: lanes past the sixth repeat lanes 0-5 (same tree, same values), so every
 # shuffle and warp sync takes the full mask. A partial mask compiles to a convergence check (MATCH.ANY and a

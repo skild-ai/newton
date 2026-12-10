@@ -543,6 +543,82 @@ def _attach_keeps_room_for_later_blocks(test, device):
     test.assertNotEqual(status, 0)
 
 
+def _patch_walk_exceeds_64_normals(test, device):
+    """A friction patch cycling through more than 64 normal rows pools every partner's normal load in the block solve."""
+    from newton._src.solvers.steel.pinch import GCAP, KMAX, NBODY, WARP_WORLDS  # noqa: PLC0415
+    from newton._src.solvers.steel.propagation_block import ROWW, pblock_warp_solve_kernel  # noqa: PLC0415
+
+    n_normals = 80  # > 64 to exercise the patch walk past the former 64-step cap
+    n_rows = 3 * n_normals
+    row_parent = np.full((1, n_rows), -1, dtype=np.int32)
+    impulses = np.zeros((1, n_rows), dtype=np.float32)
+    for k in range(n_normals):
+        row_parent[0, 3 * k] = 3 * ((k + 1) % n_normals)
+        if k > 0:
+            impulses[0, 3 * k] = 1.0  # 79 external patch partners, each carrying 1.0 normal load
+
+    blk_gs = np.zeros((1, KMAX + 1), dtype=np.int32)
+    blk_gs[0, 1] = 1
+    blk_goff = np.zeros((1, KMAX + 1), dtype=np.int32)
+    blk_goff[0, 1] = 9
+    blk_ng = np.array([1], dtype=np.int32)
+    G = np.zeros((1, GCAP), dtype=np.float32)
+    G[0, :9] = np.eye(3, dtype=np.float32).ravel()
+    blk_rowid = np.zeros((1, 3 * KMAX), dtype=np.int32)
+    blk_rowid[0, :3] = [0, 1, 2]
+    blk_next = np.full((1, 3 * KMAX), -1, dtype=np.int32)
+    blk_next[0, 0] = -2 - 3  # first external partner at row 3
+    blk_creg = np.zeros((1, 3 * KMAX), dtype=np.float32)
+    blk_mu = np.zeros((1, 3 * KMAX), dtype=np.float32)
+    blk_mu[0, 0] = 1.0
+    blk_L = np.zeros((1, KMAX), dtype=np.float32)
+    blk_L[0, 0] = 1.0
+
+    # Strong tangential velocity error (-100) with zero normal load on row 0 saturates friction at mu * 79.
+    rowf = np.zeros((1, 3 * KMAX, ROWW), dtype=np.float32)
+    rowf[0, 1, 12] = -100.0
+    rowi = np.full((1, 3 * KMAX, 4), -1, dtype=np.int32)
+
+    impulses_wp = wp.array(impulses, dtype=wp.float32, device=device)
+    wp.launch_tiled(
+        pblock_warp_solve_kernel(),
+        dim=[1],
+        inputs=[
+            1,
+            wp.array(blk_gs, dtype=wp.int32, device=device),
+            wp.array(blk_goff, dtype=wp.int32, device=device),
+            wp.array(blk_ng, dtype=wp.int32, device=device),
+            wp.array(G, dtype=wp.float32, device=device),
+            wp.array(blk_rowid, dtype=wp.int32, device=device),
+            wp.array(blk_next, dtype=wp.int32, device=device),
+            wp.array(blk_creg, dtype=wp.float32, device=device),
+            wp.array(blk_mu, dtype=wp.float32, device=device),
+            wp.array(blk_L, dtype=wp.float32, device=device),
+            wp.array(row_parent, dtype=wp.int32, device=device),
+            wp.zeros((1, NBODY), dtype=wp.int32, device=device),
+            wp.zeros(1, dtype=wp.int32, device=device),
+            wp.array(rowf, dtype=wp.float32, device=device),
+            wp.array(rowi, dtype=wp.int32, device=device),
+            wp.zeros((1, NBODY * 6, NBODY, 6), dtype=wp.float32, device=device),
+            wp.zeros(1, dtype=wp.int32, device=device),
+            wp.zeros(1, dtype=wp.int32, device=device),
+            0,
+            1,
+        ],
+        outputs=[
+            wp.zeros((1, 6), dtype=wp.float32, device=device),
+            impulses_wp,
+            wp.zeros((1, 6), dtype=wp.float32, device=device),
+        ],
+        block_dim=32 * WARP_WORLDS,
+        device=device,
+    )
+    solved = impulses_wp.numpy()[0]
+    test.assertAlmostEqual(float(solved[0]), 0.0, places=5)
+    test.assertAlmostEqual(float(solved[1]), float(n_normals - 1), places=4)
+    test.assertAlmostEqual(float(solved[2]), 0.0, places=5)
+
+
 class TestSteelPinchBlocks(unittest.TestCase):
     pass
 
@@ -552,6 +628,13 @@ for _name, _fn in (
     ("test_attach_keeps_room_for_later_blocks", _attach_keeps_room_for_later_blocks),
 ):
     add_function_test(TestSteelPinchBlocks, _name, _fn, devices=get_test_devices())
+
+add_function_test(
+    TestSteelPinchBlocks,
+    "test_patch_walk_exceeds_64_normals",
+    _patch_walk_exceeds_64_normals,
+    devices=get_cuda_test_devices(),
+)
 
 
 for _mode in ("serial", "colored"):
