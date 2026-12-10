@@ -6068,6 +6068,22 @@ def _sym3_eig_rows(G: wp.mat33) -> wp.mat33:
 
 
 @wp.func
+def _rotate_rows(E: wp.mat33, v: wp.vec3) -> wp.vec3:
+    """Return ``E v``, where a zero weight drops its component of ``v``.
+
+    So a NaN along a direction that a row does not weigh, such as an inert world axis, stays out of that row.
+    """
+    r = wp.vec3(0.0)
+    for i in range(3):
+        w = wp.vec3(E[i, 0], E[i, 1], E[i, 2])
+        x = wp.vec3(
+            wp.where(w[0] != 0.0, v[0], 0.0), wp.where(w[1] != 0.0, v[1], 0.0), wp.where(w[2] != 0.0, v[2], 0.0)
+        )
+        r[i] = wp.dot(w, x)
+    return r
+
+
+@wp.func
 def _write_raw_connect_row(
     slot: int,
     world: int,
@@ -6120,9 +6136,11 @@ def rebasis_connect_rows_for_size(
     normal that no joint turns. Built along fixed directions, such a row is weak but nonzero once the loop turns,
     and the normalization below scales it into a near copy of a live row with a conflicting target. The Gram matrix
     and the relative floor use only the DOFs that respond (not kinematic): a direction the closure can move only
-    through a kinematic DOF is a null row too. A row is inert when ``|J|^2 <= 1e-8`` or when the norm of its
-    responding part is at most ``rel_tol`` times the largest of its group. Rows are normalized by their full norm,
-    as :func:`populate_connect_J_for_size` normalizes them. ``connect_row_dir`` keeps each row's direction for the
+    through a kinematic DOF is a null row too. A row is inert when ``|J|^2 <= 1e-8``, when its norm is NaN, or when
+    the norm of its responding part is at most ``rel_tol`` times the largest of its group. Rows are normalized by their full norm,
+    as :func:`populate_connect_J_for_size` normalizes them, and a live row's finite normalized ``phi`` is clamped to
+    ``CONNECT_PHI_MAX`` (a non-finite one passes through). ``phi`` and the target rotate by :func:`_rotate_rows`, so a
+    NaN along a direction a row does not weigh stays out of it. ``connect_row_dir`` keeps each row's direction for the
     force report.
 
     The rows are read and written only on the closure's support: the sorted local DOFs of the two bodies' ancestor
@@ -6198,9 +6216,14 @@ def rebasis_connect_rows_for_size(
             nsq += sq
             if kinematic_dof_mask[dof_start + d] == 0:
                 nsq_free += sq
-        phi = E * wp.vec3(world_phi[world, s0], world_phi[world, s0 + 1], world_phi[world, s0 + 2])
-        tgt = E * wp.vec3(
-            world_target_velocity[world, s0], world_target_velocity[world, s0 + 1], world_target_velocity[world, s0 + 2]
+        phi = _rotate_rows(E, wp.vec3(world_phi[world, s0], world_phi[world, s0 + 1], world_phi[world, s0 + 2]))
+        tgt = _rotate_rows(
+            E,
+            wp.vec3(
+                world_target_velocity[world, s0],
+                world_target_velocity[world, s0 + 1],
+                world_target_velocity[world, s0 + 2],
+            ),
         )
         floor_free = rel_tol * rel_tol * wp.max(nsq_free[0], wp.max(nsq_free[1], nsq_free[2]))
         inv = wp.vec3(0.0)
@@ -6222,7 +6245,9 @@ def rebasis_connect_rows_for_size(
             p_i = float(0.0)
             t_i = float(0.0)
             if inv[i] > 0.0:
-                p_i = wp.clamp(phi[i] * inv[i], -CONNECT_PHI_MAX, CONNECT_PHI_MAX)
+                p_i = phi[i] * inv[i]
+                if wp.isfinite(p_i):
+                    p_i = wp.clamp(p_i, -CONNECT_PHI_MAX, CONNECT_PHI_MAX)
                 t_i = tgt[i] * inv[i]
             world_phi[world, s0 + i] = p_i
             world_target_velocity[world, s0 + i] = t_i
@@ -6280,10 +6305,9 @@ def rebasis_connect_rows_for_size(
                 msq_free += hsq
         d3 = connect_row_dir[k, 3]
         d4 = connect_row_dir[k, 4]
-        p3 = world_phi[world, s3]
-        p4 = world_phi[world, s3 + 1]
-        t3 = world_target_velocity[world, s3]
-        t4 = world_target_velocity[world, s3 + 1]
+        H = wp.mat33(c, sn, 0.0, -sn, c, 0.0, 0.0, 0.0, 0.0)
+        hphi = _rotate_rows(H, wp.vec3(world_phi[world, s3], world_phi[world, s3 + 1], 0.0))
+        htgt = _rotate_rows(H, wp.vec3(world_target_velocity[world, s3], world_target_velocity[world, s3 + 1], 0.0))
         floor_free = rel_tol * rel_tol * wp.max(msq_free[0], msq_free[1])
         hinv = wp.vec2(0.0)
         for i in range(2):
@@ -6312,8 +6336,10 @@ def rebasis_connect_rows_for_size(
             p_i = float(0.0)
             t_i = float(0.0)
             if hinv[i] > 0.0:
-                p_i = wp.clamp((ci * p3 + si * p4) * hinv[i], -CONNECT_PHI_MAX, CONNECT_PHI_MAX)
-                t_i = (ci * t3 + si * t4) * hinv[i]
+                p_i = hphi[i] * hinv[i]
+                if wp.isfinite(p_i):
+                    p_i = wp.clamp(p_i, -CONNECT_PHI_MAX, CONNECT_PHI_MAX)
+                t_i = htgt[i] * hinv[i]
             world_phi[world, s3 + i] = p_i
             world_target_velocity[world, s3 + i] = t_i
             connect_row_inv_norm[k, 3 + i] = hinv[i]
@@ -6337,7 +6363,8 @@ def _finish_connect_row(
 ) -> float:
     """Normalize a connect row's Jacobian, ``phi`` and target, write its metadata, and return the factor applied.
 
-    The normalized ``phi`` is clamped to ``CONNECT_PHI_MAX``. A degenerate row is left inert and returns zero.
+    A finite normalized ``phi`` is clamped to ``CONNECT_PHI_MAX``. A row with ``|J|^2 <= 1e-8`` or a NaN norm is left
+    inert and returns zero.
     """
     norm_sq = float(0.0)
     for d in range(n_dofs):
@@ -6349,7 +6376,10 @@ def _finish_connect_row(
         inv_norm = 1.0 / wp.sqrt(norm_sq)
         for d in range(n_dofs):
             J_group[group_idx, slot, d] *= inv_norm
-        row_phi = wp.clamp(row_phi * inv_norm, -CONNECT_PHI_MAX, CONNECT_PHI_MAX)
+        row_phi *= inv_norm
+        # A non-finite error passes through so a bad anchor reaches the state's finiteness checks.
+        if wp.isfinite(row_phi):
+            row_phi = wp.clamp(row_phi, -CONNECT_PHI_MAX, CONNECT_PHI_MAX)
         row_target *= inv_norm
     else:
         for d in range(n_dofs):
@@ -6486,9 +6516,10 @@ def populate_connect_J_for_size(
     inert) so a solved impulse maps back to a force. The normalized error is ``phi / |J|``;
     near a singular configuration ``|J|`` is small, and an open gap along that row asks for a
     joint-space speed of ``baumgarte * phi / (dt |J|)``. ``CONNECT_PHI_MAX`` saturates the
-    normalized error of every closure row (point, hinge and weld rows alike), which bounds the
-    row's position correction (the Baumgarte bias, or the spring term of the implicit direct
-    bias); ``J``, the target velocity and the force mapping are unchanged.
+    finite normalized error of every closure row (point, hinge and weld rows alike), which bounds
+    the row's position correction (the Baumgarte bias, or the spring term of the implicit direct
+    bias); ``J``, the target velocity and the force mapping are unchanged. On a row that is not
+    degenerate, a non-finite normalized error passes through the clamp unchanged.
 
     The gap and lever arms are measured from the articulation's reference point
     ``articulation_ref_t`` (see :func:`eval_body_relative_poses`), not from world positions.

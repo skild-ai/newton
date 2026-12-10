@@ -680,6 +680,7 @@ class _Run:
                 self.model,
                 **{
                     **PROFILE,
+                    "enable_joint_limits": False,
                     "deterministic": wp.DeterministicMode.RUN_TO_RUN,
                     "update_mass_matrix_interval": interval,
                     "enable_joint_velocity_limits": velocity_limits,
