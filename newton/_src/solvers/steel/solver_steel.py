@@ -5790,8 +5790,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             joint_child = model.joint_child.numpy()
             joint_ancestor = model.joint_ancestor.numpy()
             tree_end = self._model_plan.articulation_joint_end
-            # Identical articulations reuse one host solve.
-            weights_by_key: dict[bytes, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+            # Articulations with the same tree, rows and coefficients are evaluated together.
+            groups: dict[bytes, list[tuple[int, np.ndarray]]] = {}
             for art, start, count in zip(arts[candidates], first[candidates], counts[candidates], strict=True):
                 rows = order[start : start + count]
                 joint_start, joint_end = int(articulation_start[art]), int(tree_end[art])
@@ -5800,44 +5800,68 @@ class SolverSteel(SolverBase, CouplingInterface):
                 local0, local1 = dof0[rows] - dof_start, dof1[rows] - dof_start
                 if min(local0.min(), local1.min()) < 0 or max(local0.max(), local1.max()) >= dof_count:
                     continue
-                # Motion subspaces about the root body origin, as the composite rigid body algorithm takes them.
-                dofs = slice(dof_start, dof_start + dof_count)
-                origin = body_q[joint_child[joint_start], :3].astype(np.float64)
-                subspace = motion[dofs].copy()
-                subspace[:, :3] += np.cross(subspace[:, 3:], origin)
+                ancestors = joint_ancestor[joint_start:joint_end]
+                ancestors = np.where(ancestors < 0, -1, ancestors - joint_start)
+                offsets = joint_qd_start[joint_start : joint_end + 1] - dof_start
+                key = b"|".join(a.tobytes() for a in (ancestors, offsets, local0, local1, coefficient[rows]))
+                groups.setdefault(key, []).append((art, rows))
+            for members in groups.values():
+                art0, rows0 = members[0]
+                joint_start, joint_end = int(articulation_start[art0]), int(tree_end[art0])
+                joint_count = joint_end - joint_start
+                dof_start = int(joint_qd_start[joint_start])
+                dof_count = int(joint_qd_start[joint_end]) - dof_start
+                count = rows0.shape[0]
                 # path[k, d]: DOF d moves the child body of tree joint k.
-                path = np.zeros((joint_end - joint_start, dof_count))
-                for k in range(joint_end - joint_start):
+                path = np.zeros((joint_count, dof_count))
+                for k in range(joint_count):
                     a = joint_start + k
                     while a >= joint_start:
                         path[k, joint_qd_start[a] - dof_start : joint_qd_start[a + 1] - dof_start] = 1.0
                         a = int(joint_ancestor[a])
-                jacobian_bodies = path[:, None, :] * subspace.T[None, :, :]
-                inertia = body_inertia[joint_child[joint_start:joint_end]]
-                h = np.einsum("bki,bkl,blj->ij", jacobian_bodies, inertia, jacobian_bodies)
-                h[np.diag_indices(dof_count)] += armature[dofs]
-                key = b"".join(a.tobytes() for a in (h, local0, local1, coefficient[rows]))
-                if key not in weights_by_key:
-                    row0, row1 = np.triu_indices(count, 1)
-                    weight = np.full(row0.shape, MIMIC_COUPLING_SCALE, dtype=np.int64)
+                jacobian = np.zeros((count, dof_count))
+                jacobian[np.arange(count), dof0[rows0] - dof_start] = 1.0
+                jacobian[np.arange(count), dof1[rows0] - dof_start] -= coefficient[rows0]
+                row0, row1 = np.triu_indices(count, 1)
+                weight = np.full((len(members), row0.shape[0]), MIMIC_COUPLING_SCALE, dtype=np.int64)
+                member_joint_start = articulation_start[np.array([art for art, _ in members])]
+                # Chunks bound the host memory of the per-body Jacobians.
+                chunk = max(1, (1 << 22) // (joint_count * 6 * dof_count))
+                for first_member in range(0, len(members), chunk):
+                    batch = np.arange(first_member, min(first_member + chunk, len(members)))
+                    batch_dofs = joint_qd_start[member_joint_start[batch]][:, None] + np.arange(dof_count)
+                    # Motion subspaces about the root body origin, as the composite rigid body algorithm takes them.
+                    origin = body_q[joint_child[member_joint_start[batch]], :3].astype(np.float64)
+                    subspace = motion[batch_dofs]
+                    subspace[..., :3] += np.cross(subspace[..., 3:], origin[:, None, :])
+                    children = joint_child[member_joint_start[batch][:, None] + np.arange(joint_count)]
+                    jacobian_bodies = path[None, :, None, :] * np.swapaxes(subspace, 1, 2)[:, None, :, :]
+                    momentum = body_inertia[children] @ jacobian_bodies
+                    flat = (batch.shape[0], joint_count * 6, dof_count)
+                    h = np.swapaxes(jacobian_bodies.reshape(flat), 1, 2) @ momentum.reshape(flat)
+                    h[:, np.arange(dof_count), np.arange(dof_count)] += armature[batch_dofs]
                     try:
-                        factor = np.linalg.cholesky(h)
+                        factor, factored = np.linalg.cholesky(h), batch
                     except np.linalg.LinAlgError:
-                        factor = None
-                    if factor is not None:
-                        jacobian = np.zeros((count, dof_count))
-                        jacobian[np.arange(count), local0] = 1.0
-                        jacobian[np.arange(count), local1] -= coefficient[rows]
-                        response = np.linalg.solve(factor, jacobian.T)
-                        delassus = response.T @ response
-                        scale = np.sqrt(np.diag(delassus))
-                        norm = scale[row0] * scale[row1]
-                        cosine = np.divide(np.abs(delassus[row0, row1]), norm, out=np.ones_like(norm), where=norm > 0.0)
-                        weight = np.rint(np.minimum(cosine, 1.0) * MIMIC_COUPLING_SCALE).astype(np.int64)
-                    keep = weight > 0
-                    weights_by_key[key] = (row0[keep], row1[keep], weight[keep])
-                row0, row1, weight = weights_by_key[key]
-                pairs.append((rows[row0], rows[row1], weight))
+                        factors, factored = [], []
+                        for member, h_member in zip(batch, h, strict=True):
+                            try:
+                                factors.append(np.linalg.cholesky(h_member))
+                                factored.append(member)
+                            except np.linalg.LinAlgError:
+                                pass
+                        if not factors:
+                            continue
+                        factor = np.stack(factors)
+                    response = np.linalg.solve(factor, np.broadcast_to(jacobian.T, (len(factored), dof_count, count)))
+                    delassus = np.swapaxes(response, 1, 2) @ response
+                    scale = np.sqrt(np.diagonal(delassus, axis1=1, axis2=2))
+                    norm = scale[:, row0] * scale[:, row1]
+                    cosine = np.divide(np.abs(delassus[:, row0, row1]), norm, out=np.ones_like(norm), where=norm > 0.0)
+                    weight[factored] = np.rint(np.minimum(cosine, 1.0) * MIMIC_COUPLING_SCALE).astype(np.int64)
+                member_rows = np.stack([rows for _, rows in members])
+                keep = weight > 0
+                pairs.append((member_rows[:, row0][keep], member_rows[:, row1][keep], weight[keep]))
         if not pairs:
             empty = np.zeros(0, dtype=np.int32)
             return empty, empty, empty
