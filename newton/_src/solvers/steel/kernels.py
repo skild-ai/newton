@@ -5745,28 +5745,36 @@ def allocate_mimic_slots(
     )
 
 
-# Mimic or joint-equality rows that must share one DOF before its world pairs momentum sweeps. Smaller stars, such as
-# a parallel gripper's five-joint linkage, converge under per-sweep momentum, and pairing would halve its acceleration.
+# Coupled row count of a mimic or joint-equality row at which its world pairs momentum sweeps. A row counts itself
+# plus each other row of its articulation weighted by their cosine in the inverse mass metric, so a star of fully
+# coupled rows counts its rows. A parallel gripper's five-joint linkage stays below it and keeps per-sweep momentum.
 MIMIC_STAR_MIN_ROWS = wp.constant(6)
+# Fixed-point scale of the coupling weights; integer sums keep the world flags deterministic.
+MIMIC_COUPLING_SCALE = wp.constant(65536)
 
 
 @wp.kernel(enable_backward=False)
-def detect_active_mimic_stars(
+def detect_coupled_mimic_rows(
     mimic_slot: wp.array[int],
-    mimic_dof0: wp.array[int],
-    mimic_dof1: wp.array[int],
+    pair_row0: wp.array[int],
+    pair_row1: wp.array[int],
+    pair_weight: wp.array[int],
     mimic_world: wp.array[int],
     # outputs
-    dof_degree: wp.array[int],
+    row_coupling: wp.array[int],
     world_symmetric_momentum: wp.array[int],
 ):
-    """Mark every world whose active mimic or joint-equality rows give some DOF degree >= ``MIMIC_STAR_MIN_ROWS``."""
-    k = wp.tid()
-    if mimic_slot[k] < 0:
+    """Mark every world where an active row's coupled row count over the active rows reaches ``MIMIC_STAR_MIN_ROWS``."""
+    p = wp.tid()
+    row0 = pair_row0[p]
+    row1 = pair_row1[p]
+    if mimic_slot[row0] < 0 or mimic_slot[row1] < 0:
         return
-    last = MIMIC_STAR_MIN_ROWS - 1
-    if wp.atomic_add(dof_degree, mimic_dof0[k], 1) >= last or wp.atomic_add(dof_degree, mimic_dof1[k], 1) >= last:
-        world_symmetric_momentum[mimic_world[k]] = 1
+    weight = pair_weight[p]
+    total0 = wp.atomic_add(row_coupling, row0, weight) + weight
+    total1 = wp.atomic_add(row_coupling, row1, weight) + weight
+    if wp.max(total0, total1) >= (MIMIC_STAR_MIN_ROWS - 1) * MIMIC_COUPLING_SCALE:
+        world_symmetric_momentum[mimic_world[row0]] = 1
 
 
 @wp.kernel

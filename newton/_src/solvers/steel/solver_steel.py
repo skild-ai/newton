@@ -96,6 +96,7 @@ from .kernels import (
     MATERIAL_COMBINE_MULTIPLY,
     MF_META_ROW_TYPE_BITS,
     MF_META_ROW_TYPE_MASK,
+    MIMIC_COUPLING_SCALE,
     MIMIC_STAR_MIN_ROWS,
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
@@ -195,7 +196,7 @@ from .kernels import (
     copy_unarticulated_body_state,
     count_propagation_joint_split,
     crba_fill_par_dof,
-    detect_active_mimic_stars,
+    detect_coupled_mimic_rows,
     diag_from_JY_par_art,
     diag_from_JY_world,
     eval_body_relative_poses,
@@ -3232,9 +3233,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 O'Donoghue-Candes gradient restart). The squared cosine between the correction and the
                 preceding lookahead scales extrapolation. A friction patch carrying traction into the solve
                 contributes its initial tangential impulse to both directions. Patch torsion limits angular extrapolation
-                to the magnitude of the projected angular correction. A world where six or more mimic or
-                joint-equality rows share one DOF alternates forward and backward sweeps over its non-contact
-                rows and extrapolates once per pair.
+                to the magnitude of the projected angular correction. A world with a strongly coupled mimic or
+                joint-equality row alternates forward and backward sweeps over its non-contact rows and
+                extrapolates once per pair. A row is strongly coupled when it plus the other rows of its
+                articulation, weighted by their cosine in the inverse mass metric at the initial configuration,
+                count six or more.
                 Can converge in fewer iterations on stacks, mass ratios and long chains; gains appear above a
                 few iterations. The position and velocity passes each start fresh history. On CUDA this
                 preserves the selected mass factorization, row ownership, scheduling and propagation fusion.
@@ -5557,7 +5560,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._mimic_art_start_np = None
         self._mimic_sizes = frozenset()
         self._mimic_slot = None
-        self._mimic_dof_degree = None
+        self._mimic_row_coupling = None
         self._world_symmetric_momentum = wp.zeros(max(self._world_count, 1), dtype=wp.int32, device=model.device)
         if not model.articulation_count or not model.joint_count:
             return
@@ -5650,10 +5653,24 @@ class SolverSteel(SolverBase, CouplingInterface):
         n = len(dof0)
         if n == 0:
             return
-        dof_counts = np.bincount(np.concatenate((dof0, dof1)))
-        self._has_mimic_star = bool(np.any(dof_counts >= MIMIC_STAR_MIN_ROWS))
         row_art_np = np.asarray(row_art, dtype=np.int32)
         row_world_np = articulation_world[row_art_np]
+        equality_np, owner_np = np.asarray(equality), np.asarray(owner)
+        coefficient = np.zeros(n, dtype=np.float64)
+        if equality_rows.size:
+            coefficient[equality_np >= 0] = model.mujoco.equality_constraint_polycoef.numpy()[
+                equality_np[equality_np >= 0], 1
+            ]
+        if model.joint_mimic_coeffs is not None:
+            coefficient[owner_np >= 0] = model.joint_mimic_coeffs.numpy()[owner_np[owner_np >= 0], 1]
+        pair_row0, pair_row1, pair_weight = self._mimic_coupling_pairs(
+            model, np.asarray(dof0), np.asarray(dof1), coefficient, row_art_np
+        )
+        row_coupling = np.zeros(n, dtype=np.int64)
+        np.add.at(row_coupling, pair_row0, pair_weight)
+        np.add.at(row_coupling, pair_row1, pair_weight)
+        coupled_rows = row_coupling >= (MIMIC_STAR_MIN_ROWS - 1) * MIMIC_COUPLING_SCALE
+        self._has_mimic_star = bool(np.any(coupled_rows))
         order = np.argsort(row_art_np, kind="stable").astype(np.int32)
         counts = np.bincount(row_art_np, minlength=model.articulation_count)
         art_start = np.zeros(model.articulation_count + 1, dtype=np.int32)
@@ -5674,12 +5691,14 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._mimic_reads_equality = bool(equality_rows.size)
         if self._has_mimic_star:
             if self._mimic_reads_equality:
-                self._mimic_dof_degree = wp.zeros(max(model.joint_dof_count, 1), dtype=wp.int32, device=device)
+                # Equality rows switch on and off at runtime, so each step sums the pairs of its active rows.
+                self._mimic_pair_row0 = wp.array(pair_row0, dtype=wp.int32, device=device)
+                self._mimic_pair_row1 = wp.array(pair_row1, dtype=wp.int32, device=device)
+                self._mimic_pair_weight = wp.array(pair_weight, dtype=wp.int32, device=device)
+                self._mimic_row_coupling = wp.zeros(n, dtype=wp.int32, device=device)
             else:
                 star_worlds = np.zeros(max(self._world_count, 1), dtype=np.int32)
-                for w_idx, d0_v, d1_v in zip(row_world_np.tolist(), dof0, dof1, strict=True):
-                    if dof_counts[d0_v] >= MIMIC_STAR_MIN_ROWS or dof_counts[d1_v] >= MIMIC_STAR_MIN_ROWS:
-                        star_worlds[w_idx] = 1
+                star_worlds[row_world_np[coupled_rows]] = 1
                 self._world_symmetric_momentum = wp.array(star_worlds, dtype=wp.int32, device=device)
         if self._mimic_reads_equality:
             self._equality_enabled = model.mujoco.equality_constraint_enabled
@@ -5694,6 +5713,66 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         self._mimic_slot = wp.full((n,), -1, dtype=wp.int32, device=device)
         self._mimic_count = n
+
+    def _mimic_coupling_pairs(
+        self, model, dof0: np.ndarray, dof1: np.ndarray, coefficient: np.ndarray, row_art: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return the coupled row pairs of the articulations with ``MIMIC_STAR_MIN_ROWS`` or more mimic rows.
+
+        A pair's weight is ``|D_ij| / sqrt(D_ii D_jj)`` for ``D = J H^-1 J^T`` at the model's initial configuration and
+        coefficients, in units of ``1 / MIMIC_COUPLING_SCALE``.
+        """
+        pairs: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        order = np.argsort(row_art, kind="stable")
+        arts, first, counts = np.unique(row_art[order], return_index=True, return_counts=True)
+        candidates = counts >= MIMIC_STAR_MIN_ROWS
+        # Only Nesterov momentum reads the coupling.
+        if self._nesterov_momentum and np.any(candidates):
+            mask = np.zeros(model.articulation_count, dtype=bool)
+            mask[arts[candidates]] = True
+            state = model.state()
+            eval_fk(model, model.joint_q, model.joint_qd, state)
+            mass_matrix = eval_mass_matrix(
+                model, state, mask=wp.array(mask, dtype=wp.bool, device=model.device)
+            ).numpy()
+            # The solve's armature replaces the authored one: kinematic DOFs carry a large one.
+            armature_delta = self._joint_armature_device.numpy()[: model.joint_dof_count].astype(
+                np.float64
+            ) - model.joint_armature.numpy().astype(np.float64)
+            articulation_start = model.articulation_start.numpy()
+            joint_qd_start = model.joint_qd_start.numpy()
+            tree_end = self._model_plan.articulation_joint_end
+            # Replicated worlds share one evaluation.
+            weights_by_key: dict[bytes, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+            for art, start, count in zip(arts[candidates], first[candidates], counts[candidates], strict=True):
+                rows = order[start : start + count]
+                dof_start = int(joint_qd_start[articulation_start[art]])
+                dof_count = int(joint_qd_start[tree_end[art]]) - dof_start
+                local0, local1 = dof0[rows] - dof_start, dof1[rows] - dof_start
+                if min(local0.min(), local1.min()) < 0 or max(local0.max(), local1.max()) >= dof_count:
+                    continue
+                h = mass_matrix[art, :dof_count, :dof_count].astype(np.float64) + np.diag(
+                    armature_delta[dof_start : dof_start + dof_count]
+                )
+                key = b"".join(a.tobytes() for a in (h, local0, local1, coefficient[rows]))
+                if key not in weights_by_key:
+                    jacobian = np.zeros((count, dof_count))
+                    jacobian[np.arange(count), local0] = 1.0
+                    jacobian[np.arange(count), local1] -= coefficient[rows]
+                    delassus = jacobian @ np.linalg.solve(h, jacobian.T)
+                    scale = np.sqrt(np.clip(np.diag(delassus), 0.0, None))
+                    row0, row1 = np.triu_indices(count, 1)
+                    norm = scale[row0] * scale[row1]
+                    cosine = np.divide(np.abs(delassus[row0, row1]), norm, out=np.zeros_like(norm), where=norm > 0.0)
+                    weight = np.rint(np.minimum(cosine, 1.0) * MIMIC_COUPLING_SCALE).astype(np.int64)
+                    keep = weight > 0
+                    weights_by_key[key] = (row0[keep], row1[keep], weight[keep])
+                row0, row1, weight = weights_by_key[key]
+                pairs.append((rows[row0], rows[row1], weight))
+        if not pairs:
+            empty = np.zeros(0, dtype=np.int32)
+            return empty, empty, empty
+        return tuple(np.concatenate(column).astype(np.int32) for column in zip(*pairs, strict=True))
 
     def _build_joint_limit_gap(self, model) -> None:
         """Build the per-DOF limit-row activation gap.
@@ -6210,12 +6289,18 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._reserve_rows(self._mimic_world_index, self._slot_counter, launch_mimic, ordered=True)
             if self._symmetric_momentum and self._mimic_reads_equality:
                 self._world_symmetric_momentum.zero_()
-                self._mimic_dof_degree.zero_()
+                self._mimic_row_coupling.zero_()
                 wp.launch(
-                    detect_active_mimic_stars,
-                    dim=self._mimic_count,
-                    inputs=[self._mimic_slot, self._mimic_dof0, self._mimic_dof1, self._mimic_world],
-                    outputs=[self._mimic_dof_degree, self._world_symmetric_momentum],
+                    detect_coupled_mimic_rows,
+                    dim=self._mimic_pair_row0.shape[0],
+                    inputs=[
+                        self._mimic_slot,
+                        self._mimic_pair_row0,
+                        self._mimic_pair_row1,
+                        self._mimic_pair_weight,
+                        self._mimic_world,
+                    ],
+                    outputs=[self._mimic_row_coupling, self._world_symmetric_momentum],
                     device=model.device,
                 )
             for size in self._size_groups:

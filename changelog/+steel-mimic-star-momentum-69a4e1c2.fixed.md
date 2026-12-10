@@ -1,1 +1,1 @@
-Prevent Nesterov momentum divergence in `SolverSteel` when six or more mimic or joint-equality constraints share a degree of freedom by pairing forward and backward non-contact row sweeps per momentum step.
+Prevent Nesterov momentum divergence in `SolverSteel` on strongly coupled mimic or joint-equality constraints, such as a star of six or more fully coupled rows however the tree is authored, by pairing forward and backward non-contact row sweeps per momentum step.
