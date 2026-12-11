@@ -559,8 +559,8 @@ def test_matrix_free_gmres_unconverged_correction_poisons_gradients(test, device
 def test_matrix_free_non_contact_rows_sized_and_skipped(test, device):
     """Free-space steps skip _solve_dense_rows when no non-contact rows exist, and size by non-contact bound when limits are on."""
     world = newton.ModelBuilder(up_axis=newton.Axis.Z)
-    l0 = world.add_link(mass=1.0)
-    l1 = world.add_link(mass=0.8)
+    l0 = world.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01))
+    l1 = world.add_link(mass=0.8, inertia=wp.mat33(np.eye(3) * 0.008))
     j0 = world.add_joint_free(l0, parent_xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()))
     j1 = world.add_joint_revolute(
         parent=l0,
@@ -706,8 +706,8 @@ def test_matrix_free_shared_row_grad_pool_multistep_replay(test, device):
 def test_matrix_free_runtime_joint_limit_edits(test, device):
     """In-place joint-limit edits (unlimited->finite, added sides, and CUDA graph replay) match fresh solver grads."""
     builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
-    l0 = builder.add_link(mass=1.0)
-    l1 = builder.add_link(mass=1.0)
+    l0 = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01))
+    l1 = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01))
     j0 = builder.add_joint_prismatic(
         parent=-1, child=l0, axis=(1.0, 0.0, 0.0), limit_lower=-1.0e20, limit_upper=1.0e20
     )
@@ -1590,8 +1590,8 @@ def test_matrix_free_friction_pair_first_zero_diag_residual(test, device):
     """Matrix-free residual sweep must not skip the second friction tangent when only the first has zero diagonal."""
     builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
     builder.add_ground_plane()
-    l0 = builder.add_link(mass=1.0)
-    l1 = builder.add_link(mass=1.0)
+    l0 = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01))
+    l1 = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01))
     builder.add_shape_sphere(l1, radius=0.05, cfg=newton.ModelBuilder.ShapeConfig(mu=0.6))
     j0 = builder.add_joint_prismatic(parent=-1, child=l0, axis=(1.0, 0.0, 0.0))
     j1 = builder.add_joint_prismatic(parent=l0, child=l1, axis=(0.0, 0.0, 1.0))

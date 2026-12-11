@@ -342,6 +342,47 @@ def test_residual_guard_keeps_independent_input_adjoints(test, device):
                     np.testing.assert_array_equal(gradients[0][:half], 0.0)
 
 
+def test_residual_guard_reuses_output_with_new_gradients(test, device):
+    """Preserve independent state and control gradients when reusing a previously recorded output."""
+    model, inputs = _two_world_box_chain(device)
+    options = {**_CONTACT_OPTIONS, "iterations": 1, "nesterov_momentum": False}
+    solver = _solver(model, options, _options(forward_residual_policy="zero", forward_residual_tolerance=1.0e-6))
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64)
+    contacts = pipeline.contacts()
+    output = model.state(requires_grad=True)
+
+    def record(out, requires_grad):
+        state = model.state(requires_grad=requires_grad)
+        control = model.control(requires_grad=requires_grad)
+        state.joint_q.assign(inputs["joint_q"])
+        state.joint_qd.assign(inputs["joint_qd"])
+        control.joint_f.assign(inputs["joint_f"])
+        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+        pipeline.collide(state, contacts)
+        solver.reset(state)
+        with wp.Tape() as tape:
+            solver.step(state, out, control, contacts, _DT)
+        return tape, state, control
+
+    # A first recording reserves the per-output scratch without gradient buffers.
+    record(output, False)
+    results = []
+    for out in (output, model.state(requires_grad=True)):
+        tape, state, control = record(out, True)
+        seeds = {out.joint_qd: 1.0, state.joint_qd: 2.0, control.joint_f: 3.0}
+        tape.backward(grads={x: wp.full_like(x, value) for x, value in seeds.items()})
+        flags = solver.differentiable_diagnostics(out).flags.numpy()
+        rejected = steel.DifferentiableDiagnostics.FORWARD_UNCONVERGED
+        test.assertTrue(flags[0] & rejected)
+        test.assertFalse(flags[1] & rejected)
+        results.append(np.stack([state.joint_qd.grad.numpy(), control.joint_f.grad.numpy()]))
+
+    half = model.joint_dof_count // 2
+    np.testing.assert_array_equal(results[1][0, :half], 2.0)
+    np.testing.assert_array_equal(results[1][1, :half], 3.0)
+    np.testing.assert_allclose(results[0], results[1], atol=1.0e-6)
+
+
 def test_production_forward_without_tape_runs_default_step_only(test, device):
     model = _build_box_chain_on_plane(device)
     solver = _solver(model, {**_CONTACT_OPTIONS, "nesterov_momentum": False}, _options())
@@ -350,6 +391,10 @@ def test_production_forward_without_tape_runs_default_step_only(test, device):
 
 
 def test_production_forward_rejects_unsupported_configs(test, device):
+    """Reject requests for unsupported solver or contact derivative settings."""
+    for adjoint in ("barrier", "unrolled", "truncated"):
+        with test.subTest(adjoint=adjoint), test.assertRaisesRegex(ValueError, "contact_geometry_derivatives"):
+            steel.DifferentiableOptions(pgs_adjoint=adjoint, contact_geometry_derivatives=True)
     with test.assertRaisesRegex(ValueError, "pgs_adjoint"):
         steel.DifferentiableOptions(pgs_adjoint="unrolled", forward="production")
     with test.assertRaisesRegex(ValueError, "world_diagnostics"):
@@ -771,6 +816,7 @@ for _device in get_test_devices():
         test_production_gradient_matches_mirrored,
         test_residual_guard_flags_zeroes_and_refines,
         test_residual_guard_keeps_independent_input_adjoints,
+        test_residual_guard_reuses_output_with_new_gradients,
         test_production_forward_without_tape_runs_default_step_only,
         test_production_forward_rejects_unsupported_configs,
         test_backward_keeps_barrier_flags,
