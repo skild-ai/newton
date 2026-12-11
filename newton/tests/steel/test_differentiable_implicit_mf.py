@@ -199,13 +199,14 @@ def test_matrix_free_implicit_cuda_graph_capture(test, device):
 
 
 def test_matrix_free_gmres_unconverged_poisons_gradients(test, device):
-    """Coupled ill-conditioned >64-row system that fails GMRES convergence must poison rhs.grad, error, and status."""
+    """Coupled ill-conditioned >COMPACT_MAX-row system that fails GMRES convergence must poison rhs.grad, error, and status."""
     from types import SimpleNamespace
 
+    from newton._src.solvers.steel import differentiable_implicit_mf as imf
     from newton._src.solvers.steel.differentiable import DifferentiableStep
     from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_MIMIC
 
-    rows = 80
+    rows = int(imf.COMPACT_MAX) + 16
     rng = np.random.default_rng(0)
     Q, _ = np.linalg.qr(rng.standard_normal((rows, rows)))
     eigs = np.geomspace(1.0, 1.0e8, rows)
@@ -361,11 +362,11 @@ def test_matrix_free_three_size_groups_production(test, device):
 
 
 def test_matrix_free_vlim_65_rows_no_truncation(test, device):
-    """65 mobile velocity-limit rows must all be collected and reconstructed (never truncated at 64)."""
+    """Mobile velocity-limit rows above COMPACT_MAX must all be collected and reconstructed without truncation."""
     from newton._src.solvers.steel import differentiable_implicit_mf as imf
     from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT
 
-    n = 65
+    n = int(imf.COMPACT_MAX) + 1
     row_count = wp.array([n], dtype=wp.int32, device=device)
     row_type = wp.full((1, n), int(PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT), dtype=wp.int32, device=device)
     diag_raw = wp.full((1, n), 2.0, dtype=wp.float32, device=device)
@@ -474,10 +475,11 @@ def test_matrix_free_gmres_unconverged_correction_poisons_gradients(test, device
     """Non-converged GMRES correction solve flags the world unconverged and poisons gradients and error."""
     from types import SimpleNamespace
 
+    from newton._src.solvers.steel import differentiable_implicit_mf as imf
     from newton._src.solvers.steel.differentiable import DifferentiableStep
     from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_MIMIC
 
-    n = 80
+    n = int(imf.COMPACT_MAX) + 16
     eps = 1e-6
     rng = np.random.default_rng(7)
     q_mat, _ = np.linalg.qr(rng.normal(size=(n, n)))

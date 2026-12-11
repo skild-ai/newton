@@ -567,19 +567,19 @@ def test_mf_gmres_fused_large_active_graph_capture(test, device):
         target_kd=6.0,
     )
     world.add_articulation([j0, j1, j2])
-    for i in range(7):
-        x = (i - 3) * 0.16
+    for i in range(14):
+        x = (i - 6.5) * 0.16
         b = world.add_body(xform=wp.transform((x, 0.0, 0.05), wp.quat_identity()), mass=1.0)
         world.add_shape_box(b, hx=0.05, hy=0.05, hz=0.05, cfg=newton.ModelBuilder.ShapeConfig(mu=0.6))
     builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
     builder.replicate(world, 2)
     model = builder.finalize(device=device, requires_grad=True)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=512, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=1024, deterministic=True)
 
     solver = SolverSteel(
         model,
         iterations=32,
-        articulation_constraint_max=192,
+        articulation_constraint_max=256,
         nesterov_momentum=False,
         contact_warmstart=False,
         friction_anchor_beta=0.0,

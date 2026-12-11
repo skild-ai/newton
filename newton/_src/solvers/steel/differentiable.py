@@ -2522,7 +2522,7 @@ class DifferentiableStep:
             scratch["u_full"].zero_()
             scratch["rank_def_flag"].zero_()
 
-            # 3A. Compact column-pivoted QR + min-norm RZ for worlds with 1 <= m_act <= COMPACT_MAX (64).
+            # 3A. Compact column-pivoted QR + min-norm RZ for worlds with 1 <= m_act <= COMPACT_MAX (128).
             for g_idx, size in enumerate(solver._size_groups):
                 world_group_start, world_groups = self.world_groups_by_size[size]
                 wp.launch(

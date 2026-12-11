@@ -6,8 +6,8 @@
 Eliminates all dense ``(worlds, rows, rows)`` allocations (``C``, ``C.grad``, ``M``) by:
 1. Computing ``diag(J Y^T)`` in ``O(m * n_dofs)`` instead of dense ``C``.
 2. Compacting each world to its active (non-frozen) rows ``m_act``.
-3. Solving ``M_AA^T u_A = lam_bar_A`` via compact LU when ``m_act <= 64`` and via
-   2x2-block-Jacobi right-preconditioned GMRES on matrix-free ``C^T q = Y (J^T q)`` when ``m_act > 64``.
+3. Solving ``M_AA^T u_A = lam_bar_A`` via compact QR when ``m_act <= 128`` and via
+   2x2-block-Jacobi right-preconditioned GMRES on matrix-free ``C^T q = Y (J^T q)`` when ``m_act > 128``.
 4. Scattering the rank-1 ``C_bar = b_bar lam^T`` directly into ``J.grad`` and ``Y.grad`` in ``O(m * n_dofs)``.
 """
 
@@ -57,7 +57,7 @@ from .kernels import (
 
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 
-COMPACT_MAX = wp.constant(64)
+COMPACT_MAX = wp.constant(128)
 GMRES_K = wp.constant(32)
 GMRES_RESTARTS = wp.constant(4)
 GMRES_TOL = wp.constant(1.0e-6)
@@ -546,7 +546,7 @@ def mf_compact_active_rows_tiled(
 
 
 # ---------------------------------------------------------------------------
-# Compact direct LU path for worlds with 1 <= m_act <= COMPACT_MAX (64)
+# Compact direct QR/LU path for worlds with 1 <= m_act <= COMPACT_MAX (128)
 # ---------------------------------------------------------------------------
 
 
@@ -577,7 +577,7 @@ def mf_compact_accum_C(
     first_group: int,
     C_small: wp.array3d[float],
 ):
-    """Accumulate symmetric C_small[world, a, b] = sum_{g in world} J[g, row_a] . Y[g, row_b] for m_act <= 64."""
+    """Accumulate symmetric C_small[world, a, b] = sum_{g in world} J[g, row_a] . Y[g, row_b] for m_act <= 128."""
     world, b = wp.tid()
     m_act = active_count[world]
     if m_act == 0 or m_act > COMPACT_MAX or unsupported_flag[world] > 0:
@@ -795,7 +795,7 @@ def mf_compact_qr_solve(
     rank_def_flag: wp.array[int],
     error: wp.array[float],
 ):
-    """Build M_AA^T, factor with row-equilibrated column-pivoted QR + RZ min-norm for m_act <= 64.
+    """Build M_AA^T, factor with row-equilibrated column-pivoted QR + RZ min-norm for m_act <= 128.
 
     Consistent RHS returns min-norm M_AA^{T+} b; incompatible RHS returns argmin_{||u||} ||D^{-1}(M_AA^T u - b)||
     and sets bit 16 of rank_def_flag (counted in implicit_rank_deficient[1]) when ||Q_2^T D^{-1} b|| / ||D^{-1} b|| > 1e-3.
@@ -1061,7 +1061,7 @@ def mf_compact_qr_solve_tiled(
     rank_def_flag: wp.array[int],
     error: wp.array[float],
 ):
-    """Warp-tiled row-equilibrated column-pivoted QR + RZ min-norm solve for m_act <= 64 (one warp per world).
+    """Warp-tiled row-equilibrated column-pivoted QR + RZ min-norm solve for m_act <= 128 (one warp per world).
 
     Consistent RHS returns min-norm M_AA^{T+} b; incompatible RHS returns argmin_{||u||} ||D^{-1}(M_AA^T u - b)||
     and sets bit 16 of rank_def_flag (counted in implicit_rank_deficient[1]) when ||Q_2^T D^{-1} b|| / ||D^{-1} b|| > 1e-3.
