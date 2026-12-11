@@ -6958,23 +6958,30 @@ class SolverSteel(SolverBase, CouplingInterface):
             joint_counts = joint_end[arts] - starts
             if np.any(joint_counts != joint_counts[0]):
                 continue
-            joints = starts[:, None] + np.arange(int(joint_counts[0]), dtype=np.int64)
-            dof_starts = plan.articulation_dof_start[arts].astype(np.int64)[:, None]
-            # Local joint of each response DOF, and the local parent of each joint.
-            dof_joints = np.full((arts.size, int(size)), -1, dtype=np.int32)
-            columns = np.arange(int(size), dtype=np.int64)
-            for local in range(joints.shape[1]):
-                first = joint_qd_start[joints[:, local]][:, None] - dof_starts
-                last = joint_qd_start[joints[:, local] + 1][:, None] - dof_starts
-                dof_joints[(columns >= first) & (columns < last)] = local
-            all_parents = joint_ancestor[joints].astype(np.int64)
-            all_parents = np.where(all_parents >= starts[:, None], all_parents - starts[:, None], -1).astype(np.int32)
-            reference = (dof_joints[0], all_parents[0])
-            if np.any(dof_joints != reference[0]) or np.any(all_parents != reference[1]):
-                reference = None
-            if reference is None:
+            local_joints = np.arange(int(joint_counts[0]), dtype=np.int64)
+            dof_starts = plan.articulation_dof_start[arts].astype(np.int64)
+            # The first two articulations settle most mixed groups before the whole group is gathered.
+            uniform = True
+            for rows in (slice(0, 2), slice(None)):
+                joints = starts[rows, None] + local_joints
+                # Response-DOF range of every joint; joints without response DOFs all compare equal.
+                first = np.clip(joint_qd_start[joints] - dof_starts[rows, None], 0, int(size))
+                last = np.clip(joint_qd_start[joints + 1] - dof_starts[rows, None], 0, int(size))
+                empty = first >= last
+                first[empty] = 0
+                last[empty] = 0
+                all_parents = joint_ancestor[joints].astype(np.int64)
+                all_parents = np.where(all_parents >= starts[rows, None], all_parents - starts[rows, None], -1)
+                if np.any(first != first[0]) or np.any(last != last[0]) or np.any(all_parents != all_parents[0]):
+                    uniform = False
+                    break
+            if not uniform:
                 continue
-            dof_joint, parents = reference
+            # Local joint of each response DOF, and the local parent of each joint.
+            dof_joint = np.full(int(size), -1, dtype=np.int32)
+            for local in range(local_joints.size):
+                dof_joint[int(first[0, local]) : int(last[0, local])] = local
+            parents = all_parents[0].astype(np.int32)
             # Every DOF has its own joint, and no DOF joint is an ancestor of another.
             if np.any(dof_joint < 0) or np.unique(dof_joint).size != dof_joint.size:
                 continue
@@ -7662,18 +7669,22 @@ class SolverSteel(SolverBase, CouplingInterface):
             counts = joint_qd_start[joints + 1] - joint_qd_start[joints]
             rows = np.concatenate((parents, counts), axis=1).astype(np.int32)
             width = joints.shape[1]
-            # Peel off the rows equal to the first one left: one pass per distinct topology.
-            left = np.arange(len(members))
-            while left.size:
-                row = int(left[0])
-                same = np.all(rows[left] == rows[row], axis=1)
-                parents_row = np.ascontiguousarray(rows[row, :width])
-                counts_row = np.ascontiguousarray(rows[row, width:])
-                key = (int(sizes_of[members[row]]), parents_row.tobytes(), counts_row.tobytes())
-                buckets.append(
-                    (int(members[row]), key, parents_row, counts_row, articulated[members[left[same]]].tolist())
-                )
-                left = left[~same]
+            # One pass over the rows, keyed by their bytes: linear however many topologies there are.
+            rows = np.ascontiguousarray(rows)
+            data, stride = rows.tobytes(), rows.shape[1] * rows.itemsize
+            first_row: dict[bytes, int] = {}
+            row_members: list[list[int]] = []
+            for member, art in enumerate(articulated[members].tolist()):
+                row_bytes = data[member * stride : (member + 1) * stride]
+                slot = first_row.setdefault(row_bytes, len(row_members))
+                if slot == len(row_members):
+                    row_members.append([member])
+                row_members[slot].append(art)
+            for first, *arts in row_members:
+                parents_row = np.ascontiguousarray(rows[first, :width])
+                counts_row = np.ascontiguousarray(rows[first, width:])
+                key = (int(sizes_of[members[first]]), parents_row.tobytes(), counts_row.tobytes())
+                buckets.append((int(members[first]), key, parents_row, counts_row, arts))
         for _, key, parents_row, counts_row, arts in sorted(buckets, key=lambda bucket: bucket[0]):
             topo_buckets[key] = (parents_row, counts_row, arts)
 
@@ -7944,6 +7955,21 @@ class SolverSteel(SolverBase, CouplingInterface):
         parents = parents[parents >= 0]
         return np.unique(parents[body_to_articulation[parents] < 0]).astype(np.int32)
 
+    @staticmethod
+    def _raise_cyclic_ancestry(
+        body: int, body_to_joint: np.ndarray, body_to_articulation: np.ndarray, joint_ancestor: np.ndarray
+    ) -> None:
+        """Report the first revisited joint on the ancestor chain of ``body``."""
+        joint = int(body_to_joint[body])
+        visited_joints: set[int] = set()
+        while joint not in visited_joints:
+            visited_joints.add(joint)
+            joint = int(joint_ancestor[joint])
+        raise ValueError(
+            "SolverSteel: cyclic joint ancestry while building body response maps "
+            f"(body {body}, articulation {int(body_to_articulation[body])}, joint {joint})."
+        )
+
     def _build_body_maps(self, model):
         if not model.body_count or not model.articulation_count:
             self._body_to_joint = None
@@ -7992,9 +8018,21 @@ class SolverSteel(SolverBase, CouplingInterface):
         response_dof_total = np.zeros(body_count, dtype=np.int64)
         mask64 = np.zeros(body_count, dtype=np.uint64)
         one = np.uint64(1)
-        for _level in range(model.joint_count + 1):
+        # No chain of a well-formed model is longer than its articulation; past that, look for a cycle.
+        cycle_check_level = int(counts.max()) + 1 if counts.size else 0
+        for level in range(model.joint_count + 1):
             if not bodies.size:
                 break
+            if level == cycle_check_level:
+                # Joints whose ancestor chain never ends, by pointer doubling.
+                endless = joint_ancestor.astype(np.int64)
+                for _ in range(int(model.joint_count).bit_length() + 1):
+                    endless = np.where(endless >= 0, endless[endless], -1)
+                on_cycle = endless[ancestor_joint] >= 0
+                if on_cycle.any():
+                    self._raise_cyclic_ancestry(
+                        int(bodies[on_cycle][0]), body_to_joint, body_to_articulation, joint_ancestor
+                    )
             overlap_start = np.maximum(qd_start[ancestor_joint], response_start)
             overlap_end = np.minimum(qd_start[ancestor_joint + 1], response_end)
             hit = overlap_start < overlap_end
@@ -8011,17 +8049,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 bodies, ancestor_joint = bodies[alive], ancestor_joint[alive]
                 response_start, response_end = response_start[alive], response_end[alive]
         else:
-            # Report the first revisited joint of the lowest body on a cycle.
-            body = int(bodies[0])
-            joint = int(body_to_joint[body])
-            visited_joints: set[int] = set()
-            while joint not in visited_joints:
-                visited_joints.add(joint)
-                joint = int(joint_ancestor[joint])
-            raise ValueError(
-                "SolverSteel: cyclic joint ancestry while building body response maps "
-                f"(body {body}, articulation {int(body_to_articulation[body])}, joint {joint})."
-            )
+            self._raise_cyclic_ancestry(int(bodies[0]), body_to_joint, body_to_articulation, joint_ancestor)
         body_has_response_dofs[response_dof_total > 0] = 1
         body_response_dof_mask[:] = mask64.astype(np.uint32)
         body_single_response_dof[response_dof_total != 1] = -1

@@ -58,8 +58,12 @@ class _ShapeContactPairs:
             active &= shape_mask
         return active
 
-    def _candidate_filters(self) -> tuple[np.ndarray, np.ndarray]:
-        """Filter pairs that would collide if both shapes were active; independent of the active mask."""
+    def _candidate_filters(self, retain: bool) -> tuple[np.ndarray, np.ndarray]:
+        """Filter pairs that would collide if both shapes were active; independent of the active mask.
+
+        ``retain`` keeps the result for later calls. Only masked counts ask for that: they come
+        in batches, while a model that never requests one should not hold the decoded pairs.
+        """
         # Cached outside the instance: recordings serialize the instance attributes.
         cached = _CANDIDATE_FILTERS.get(self)
         if cached is not None:
@@ -74,11 +78,12 @@ class _ShapeContactPairs:
             & np.where(group_a > 0, (group_a == group_b) | (group_b < 0), group_a != group_b)
         )
         cached = (first[keep], second[keep])
-        _CANDIDATE_FILTERS[self] = cached
+        if retain:
+            _CANDIDATE_FILTERS[self] = cached
         return cached
 
-    def _active_filters(self, active: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        first, second = self._candidate_filters()
+    def _active_filters(self, active: np.ndarray, *, retain: bool = False) -> tuple[np.ndarray, np.ndarray]:
+        first, second = self._candidate_filters(retain)
         keep = active[first] & active[second]
         return first[keep], second[keep]
 
@@ -159,7 +164,7 @@ class _ShapeContactPairs:
                 cross = np.sum(weighted[valid] * hist[globals_][clipped[valid]], axis=1)
                 np.add.at(values, rows[valid], coefficients[valid] * cross)
         np.add.at(counts, context_slots, np.where(context_owners == 0, values, -values))
-        first, second = self._active_filters(active)
+        first, second = self._active_filters(active, retain=shape_mask is not None)
         np.subtract.at(
             counts,
             np.maximum(self.shape_world[first], self.shape_world[second]) + 1,
