@@ -542,8 +542,9 @@ def get_fused_iteration_kernel(
         iteration: int,
         v_out: wp.array[float],
     ):
+        # The fused loop runs only with shared torsion lists, so the global-list argument is unused.
         wp.static(row_native)(
-            world, rows.constraint_count, rows.world_dof_indices, rows.rhs, rows.diag, rows.impulses,
+            world, rows.torsion_group, rows.constraint_count, rows.world_dof_indices, rows.rhs, rows.diag, rows.impulses,
             rows.J_world, rows.Y_world, rows.row_type, rows.row_parent, rows.row_mu, rows.drive_target_vel_bias,
             rows.drive_vel_multiplier, rows.drive_impulse_multiplier, rows.drive_max_impulse, rows.drive_vel_limit,
             rows.velocity_limit_slot, rows.velocity_limit_sign, rows.mf_constraint_count, rows.mf_contact_rows_end, rows.mf_meta, rows.mf_impulses, rows.mf_J_a,

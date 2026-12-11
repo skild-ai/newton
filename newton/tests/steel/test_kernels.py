@@ -2350,6 +2350,7 @@ def test_velocity_limit_pass_visits_every_active_row(test, device):
                 kernel,
                 dim=[worlds],
                 inputs=[
+                    None,  # No global torsion lists.
                     arr(counts, int),
                     arr(np.arange(worlds * dofs, dtype=np.int32).reshape(worlds, dofs), int),
                     arr(rhs),
@@ -2567,6 +2568,7 @@ def _solve_momentum_chain(device, inverse_mass, v_in, iterations, free_body=Fals
         kernel,
         dim=[1],
         inputs=[
+            None,  # No global torsion lists.
             arr([rows], int),
             arr(dof_indices, int),
             zeros((1, rows)),

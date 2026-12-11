@@ -1,0 +1,1 @@
+Speed up `SolverSteel` contact torsion at large dense-row capacities: when the torsion member lists do not fit the matrix-free solve kernel's static shared memory, keep them in global memory instead of scanning every dense row for every torsion row, with bitwise identical results. No migration is required.

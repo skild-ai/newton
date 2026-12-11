@@ -728,6 +728,7 @@ def _solve_contact_block(device, tangent_mass, rhs, initial, capacity=32):
         kernel,
         dim=[1],
         inputs=[
+            None,  # No global torsion lists.
             wp.array([3], dtype=int, device=device),
             wp.array([[0, 1, 2]], dtype=int, device=device),
             wp.array(rhs_rows, dtype=float, device=device),
@@ -1140,6 +1141,7 @@ def _mf_block(device, block, friction_mode="coulomb_newton"):
         kernel,
         dim=[1],
         inputs=[
+            None,  # No global torsion lists.
             wp.zeros((1,), dtype=int, device=device),
             wp.array([np.arange(6)], dtype=int, device=device),
             *(wp.zeros((1, 1), dtype=float, device=device) for _ in range(3)),

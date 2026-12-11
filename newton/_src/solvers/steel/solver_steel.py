@@ -1570,9 +1570,9 @@ def _use_mfgs_torsion_links(
     velocity_limit_units: bool = False,
     stream_mf_lambda: bool = False,
 ) -> bool:
-    """Select the linked contact-torsion sweep when its row lists fit the static shared-memory bound.
+    """Keep the contact-torsion row lists in shared memory when they fit the static shared-memory bound.
 
-    Otherwise the sweep scans every dense row for torsion groups, with identical results.
+    Otherwise the lists live in global memory, with identical results.
     """
     block_bytes = _mfgs_block_shared_bytes(
         max_constraints,
@@ -8667,6 +8667,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._pgs_solve_mf_gs_kernel = None
         self._mfgs_pair_cache = False
         self._mfgs_torsion_links = False
+        self._mfgs_torsion_link_rows = None
         self._init_propagation_kernels(model)
         triples = self._sparse_diagonal_contact_triples
         self._mark_independent_sparse_contact_candidates_kernel = (
@@ -8722,11 +8723,15 @@ class SolverSteel(SolverBase, CouplingInterface):
                 **mfgs_rows,
             }
             mfgs_residency = {"world_count": self._world_count, "sm_count": int(getattr(model.device, "sm_count", 0))}
-            # The lists come first: without them each torsion row rescans every dense row, a cost that grows with
-            # contacts. The pair cache is added only if every world stays resident beside them.
+            # Shared lists come first; the pair cache is added only if every world stays resident beside them.
             self._mfgs_torsion_links = self._contact_torsion_enabled and _use_mfgs_torsion_links(
                 *mfgs_shape, **mfgs_metadata, pair_cache=False
             )
+            global_torsion_links = self._contact_torsion_enabled and not self._mfgs_torsion_links
+            if global_torsion_links and model.device.is_cuda:
+                self._mfgs_torsion_link_rows = wp.empty(
+                    (self._world_count, 2 * self._articulation_constraint_max), dtype=wp.int32, device=model.device
+                )
             # The cache's prologue runs once per launch, so it pays off only when a launch runs several sweeps.
             self._mfgs_pair_cache = (
                 self._friction_mode == "fixed_normal"
@@ -8758,7 +8763,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 free_rigid_angular_friction=self._free_rigid_angular_rows,
                 pair_cache=self._mfgs_pair_cache,
                 stream_mf_lambda=self._mfgs_stream_mf_lambda,
-                torsion_links=self._mfgs_torsion_links,
+                torsion_links=self._contact_torsion_enabled,
+                global_torsion_links=global_torsion_links,
                 nesterov_momentum=self._nesterov_momentum,
                 symmetric_momentum=self._symmetric_momentum,
             )
@@ -15650,6 +15656,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             dim=[self._world_count],
             inputs=[
                 *owner,
+                self._mfgs_torsion_link_rows,
                 *self._mf_gs_inputs(self._rhs if rhs is None else rhs),
                 int(iterations),
                 self._relaxation,
@@ -15999,6 +16006,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._paired_factor_coordinates
             and not self._sparse_mass_matrix_active
             and not self._sparse_diagonal_contact_solve
+            # Its row passes take no global torsion lists.
+            and self._mfgs_torsion_link_rows is None
             and bool(self._kernel_overrides.get("propagation_latency_fused", True))
             and 0 < self._world_count <= model.device.sm_count
         ):
@@ -19335,6 +19344,7 @@ def _get_pgs_solve_mf_gs_kernel(
     pair_cache: bool = False,
     stream_mf_lambda: bool = False,
     torsion_links: bool = False,
+    global_torsion_links: bool = False,
     nesterov_momentum: bool = False,
     patch_anchors: bool = False,
     split_phases_only: bool = False,
@@ -19397,6 +19407,8 @@ def _get_pgs_solve_mf_gs_kernel(
             are the same.
         torsion_links: Find the contact torsion rows and their members through shared row lists built once
             per launch (``contact_torsion.torque_links_source``); the results are the same.
+        global_torsion_links: Keep the ``torsion_links`` lists in the ``torsion_link_rows`` launch argument, one
+            ``2 * max_constraints`` slice per world, instead of shared memory.
         split_phases_only: Build only the row passes of a fused propagation iteration. Its outer
             block advances momentum once for the complete iteration.
         nesterov_momentum: Extrapolate the impulses with Nesterov momentum at the start of every sweep
@@ -19427,6 +19439,8 @@ def _get_pgs_solve_mf_gs_kernel(
         raise ValueError("row_phase requires row_phases")
     if torsion_links and not contact_torsion:
         raise ValueError("torsion_links requires contact_torsion")
+    if global_torsion_links and not torsion_links:
+        raise ValueError("global_torsion_links requires torsion_links")
     if symmetric_momentum and not nesterov_momentum:
         raise ValueError("symmetric_momentum requires nesterov_momentum")
     if pair_cache and (friction_mode != "fixed_normal" or factor_coordinates):
@@ -19647,7 +19661,7 @@ def _get_pgs_solve_mf_gs_kernel(
     )
     torsion_skip = f"if (row_type == {int(PGS_CONSTRAINT_TYPE_TORSION)}) continue;" if contact_torsion else ""
     torsion_sweep = torque_sweep_source(D, linked=torsion_links) if contact_torsion else ""
-    torsion_link_build = torque_links_source(M_D) if torsion_links else ""
+    torsion_link_build = torque_links_source(M_D, global_lists=global_torsion_links) if torsion_links else ""
     # The velocity-limit pass of every sweep visits only the span of this world's velocity-limit rows.
     # Row phases without that pass skip the scan; velocity_limit_pass is uniform across the warp.
     velocity_limit_range = (
@@ -20530,6 +20544,8 @@ def _get_pgs_solve_mf_gs_kernel(
     )
     if stream_mf_lambda:
         name += "_stream"
+    if global_torsion_links:
+        name += "_global"
     if nesterov_momentum and split_phases_only:
         name += "_split"
     if symmetric_momentum:
@@ -20540,6 +20556,7 @@ def _get_pgs_solve_mf_gs_kernel(
     @wp.func_native(snippet)
     def pgs_solve_mf_gs_native(
         world: int,
+        torsion_link_rows: wp.array2d[int],
         world_constraint_count: wp.array[int],
         world_dof_indices: wp.array2d[int],
         rhs_bias: wp.array2d[float],
@@ -20586,6 +20603,7 @@ def _get_pgs_solve_mf_gs_kernel(
     ): ...
 
     def pgs_solve_mf_gs(  # pragma: no cover - compiled by wp.kernel
+        torsion_link_rows: wp.array2d[int],
         world_constraint_count: wp.array[int],
         world_dof_indices: wp.array2d[int],
         rhs_bias: wp.array2d[float],
@@ -20633,6 +20651,7 @@ def _get_pgs_solve_mf_gs_kernel(
         world, _lane = wp.tid()
         pgs_solve_mf_gs_native(
             world,
+            torsion_link_rows,
             world_constraint_count,
             world_dof_indices,
             rhs_bias,
@@ -20792,6 +20811,7 @@ def _mf_gs_skip_local_kernel(snippet: str, name: str) -> "wp.Kernel":
     def pgs_solve_mf_gs_local_native(
         world: int,
         local_solve_owner: wp.array[int],
+        torsion_link_rows: wp.array2d[int],
         world_constraint_count: wp.array[int],
         world_dof_indices: wp.array2d[int],
         rhs_bias: wp.array2d[float],
@@ -20839,6 +20859,7 @@ def _mf_gs_skip_local_kernel(snippet: str, name: str) -> "wp.Kernel":
 
     def pgs_solve_mf_gs_local(  # pragma: no cover - compiled by wp.kernel
         local_solve_owner: wp.array[int],
+        torsion_link_rows: wp.array2d[int],
         world_constraint_count: wp.array[int],
         world_dof_indices: wp.array2d[int],
         rhs_bias: wp.array2d[float],
@@ -20887,6 +20908,7 @@ def _mf_gs_skip_local_kernel(snippet: str, name: str) -> "wp.Kernel":
         pgs_solve_mf_gs_local_native(
             world,
             local_solve_owner,
+            torsion_link_rows,
             world_constraint_count,
             world_dof_indices,
             rhs_bias,

@@ -4673,6 +4673,17 @@ class TestSteelLatencyFused(unittest.TestCase):
         self.assertTrue(solver._latency_fused)
         self.assertLessEqual(_kernel_param_bytes(solver._latency_fused_kernel), 4096)
 
+    def test_off_with_global_torsion_lists(self):
+        """Stay off when the matrix-free sweep keeps its contact-torsion lists in global memory."""
+        model = _build_latency_scene("cuda:0")
+        set_torsion_radius(model, 0.01)
+        options = {"enable_joint_limits": False, "contact_torsion_device": True, **steel_mode_options("colored")}
+        self.assertTrue(SolverSteel(model, **options)._latency_fused)
+        with patch.object(solver_steel, "_use_mfgs_torsion_links", return_value=False):
+            solver = SolverSteel(model, **options)
+        self.assertIsNotNone(solver._mfgs_torsion_link_rows)
+        self.assertFalse(solver._latency_fused)
+
     def test_off_past_one_world_per_sm(self):
         """Stay off once the worlds no longer fit one block per SM."""
         scene = newton.ModelBuilder()
