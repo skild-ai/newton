@@ -2286,6 +2286,13 @@ class DifferentiableStep:
             K = int(implicit_mf.GMRES_K)
             scratch.update(
                 {
+                    "gmres_active_count": wp.zeros(worlds, dtype=wp.int32, device=device),
+                    "island_count": wp.zeros(worlds, dtype=wp.int32, device=device),
+                    "island_parent": wp.zeros((worlds, rows), dtype=wp.int32, device=device),
+                    "island_id": wp.zeros((worlds, rows), dtype=wp.int32, device=device),
+                    "island_rows": wp.zeros((worlds, rows), dtype=wp.int32, device=device),
+                    "island_offsets": wp.zeros((worlds, rows), dtype=wp.int32, device=device),
+                    "island_sizes": wp.zeros((worlds, rows), dtype=wp.int32, device=device),
                     "V": wp.zeros((worlds, K + 1, rows), dtype=wp.float32, device=device),
                     "H": wp.zeros((worlds, K + 1, K), dtype=wp.float32, device=device),
                     "g_rhs": wp.zeros((worlds, K + 1), dtype=wp.float32, device=device),
@@ -2362,7 +2369,7 @@ class DifferentiableStep:
         compact_m = scratch["compact_m"]
 
         def _apply_mt_large(x_in: wp.array, y_out: wp.array) -> None:
-            """y_out = (M_AA)^T x_in on worlds with m_act > COMPACT_MAX, matrix-free."""
+            """y_out = (M_AA)^T x_in on worlds routed to GMRES, matrix-free."""
             wp.launch(
                 implicit_mf.gmres_form_q_and_zero_y,
                 dim=(worlds, rows),
@@ -2370,7 +2377,7 @@ class DifferentiableStep:
                     all_rows,
                     scratch["row_class"],
                     lam,
-                    scratch["active_count"],
+                    scratch["gmres_active_count"],
                     scratch["unsupported_flag"],
                     scratch["converged"],
                     x_in,
@@ -2392,7 +2399,7 @@ class DifferentiableStep:
                         solver._art_to_world,
                         all_rows,
                         1,
-                        scratch["active_count"],
+                        scratch["gmres_active_count"],
                     ],
                     outputs=[art_vec],
                     device=device,
@@ -2408,7 +2415,7 @@ class DifferentiableStep:
                         all_rows,
                         size,
                         1,
-                        scratch["active_count"],
+                        scratch["gmres_active_count"],
                         scratch["row_to_active"],
                     ],
                     outputs=[y_out],
@@ -2437,7 +2444,7 @@ class DifferentiableStep:
                     scratch["alpha_buf"],
                     scratch["active_rows"],
                     scratch["row_to_active"],
-                    scratch["active_count"],
+                    scratch["gmres_active_count"],
                     scratch["unsupported_flag"],
                     scratch["converged"],
                     x_in,
@@ -2586,11 +2593,151 @@ class DifferentiableStep:
                 device=device,
             )
 
-            # 3B. Matrix-free preconditioned GMRES for worlds with m_act > COMPACT_MAX.
-            run_gmres = rows > int(implicit_mf.COMPACT_MAX)
+            # 3B. Contact-island decoupling + compact QR for m_act > COMPACT_MAX; GMRES only if an island exceeds COMPACT_MAX.
+            run_large = rows > int(implicit_mf.COMPACT_MAX)
             capturing = wp.get_device(device).is_capturing
-            if run_gmres and not capturing:
-                run_gmres = int(scratch["active_count"].numpy().max()) > int(implicit_mf.COMPACT_MAX)
+            if run_large and not capturing:
+                run_large = int(scratch["active_count"].numpy().max()) > int(implicit_mf.COMPACT_MAX)
+            run_gmres = False
+            if run_large:
+                for g_idx, size in enumerate(solver._size_groups):
+                    world_group_start, world_groups = self.world_groups_by_size[size]
+                    wp.launch(
+                        implicit_mf.mf_islands_union_dofs,
+                        dim=worlds,
+                        inputs=[
+                            c.J[size],
+                            c.Y[size],
+                            world_group_start,
+                            world_groups,
+                            scratch["active_count"],
+                            scratch["unsupported_flag"],
+                            scratch["active_rows"],
+                            size,
+                            1 if g_idx == 0 else 0,
+                        ],
+                        outputs=[scratch["island_parent"]],
+                        device=device,
+                    )
+                can_island_qr = 1 if 1 <= len(solver._size_groups) <= 4 else 0
+                wp.launch(
+                    implicit_mf.mf_islands_finalize,
+                    dim=worlds,
+                    inputs=[
+                        c.row_type,
+                        c.row_parent,
+                        c.torsion_group,
+                        patches,
+                        c.ring,
+                        scratch["row_class"],
+                        scratch["active_rows"],
+                        scratch["row_to_active"],
+                        scratch["active_count"],
+                        scratch["unsupported_flag"],
+                        can_island_qr,
+                        scratch["island_parent"],
+                        scratch["island_id"],
+                    ],
+                    outputs=[
+                        scratch["island_rows"],
+                        scratch["island_offsets"],
+                        scratch["island_sizes"],
+                        scratch["island_count"],
+                        scratch["gmres_active_count"],
+                    ],
+                    device=device,
+                )
+                if can_island_qr:
+                    s0 = solver._size_groups[0]
+                    wg_s0, wg_g0 = self.world_groups_by_size[s0]
+                    j0, y0, n0 = c.J[s0], c.Y[s0], s0
+                    if len(solver._size_groups) >= 2:
+                        s1 = solver._size_groups[1]
+                        wg_s1, wg_g1 = self.world_groups_by_size[s1]
+                        j1, y1, n1 = c.J[s1], c.Y[s1], s1
+                    else:
+                        wg_s1, wg_g1, j1, y1, n1 = wg_s0, wg_g0, j0, y0, 0
+                    if len(solver._size_groups) >= 3:
+                        s2 = solver._size_groups[2]
+                        wg_s2, wg_g2 = self.world_groups_by_size[s2]
+                        j2, y2, n2 = c.J[s2], c.Y[s2], s2
+                    else:
+                        wg_s2, wg_g2, j2, y2, n2 = wg_s0, wg_g0, j0, y0, 0
+                    if len(solver._size_groups) >= 4:
+                        s3 = solver._size_groups[3]
+                        wg_s3, wg_g3 = self.world_groups_by_size[s3]
+                        j3, y3, n3 = c.J[s3], c.Y[s3], s3
+                    else:
+                        wg_s3, wg_g3, j3, y3, n3 = wg_s0, wg_g0, j0, y0, 0
+                    wp.launch(
+                        implicit_mf.mf_islands_qr_solve_tiled if tiled else implicit_mf.mf_islands_qr_solve,
+                        dim=(worlds, TILE_LANES) if tiled else worlds,
+                        block_dim=TILE_LANES if tiled else 256,
+                        inputs=[
+                            all_rows,
+                            c.row_type,
+                            c.row_parent,
+                            c.row_mu,
+                            c.diag_raw,
+                            lam,
+                            lam.grad,
+                            c.diag,
+                            row_w,
+                            regularize,
+                            torsion,
+                            c.torsion_group,
+                            c.torsion_radius,
+                            patches,
+                            c.ring,
+                            regularization,
+                            self.implicit_refinement,
+                            scratch["row_class"],
+                            scratch["alpha_buf"],
+                            scratch["unsupported_flag"],
+                            scratch["island_rows"],
+                            scratch["island_offsets"],
+                            scratch["island_sizes"],
+                            scratch["island_count"],
+                            j0,
+                            y0,
+                            wg_s0,
+                            wg_g0,
+                            n0,
+                            j1,
+                            y1,
+                            wg_s1,
+                            wg_g1,
+                            n1,
+                            j2,
+                            y2,
+                            wg_s2,
+                            wg_g2,
+                            n2,
+                            j3,
+                            y3,
+                            wg_s3,
+                            wg_g3,
+                            n3,
+                            scratch["C_small"],
+                            scratch["M_small"],
+                            scratch["perm_small"],
+                            scratch["row_scale_small"],
+                            scratch["q_tau_small"],
+                            scratch["rz_tau_small"],
+                            scratch["col_norms_small"],
+                            scratch["ref_norms_small"],
+                            scratch["u_small"],
+                            scratch["z_small"],
+                            scratch["r_small"],
+                        ],
+                        outputs=[scratch["u_full"], scratch["singular_flag"], scratch["rank_def_flag"], error],
+                        device=device,
+                    )
+                run_gmres = (
+                    True
+                    if capturing
+                    else (int(scratch["gmres_active_count"].numpy().max()) > int(implicit_mf.COMPACT_MAX))
+                )
             if run_gmres:
                 K = int(implicit_mf.GMRES_K)
                 use_fused_gmres = capturing and 1 <= len(solver._size_groups) <= 2
@@ -2628,7 +2775,7 @@ class DifferentiableStep:
                                 scratch["alpha_buf"],
                                 scratch["active_rows"],
                                 scratch["row_to_active"],
-                                scratch["active_count"],
+                                scratch["gmres_active_count"],
                                 scratch["unsupported_flag"],
                                 c.J[s0],
                                 c.Y[s0],
@@ -2666,7 +2813,7 @@ class DifferentiableStep:
                             dim=worlds,
                             inputs=[
                                 scratch["active_rows"],
-                                scratch["active_count"],
+                                scratch["gmres_active_count"],
                                 scratch["unsupported_flag"],
                                 scratch["singular_flag"],
                                 rhs_vec,
@@ -2691,7 +2838,7 @@ class DifferentiableStep:
                                     regularization,
                                     lam,
                                     scratch["alpha_buf"],
-                                    scratch["active_count"],
+                                    scratch["gmres_active_count"],
                                     scratch["unsupported_flag"],
                                     scratch["converged"],
                                     scratch["V"],
@@ -2714,7 +2861,7 @@ class DifferentiableStep:
                                         solver._art_to_world,
                                         all_rows,
                                         1,
-                                        scratch["active_count"],
+                                        scratch["gmres_active_count"],
                                     ],
                                     outputs=[art_vec],
                                     device=device,
@@ -2730,7 +2877,7 @@ class DifferentiableStep:
                                         all_rows,
                                         size,
                                         1,
-                                        scratch["active_count"],
+                                        scratch["gmres_active_count"],
                                         scratch["row_to_active"],
                                     ],
                                     outputs=[scratch["y_tmp"]],
@@ -2759,7 +2906,7 @@ class DifferentiableStep:
                                     scratch["alpha_buf"],
                                     scratch["active_rows"],
                                     scratch["row_to_active"],
-                                    scratch["active_count"],
+                                    scratch["gmres_active_count"],
                                     scratch["unsupported_flag"],
                                     scratch["converged"],
                                     scratch["z_tmp"],
@@ -2773,7 +2920,7 @@ class DifferentiableStep:
                                 block_dim=TILE_LANES if tiled else 256,
                                 inputs=[
                                     scratch["active_rows"],
-                                    scratch["active_count"],
+                                    scratch["gmres_active_count"],
                                     scratch["unsupported_flag"],
                                     scratch["converged"],
                                     k,
@@ -2786,7 +2933,7 @@ class DifferentiableStep:
                             dim=worlds,
                             inputs=[
                                 scratch["active_rows"],
-                                scratch["active_count"],
+                                scratch["gmres_active_count"],
                                 scratch["unsupported_flag"],
                                 scratch["converged"],
                                 K,
@@ -2813,7 +2960,7 @@ class DifferentiableStep:
                                 regularization,
                                 lam,
                                 scratch["alpha_buf"],
-                                scratch["active_count"],
+                                scratch["gmres_active_count"],
                                 scratch["unsupported_flag"],
                                 scratch["converged"],
                                 scratch["x_tmp"],
@@ -2826,7 +2973,7 @@ class DifferentiableStep:
                             dim=(worlds, rows),
                             inputs=[
                                 scratch["active_rows"],
-                                scratch["active_count"],
+                                scratch["gmres_active_count"],
                                 scratch["unsupported_flag"],
                                 scratch["converged"],
                                 scratch["z_tmp"],
@@ -2840,7 +2987,7 @@ class DifferentiableStep:
                         dim=worlds,
                         inputs=[
                             scratch["active_rows"],
-                            scratch["active_count"],
+                            scratch["gmres_active_count"],
                             scratch["unsupported_flag"],
                             rhs_vec,
                             scratch["y_tmp"],
@@ -2859,7 +3006,7 @@ class DifferentiableStep:
                         dim=(worlds, rows),
                         inputs=[
                             scratch["active_rows"],
-                            scratch["active_count"],
+                            scratch["gmres_active_count"],
                             scratch["unsupported_flag"],
                             scratch["singular_flag"],
                             scratch["u_full"],
@@ -2875,7 +3022,7 @@ class DifferentiableStep:
                             dim=worlds,
                             inputs=[
                                 scratch["active_rows"],
-                                scratch["active_count"],
+                                scratch["gmres_active_count"],
                                 scratch["unsupported_flag"],
                                 scratch["singular_flag"],
                                 regularization,
@@ -2895,7 +3042,7 @@ class DifferentiableStep:
                                 dim=(worlds, rows),
                                 inputs=[
                                     scratch["active_rows"],
-                                    scratch["active_count"],
+                                    scratch["gmres_active_count"],
                                     scratch["unsupported_flag"],
                                     scratch["singular_flag"],
                                     scratch["delta_large"],
@@ -2909,7 +3056,7 @@ class DifferentiableStep:
                                 dim=(worlds, rows),
                                 inputs=[
                                     scratch["active_rows"],
-                                    scratch["active_count"],
+                                    scratch["gmres_active_count"],
                                     scratch["unsupported_flag"],
                                     scratch["singular_flag"],
                                     scratch["delta_large"],
@@ -2928,7 +3075,7 @@ class DifferentiableStep:
                                 dim=worlds,
                                 inputs=[
                                     scratch["active_rows"],
-                                    scratch["active_count"],
+                                    scratch["gmres_active_count"],
                                     scratch["unsupported_flag"],
                                     scratch["singular_flag"],
                                     scratch["delta_large"],
