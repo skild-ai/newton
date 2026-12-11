@@ -106,6 +106,32 @@ def test_actuator_armature_in_motion(test, device):
                 np.testing.assert_allclose(out.joint_qd.numpy(), expected, rtol=1e-5)
 
 
+def test_reflected_armature_with_joint_equalities(test, device):
+    """Keep the solve and its mimic plan equivalent for joint and geared motor armature."""
+    children = "".join(
+        f'<body><joint name="f{i}" type="slide" axis="1 0 0"/><geom type="sphere" size=".01" mass="1"/></body>'
+        for i in range(3)
+    )
+    equalities = "".join(f'<joint joint1="f{i}" joint2="leader"/>' for i in range(3))
+
+    def rates(joint_armature, motor_armature):
+        xml = f"""<mujoco><worldbody><body>
+        <joint name="leader" type="slide" axis="1 0 0" armature="{joint_armature}"/>
+        <geom type="sphere" size=".01" mass=".002"/>{children}</body></worldbody>
+        <equality>{equalities}</equality>
+        <actuator><motor joint="leader" gear="2" armature="{motor_armature}"/></actuator></mujoco>"""
+        model = _model(xml, device)
+        solver = SolverSteel(model)
+        control, out = model.control(), model.state()
+        control.joint_f.assign(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32))
+        solver.step(model.state(), out, control, None, 0.01)
+        return out.joint_qd.numpy()
+
+    expected = rates(50.0, 0.0)
+    test.assertGreater(float(expected[0]), 0.0)
+    np.testing.assert_allclose(rates(0.0, 12.5), expected, rtol=1.0e-5, atol=1.0e-8)
+
+
 def test_shared_target_damping_is_independent_of_solver_order(test, device):
     """Resolve actuator armature and duplicate position drives identically in either construction order."""
     from newton.solvers import SolverMuJoCo  # noqa: PLC0415
@@ -227,6 +253,7 @@ for _name, _func in (
     ),
     ("test_resolved_drive_steps_like_explicit_damping", test_resolved_drive_steps_like_explicit_damping),
     ("test_kinematic_root_is_held_fixed", test_kinematic_root_is_held_fixed),
+    ("test_reflected_armature_with_joint_equalities", test_reflected_armature_with_joint_equalities),
     ("test_actuator_armature_in_motion", test_actuator_armature_in_motion),
     ("test_actuator_armature_in_coupled_chain", test_actuator_armature_in_coupled_chain),
     (
