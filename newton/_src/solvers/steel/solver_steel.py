@@ -4422,8 +4422,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._has_body_prescribed = has_prescribed
         self._body_prescribed.assign(prescribed)
 
-    def _update_effective_armature(self) -> None:
-        """Rebuild the effective joint armature and its size-grouped copies on the device."""
+    def _compute_effective_armature(self) -> None:
+        """Compute the solve armature, also needed before the size groups exist."""
         model = self.model
         if model.joint_dof_count:
             wp.launch(
@@ -4433,6 +4433,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 outputs=[self._joint_armature_device],
                 device=model.device,
             )
+
+    def _update_effective_armature(self) -> None:
+        """Rebuild the effective joint armature and its size-grouped copies on the device."""
+        model = self.model
+        self._compute_effective_armature()
         for size in self._size_groups:
             sparse_topos = self._sparse_topos_by_size.get(size, ())
             if not sparse_topos or any(topo["R"] is self._R_by_size[size] for topo in sparse_topos):
@@ -5822,14 +5827,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             motion = joint_S_s.numpy()
             body_inertia = body_I.numpy()
             body_q = state.body_q.numpy()
-            # The solve's armature, which the constructor fills in after this plan.
-            wp.launch(
-                compute_effective_joint_armature,
-                model.joint_dof_count,
-                inputs=[model.joint_armature, self._kinematic_dof_mask],
-                outputs=[self._joint_armature_device],
-                device=device,
-            )
+            self._compute_effective_armature()
             armature = self._joint_armature_device.numpy().astype(np.float64)
             articulation_start = model.articulation_start.numpy()
             joint_qd_start = model.joint_qd_start.numpy()
