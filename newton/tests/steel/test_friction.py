@@ -28,6 +28,7 @@ from newton._src.solvers.steel.kernels import (
     compute_mf_effective_mass_and_rhs,
     compute_mf_velocity_rhs,
     compute_world_contact_velocity_bias,
+    momentum_beta,
     prepare_world_dense_rows,
 )
 from newton._src.solvers.steel.solver_steel import (
@@ -3219,11 +3220,31 @@ def test_separated_region_leaves_touching_anchor_history(test, device):
             np.testing.assert_allclose(patches.current.displacement.numpy()[1, :2], [1.0e-3, 0.0], atol=1.0e-6)
 
 
+@wp.kernel(enable_backward=False, module="unique")
+def _anchor_momentum_probe(beta: wp.array[float]):
+    # Orthogonal residuals of equal norm at a loaded equilibrium. The retained
+    # tangential impulse contributes the same component to both directions.
+    i = wp.tid()
+    residual_sq = 1.0 / 1048576.0
+    anchor_sq = float(i) * 15.0 * residual_sq
+    beta[i] = momentum_beta(4, 0.0, residual_sq, residual_sq, 0.0, 0.0, anchor_sq)
+
+
+def test_anchor_traction_regularizes_momentum(test, device):
+    """Isolate the traction term from the device-dependent stability of a stack of cards."""
+    beta = wp.empty(2, dtype=float, device=device)
+    wp.launch(_anchor_momentum_probe, dim=2, outputs=[beta], device=device)
+    # At age four the scheduled beta is 1/2. The cosine is zero without
+    # traction and 15/16 with it. Both results are exact in float32.
+    np.testing.assert_array_equal(beta.numpy(), [0.0, 0.5 * (15.0 / 16.0) ** 2])
+
+
 class TestSteelFrictionAnchorGaps(unittest.TestCase):
     pass
 
 
 for _fn in (
+    test_anchor_traction_regularizes_momentum,
     test_separated_contacts_of_a_touching_pair_hold_no_anchors,
     test_separated_contacts_without_touch_keep_nearest_anchors,
     test_separated_region_leaves_touching_anchor_history,
