@@ -60,6 +60,7 @@ from ..geometry.tri_mesh_collision import TriMeshCollisionDetector
 from ..geometry.types import GeoType
 from ..geometry.utils import WARP_DETERMINISM_OFF, resolve_deterministic_mode
 from ..sim.contacts import GENERATION_SENTINEL, Contacts
+from ..sim.enums import BodyFlags
 from ..sim.model import Model
 from ..sim.shape_contact_pairs import (
     _shape_contact_pair_broad_phase_topology,
@@ -69,6 +70,7 @@ from ..sim.shape_contact_pairs import (
     _shape_contact_pair_sums_per_shape,
 )
 from ..sim.state import State
+from ..utils.deprecation import warn_deprecation
 
 # Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
 # option, which rejects some of them.
@@ -380,7 +382,7 @@ def _mesh_surface_velocity(
     shape_type: wp.array[int],
     shape_scale: wp.array[wp.vec3],
     shape_transform: wp.array[wp.transform],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     shape_mesh_properties: wp.array[int],
 ) -> wp.vec3:
     """Interpolate a mesh shape's local surface velocity at a world-space point."""
@@ -388,7 +390,7 @@ def _mesh_surface_velocity(
         return wp.vec3(0.0)
 
     mesh_id = shape_source_ptr[shape]
-    if mesh_id == wp.uint64(0):
+    if not mesh_id:
         return wp.vec3(0.0)
 
     scale = shape_scale[shape]
@@ -414,7 +416,7 @@ def eval_rigid_contact_surface_velocities(
     shape_type: wp.array[int],
     shape_scale: wp.array[wp.vec3],
     shape_transform: wp.array[wp.transform],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     shape_mesh_properties: wp.array[int],
     contact_surface_velocity: wp.array[wp.vec3],
 ):
@@ -477,7 +479,7 @@ def _create_shape_aabb_kernel(tight_tetrahedra: bool = False) -> wp.Kernel:
         shape_type: wp.array[int],
         shape_scale: wp.array[wp.vec3],
         shape_collision_radius: wp.array[float],
-        shape_source_ptr: wp.array[wp.uint64],
+        shape_source_ptr: wp.array[wp.handle],
         shape_margin: wp.array[float],
         shape_gap: wp.array[float],
         shape_collision_aabb_lower: wp.array[wp.vec3],
@@ -694,7 +696,7 @@ def _create_shape_aabb_kernel(tight_tetrahedra: bool = False) -> wp.Kernel:
             shape_data.auxiliary = wp.vec3(0.0, 0.0, 0.0)
             shape_data.center = wp.vec3(0.0, 0.0, 0.0)
 
-            # For CONVEX_MESH, pack the mesh pointer
+            # For CONVEX_MESH, pack the mesh ID.
             if geo_type == GeoType.CONVEX_MESH:
                 shape_data.auxiliary = pack_mesh_ptr(shape_source_ptr[shape_id])
 
@@ -1772,6 +1774,38 @@ def _warn_full_surface_fallbacks(model: Model, capable: np.ndarray) -> None:
     )
 
 
+def _immovable_shapes(model: Model) -> np.ndarray | None:
+    """Return the mask of static and kinematic shapes, or ``None`` when no shape is kinematic."""
+    shape_body = model.shape_body.numpy()
+    attached = shape_body >= 0
+    kinematic = np.zeros(len(shape_body), dtype=bool)
+    if model.body_count:
+        kinematic[attached] = (model.body_flags.numpy()[shape_body[attached]] & int(BodyFlags.KINEMATIC)) != 0
+    return kinematic | ~attached if kinematic.any() else None
+
+
+def _immovable_shape_pair_count(
+    model: Model,
+    immovable: np.ndarray,
+    shape_pairs: np.ndarray | None,
+    broad_phase: BroadPhaseAllPairs | BroadPhaseSAP | None,
+) -> int:
+    """Count the pairs of two ``immovable`` shapes in the host list ``shape_pairs``, or that NXN and SAP test."""
+    if shape_pairs is None:
+        # The broad phases read collision groups and flags as they are now, not as finalized.
+        shape_flags = model.shape_flags.numpy()
+        if broad_phase is not None:
+            # A supplied broad phase tests the shapes it was built with, whatever the model's flags are.
+            shape_flags = np.zeros_like(shape_flags)
+            shape_flags[broad_phase.world_index_map.numpy()] = int(ShapeFlags.COLLIDE_SHAPES)
+        topology = _shape_contact_pair_broad_phase_topology(model, shape_flags=shape_flags)
+        return int(topology.count_pairs(immovable).sum())
+    first, second = shape_pairs.T
+    shape_body = model.shape_body.numpy()
+    both_immovable = immovable[first] & immovable[second] & (shape_body[first] != shape_body[second])
+    return int(np.count_nonzero(both_immovable))
+
+
 class CollisionPipeline:
     """
     Full-featured collision pipeline with GJK/MPR narrow phase and pluggable broad phase.
@@ -1872,7 +1906,7 @@ class CollisionPipeline:
         rigid_contact_max: int | None = None,
         max_triangle_pairs: int | None = None,
         shape_pairs_filtered: wp.array[wp.vec2i] | None = None,
-        include_static_kinematic_pairs: bool = True,
+        include_static_kinematic_pairs: bool | None = None,
         soft_contact_max: int | None = None,
         soft_contact_gap: float | None = None,
         enable_rigid_soft_full_surface_contact: bool = False,
@@ -1938,10 +1972,11 @@ class CollisionPipeline:
                 The estimate never falls below 1,000,000 and warns when its
                 buffers require at least 256 MiB. With deterministic contact
                 reduction (``deterministic=RUN_TO_RUN`` or contact matching) it is
-                limited to ``2**20 - 1`` and warns when that drops part of the
-                estimate. It is a heuristic that assumes small contact patches,
-                so dense meshes under convex shapes may still need an explicit
-                value. Ignored when ``narrow_phase`` is provided.
+                limited to ``2**24 - 1`` (16,777,215), the largest buffer that the
+                24-bit contact IDs of the deterministic packing can index, and warns
+                when that drops part of the estimate. It is a heuristic that assumes
+                small contact patches, so dense meshes under convex shapes may still
+                need an explicit value. Ignored when ``narrow_phase`` is provided.
             contact_reduction_hashtable_size_factor: Multiplier applied to
                 ``max_triangle_pairs`` when allocating the global contact
                 reduction hashtable. Increase this if hashtable fill/failure
@@ -2001,8 +2036,13 @@ class CollisionPipeline:
                 and specialize internal buffers at construction, so do not modify or resize the
                 array while the pipeline is in use. Rebuild the pipeline after changing the pairs.
             include_static_kinematic_pairs: Whether to generate contacts for static-kinematic and
-                kinematic-kinematic pairs. Set to ``False`` to filter those pairs. Static-static pairs are
-                always filtered. Defaults to ``True`` for backward compatibility.
+                kinematic-kinematic pairs, which contacts cannot move. Set to ``False`` to filter
+                those pairs. Static-static pairs are always filtered. ``None`` (default) generates them.
+
+                .. deprecated:: 1.9
+                    Omitting the argument is deprecated for a model that has such pairs when the
+                    pipeline is constructed: the default will change to ``False``. Pass ``True``
+                    to keep their contacts.
             sdf_hydroelastic_config: Configuration for hydroelastic collision
                 handling. Defaults to None.
             shape_pairs_max: Override for the broad-phase candidate-pair
@@ -2238,10 +2278,15 @@ class CollisionPipeline:
         self.reduce_contacts = reduce_contacts
         self._body_pair_reduction = body_pair_reduction
         self.requires_grad = requires_grad
-        self.include_static_kinematic_pairs = include_static_kinematic_pairs
+        self.include_static_kinematic_pairs = include_static_kinematic_pairs is None or include_static_kinematic_pairs
         self.speculative_contact_gap_max = speculative_contact_gap_max
         self._speculative_enabled = speculative_contact_gap_max is not None
         contact_writer = write_contact_speculative if self._speculative_enabled else write_contact
+
+        # Host copy of the explicit pair list, read at most once during setup.
+        explicit_pairs_host = None
+        # None unless include_static_kinematic_pairs is omitted and a shape is kinematic.
+        immovable_shapes = _immovable_shapes(model) if include_static_kinematic_pairs is None else None
 
         unit_scale_sdf_shapes = None
         if using_expert_components:
@@ -2277,7 +2322,13 @@ class CollisionPipeline:
                 self.shape_pairs_max = len(shape_pairs_filtered)
                 self.shape_pairs_excluded = None
                 self.shape_pairs_excluded_count = 0
-                self.broad_phase._warn_large_pair_count(shape_pairs_filtered, shape_world, model.world_count)
+                if immovable_shapes is not None:
+                    explicit_pairs_host = shape_pairs_filtered.numpy().reshape(-1, 2)
+                self.broad_phase._warn_large_pair_count(
+                    shape_pairs_filtered if explicit_pairs_host is None else explicit_pairs_host,
+                    shape_world,
+                    model.world_count,
+                )
             else:
                 self.shape_pairs_filtered = None
                 self.shape_pairs_max = _compute_per_world_shape_pairs_max(model)
@@ -2306,8 +2357,6 @@ class CollisionPipeline:
             self.hydroelastic_sdf = self.narrow_phase.hydroelastic_sdf
         else:
             self.broad_phase_mode = mode_from_broad_phase if mode_from_broad_phase is not None else "explicit"
-            # Host copy of the explicit pair list, read at most once during setup.
-            explicit_pairs_host = None
 
             if self.broad_phase_mode == "explicit":
                 if shape_pairs_filtered is None:
@@ -2693,6 +2742,18 @@ class CollisionPipeline:
                 _group_reduction=group_reduction,
             )
             self.hydroelastic_sdf = self.narrow_phase.hydroelastic_sdf
+
+        if immovable_shapes is not None:
+            immovable_pair_count = _immovable_shape_pair_count(
+                model, immovable_shapes, explicit_pairs_host, broad_phase_instance
+            )
+            if immovable_pair_count:
+                warn_deprecation(
+                    "CollisionPipeline generates contacts for static-kinematic and kinematic-kinematic shape pairs "
+                    f"({immovable_pair_count} in this model) because include_static_kinematic_pairs was omitted, "
+                    "which is deprecated in Newton 1.9: the default will change to False. Pass "
+                    "include_static_kinematic_pairs=True to keep these contacts, or False to filter them."
+                )
 
         # Marks shapes whose texture SDF queries assume the unit scale they had at construction.
         shape_unit_scale_sdf = np.zeros(shape_count if unit_scale_sdf_shapes is not None else 0, dtype=np.int32)

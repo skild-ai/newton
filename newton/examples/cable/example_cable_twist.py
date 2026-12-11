@@ -229,12 +229,12 @@ class Example:
         self.collision_pipeline = newton.CollisionPipeline(
             self.model,
             rigid_contact_max=self.contacts_per_world * self.model.world_count,
+            include_static_kinematic_pairs=False,
             **cable_solver.pipeline_options(args),
         )
         self.clamps.bind(self.model)
         if self.solver_type == "kamino":
             config = newton.solvers.SolverKamino.Config.from_model(self.model, dynamics_solver="lox")
-            config.use_collision_detector = False
             self.solver = newton.solvers.SolverKamino(self.model, config=config)
         else:
             self.solver = cable_solver.make_solver(
