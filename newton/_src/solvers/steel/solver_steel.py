@@ -102,7 +102,9 @@ from .kernels import (
     MATERIAL_COMBINE_MULTIPLY,
     MF_META_ROW_TYPE_BITS,
     MF_META_ROW_TYPE_MASK,
+    MIMIC_COUPLED_ROWS,
     MIMIC_COUPLING_SCALE,
+    MIMIC_STAR_COUPLED_ROWS,
     MIMIC_STAR_MIN_ROWS,
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
@@ -3245,9 +3247,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 contributes its initial tangential impulse to both directions. Patch torsion limits angular extrapolation
                 to the magnitude of the projected angular correction. A world with a strongly coupled mimic or
                 joint-equality row alternates forward and backward sweeps over its non-contact rows and
-                extrapolates once per pair. A row is strongly coupled when it plus the other rows of its
-                articulation, weighted by their cosine in the inverse mass metric at the initial configuration,
-                count six or more.
+                extrapolates once per pair. A row counts itself plus the other rows of its articulation, weighted
+                by their cosine in the inverse mass metric at the initial configuration. A row is strongly coupled
+                when it counts six or more, or two or more (it is not diagonally dominant) while it shares a DOF
+                with two other such rows.
                 Can converge in fewer iterations on stacks, mass ratios and long chains; gains appear above a
                 few iterations. The position and velocity passes each start fresh history. On CUDA this
                 preserves the selected mass factorization, row ownership, scheduling and propagation fusion.
@@ -5705,7 +5708,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         row_coupling = np.zeros(n, dtype=np.int64)
         np.add.at(row_coupling, pair_row0, pair_weight)
         np.add.at(row_coupling, pair_row1, pair_weight)
-        coupled_rows = row_coupling >= (MIMIC_STAR_MIN_ROWS - 1) * MIMIC_COUPLING_SCALE
+        # A row's own weight is left out of the sums, so each threshold is one row below its count.
+        dof_rows = np.bincount(np.concatenate((dof0, dof1)))
+        star_row = np.maximum(dof_rows[dof0], dof_rows[dof1]) >= MIMIC_STAR_MIN_ROWS
+        row_threshold = (np.where(star_row, MIMIC_STAR_COUPLED_ROWS, MIMIC_COUPLED_ROWS) - 1) * MIMIC_COUPLING_SCALE
+        coupled_rows = row_coupling >= row_threshold
         self._has_mimic_star = bool(np.any(coupled_rows))
         order = np.argsort(row_art_np, kind="stable").astype(np.int32)
         counts = np.bincount(row_art_np, minlength=model.articulation_count)
@@ -5731,6 +5738,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._mimic_pair_row0 = wp.array(pair_row0, dtype=wp.int32, device=device)
                 self._mimic_pair_row1 = wp.array(pair_row1, dtype=wp.int32, device=device)
                 self._mimic_pair_weight = wp.array(pair_weight, dtype=wp.int32, device=device)
+                self._mimic_row_threshold = wp.array(row_threshold, dtype=wp.int32, device=device)
                 self._mimic_row_coupling = wp.zeros(n, dtype=wp.int32, device=device)
             else:
                 star_worlds = np.zeros(max(self._world_count, 1), dtype=np.int32)
@@ -5814,6 +5822,14 @@ class SolverSteel(SolverBase, CouplingInterface):
             motion = joint_S_s.numpy()
             body_inertia = body_I.numpy()
             body_q = state.body_q.numpy()
+            # The solve's armature, which the constructor fills in after this plan.
+            wp.launch(
+                compute_effective_joint_armature,
+                model.joint_dof_count,
+                inputs=[model.joint_armature, self._kinematic_dof_mask],
+                outputs=[self._joint_armature_device],
+                device=device,
+            )
             armature = self._joint_armature_device.numpy().astype(np.float64)
             articulation_start = model.articulation_start.numpy()
             joint_qd_start = model.joint_qd_start.numpy()
@@ -6421,6 +6437,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._mimic_pair_row0,
                         self._mimic_pair_row1,
                         self._mimic_pair_weight,
+                        self._mimic_row_threshold,
                         self._mimic_world,
                     ],
                     outputs=[self._mimic_row_coupling, self._world_symmetric_momentum],

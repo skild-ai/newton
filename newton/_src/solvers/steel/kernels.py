@@ -5745,12 +5745,16 @@ def allocate_mimic_slots(
     )
 
 
-# Coupled row count of a mimic or joint-equality row at which its world pairs momentum sweeps. A row counts itself
-# plus each other row of its articulation weighted by their cosine in the inverse mass metric, so a star of fully
-# coupled rows counts its rows. A parallel gripper's five-joint linkage stays below it and keeps per-sweep momentum.
-MIMIC_STAR_MIN_ROWS = wp.constant(6)
+# Mimic or joint-equality rows sharing one DOF that make a star.
+MIMIC_STAR_MIN_ROWS = 3
+# A row counts itself plus each other row of its articulation weighted by their cosine in the inverse mass metric, so a
+# star of fully coupled rows counts its rows. A star row pairs its world's momentum sweeps from this count on; below it
+# the row is diagonally dominant, as a parallel gripper's linkage rows are.
+MIMIC_STAR_COUPLED_ROWS = 2
+# Count from which any row pairs them, however the tree is authored.
+MIMIC_COUPLED_ROWS = 6
 # Fixed-point scale of the coupling weights; integer sums keep the world flags deterministic.
-MIMIC_COUPLING_SCALE = wp.constant(65536)
+MIMIC_COUPLING_SCALE = 65536
 
 
 @wp.kernel(enable_backward=False)
@@ -5759,12 +5763,13 @@ def detect_coupled_mimic_rows(
     pair_row0: wp.array[int],
     pair_row1: wp.array[int],
     pair_weight: wp.array[int],
+    row_threshold: wp.array[int],
     mimic_world: wp.array[int],
     # outputs
     row_coupling: wp.array[int],
     world_symmetric_momentum: wp.array[int],
 ):
-    """Mark every world where an active row's coupled row count over the active rows reaches ``MIMIC_STAR_MIN_ROWS``."""
+    """Mark every world where an active row's coupling over the active rows reaches its threshold."""
     p = wp.tid()
     row0 = pair_row0[p]
     row1 = pair_row1[p]
@@ -5773,7 +5778,7 @@ def detect_coupled_mimic_rows(
     weight = pair_weight[p]
     total0 = wp.atomic_add(row_coupling, row0, weight) + weight
     total1 = wp.atomic_add(row_coupling, row1, weight) + weight
-    if wp.max(total0, total1) >= (MIMIC_STAR_MIN_ROWS - 1) * MIMIC_COUPLING_SCALE:
+    if total0 >= row_threshold[row0] or total1 >= row_threshold[row1]:
         world_symmetric_momentum[mimic_world[row0]] = 1
 
 

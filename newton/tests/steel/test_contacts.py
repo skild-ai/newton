@@ -4746,9 +4746,8 @@ def test_nesterov_momentum_keeps_a_large_mimic_star_stable(test, device):
     test.assertTrue(paired_solver._paired_factor_coordinates)
     test.assertEqual(paired_solver._paired_factor_coordinates, paired_off._paired_factor_coordinates)
 
-    # Small articulation (10 DOFs) + free body keeps local row ownership with momentum on and stays stable. A light
-    # leader couples its seven followers strongly enough to pair the sweeps.
-    local_star = build_star(8, with_free_body=True, coupled_pair=True, leader_mass=0.05)
+    # Small articulation (10 DOFs) + free body keeps local row ownership with momentum on and stays stable.
+    local_star = build_star(8, with_free_body=True, coupled_pair=True)
     local_kwargs = {"iterations": 150, "contact_warmstart": False}
     local_off = SolverSteel(local_star, nesterov_momentum=False, **local_kwargs)
     local_solver = SolverSteel(local_star, nesterov_momentum=True, **local_kwargs)
@@ -4768,41 +4767,51 @@ def test_nesterov_momentum_keeps_a_large_mimic_star_stable(test, device):
     test.assertTrue(local_solver._local_internal_fast_path)
     test.assertEqual(local_solver._local_internal_fast_path, local_off._local_internal_fast_path)
 
-    # Followers count by their coupling to each other through the leader: eight of them keep per-sweep momentum, nine
-    # pair their sweeps.
-    test.assertFalse(SolverSteel(build_star(9), nesterov_momentum=True)._symmetric_momentum)
-    test.assertTrue(SolverSteel(build_star(10), nesterov_momentum=True)._symmetric_momentum)
+    # Two followers make no star. Eight followers of a 50 kg leader are diagonally dominant and keep per-sweep momentum.
+    test.assertFalse(SolverSteel(build_star(3), nesterov_momentum=True)._symmetric_momentum)
+    test.assertFalse(SolverSteel(build_star(9, leader_mass=50.0), nesterov_momentum=True)._symmetric_momentum)
+    test.assertTrue(SolverSteel(build_star(9), nesterov_momentum=True)._symmetric_momentum)
 
 
 def test_nesterov_momentum_keeps_a_split_mimic_star_stable(test, device):
-    """Pair the sweeps of a slider star whose leaves mimic seven intermediates, at most five per DOF."""
-    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
-    inertia = wp.mat33(np.eye(3, dtype=np.float32) * 1.0e-3)
-    root = builder.add_link(mass=0.5, inertia=inertia, lock_inertia=True)
-    joints = [builder.add_joint_prismatic(parent=-1, child=root, axis=(1.0, 0.0, 0.0))]
+    """Pair the sweeps of a slider star whose leaves mimic intermediates, at most five per DOF."""
     # The leaves are the followers of the 33-slider star above, split across the intermediates.
     followers = (0, *range(2, 33))
-    groups = np.array_split(np.arange(32), 7)
     leaf_forces = np.array([(5.0, -145.0, 140.0)[i % 3] for i in followers], dtype=np.float32)
-    mimics, mid_dofs, leaf_dofs = [], [], []
-    for group in groups:
-        mid = builder.add_link(mass=1.0, inertia=inertia, lock_inertia=True)
-        mid_joint = builder.add_joint_prismatic(parent=root, child=mid, axis=(1.0, 0.0, 0.0))
-        joints.append(mid_joint)
-        mid_dofs.append(builder.joint_qd_start[mid_joint])
-        for leaf_index in group:
-            leaf = builder.add_link(mass=(0.5, 0.5, 2.0)[followers[leaf_index] % 3], inertia=inertia, lock_inertia=True)
-            joints.append(builder.add_joint_prismatic(parent=mid, child=leaf, axis=(1.0, 0.0, 0.0)))
-            mimics.append((joints[-1], mid_joint))
-            leaf_dofs.append(builder.joint_qd_start[joints[-1]])
-    builder.add_articulation(joints)
-    # Each leaf holds x_leaf - x_root = 0, as in the star above, with the intermediate's coordinate cancelled.
-    for leaf_joint, mid_joint in mimics:
-        builder.set_joint_mimic(leaf_joint, mid_joint, coeffs=(0.0, -1.0))
-    model = builder.finalize(device=device)
-    # No DOF carries six rows.
-    degree = np.bincount(model.joint_mimic_joint.numpy()[model.joint_mimic_joint.numpy() >= 0])
-    test.assertLessEqual(int(degree.max()), 5)
+
+    def build_split_star(intermediates: int):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        inertia = wp.mat33(np.eye(3, dtype=np.float32) * 1.0e-3)
+        root = builder.add_link(mass=0.5, inertia=inertia, lock_inertia=True)
+        joints = [builder.add_joint_prismatic(parent=-1, child=root, axis=(1.0, 0.0, 0.0))]
+        groups = np.array_split(np.arange(32), intermediates)
+        mimics, mid_dofs, leaf_dofs = [], [], []
+        for group in groups:
+            mid = builder.add_link(mass=1.0, inertia=inertia, lock_inertia=True)
+            mid_joint = builder.add_joint_prismatic(parent=root, child=mid, axis=(1.0, 0.0, 0.0))
+            joints.append(mid_joint)
+            mid_dofs.append(builder.joint_qd_start[mid_joint])
+            for leaf_index in group:
+                mass = (0.5, 0.5, 2.0)[followers[leaf_index] % 3]
+                leaf = builder.add_link(mass=mass, inertia=inertia, lock_inertia=True)
+                joints.append(builder.add_joint_prismatic(parent=mid, child=leaf, axis=(1.0, 0.0, 0.0)))
+                mimics.append((joints[-1], mid_joint))
+                leaf_dofs.append(builder.joint_qd_start[joints[-1]])
+        builder.add_articulation(joints)
+        # Each leaf holds x_leaf - x_root = 0, as in the star above, with the intermediate's coordinate cancelled.
+        for leaf_joint, mid_joint in mimics:
+            builder.set_joint_mimic(leaf_joint, mid_joint, coeffs=(0.0, -1.0))
+        model = builder.finalize(device=device)
+        degree = np.bincount(model.joint_mimic_joint.numpy()[model.joint_mimic_joint.numpy() >= 0])
+        return model, groups, mid_dofs, leaf_dofs, int(degree.max())
+
+    # Two leaves per intermediate share no DOF among three rows, and the coupling alone pairs the sweeps.
+    pair_model, _, _, _, pair_degree = build_split_star(16)
+    test.assertEqual(pair_degree, 2)
+    test.assertEqual(SolverSteel(pair_model, nesterov_momentum=True)._world_symmetric_momentum.numpy().tolist(), [1])
+
+    model, groups, mid_dofs, leaf_dofs, degree = build_split_star(7)
+    test.assertEqual(degree, 5)
 
     # The star's loads on the leaves, mapped to joint forces of the tree; the root's net force is zero.
     joint_f = np.zeros(model.joint_dof_count, dtype=np.float32)
@@ -4842,7 +4851,7 @@ def test_nesterov_momentum_keeps_a_split_mimic_star_stable(test, device):
             worst, final = spread(True, iterations)
             test.assertLess(worst, bound)
             test.assertLess(final, 5.0e-3)
-    # Forward sweeps with per-sweep momentum, which a per-DOF row count selects here, diverge.
+    # Forward sweeps with per-sweep momentum diverge.
     test.assertGreater(spread(False, 150)[0], 1.0)
 
 
@@ -4875,6 +4884,88 @@ def test_nesterov_momentum_mimic_coupling_tolerates_a_singular_mass_matrix(test,
     qd = s0.joint_qd.numpy()
     test.assertTrue(np.isfinite(qd).all())
     test.assertLess(float(np.max(np.abs(qd[1:7] - qd[0]))), 1.0e-3)
+
+
+def test_nesterov_momentum_keeps_small_coupled_mimic_stars_stable(test, device):
+    """Pair the sweeps of stars of three to nine strongly coupled rows, which grow under per-sweep momentum."""
+    inertia = wp.mat33(np.eye(3, dtype=np.float32) * 1.0e-3)
+    loads = (-145.0, 140.0, 5.0)
+    # Leader mass, follower coefficients and joint forces: a 2 g leader with three followers, a 10 g leader with five,
+    # and nine followers of equal mass at coefficients alternating between 10 and 0.1.
+    stars = (
+        (0.002, [1.0] * 3, [0.0, -145.0, 140.0, 5.0]),
+        (0.01, [1.0] * 5, [-sum(loads[i % 3] for i in range(5)), *(loads[i % 3] for i in range(5))]),
+        (
+            1.0,
+            [(10.0, 0.1)[i % 2] for i in range(9)],
+            [-sum(loads[i % 3] for i in range(9)), *(loads[i % 3] for i in range(9))],
+        ),
+    )
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    qd0, joint_f, rows = [], [], []
+    for leader_mass, coefficients, forces in stars:
+        world = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        joints = []
+        for mass in (leader_mass, *[1.0] * len(coefficients)):
+            link = world.add_link(mass=mass, inertia=inertia, lock_inertia=True)
+            joints.append(world.add_joint_prismatic(parent=-1, child=link, axis=(1.0, 0.0, 0.0)))
+        world.add_articulation(joints)
+        for joint, coefficient in zip(joints[1:], coefficients, strict=True):
+            world.set_joint_mimic(joint, joints[0], coeffs=(0.0, coefficient))
+        rows.append((len(qd0), np.arange(len(qd0) + 1, len(qd0) + 1 + len(coefficients)), np.array(coefficients)))
+        builder.add_world(world)
+        qd0 += [4.8333, *(4.8333 * c for c in coefficients)]
+        joint_f += forces
+    model = builder.finalize(device=device)
+
+    def mimic_errors(paired: bool) -> list[float]:
+        """Return each world's max |v_follower - c v_leader| after 960 steps at 8 sweeps."""
+        solver = SolverSteel(model, iterations=8, nesterov_momentum=True)
+        test.assertEqual(solver._world_symmetric_momentum.numpy().tolist(), [1, 1, 1])
+        if not paired:
+            solver._world_symmetric_momentum.zero_()
+        s0, s1 = model.state(), model.state()
+        s0.joint_qd.assign(np.array(qd0, dtype=np.float32))
+        newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+        control = model.control()
+        control.joint_f.assign(np.array(joint_f, dtype=np.float32))
+        solver.step(s0, s1, control, None, 1.0 / 60.0)
+        solver.step(s1, s0, control, None, 1.0 / 60.0)
+        with wp.ScopedCapture(device=device) as capture:
+            solver.step(s0, s1, control, None, 1.0 / 60.0)
+            solver.step(s1, s0, control, None, 1.0 / 60.0)
+        for _ in range(479):
+            wp.capture_launch(capture.graph)
+        qd = s0.joint_qd.numpy().astype(np.float64)
+        return [float(np.max(np.abs(qd[follower] - c * qd[leader]))) for leader, follower, c in rows]
+
+    errors = mimic_errors(True)
+    test.assertTrue(np.isfinite(errors).all())
+    test.assertLess(max(errors), 1.0, errors)
+    # Per-sweep momentum, which a world gets when the coupling is ignored, grows in every world.
+    unpaired = np.nan_to_num(mimic_errors(False), nan=np.inf)
+    test.assertGreater(float(unpaired.min()), 100.0, unpaired)
+
+
+def test_nesterov_momentum_mimic_coupling_includes_armature(test, device):
+    """Weigh the mimic coupling with the joint armature the solve adds to the mass matrix."""
+
+    def star_flags(follower_armature: float) -> list[int]:
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        joints = []
+        for inertia, armature in ((1.0e-3, 0.0), *[(5.0e-4, follower_armature)] * 3):
+            link = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * inertia), lock_inertia=True)
+            joints.append(builder.add_joint_revolute(parent=-1, child=link, axis=(0.0, 0.0, 1.0), armature=armature))
+        builder.add_articulation(joints)
+        for joint in joints[1:]:
+            builder.set_joint_mimic(joint, joints[0])
+        solver = SolverSteel(builder.finalize(device=device), nesterov_momentum=True)
+        return solver._world_symmetric_momentum.numpy().tolist()
+
+    # Followers of 5e-4 kg m^2 couple through a 1e-3 kg m^2 leader with cosine 1/3 and stay diagonally dominant; a
+    # 1e-3 kg m^2 follower armature raises the cosine to 0.6.
+    test.assertEqual(star_flags(0.0), [0])
+    test.assertEqual(star_flags(1.0e-3), [1])
 
 
 def test_nesterov_momentum_mimic_star_is_per_world(test, device):
@@ -5165,6 +5256,8 @@ for _name in (
     "test_nesterov_momentum_keeps_a_large_mimic_star_stable",
     "test_nesterov_momentum_keeps_a_split_mimic_star_stable",
     "test_nesterov_momentum_mimic_coupling_tolerates_a_singular_mass_matrix",
+    "test_nesterov_momentum_keeps_small_coupled_mimic_stars_stable",
+    "test_nesterov_momentum_mimic_coupling_includes_armature",
     "test_nesterov_momentum_mimic_star_is_per_world",
     "test_nesterov_momentum_tracks_runtime_equality_enabled",
     "test_nesterov_momentum_deferred_rebuild_cadence_is_per_world",
