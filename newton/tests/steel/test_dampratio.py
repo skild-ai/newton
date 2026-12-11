@@ -166,16 +166,26 @@ def test_authored_damping_wins(test, device):
 
 
 def test_massless_joint_is_rejected(test, device):
+    """Reject a singular second world without consuming the first world's damping ratio."""
     xml = """<mujoco><worldbody><body name="a"><joint name="j1" type="hinge" axis="0 1 0"/>
     <geom type="sphere" size="0.05" mass="1"/></body></worldbody>
     <actuator><position joint="j1" kp="10" dampratio="1"/></actuator></mujoco>"""
-    model = _model(xml, device)
+    model = _model(xml, device, worlds=2)
     # A point mass on its own hinge axis moves no inertia about that axis.
-    inertia = model.body_inertia.numpy()
-    inertia[:] = 0.0
+    inertia = model.body_inertia.numpy().copy()
+    inertia[1] = 0.0
     model.body_inertia.assign(inertia)
+    original_bias = model.mujoco.actuator_biasprm.numpy().copy()
     with test.assertRaisesRegex(ValueError, "dampratio on .*j1"):
         SolverSteel(model)
+    np.testing.assert_array_equal(model.joint_target_kd.numpy(), 0.0)
+    np.testing.assert_array_equal(model.mujoco.actuator_biasprm.numpy(), original_bias)
+
+    # Retry with a different inertia in both worlds. Neither may keep a stale gain.
+    inertia[:] = np.eye(3)
+    model.body_inertia.assign(inertia)
+    SolverSteel(model)
+    np.testing.assert_allclose(model.joint_target_kd.numpy(), 2.0 * np.sqrt(10.0), rtol=1e-6)
 
 
 @requires(*MUJOCO_MODULES)

@@ -4948,6 +4948,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Per articulation: its first DOF and the diagonal of the inverse inertia over dynamic DOFs.
         inverse_weight: dict[int, tuple[int, np.ndarray]] = {}
 
+        # On CPU numpy() aliases the model. Stage both outputs until every drive has validated
+        # so a singular articulation cannot consume an earlier world's damping ratio.
+        if model.device.is_cpu:
+            kd = kd.copy()
+            biasprm = biasprm.copy()
         for row, base_dof, ratio in drives:
             joint = int(np.searchsorted(joint_qd_start, base_dof, side="right")) - 1
             name = joint_label[joint] if joint < len(joint_label) else f"joint {joint}"
