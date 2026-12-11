@@ -49,7 +49,7 @@ _MOMENTUM_BETA = """
     if (correction_sq > 0.0f && lookahead_sq > 0.0f) {
         // Project the lookahead onto the last correction and back onto its direction.
         const float cosine_sq = (dot / correction_sq) * (dot / lookahead_sq);
-        beta *= fminf(1.0f, cosine_sq);
+        beta *= wp::min(1.0f, cosine_sq);
     }
     // A torque impulse is measured in N m s. Limit its extrapolation by the
     // angular correction itself, independently of the linear contact impulses.
