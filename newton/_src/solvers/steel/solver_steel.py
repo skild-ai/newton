@@ -2100,9 +2100,8 @@ class SolverSteel(SolverBase, CouplingInterface):
       outside every articulation, such as a link without a joint, enters contacts, including
       the friction-patch slide check, with its pose and zero velocity; :meth:`step` passes its
       input ``body_q`` and ``body_qd`` through to the output. A joint whose parent is such a body
-      treats it as a world-fixed frame at that pose, like a joint to the world, except that a FREE
-      or DISTANCE joint under it is still a joint with a parent body: it gets no
-      ``steel:rigid_body_angular_damping`` or ``steel:rigid_body_linear_damping``.
+      treats it as a world-fixed frame at that pose in its kinematics and dynamics. It is otherwise a
+      joint below a body: a FREE joint on it is not damped, and a DISTANCE joint on it takes no limits.
     - CUDA graph capture of :meth:`step` and :meth:`reset`.
     - Experimental passive-island sleeping (``enable_sleeping``): settled, supported islands
       of articulations freeze their published state and skip their rows and dynamics until a
@@ -5143,8 +5142,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         With ``enable_joint_friction``, an eager joint DOF or DOF force notification also reads
         :attr:`~newton.Model.joint_friction` and ``steel:joint_friction_load_coefficient`` on the host and
         raises :class:`ValueError` for invalid values, after applying every other update. Likewise, on a
-        solver constructed with free-body angular rows, an eager shape notification reads the friction modes and the
-        torsional and rolling coefficients they enable on the host and raises :class:`ValueError` for a mode outside
+        solver constructed with free-body angular rows, an eager shape notification checks the friction modes and the
+        torsional and rolling coefficients they enable on the device and raises :class:`ValueError` for a mode outside
         :class:`~newton.ShapeFrictionMode` or an invalid coefficient, as construction does; a captured one skips
         this check. With loop-closing
         REVOLUTE joints, an eager joint, joint DOF, DOF force or DOF inertial notification also reads their
@@ -6460,7 +6459,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         if not np.all(root):
             raise NotImplementedError(
-                f"SolverSteel enforces DISTANCE joint limits only on articulation roots, not joint {joints[~root][0]}."
+                "SolverSteel enforces DISTANCE joint limits only on a joint from the world to an articulation, "
+                f"not joint {joints[~root][0]}."
             )
         response = self._model_plan.response_dof_count
         joints = joints[response[joint_articulation[joints]] > 0]
