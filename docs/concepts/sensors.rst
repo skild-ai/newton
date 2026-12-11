@@ -106,7 +106,7 @@ link filters are matched against the final path component of each label.
 Available Sensors
 -----------------
 
-Newton provides four sensor types. See the
+Newton provides six sensor types. See the
 :doc:`API reference <../api/newton_sensors>` for constructor arguments,
 attributes, and usage examples.
 
@@ -114,6 +114,12 @@ attributes, and usage examples.
   optional per-counterpart force matrices, and force-weighted contact positions.
 * :class:`~newton.sensors.SensorFrameTransform` -- relative transforms of shapes/sites with respect to reference sites.
 * :class:`~newton.sensors.SensorIMU` -- linear acceleration and angular velocity at site frames.
+* :class:`~newton.sensors.SensorTactile` -- per-taxel normal skin deformation of compliant hydroelastic shapes,
+  evaluated from the collision pipeline's pressure law, with per-taxel status flags for readings that are not resolved.
+* :class:`~newton.sensors.SensorHydroelasticTactile` -- pressure [Pa] and shear [Pa] images of hydroelastic sensor pads,
+  rasterized from the contact-surface faces that the collision pipeline keeps with
+  ``HydroelasticSDF.Config(output_pressure_faces=True)``; per counterpart, the shear distributes the solver's friction force and torque
+  over the pressure image.
 * :class:`~newton.sensors.SensorCamera` -- raytraced color, HDR color, depth, forward-depth, normal, albedo, and
   shape-index rendering; one view per camera transform, mapped to worlds via a per-view selector. Deformable
   visual meshes render too; see :ref:`deformable-visual-camera-output`. Installing ``newton[optix]`` enables
@@ -192,9 +198,9 @@ requires ``SolverBase.ObservableKind.CONTACT_F``. ``SensorContact`` uses only th
 linear part of each ``CONTACT_F`` wrench (force [N]); the torque part is ignored.
 With :class:`~newton.solvers.SolverSteel` sleeping and ``sleep_skip_constraints=True``,
 ``SensorContact`` keeps reading the last support force of a sleeping body when every
-solver step requests ``CONTACT_F`` and, across collision passes, the pipeline matches
-contacts (``contact_matching="latest"``); otherwise the force drops to zero until the
-body wakes. With ``sleep_skip_constraints=False`` the forces of sleeping bodies are
+solver step requests ``CONTACT_F`` on the same contacts buffer and each collision pass
+matches to the preceding step's recorded contact set (``contact_matching="latest"``, one
+pass per solver step); otherwise the force drops to zero until the body wakes. With ``sleep_skip_constraints=False`` the forces of sleeping bodies are
 solved and reported directly (see :ref:`steel_sleep_observable`).
 Each sensor's ``solver_observable_kinds`` property provides its requirements
 without mutating the model. Union the sets when both sensors are present.

@@ -604,11 +604,11 @@ def test_contact_report_broken_indices(test, device):
 
 
 def test_deterministic_implied(test, device):
-    """Any non-disabled contact_matching mode should imply deterministic=True."""
+    """Any non-disabled contact_matching mode should imply deterministic=RUN_TO_RUN."""
     with wp.ScopedDevice(device):
         model, _state = _build_simple_scene(device)
         pipeline = newton.CollisionPipeline(model, broad_phase="nxn", contact_matching="latest")
-        test.assertTrue(pipeline.deterministic)
+        test.assertEqual(pipeline.deterministic, wp.DeterministicMode.RUN_TO_RUN)
         test.assertEqual(pipeline.contact_matching, "latest")
         test.assertEqual(pipeline._contact_sort_sub_key_bits, CONTACT_SORT_CONVEX_SUB_KEY_BITS)
 
@@ -667,7 +667,7 @@ def test_matching_disabled_no_allocation(test, device):
     """DISABLED mode: match_index and report arrays should be None."""
     with wp.ScopedDevice(device):
         model, _state = _build_simple_scene(device)
-        pipeline = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=True)
+        pipeline = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=wp.DeterministicMode.RUN_TO_RUN)
         contacts = pipeline.contacts()
         test.assertIsNone(contacts.rigid_contact_match_index)
         test.assertIsNone(contacts.rigid_contact_new_indices)
@@ -762,74 +762,6 @@ def test_box_on_plane_multiple_contacts(test, device):
         )
 
 
-def _match_generation(contacts):
-    return int(contacts.rigid_contact_match_generation.numpy()[0])
-
-
-def _generation(contacts):
-    return int(contacts.contact_generation.numpy()[0])
-
-
-def test_match_generation_names_the_matched_buffer(test, device):
-    """Report which contact set of the written buffer the match indices refer to.
-
-    The matcher keeps one previous frame per pipeline. After a pass into another
-    buffer, the indices of the next pass into the first buffer refer to the other
-    buffer's contacts, so they must not be attributed to the first buffer's history.
-    """
-    with wp.ScopedDevice(device):
-        model, state = _build_simple_scene(device)
-        pipeline = newton.CollisionPipeline(model, broad_phase="nxn", contact_matching="latest")
-        first, second = pipeline.contacts(), pipeline.contacts()
-
-        pipeline.collide(state, first)
-        test.assertEqual(_match_generation(first), -1, "no previous frame")
-        saved = _generation(first)
-        pipeline.collide(state, first)
-        test.assertEqual(_match_generation(first), saved)
-
-        pipeline.collide(state, second)
-        test.assertEqual(_match_generation(second), -1, "the previous frame came from the first buffer")
-        pipeline.collide(state, first)
-        test.assertEqual(_match_generation(first), -1, "the previous frame came from the second buffer")
-        count = int(first.rigid_contact_count.numpy()[0])
-        np.testing.assert_array_equal(first.rigid_contact_match_index.numpy()[:count], np.arange(count))
-
-        saved = _generation(first)
-        first.clear()
-        pipeline.collide(state, first)
-        test.assertNotEqual(_generation(first), saved + 1)
-        test.assertEqual(_match_generation(first), saved, "a clear between passes keeps the matched set")
-
-        pipeline.reset_contact_matching()
-        pipeline.collide(state, first)
-        test.assertEqual(_match_generation(first), -1, "a full reset drops the previous frame")
-
-
-def test_match_generation_follows_cuda_graph_replay(test, device):
-    """Keep the matched-set report on the device, so alternating captured passes stay correct."""
-    with wp.ScopedDevice(device):
-        model, state = _build_simple_scene(device)
-        pipeline = newton.CollisionPipeline(model, broad_phase="nxn", contact_matching="latest")
-        first, second = pipeline.contacts(), pipeline.contacts()
-        pipeline.collide(state, first)
-        pipeline.collide(state, second)
-        graphs = {}
-        for name, contacts in (("first", first), ("second", second)):
-            with wp.ScopedCapture(device) as capture:
-                pipeline.collide(state, contacts)
-            graphs[name] = capture.graph
-
-        wp.capture_launch(graphs["first"])
-        saved = _generation(first)
-        wp.capture_launch(graphs["first"])
-        test.assertEqual(_match_generation(first), saved)
-        wp.capture_launch(graphs["second"])
-        test.assertEqual(_match_generation(second), -1)
-        wp.capture_launch(graphs["first"])
-        test.assertEqual(_match_generation(first), -1)
-
-
 def test_history_survives_sorter_scratch_reuse(test, device):
     """Keep previous-frame history intact when sorter scratch is overwritten between frames.
 
@@ -867,7 +799,7 @@ def test_match_index_reset_without_matcher(test, device):
         count = _collide_once(matching, state, contacts)
         test.assertTrue(np.all(contacts.rigid_contact_match_index.numpy()[:count] >= 0))
 
-        plain = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=True)
+        plain = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=wp.DeterministicMode.RUN_TO_RUN)
         count = _collide_once(plain, state, contacts)
         test.assertGreater(count, 0)
         test.assertEqual(contacts.contact_matching_mode, "disabled")
@@ -988,7 +920,11 @@ def test_pipeline_sorter_omits_unused_simple_scratch(test, device):
         model, state = _build_simple_scene(device)
         for mode in ("disabled", "latest", "sticky"):
             pipeline = newton.CollisionPipeline(
-                model, broad_phase="nxn", deterministic=True, contact_matching=mode, rigid_contact_max=64
+                model,
+                broad_phase="nxn",
+                deterministic=wp.DeterministicMode.RUN_TO_RUN,
+                contact_matching=mode,
+                rigid_contact_max=64,
             )
             sorter = pipeline._contact_sorter
             unused_scratch = (
@@ -1443,7 +1379,9 @@ def _check_sticky_rotated_witness(test, device, *, plane_first, threshold, use_c
             pose[0, 1] += 0.01
         pose[0, 3:] = np.asarray(wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.1))
         state.body_q.assign(pose)
-        reference = newton.CollisionPipeline(model, broad_phase="nxn", rigid_contact_max=64, deterministic=True)
+        reference = newton.CollisionPipeline(
+            model, broad_phase="nxn", rigid_contact_max=64, deterministic=wp.DeterministicMode.RUN_TO_RUN
+        )
         reference_contacts = reference.contacts()
         test.assertEqual(count, int(_collide_once(reference, state, reference_contacts)))
         fresh = {
@@ -1714,6 +1652,128 @@ def test_sticky_disabled_no_sticky_buffers(test, device):
 devices = get_test_devices()
 cuda_devices = get_cuda_test_devices()
 
+
+# ---------------------------------------------------------------------------
+# Key-sorted matching (contact_matching_sort="keys")
+# ---------------------------------------------------------------------------
+
+
+def _build_box_and_spheres(device):
+    """A box (several contacts on one shape pair) and two spheres resting on the ground."""
+    builder = newton.ModelBuilder()
+    builder.add_ground_plane()
+    b = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.0999)))
+    builder.add_shape_box(body=b, hx=0.1, hy=0.1, hz=0.1)
+    for x in (-0.5, 0.5):
+        s = builder.add_body(xform=wp.transform(wp.vec3(x, 0.0, 0.0999)))
+        builder.add_shape_sphere(body=s, radius=0.1)
+    model = builder.finalize(device=device)
+    return model, model.state()
+
+
+def _contact_rows(contacts, count):
+    shape0 = contacts.rigid_contact_shape0.numpy()[:count]
+    shape1 = contacts.rigid_contact_shape1.numpy()[:count]
+    point0 = contacts.rigid_contact_point0.numpy()[:count]
+    return [(int(a), int(b), tuple(np.round(p, 5))) for a, b, p in zip(shape0, shape1, point0, strict=True)]
+
+
+def test_key_sorted_matching_without_deterministic_mode(test, device):
+    """Key-sorted matching allocates the match index but neither deterministic mode nor a contact sorter."""
+    with wp.ScopedDevice(device):
+        model, _state = _build_simple_scene(device)
+        pipeline = newton.CollisionPipeline(
+            model, broad_phase="nxn", contact_matching="latest", contact_matching_sort="keys"
+        )
+        test.assertFalse(pipeline.deterministic)
+        test.assertIsNone(pipeline._contact_sorter)
+        test.assertTrue(pipeline._contact_matcher.orders_by_keys)
+        # The pair keys distinguish every shape, so each contact searches only its own pair's predecessors.
+        test.assertGreaterEqual(1 << pipeline._contact_matcher._shape_index_bits, model.shape_count)
+        test.assertIsNotNone(pipeline.contacts().rigid_contact_match_index)
+        # An explicit deterministic pipeline sorts the contacts and matches them as usual.
+        sorted_pipeline = newton.CollisionPipeline(
+            model,
+            broad_phase="nxn",
+            contact_matching="latest",
+            contact_matching_sort="keys",
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        )
+        test.assertTrue(sorted_pipeline.deterministic)
+        test.assertFalse(sorted_pipeline._contact_matcher.orders_by_keys)
+
+
+def test_key_sorted_matching_rejects_sticky_and_report(test, device):
+    with wp.ScopedDevice(device):
+        model, _state = _build_simple_scene(device)
+        for options in ({"contact_matching": "sticky"}, {"contact_matching": "latest", "contact_report": True}):
+            with test.assertRaisesRegex(ValueError, "contact_matching_sort"):
+                newton.CollisionPipeline(model, broad_phase="nxn", contact_matching_sort="keys", **options)
+
+
+def test_key_sorted_matching_names_previous_rows(test, device):
+    """Each contact of a resting scene matches, one to one, the previous buffer row of the same contact."""
+    with wp.ScopedDevice(device):
+        model, state = _build_box_and_spheres(device)
+        for body_frame in (False, True):
+            pipeline = newton.CollisionPipeline(
+                model,
+                broad_phase="nxn",
+                contact_matching="latest",
+                contact_matching_body_frame=body_frame,
+                contact_matching_sort="keys",
+            )
+            contacts = pipeline.contacts()
+            count1 = _collide_once(pipeline, state, contacts)
+            test.assertGreater(count1, 4)
+            test.assertTrue(np.all(contacts.rigid_contact_match_index.numpy()[:count1] == MATCH_NOT_FOUND))
+            previous = _contact_rows(contacts, count1)
+            for _ in range(3):
+                count = _collide_once(pipeline, state, contacts)
+                test.assertEqual(count, count1)
+                current = _contact_rows(contacts, count)
+                match = contacts.rigid_contact_match_index.numpy()[:count]
+                test.assertTrue(np.all(match >= 0), f"unmatched resting contacts: {match}")
+                test.assertEqual(len(set(match.tolist())), count, "matches must be one to one")
+                for row, prev_row in enumerate(match):
+                    test.assertEqual(current[row], previous[prev_row])
+                previous = current
+
+
+def test_key_sorted_matching_agrees_with_sorted_matching(test, device):
+    """Key-sorted and contact-sorted matching pair the same contacts while a body slides and lifts off."""
+    with wp.ScopedDevice(device):
+        model, state = _build_box_and_spheres(device)
+        results = {}
+        for sort in ("contacts", "keys"):
+            pipeline = newton.CollisionPipeline(
+                model, broad_phase="nxn", contact_matching="latest", contact_matching_sort=sort
+            )
+            contacts = pipeline.contacts()
+            q0 = state.body_q.numpy().copy()
+            pairs = []
+            previous = None
+            for frame in range(6):
+                q = q0.copy()
+                q[0, 0] += 0.0002 * frame  # the box slides less than the match threshold per frame
+                q[2, 2] += 0.004 * frame  # one sphere lifts off and its contact breaks
+                state.body_q.assign(q)
+                count = _collide_once(pipeline, state, contacts)
+                current = _contact_rows(contacts, count)
+                match = contacts.rigid_contact_match_index.numpy()[:count]
+                if previous is not None:
+                    pairs.append(
+                        sorted(
+                            (current[row], previous[m] if m >= 0 else int(m != MATCH_NOT_FOUND))
+                            for row, m in enumerate(match)
+                        )
+                    )
+                previous = current
+            state.body_q.assign(q0)
+            results[sort] = pairs
+        test.assertEqual(results["keys"], results["contacts"])
+
+
 add_function_test(
     TestContactMatching, "test_first_frame_all_not_found", test_first_frame_all_not_found, devices=devices
 )
@@ -1809,18 +1869,6 @@ add_function_test(
 )
 add_function_test(
     TestContactMatching, "test_box_on_plane_multiple_contacts", test_box_on_plane_multiple_contacts, devices=devices
-)
-add_function_test(
-    TestContactMatching,
-    "test_match_generation_names_the_matched_buffer",
-    test_match_generation_names_the_matched_buffer,
-    devices=devices,
-)
-add_function_test(
-    TestContactMatching,
-    "test_match_generation_follows_cuda_graph_replay",
-    test_match_generation_follows_cuda_graph_replay,
-    devices=cuda_devices,
 )
 add_function_test(
     TestContactMatching,
@@ -1931,6 +1979,13 @@ add_function_test(
     devices=cuda_devices,
 )
 
+for _name, _fn in (
+    ("test_key_sorted_matching_without_deterministic_mode", test_key_sorted_matching_without_deterministic_mode),
+    ("test_key_sorted_matching_rejects_sticky_and_report", test_key_sorted_matching_rejects_sticky_and_report),
+    ("test_key_sorted_matching_names_previous_rows", test_key_sorted_matching_names_previous_rows),
+    ("test_key_sorted_matching_agrees_with_sorted_matching", test_key_sorted_matching_agrees_with_sorted_matching),
+):
+    add_function_test(TestContactMatching, _name, _fn, devices=devices)
 add_function_test(
     TestContactMatchingSticky,
     "test_sticky_common_translation",

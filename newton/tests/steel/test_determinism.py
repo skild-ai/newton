@@ -9,7 +9,6 @@ import re
 import subprocess
 import sys
 import unittest
-import warnings
 from unittest import mock
 
 import numpy as np
@@ -229,6 +228,7 @@ def _build_contact_scene(
     model.joint_velocity_limit.fill_(8.0)
     if torsion_radius > 0.0:
         model.steel.min_torsional_patch_radius.fill_(torsion_radius)
+        model.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING_TORSIONAL))
     if joint_friction > 0.0:
         jointed = np.repeat(model.joint_type.numpy(), np.diff(model.joint_qd_start.numpy())) != newton.JointType.FREE
         model.joint_friction.assign(np.where(jointed, joint_friction, 0.0).astype(np.float32))
@@ -290,7 +290,7 @@ def _sample(state):
 def _make_pipeline(model, options):
     if options.get("contact_warmstart"):
         return newton.CollisionPipeline(model, contact_matching="latest")
-    return newton.CollisionPipeline(model, deterministic=True)
+    return newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
 
 
 def _run_hashes(model, options, steps, graph=False):
@@ -445,9 +445,13 @@ def _check_propagation_coverage(test, model, options):
     test.assertGreater(np.bincount(row_bodies[row_bodies >= 0]).max(), 2)
     body_count = solver._propagation_body_count.numpy()
     body_list = solver._propagation_body_list.numpy()
-    # Colored and cached response need the ordered contact-body list. Momentum
-    # also needs the world-to-body map to update every responding twist.
-    reads_body_map = options.get("solve_mode") == "colored" or options["propagation_cached_response"]
+    # The colored sweep, the serial unit sweep (twists staged by local slot) and the cached response read the
+    # ordered contact-body list. Momentum also needs the world-to-body map to update every responding twist.
+    reads_body_map = (
+        options.get("solve_mode") == "colored"
+        or options["propagation_cached_response"]
+        or solver._propagation_serial_units
+    )
     test.assertEqual(solver._propagation_world_bodies is not None, reads_body_map or solver.nesterov_momentum)
     test.assertEqual(np.any(body_count), reads_body_map)
     if options["propagation_cached_response"]:
@@ -576,7 +580,7 @@ def _check_launches_replay(test, configurations):
     for name, scene, options in configurations:
         with test.subTest(name):
             solver = SolverSteel(scene, deterministic=RUN_TO_RUN, **options)
-            test.assertEqual(solver._sparse_mass_matrix_size is not None, name == "sparse")
+            test.assertEqual(solver._sparse_mass_matrix_active, name == "sparse")
             pipeline = _make_pipeline(scene, options)
             contacts = pipeline.contacts()
             state_0, state_1, control = scene.state(), scene.state(), scene.control()
@@ -614,7 +618,7 @@ def _route_contacts(model, state, contacts, **options):
 def test_deterministic_overflow_keeps_earliest_contacts(test, device):
     """Keep a contact-order prefix of each overflowing world's rows and report the rest as dropped."""
     model = _build_contact_scene(device, worlds=4, boxes=12, ants=0)
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     state = model.state()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state)
@@ -639,7 +643,7 @@ def test_deterministic_overflow_keeps_earliest_contacts(test, device):
 def test_overflow_warning_names_deterministic_mode(test, device):
     """Print one row-overflow warning line; in deterministic mode it ends with the drop rule, which holds."""
     model = _build_contact_scene(device, worlds=2, boxes=12, ants=0)
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     state = model.state()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state)
@@ -790,11 +794,9 @@ def test_bilateral_rows_follow_element_order(test, device):
     """Give a world's mimic rows, then its loop-closure rows, their slots in element order in every mode."""
     mimic_count = 512
     builder = _build_four_bar()
-    # Many rows on one follower need the deprecated API; joint-owned mimics allow one per joint.
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        for _ in range(mimic_count):
-            builder.add_constraint_mimic(joint0=1, joint1=0, coef0=0.0, coef1=1.0)
+    # Many rows on one follower need joint equalities; joint-owned mimics allow one per joint.
+    for _ in range(mimic_count):
+        newton.solvers.mujoco.add_equality_joint(builder, 1, 0)
     model = builder.finalize(device=device)
     for mode in (RUN_TO_RUN, wp.DeterministicMode.NOT_GUARANTEED):
         with test.subTest(deterministic=mode):
@@ -855,7 +857,7 @@ def _check_inherited_global_mode(device):
     def run(deterministic):
         solver = SolverSteel(model, deterministic=deterministic, **SERIAL_OPTIONS)
         with _warp_lowering_off():
-            pipeline = newton.CollisionPipeline(model, deterministic=True)
+            pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
             contacts = pipeline.contacts()
         state_0, state_1, control = model.state(), model.state(), model.control()
         newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)

@@ -35,12 +35,14 @@ from newton._src.solvers.steel.contact_torsion_device import (
 from newton._src.solvers.steel.friction_patches import link_patch_rows
 from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
+    PGS_CONSTRAINT_TYPE_CONTACT_SPIN,
     PGS_CONSTRAINT_TYPE_FRICTION,
     PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
     PGS_CONSTRAINT_TYPE_JOINT_TARGET,
     PGS_CONSTRAINT_TYPE_TORSION,
 )
 from newton._src.solvers.steel.solver_steel import (
+    _MFGS_TILE_SHARED_STORAGE_BYTES,
     _get_pgs_solve_mf_gs_kernel,
     _use_mfgs_pair_cache,
     _use_mfgs_torsion_links,
@@ -56,6 +58,7 @@ from newton.tests.steel._fixtures import (
     fixture,
     printf_capture_is_reliable,
     set_torsion_radius,
+    synthetic_fixture,
 )
 from newton.tests.steel.test_propagation import _add_fixed_chain
 from newton.tests.unittest_utils import StdOutCapture, add_function_test, get_cuda_test_devices, get_test_devices
@@ -425,8 +428,38 @@ def test_invalid_input_and_unsupported_modes(test, device):
     for radius in (-1.0, float("nan"), float("inf")):
         with test.assertRaises(ValueError):
             fixture(radius, device=device)
-    with test.assertRaises(ValueError):
-        fixture(0.01, device=device, contact_warmstart=True)
+    builder = newton.ModelBuilder()
+    builder.add_ground_plane()
+    builder.add_shape_box(builder.add_body(), hx=0.1, hy=0.1, hz=0.1)
+    model = builder.finalize(device=device)
+    set_torsion_radius(model, 0.01)
+    mode = newton.ShapeFrictionMode
+    for friction_mode in (mode.SLIDING, mode.SLIDING_ROLLING):
+        model.shape_material_friction_mode.fill_(int(friction_mode))
+        with test.assertRaisesRegex(ValueError, "Model.shape_material_friction_mode"):
+            SolverSteel(model)
+    # One warning names every friction component the solver leaves out; bisection friction has no free-body
+    # angular rows.
+    model.steel.min_torsional_patch_radius.zero_()
+    model.shape_material_friction_mode.fill_(int(mode.SLIDING_TORSIONAL_ROLLING))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        SolverSteel(model, friction_mode="bisection", friction_anchor_beta=0.0)
+    messages = [str(w.message) for w in caught if issubclass(w.category, newton.NewtonWarning)]
+    test.assertEqual(len(messages), 1, messages)
+    test.assertRegex(messages[0], "rolling friction in this configuration and applies torsional friction")
+
+
+def test_spin_stops_below_bound_with_warm_start(test, device):
+    """Stop the spin of a warm-started solve as a cold one does: torsion rows carry no history and start cold."""
+    for options in ({}, _PROPAGATION_TORSION, _COLORED_TORSION):
+        with test.subTest(**options):
+            result, solver, *_ = fixture(
+                0.01, device=device, spin=1.0, center_only=True, contact_warmstart=True, **options
+            )
+            test.assertLess(np.max(np.abs(result["body_qd"][:, 5])), 1e-4)
+            if not options:  # the host preparation of the immediate response counts its rows
+                test.assertGreater(solver._torsion_stats["rows"], 0)
 
 
 def test_capture_is_explicitly_rejected(test, device):
@@ -542,6 +575,7 @@ for _fn in (
 for _fn in (
     test_default_off_equivalent,
     test_spin_stops_below_bound,
+    test_spin_stops_below_bound_with_warm_start,
     test_zero_friction_and_zero_load,
     test_joint_response_and_coupled_budget,
     test_witness_count_does_not_multiply_torque,
@@ -1088,139 +1122,6 @@ def _rounding_samples(
     i = wp.tid()
     transformed[i] = _host_transform_point(poses[i], points[i])
     dotted[i] = _host_dot3(points[i], directions[i])
-
-
-def synthetic_fixture(*, worlds=3, witnesses=5, patches=True, seed=4, device="cpu", padding=7):
-    """Create ordered/reordered contact worlds with unequal articulation DOFs."""
-    rng = np.random.default_rng(seed)
-    n = worlds * witnesses
-    capacity = n + padding
-    dense = witnesses * 3 + 8
-    records = [(world, local) for world in range(worlds) for local in range(witnesses)]
-    rng.shuffle(records)
-
-    def arr(value, dtype=None):
-        return wp.array(np.asarray(value), dtype=dtype, device=device)
-
-    def zero(shape, dtype=float):
-        return wp.zeros(shape, dtype=dtype, device=device)
-
-    def full(shape, value, dtype=int):
-        return wp.full(shape, value, dtype=dtype, device=device)
-
-    count = np.full(worlds, witnesses * 3, np.int32)
-    row_types = np.zeros((worlds, dense), np.int32)
-    parents = np.full((worlds, dense), -1, np.int32)
-    mu = np.zeros((worlds, dense), np.float32)
-    world_ids = np.zeros(capacity, np.int32)
-    slots = np.full(capacity, -1, np.int32)
-    anchors = np.zeros(capacity, np.int32)
-    sa = np.zeros(capacity, np.int32)
-    sb = np.zeros(capacity, np.int32)
-    owner = np.full(capacity, -1, np.int32)
-    normals = np.zeros((capacity, 3), np.float32)
-    points = np.zeros((capacity, 3), np.float32)
-    region_seeds = {}
-    for c, (world, local) in enumerate(records):
-        slot = local * 3
-        region = local % 2
-        region_seeds.setdefault((world, region), c)
-        world_ids[c], slots[c], anchors[c] = world, slot, 3
-        sa[c], sb[c] = world * 4 + region, world * 4 + 2 + region
-        owner[c] = region_seeds[world, region]
-        normals[c] = (0.0, 0.0, -1.0)
-        points[c] = (rng.uniform(-0.1, 0.1), rng.uniform(-0.1, 0.1), 0.0)
-        row_types[world, slot : slot + 3] = (
-            PGS_CONSTRAINT_TYPE_CONTACT,
-            PGS_CONSTRAINT_TYPE_FRICTION,
-            PGS_CONSTRAINT_TYPE_FRICTION,
-        )
-        parents[world, slot : slot + 3] = (slot, slot, slot)
-        mu[world, slot + 1 : slot + 3] = 0.7
-    if patches:
-        for world in range(worlds):
-            for region in range(2):
-                members = [c for c, (w, local) in enumerate(records) if w == world and local % 2 == region]
-                for i, c in enumerate(members):
-                    parents[world, slots[c]] = slots[members[(i + 1) % len(members)]]
-                    mu[world, slots[c] + 1 : slots[c] + 3] /= len(members)
-    shape_body = np.repeat(np.arange(worlds * 2, dtype=np.int32), 2)
-    response_sizes = np.tile([6, 3], worlds).astype(np.int32)
-    starts = np.concatenate(([0], np.cumsum(response_sizes))).astype(np.int32)
-    total_dofs = int(starts[-1])
-    motion = rng.normal(size=(total_dofs, 6)).astype(np.float32)
-    body_velocity = rng.normal(size=(worlds * 2, 6)).astype(np.float32)
-    prescribed = np.zeros(worlds * 2, np.int32)
-    if worlds > 1:
-        prescribed[-1] = 1
-    model = SimpleNamespace(
-        device=wp.get_device(device),
-        shape_count=worlds * 4,
-        shape_body=arr(shape_body, int),
-        shape_type=full(worlds * 4, int(GeoType.BOX)),
-        joint_ancestor=full(worlds * 2, -1),
-        joint_qd_start=arr(starts, int),
-    )
-    state = SimpleNamespace(
-        body_q=arr(np.tile([0, 0, 0, 0, 0, 0, 1], (worlds * 2, 1)).astype(np.float32), wp.transform)
-    )
-    augmented = SimpleNamespace(
-        _joint_S_s=arr(motion, wp.spatial_vector), _body_v_s=arr(body_velocity, wp.spatial_vector)
-    )
-    contacts = SimpleNamespace(
-        rigid_contact_count=arr([n], int),
-        rigid_contact_max=capacity,
-        rigid_contact_stiffness=None,
-        rigid_contact_shape0=arr(sa, int),
-        rigid_contact_shape1=arr(sb, int),
-        rigid_contact_normal=arr(normals, wp.vec3),
-        rigid_contact_point0=arr(points, wp.vec3),
-        rigid_contact_point1=arr(points, wp.vec3),
-        rigid_contact_margin0=zero(capacity),
-        rigid_contact_margin1=zero(capacity),
-    )
-    solver = SimpleNamespace(
-        model=model,
-        _world_count=worlds,
-        _articulation_constraint_max=dense,
-        _max_contacts_alloc=capacity,
-        _contact_torsion_shape_radius=full(worlds * 4, 0.01, float),
-        _friction_anchors_enabled=patches,
-        _friction_patches=SimpleNamespace(current=SimpleNamespace(owner=arr(owner, int))),
-        _contact_path=zero(capacity, int),
-        # Each body is its own articulation.
-        _contact_art_a=arr(shape_body[sa], int),
-        _contact_art_b=arr(shape_body[sb], int),
-        _is_free_rigid=zero(worlds * 2, int),
-        _contact_slot=arr(slots, int),
-        _contact_world=arr(world_ids, int),
-        _contact_slots_needed=arr(anchors, int),
-        _constraint_count=arr(count, int),
-        _slot_counter=arr(count, int),
-        _row_type=arr(row_types, int),
-        _row_parent=arr(parents, int),
-        _row_mu=arr(mu, float),
-        _row_dropped_dense=zero(worlds, int),
-        constraint_overflow=zero(worlds + 1, wp.bool),
-        _has_responding_global=False,
-        _warn_constraint_overflow=False,
-        _row_overflow_warning_emitted=zero(5, wp.int32),
-        _contact_torsion_group=full((worlds, dense), -1),
-        _torsion_row_radius=zero((worlds, dense)),
-        _body_to_joint=arr(np.arange(worlds * 2, dtype=np.int32), int),
-        _body_to_articulation=arr(np.arange(worlds * 2, dtype=np.int32), int),
-        _articulation_dof_start=arr(starts[:-1], int),
-        _articulation_response_dof_count=arr(response_sizes, int),
-        _art_group_idx=arr(np.repeat(np.arange(worlds, dtype=np.int32), 2), int),
-        _art_to_world=arr(np.repeat(np.arange(worlds, dtype=np.int32), 2), int),
-        _prescribed_articulation=arr(prescribed, int),
-        _group_to_art={size: arr(np.flatnonzero(response_sizes == size).astype(np.int32), int) for size in (3, 6)},
-        _J_by_size={size: zero((worlds, dense, size)) for size in (3, 6)},
-        _propagation_torsion_rows=False,
-    )
-    for name in ("_phi", "_target_velocity", "_row_rebound_velocity"):
-        setattr(solver, name, zero((worlds, dense)))
-    return solver, state, augmented, contacts
 
 
 def run_oracle(solver, state, augmented, contacts):
@@ -1800,7 +1701,6 @@ def test_cuda_cold_capture_reports_errors_until_reset(test, device):
     _, solver, model, state, contacts = fixture(
         0.01, device=device, contact_torsion_device=True, iterations=16, step=False
     )
-    test.assertEqual(solver._step, 0)
     output = model.state()
     with wp.ScopedCapture(device=model.device) as capture:
         solver.step(state, output, model.control(), contacts, 0.0025)
@@ -1987,7 +1887,9 @@ def _pad_rollout(pairs_per_world, capacity, *, device, preparation="device", ste
         warn_constraint_overflow=warn,
         row_watermark=True,
     )
-    pipeline = newton.CollisionPipeline(model, broad_phase="nxn", rigid_contact_max=256, deterministic=True)
+    pipeline = newton.CollisionPipeline(
+        model, broad_phase="nxn", rigid_contact_max=256, deterministic=wp.DeterministicMode.RUN_TO_RUN
+    )
     contacts = pipeline.contacts()
     z = model.state()
     control = model.control()
@@ -2631,7 +2533,7 @@ def test_propagation_rows_host_groups_in_spares(test, device):
 
 
 def test_propagation_free_body_contacts_reserve_no_spare(test, device):
-    """Give free-body contacts, which immediate solves without torsion, no spare and no torsion row."""
+    """Give free-body contacts no torsion spare: their spin friction is the free-body spin row."""
     b = newton.ModelBuilder()
     b.add_ground_plane()
     body = b.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.0099), wp.quat_identity()))
@@ -2653,7 +2555,9 @@ def test_propagation_free_body_contacts_reserve_no_spare(test, device):
     count = int(contacts.rigid_contact_count.numpy()[0])
     test.assertGreater(count, 0)
     test.assertTrue(np.all(solver._contact_path.numpy()[:count] == 2))
-    test.assertTrue(np.all(solver._contact_slots_needed.numpy()[:count] == 3))
+    test.assertTrue(np.all(solver._contact_slots_needed.numpy()[:count] == 4))
+    slots = solver._contact_slot.numpy()[:count]
+    np.testing.assert_array_equal(solver._propagation_row_type.numpy()[0, slots + 3], PGS_CONSTRAINT_TYPE_CONTACT_SPIN)
     test.assertEqual(int(solver._propagation_torsion_head.numpy()[0]), -1)
 
 
@@ -2945,7 +2849,6 @@ def test_propagation_captured_steps_match_eager_steps_and_report_errors(test, de
 def test_propagation_unsupported_combinations_raise(test, device):
     """Keep torsion rejected where its rows are not solved."""
     for options, error, message in (
-        ({**_PROPAGATION_TORSION, "contact_warmstart": True}, ValueError, "contact_warmstart=False"),
         ({**_PROPAGATION_TORSION, "velocity_iterations": 1}, NotImplementedError, "velocity_iterations=0"),
         ({"articulated_contact_response": "propagation"}, NotImplementedError, "contact_torsion_device=True"),
     ):
@@ -3528,7 +3431,7 @@ def test_colored_sleeping_islands_drop_their_torsion_rows(test, device):
         sleep_quiet_time=0.05,
         **_COLORED_TORSION,
     )
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=128, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=128, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     state, output = model.state(), model.state()
     body_art = solver._body_to_articulation.numpy()
@@ -3572,12 +3475,11 @@ def test_colored_sleeping_islands_drop_their_torsion_rows(test, device):
 
 
 def test_colored_unsupported_combinations_raise(test, device):
-    """Keep colored torsion rejected without device preparation, with velocity iterations and with warm start."""
+    """Keep colored torsion rejected without device preparation and with velocity iterations."""
     colored = {"solve_mode": "colored", "articulated_contact_response": "propagation"}
     for options, error, message in (
         (colored, NotImplementedError, "contact_torsion_device=True"),
         ({**_COLORED_TORSION, "velocity_iterations": 1}, NotImplementedError, "velocity_iterations=0"),
-        ({**_COLORED_TORSION, "contact_warmstart": True}, ValueError, "contact_warmstart=False"),
     ):
         with test.subTest(**options), test.assertRaisesRegex(error, message):
             fixture(0.01, device=device, step=False, **options)
@@ -3910,13 +3812,22 @@ def _family_census(solver, contacts):
     free = [c for c in range(count) if slot[c] >= 0 and free_pair(c)]
     dense_count = solver._constraint_count.numpy()
     dense_type = solver._row_type.numpy()
+    world = solver._contact_world.numpy()[:count]
+    propagation_type = solver._propagation_row_type.numpy()
+
+    def free_rows(c):
+        # A torsional free body's fourth row is its free-body spin row, never a torsion spare.
+        if needed[c] == 4:
+            return propagation_type[world[c], slot[c] + 3] == PGS_CONSTRAINT_TYPE_CONTACT_SPIN
+        return needed[c] in (1, 3)
+
     return {
         "propagation_groups": [len(_propagation_torsion_rows(solver, w)) for w in range(solver._world_count)],
         "dense_torsion": [
             int(np.count_nonzero(dense_type[w, : dense_count[w]] == PGS_CONSTRAINT_TYPE_TORSION))
             for w in range(solver._world_count)
         ],
-        "free_body_rows": bool(free) and all(path[c] == 2 and needed[c] in (1, 3) for c in free),
+        "free_body_rows": bool(free) and all(path[c] == 2 and free_rows(c) for c in free),
     }
 
 
@@ -4020,7 +3931,7 @@ class TestTorsionLinkSharedMemory(unittest.TestCase):
     """Admit the shared row lists only within the kernel's static shared-memory limit."""
 
     def test_selection(self):
-        """Fall back to the scan when the lists, plus resident metadata or the pair cache, exceed the limit."""
+        """Move the lists to global memory when they, plus resident metadata or the pair cache, exceed the limit."""
         options = {"has_drive_rows": False, "fuse_vel_limits": False}
         device_limit = 101376
         self.assertTrue(
@@ -4030,8 +3941,13 @@ class TestTorsionLinkSharedMemory(unittest.TestCase):
             _use_mfgs_torsion_links(8192, 512, 32, device_limit, shared_metadata=False, pair_cache=False, **options)
         )
         self.assertFalse(_use_mfgs_torsion_links(64, 16, 12, 0, shared_metadata=False, pair_cache=False, **options))
-        # 128 + 4 * (16 + 8 + rows) + 4 * rows is 48 KiB at rows = 6116.
-        for rows, limit, admitted in ((6116, device_limit, True), (6117, device_limit, False), (6116, 49151, False)):
+        # tile storage + 4 * (16 + 8 + rows) + 4 * rows is 48 KiB at 6116 rows with Warp 1.19's 128 B, 6132 without.
+        largest = (48 * 1024 - _MFGS_TILE_SHARED_STORAGE_BYTES - 4 * (16 + 8)) // 8
+        for rows, limit, admitted in (
+            (largest, device_limit, True),
+            (largest + 1, device_limit, False),
+            (largest, 49151, False),
+        ):
             with self.subTest(rows=rows, limit=limit):
                 self.assertEqual(
                     _use_mfgs_torsion_links(rows, 8, 16, limit, shared_metadata=False, pair_cache=False, **options),
@@ -4049,8 +3965,8 @@ class TestTorsionLinkSharedMemory(unittest.TestCase):
         self.assertFalse(
             _use_mfgs_torsion_links(2500, 0, 16, device_limit, shared_metadata=False, pair_cache=True, **options)
         )
-        # The lists cut the pair cache's resident blocks per SM from 6 to 4.
-        residency = {"shared_metadata": False, "world_count": 500, "sm_count": 100, **options}
+        # The lists cut the pair cache's resident blocks per SM from 6 to 4, or 5 without Warp 1.19's tile storage.
+        residency = {"shared_metadata": False, "world_count": 600, "sm_count": 100, **options}
         self.assertTrue(_use_mfgs_pair_cache(1024, 0, 16, device_limit, **residency))
         self.assertFalse(_use_mfgs_pair_cache(1024, 0, 16, device_limit, **residency, torsion_links=True))
 
@@ -4060,10 +3976,13 @@ class TestTorsionSweepLinks(unittest.TestCase):
     """Run the linked and scanning sweeps on identical inputs and require bitwise equal outputs."""
 
     def test_boundary_layouts_match_scan(self):
-        """Match the scan bitwise for empty, first-row, last-row, over-budget, invalid and retired groups."""
+        """Match the scan bitwise with shared or global lists for empty, edge, over-budget, invalid and retired groups."""
         layouts = _link_layouts()
         inputs = _link_kernel_inputs(layouts)
         device = wp.get_device("cuda:0")
+        # Shared by every global-list launch, so each one overwrites the lists the previous layout left.
+        link_rows = wp.full((inputs["worlds"], 2 * _LINK_ROWS), -1, dtype=int, device=device)
+        sweeps = {"scan": (False, False), "shared": (True, False), "global": (True, True)}
         for shared_metadata, pair_cache, row_phase in (
             (True, False, None),
             (False, False, None),
@@ -4073,7 +3992,7 @@ class TestTorsionSweepLinks(unittest.TestCase):
         ):
             for friction_start in (0, 3):
                 results = {}
-                for linked in (False, True):
+                for sweep, (linked, global_links) in sweeps.items():
                     kernel = _get_pgs_solve_mf_gs_kernel(
                         _LINK_ROWS,
                         1,
@@ -4087,44 +4006,79 @@ class TestTorsionSweepLinks(unittest.TestCase):
                         row_phases=row_phase is not None,
                         row_phase=row_phase,
                         torsion_links=linked,
+                        global_torsion_links=global_links,
                     )
                     self.assertEqual("_torsion_links" in kernel.key, linked)
-                    results[linked] = _link_launch(kernel, inputs, friction_start, row_phase or 0)
-                with self.subTest(
-                    shared_metadata=shared_metadata,
-                    pair_cache=pair_cache,
-                    row_phase=row_phase,
-                    friction_start=friction_start,
-                ):
-                    for name in ("impulses", "v_out"):
-                        np.testing.assert_array_equal(
-                            results[True][name].view(np.uint32), results[False][name].view(np.uint32)
-                        )
-                    if friction_start == 0:
-                        _assert_link_layouts_exercised(self, layouts, results[True]["impulses"])
+                    self.assertEqual(kernel.key.endswith("_global"), global_links)
+                    results[sweep] = _link_launch(
+                        kernel, inputs, friction_start, row_phase or 0, link_rows if global_links else None
+                    )
+                    if global_links:
+                        _assert_global_link_lists(self, layouts, link_rows.numpy())
+                for sweep in ("shared", "global"):
+                    with self.subTest(
+                        sweep=sweep,
+                        shared_metadata=shared_metadata,
+                        pair_cache=pair_cache,
+                        row_phase=row_phase,
+                        friction_start=friction_start,
+                    ):
+                        for name in ("impulses", "v_out"):
+                            np.testing.assert_array_equal(
+                                results[sweep][name].view(np.uint32), results["scan"][name].view(np.uint32)
+                            )
+                        if friction_start == 0:
+                            _assert_link_layouts_exercised(self, layouts, results[sweep]["impulses"])
 
-    def test_solver_selects_links_and_matches_fallback(self):
-        """Select the lists at a compact capacity and match the forced fallback bitwise."""
-        options = {
-            # Ordered row slots, so both solves lay out the same rows.
-            "deterministic": wp.DeterministicMode.RUN_TO_RUN,
-            "friction_anchor_beta": 0.2,
-            "contact_shared_anchor": False,
-            "contact_friction_shared_anchor": False,
-            "iterations": 8,
-            "spin": 10.0,
-            "sliding": 1.0,
-        }
-        linked, solver, *_ = fixture(0.0075, **options)
+    def test_solver_selects_links_and_matches_scan(self):
+        """Select shared lists at a compact capacity; they and forced global lists match the scan bitwise."""
+        linked, solver, *_ = fixture(0.0075, **_LINK_SOLVER_OPTIONS)
         self.assertTrue(solver._mfgs_torsion_links)
+        self.assertIsNone(solver._mfgs_torsion_link_rows)
         self.assertIn("_torsion_links", solver._pgs_solve_mf_gs_kernel.key)
-        with patch.object(solver_steel, "_use_mfgs_torsion_links", return_value=False):
-            scanned, solver, *_ = fixture(0.0075, **options)
+        self.assertFalse(solver._pgs_solve_mf_gs_kernel.key.endswith("_global"))
+        with _global_torsion_links():
+            global_linked, solver, *_ = fixture(0.0075, **_LINK_SOLVER_OPTIONS)
         self.assertFalse(solver._mfgs_torsion_links)
+        self.assertEqual(solver._mfgs_torsion_link_rows.shape, (1, 2 * solver._articulation_constraint_max))
+        self.assertTrue(solver._pgs_solve_mf_gs_kernel.key.endswith("_global"))
+        with _scanning_torsion_sweep():
+            scanned, solver, *_ = fixture(0.0075, **_LINK_SOLVER_OPTIONS)
         self.assertNotIn("_links", solver._pgs_solve_mf_gs_kernel.key)
         self.assertTrue(np.any(linked["row_type"] == PGS_CONSTRAINT_TYPE_TORSION))
-        for name, value in linked.items():
-            np.testing.assert_array_equal(np.asarray(value), np.asarray(scanned[name]), err_msg=name)
+        for name, value in scanned.items():
+            np.testing.assert_array_equal(np.asarray(linked[name]), np.asarray(value), err_msg=name)
+            np.testing.assert_array_equal(np.asarray(global_linked[name]), np.asarray(value), err_msg=name)
+
+    def test_global_links_replay_in_a_graph(self):
+        """Replay a captured solve with global lists and match the eager solve bitwise."""
+        results = []
+        for captured in (False, True):
+            with _global_torsion_links():
+                _, solver, model, a, contacts = fixture(
+                    0.0075, step=False, contact_torsion_device=True, **_LINK_SOLVER_OPTIONS
+                )
+            self.assertIsNotNone(solver._mfgs_torsion_link_rows)
+            z, control = model.state(), model.control()
+
+            def pair(a=a, z=z, solver=solver, control=control, contacts=contacts):
+                solver.step(a, z, control, contacts, 0.0025)
+                solver.step(z, a, control, contacts, 0.0025)
+
+            pair()
+            if captured:
+                with wp.ScopedCapture(device=model.device) as capture:
+                    pair()
+                for _ in range(3):
+                    wp.capture_launch(capture.graph)
+            else:
+                for _ in range(3):
+                    pair()
+            solver.check_constraint_capacity()
+            results.append((a.joint_q.numpy(), a.joint_qd.numpy(), solver._impulses.numpy()))
+        self.assertTrue(np.any(results[0][2]))
+        for eager, graph in zip(*results, strict=True):
+            np.testing.assert_array_equal(graph, eager)
 
     def test_largest_admitted_capacity_compiles(self):
         """Compile the linked kernel at the largest capacity the selection admits."""
@@ -4155,11 +4109,13 @@ class TestTorsionSweepLinks(unittest.TestCase):
         # The solver launches this kernel with one warp per block, which sets its tile storage.
         wp.load_module(kernel.module, device=device, block_dim=32)
 
-    def test_large_capacity_falls_back(self):
-        """Select the scan when the lists exceed the static limit; the forced-fallback test above solves with it."""
+    def test_large_capacity_keeps_global_links(self):
+        """Keep the lists in global memory past the static limit; the forced-global test above solves with them."""
         _, solver, *_ = fixture(0.0075, articulation_constraint_max=8192, free_body_constraint_max=512, step=False)
         self.assertFalse(solver._mfgs_torsion_links)
-        self.assertNotIn("_links", solver._pgs_solve_mf_gs_kernel.key)
+        self.assertEqual(solver._mfgs_torsion_link_rows.shape, (1, 2 * 8192))
+        self.assertIn("_torsion_links", solver._pgs_solve_mf_gs_kernel.key)
+        self.assertTrue(solver._pgs_solve_mf_gs_kernel.key.endswith("_global"))
 
     def test_links_take_precedence_over_pair_cache(self):
         """Keep the lists and drop the pair cache when the two do not fit the static limit together."""
@@ -4179,6 +4135,33 @@ class TestTorsionSweepLinks(unittest.TestCase):
                 self.assertEqual(solver._mfgs_pair_cache, pair_cache)
                 self.assertIn("_torsion_links", solver._pgs_solve_mf_gs_kernel.key)
                 self.assertEqual("_paircache" in solver._pgs_solve_mf_gs_kernel.key, pair_cache)
+
+
+_LINK_SOLVER_OPTIONS = {
+    # Ordered row slots, so every solve lays out the same rows.
+    "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+    "friction_anchor_beta": 0.2,
+    "contact_shared_anchor": False,
+    "contact_friction_shared_anchor": False,
+    "iterations": 8,
+    "spin": 10.0,
+    "sliding": 1.0,
+}
+
+
+def _global_torsion_links():
+    """Build solvers whose torsion row lists live in global memory, as past the static shared-memory limit."""
+    return patch.object(solver_steel, "_use_mfgs_torsion_links", return_value=False)
+
+
+def _scanning_torsion_sweep():
+    """Build solvers whose torsion sweep scans every dense row instead of walking row lists."""
+    build = solver_steel._get_pgs_solve_mf_gs_kernel
+
+    def scan(*args, **kwargs):
+        return build(*args, **{**kwargs, "torsion_links": False, "global_torsion_links": False})
+
+    return patch.object(solver_steel, "_get_pgs_solve_mf_gs_kernel", scan)
 
 
 def _link_layouts():
@@ -4270,7 +4253,7 @@ def _link_kernel_inputs(layouts):
     }
 
 
-def _link_launch(kernel, inputs, friction_start, row_phase):
+def _link_launch(kernel, inputs, friction_start, row_phase, link_rows=None):
     worlds = inputs["worlds"]
 
     def arr(value, dtype=float):
@@ -4286,6 +4269,7 @@ def _link_launch(kernel, inputs, friction_start, row_phase):
         kernel,
         dim=[worlds],
         inputs=[
+            link_rows,
             arr(inputs["counts"], int),
             arr(np.arange(worlds * _LINK_DOFS, dtype=np.int32).reshape(worlds, _LINK_DOFS), int),
             arr(inputs["rhs"]),
@@ -4313,6 +4297,7 @@ def _link_launch(kernel, inputs, friction_start, row_phase):
             zeros((worlds, 1)),
             None,  # No momentum scratch.
             None,  # No split-sweep velocity history.
+            None,  # No per-world symmetric momentum flags.
             6,
             1.0,
             0,
@@ -4326,6 +4311,19 @@ def _link_launch(kernel, inputs, friction_start, row_phase):
         device="cuda:0",
     )
     return {"impulses": impulses.numpy(), "v_out": v_out.numpy()}
+
+
+def _assert_global_link_lists(test, layouts, link_rows):
+    """Require each world's own slice to hold its ascending torsion-row and member lists."""
+    for world, (types, _, groups, active, _) in enumerate(layouts):
+        next_row, first_member = link_rows[world, :_LINK_ROWS], link_rows[world, _LINK_ROWS:]
+        spins = [row for row in range(active) if types[row] == PGS_CONSTRAINT_TYPE_TORSION]
+        for k, spin in enumerate(spins):
+            members = [n for n in range(active) if types[n] == PGS_CONSTRAINT_TYPE_CONTACT and groups[n] == spin]
+            test.assertEqual(next_row[spin], spins[k + 1] if k + 1 < len(spins) else -1)
+            test.assertEqual(first_member[spin], members[0] if members else -1)
+            for m, member in enumerate(members):
+                test.assertEqual(next_row[member], members[m + 1] if m + 1 < len(members) else -1)
 
 
 def _assert_link_layouts_exercised(test, layouts, impulses):

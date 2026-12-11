@@ -4,6 +4,7 @@
 """Steel as a rigid entry of the experimental coupled solvers."""
 
 import unittest
+import warnings
 
 import numpy as np
 import warp as wp
@@ -565,7 +566,9 @@ def test_unsupported_options_raise(test, device):
         if torsion_radius:
             set_torsion_radius(model, torsion_radius)
         # ADMM treats a NotImplementedError from its effective-mass query as an unsupported hook.
-        with test.assertRaisesRegex(NotImplementedError, name):
+        with warnings.catch_warnings(), test.assertRaisesRegex(NotImplementedError, name):
+            # SolverVBD and the coupler apply sliding friction to the shapes that a torsion radius makes torsional.
+            warnings.filterwarnings("ignore", "Solver.* does not support torsional", newton.NewtonWarning)
             _admm(model, box, rod_bodies, lambda v, kwargs=kwargs: _steel(v, **kwargs))
         # Without a coupler a view is ordinary standalone use.
         model, _, _ = _build_box_rod(device, rod=False)
@@ -1126,6 +1129,55 @@ def test_coupling_owned_disabled_joints_are_accepted(test, device):
     solver.check_constraint_capacity()
 
 
+def test_full_layout_view_accepts_joints_owned_by_another_entry(test, device):
+    """Step full-layout Steel views that hold another entry's free joints as disabled joints."""
+
+    def add_box(builder, z):
+        body = builder.add_body(xform=wp.transform((0.0, 0.0, z), wp.quat_identity()))
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+
+    # Entry "a" owns a global body, so its view keeps the full layout.
+    multi_world = newton.ModelBuilder()
+    add_box(multi_world, 1.0)
+    for z in (2.0, 3.0):
+        multi_world.begin_world()
+        add_box(multi_world, z)
+        multi_world.end_world()
+    # One world, with entry "a" owning both shapes.
+    single_world = newton.ModelBuilder()
+    add_box(single_world, 1.0)
+    add_box(single_world, 2.0)
+    layouts = (
+        (multi_world, ([0], [1, 2]), ((), ())),
+        (single_world, ([0], [1]), ((0, 1), ())),
+    )
+    dt = 1.0 / 60.0
+    for builder, owned, shapes in layouts:
+        model = builder.finalize(device=device)
+        solver = SolverCoupled(
+            model=model,
+            entries=[
+                SolverCoupled.Entry(name=name, solver=SolverSteel, bodies=ids, joints=ids, shapes=entry_shapes)
+                for name, ids, entry_shapes in zip(("a", "b"), owned, shapes, strict=True)
+            ],
+        )
+        view = solver.view("a")
+        test.assertEqual(view.joint_count, model.joint_count)
+        test.assertFalse(bool(np.all(view.joint_enabled.numpy())))
+        state_0, state_1 = model.state(), model.state()
+        z0 = state_0.body_q.numpy()[:, 2].copy()
+        solver.step(state_0, state_1, model.control(), None, dt)
+        np.testing.assert_allclose(z0 - state_1.body_q.numpy()[:, 2], 9.81 * dt * dt, rtol=1.0e-4)
+        for name in solver.entry_names():
+            solver.solver(name).check_constraint_capacity()
+
+
+add_function_test(
+    TestCoupledSolverSteel,
+    "test_full_layout_view_accepts_joints_owned_by_another_entry",
+    test_full_layout_view_accepts_joints_owned_by_another_entry,
+    devices=get_test_devices(),
+)
 add_function_test(
     TestCoupledSolverSteel,
     "test_split_articulation_gets_free_root",

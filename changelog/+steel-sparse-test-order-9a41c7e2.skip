@@ -1,0 +1,1 @@
+Test-only: compare Nesterov on/off impulses in test_sparse on a deterministic contact order; no user-facing change.

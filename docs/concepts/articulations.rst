@@ -140,6 +140,21 @@ structural rest. After editing rest rotations in
 :meth:`newton.solvers.SolverVBD.notify_model_changed` with
 :attr:`newton.ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES`.
 
+:class:`newton.solvers.SolverSteel` supports rod joints on CUDA with
+``articulated_contact_response="immediate"`` and either ``solve_mode="serial"`` or
+``solve_mode="colored"``. For a step of duration :math:`h`, Steel maps generalized
+velocity to strain rate with the rod Jacobian :math:`J_r`. The material contributes
+:math:`J_r^T(hD + h^2 K)J_r` to the articulation mass, where :math:`D` and
+:math:`K` are the local damping and stiffness tangents. A closing rod joint
+contributes through both of its endpoints. Contact impulses use the resulting
+factored mass throughout the matrix-free sweep.
+
+To enable Dahl hysteresis, call
+:meth:`newton.solvers.SolverSteel.register_custom_attributes` before finalizing
+the model and set ``model.steel.dahl_eps_max`` and ``model.steel.dahl_tau`` for
+the participating rod joints. The cable examples accept ``--solver steel
+--solve-mode colored --device cuda:0``.
+
 To showcase how an articulation state is initialized using reduced coordinates, let's consider an example where we create an articulation with a single revolute joint and initialize
 its joint angle to 0.5 and joint velocity to 10.0:
 
@@ -248,18 +263,33 @@ maximal-coordinate body poses should reflect the mimic relationship.
 penalty spring and damping forces. Configure the global gains with
 ``joint_mimic_ke`` and ``joint_mimic_kd`` on the solver. As with other explicit
 springs, stronger gains may require a smaller simulation time step.
-:class:`newton.solvers.SolverXPBD` and :class:`newton.solvers.SolverVBD` enforce
-relationships between revolute, prismatic, and D6 joints with coupled
-maximal-coordinate corrections. Both approaches act on the follower and the
-reference joint, so forces applied to the follower also affect the reference.
-VBD performs one mimic correction after each rigid-body iteration. Increase
-the solver's ``iterations`` setting when mimic relationships need tighter
-convergence.
+:class:`newton.solvers.SolverXPBD` enforces relationships between revolute,
+prismatic, and D6 joints with coupled maximal-coordinate corrections.
+:class:`newton.solvers.SolverVBD` includes these relationships as implicit
+finite-stiffness rows in its rigid-body solve. Their forces and Hessians are
+solved together with structural joints and contacts. Linear and angular mimic
+coordinates use ``rigid_joint_linear_ke`` and ``rigid_joint_angular_ke``,
+respectively. VBD captures these structural stiffnesses
+at construction; rebuild the solver after changing them. Within about 6 degrees
+of a multi-axis D6 gimbal lock, where the Euler coordinates are ill-conditioned,
+VBD softens mimic rows whose follower or reference coordinate is affected,
+including linear followers of an angular reference, to keep the solve finite.
+Increase the solver's
+``iterations`` setting when tighter convergence is needed. Both solvers act on
+the follower and reference joints, so forces applied to the follower also affect
+the reference.
 :class:`newton.solvers.SolverFeatherstone` applies the same relationships in
 generalized coordinates. It removes follower degrees of freedom from the
 dynamics solve and transfers their forces and inertia to the reference joint.
 :class:`newton.solvers.SolverMuJoCo` applies the joint-owned mimic metadata
 directly through its joint equality constraints.
+
+After editing mimic properties or joint enable flags, call
+:meth:`newton.solvers.SolverVBD.notify_model_changed` with
+:attr:`newton.ModelFlags.JOINT_PROPERTIES` to refresh derived contact conditioning
+and clear mimic history.
+If VBD was constructed without supported mimics, rebuild it after adding
+the first supported mimic relationship.
 
 A separate :func:`newton.eval_mimic` call is not needed for a solver to enforce
 its supported mimic relationships during a step.

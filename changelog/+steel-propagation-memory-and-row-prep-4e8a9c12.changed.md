@@ -1,0 +1,1 @@
+Reduce `SolverSteel` device memory usage on propagation and mixed-articulation scenes and cut per-step kernel launch overhead by eliding unused free-body row and intermediate response buffers and fusing dense row-preparation passes; simulation results are unchanged. No migration is required.

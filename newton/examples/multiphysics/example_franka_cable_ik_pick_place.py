@@ -8,6 +8,9 @@ deformable cable and move it to a target location. The arm is simulated
 by MuJoCo (PD position targets driven from the IK result), the cable is
 a VBD rod, and SolverCoupledProxy couples the two: the gripper bodies are
 exposed to VBD as virtual proxies so the cable detects them as contacts.
+With `--solver steel`, the arm and rod use one CUDA impulse solver. The
+native trajectory carries the midpoint low enough for the free ends to trail
+on the table, then opens the jaws and retracts.
 
 Cable geometry/material, Franka joint gains, contact parameters and the
 proxy coupling solver settings mirror IsaacLab's franka_cable_env_cfg.
@@ -24,6 +27,7 @@ Success criteria:
 Runs:
 - `python -m newton.examples franka_cable_ik_pick_place`
 - `python -m newton.examples franka_cable_ik_pick_place --rigid-solver steel`
+- `python -m newton.examples franka_cable_ik_pick_place --solver steel --solve-mode colored --device cuda:0`
 """
 
 from __future__ import annotations
@@ -36,6 +40,8 @@ import newton
 import newton.examples
 import newton.ik as ik
 import newton.utils
+from newton.examples.cable import solver as cable_solver
+from newton.examples.multiphysics import franka_cable
 from newton.solvers import SolverMuJoCo, SolverSteel, SolverVBD
 
 # Initial Franka joint configuration (7 arm + 2 finger).
@@ -65,6 +71,8 @@ GRIPPER_DOWN = (1.0, 0.0, 0.0, 0.0)  # (qx, qy, qz, qw)
 # thin cable. Instead the grasp closes to GRIP_CLOSE to capture, then holds GRIP_HOLD (just
 # under the cable radius) so the fingers pinch firmly without ratcheting past it.
 GRIP_OPEN = 0.04
+PLACE_TOLERANCE = 0.01  # placement accuracy checked by the example test [m]
+SETTLE_TIME = 1.0  # time the example test lets the released cable come to rest [s]
 GRIP_CLOSE = 0.0
 GRIP_HOLD = 0.0  # held finger position once grasped
 GRIP_FORCE = 1500.0  # gripper effort limit [N] (IsaacLab panda_hand)
@@ -102,30 +110,62 @@ def _find_label_index(labels: list[str], suffix: str) -> int:
 
 class Example:
     def __init__(self, viewer, args):
+        self.native_cable = getattr(args, "solver", "coupled") == "steel"
+        # Levenberg-Marquardt iterations per frame, warm-started from the previous frame's solution.
+        self.ik_iterations = max(1, int(args.ik_iterations))
         self.viewer = viewer
         self.sim_time = 0.0
+        self._release_checked = False
         self.fps = 60
         self.frame_dt = 1.0 / self.fps
-        self.sim_substeps = max(1, int(args.substeps))
+        # Both responses solve the jaw contacts as one exact pinch block. The propagation response with pinch blocks is
+        # the default: over 1,024 worlds whose cables start 1 um apart (three seeds), two substeps of eight iterations
+        # hold the thin cable through the carry and place it in every world but one to two in one seed, and two of ten
+        # place it in all (8.9 ms per frame; the immediate preset 2x4 takes 24.2). The immediate response holds at two
+        # of two; without blocks the propagation response needs eight of forty.
+        if self.native_cable and cable_solver.arm_contact_response(args) == "propagation":
+            native_substeps, native_iterations = 2, 10
+        else:
+            native_substeps, native_iterations = 2, 4
+        # A Steel arm coupled to the VBD cable places it within the 1 cm check at 4 substeps of 12 iterations, at
+        # the 4 cm and the 20 cm lift; MuJoCo arms keep 10 substeps.
+        if self.native_cable:
+            default_substeps = native_substeps
+        else:
+            default_substeps = 4 if args.rigid_solver == "steel" else 10
+        self.sim_substeps = default_substeps if args.substeps is None else max(1, int(args.substeps))
+        if args.steel_iterations is None:
+            args.steel_iterations = native_iterations if self.native_cable else 12
         self.sim_dt = self.frame_dt / self.sim_substeps
         self.use_graph = bool(args.graph_capture)
         self.world_count = max(1, int(args.world_count))
         self.payload_segments = max(2, int(args.payload_segments))
         self.payload_radius = float(args.payload_radius)
         self.rigid_solver = args.rigid_solver
+        # A high midpoint lift folds both free ends below the grasp on descent.
+        # A low carry leaves the ends supported and avoids loading a bent span into the jaws.
+        self.carry_height = 8.0 * self.payload_radius if self.native_cable else 0.20
         # Working-surface height: the cable rests on it and the arm is mounted on it.
         self.surface_z = float(CABLE_CENTER[2]) - self.payload_radius
 
         self._build_scene()
         self.use_graph = self.use_graph and self.device.is_cuda
         self.control = self.model.control()
+        # Native Steel: contacts per world, the task's peak (104) with room for the jaws on other payloads.
+        capacity = {}
+        if self.native_cable:
+            capacity["rigid_contact_max"] = cable_solver.contact_budget(self.model, 8) * self.model.world_count
         self.collision_pipeline = newton.CollisionPipeline(
             self.model,
             broad_phase="explicit",
-            shape_pairs_filtered=self._ground_shape_pairs(),
+            shape_pairs_filtered=None if self.native_cable else self._ground_shape_pairs(),
+            **capacity,
+            # Native Steel: every world grasps alike (a sorted contact stream for Steel's deterministic mode).
+            deterministic=wp.DeterministicMode.RUN_TO_RUN if self.native_cable else None,
+            **cable_solver.pipeline_options(args),
         )
         self.contacts = self.collision_pipeline.contacts()
-        if self.rigid_solver == "steel":
+        if self.native_cable or self.rigid_solver == "steel":
             # Steel sizes its contact scratch from the model before it sees a contact buffer.
             self.model.rigid_contact_max = self.contacts.rigid_contact_max
         self._build_solvers(args)
@@ -133,7 +173,8 @@ class Example:
 
         self.state_0 = self.model.state()
         self.state_1 = self.model.state()
-        self.solver.prepare_contacts(self.contacts)
+        if not self.native_cable:
+            self.solver.prepare_contacts(self.contacts)
 
         newton.examples.configure_coupled_view(self, args)
         if self.world_count > 1:
@@ -169,9 +210,18 @@ class Example:
     def _build_scene(self):
         template = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
         template.rigid_gap = 0.01
-        SolverMuJoCo.register_custom_attributes(template)
-        SolverVBD.register_custom_attributes(template)
+        if not self.native_cable:
+            SolverMuJoCo.register_custom_attributes(template)
+            SolverVBD.register_custom_attributes(template)
         self._emit_template(template)
+
+        # Match the gripper side to the cable material without overwriting unrelated Franka shapes imported from URDF.
+        gripper_bodies = set(self.gripper_bodies)
+        for shape, body in enumerate(template.shape_body):
+            if body in gripper_bodies:
+                template.shape_material_ke[shape] = CABLE_CONTACT_KE
+                template.shape_material_kd[shape] = CABLE_CONTACT_KD
+                template.shape_material_mu[shape] = 1.0
 
         bodies_per_world = template.body_count
         joints_per_world = template.joint_count
@@ -179,17 +229,6 @@ class Example:
 
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
         builder.rigid_gap = template.rigid_gap
-        builder.replicate(template, copy_count=self.world_count)
-        self._expand_world_indices(bodies_per_world, joints_per_world, shapes_per_world)
-
-        # Match the gripper side to the cable material without overwriting
-        # unrelated Franka shapes imported from URDF.
-        gripper_bodies = set(self.gripper_bodies)
-        for shape, body in enumerate(builder.shape_body):
-            if body in gripper_bodies:
-                builder.shape_material_ke[shape] = CABLE_CONTACT_KE
-                builder.shape_material_kd[shape] = CABLE_CONTACT_KD
-                builder.shape_material_mu[shape] = 1.0
 
         # Working surface (cable rests on it).
         plane_cfg = newton.ModelBuilder.ShapeConfig(
@@ -203,7 +242,12 @@ class Example:
             )
         ]
 
-        builder.color()
+        shape_start = builder.shape_count
+        builder.replicate(template, copy_count=self.world_count)
+        self._expand_world_indices(bodies_per_world, joints_per_world, shapes_per_world, shape_start)
+
+        if not self.native_cable:
+            builder.color()
         self.model = builder.finalize()
         self.device = self.model.device
 
@@ -234,12 +278,14 @@ class Example:
 
         # Full per-body gravity compensation on the arm (IsaacLab gravcomp=1.0), so the
         # low-PD actuators do not fight gravity sag during task-space tracking.
-        gravcomp = builder.custom_attributes["mujoco:gravcomp"]
-        if gravcomp.values is None:
-            gravcomp.values = {}
-        for body in self.franka_bodies:
-            gravcomp.values[body] = 1.0
-            if self.rigid_solver == "steel":
+        if not self.native_cable:
+            gravcomp = builder.custom_attributes["mujoco:gravcomp"]
+            if gravcomp.values is None:
+                gravcomp.values = {}
+            for body in self.franka_bodies:
+                gravcomp.values[body] = 1.0
+        if self.native_cable or self.rigid_solver == "steel":
+            for body in self.franka_bodies:
                 builder.body_disable_gravity[body] = True
 
         # VBD cable.
@@ -288,22 +334,37 @@ class Example:
         if not self.gripper_bodies:
             raise RuntimeError("Could not locate Franka gripper bodies for proxy coupling")
 
-    def _expand_world_indices(self, bodies_per_world: int, joints_per_world: int, shapes_per_world: int):
-        def expand(ids: list[int], stride: int) -> list[int]:
-            return [world * stride + id_ for world in range(self.world_count) for id_ in ids]
+    def _expand_world_indices(
+        self, bodies_per_world: int, joints_per_world: int, shapes_per_world: int, shape_start: int
+    ):
+        """Expand template ids to all worlds; replicated shapes begin at ``shape_start``."""
+
+        def expand(ids: list[int], stride: int, start: int = 0) -> list[int]:
+            return [start + world * stride + id_ for world in range(self.world_count) for id_ in ids]
 
         self.franka_bodies = expand(self.franka_bodies, bodies_per_world)
         self.franka_joints = expand(self.franka_joints, joints_per_world)
-        self.franka_shapes = expand(self.franka_shapes, shapes_per_world)
+        self.franka_shapes = expand(self.franka_shapes, shapes_per_world, shape_start)
         self.payload_bodies = expand(self.payload_bodies, bodies_per_world)
         self.payload_joints = expand(self.payload_joints, joints_per_world)
-        self.payload_shapes = expand(self.payload_shapes, shapes_per_world)
+        self.payload_shapes = expand(self.payload_shapes, shapes_per_world, shape_start)
         self.gripper_bodies = expand(self.gripper_bodies, bodies_per_world)
 
     # ------------------------------------------------------------------
     # Solvers
     # ------------------------------------------------------------------
     def _build_solvers(self, args):
+        if self.native_cable:
+            self.solver = cable_solver.make_solver(
+                self.model,
+                args,
+                args.steel_iterations,
+                # Budget rows per world for the cable, two jaw patches, and arm limits.
+                contact_rows=24 * self.payload_segments + 64,
+                enable_joint_limits=True,
+                deterministic=True,
+            )
+            return
         if self.rigid_solver == "steel":
             rigid_name = "steel"
 
@@ -417,11 +478,11 @@ class Example:
             link_offset_rotation=wp.quat_identity(),
             target_rotations=self.ik_target_rotations,
         )
-        joint_limit_lower = wp.clone(self.model.joint_limit_lower.reshape((self.world_count, -1))[:, : self.n_coords])
-        joint_limit_upper = wp.clone(self.model.joint_limit_upper.reshape((self.world_count, -1))[:, : self.n_coords])
+        # One limit per DoF of the IK arm, shared by every world's problem (limits tiled per world would add a
+        # residual row per world and outgrow the tiled solve's shared memory with many worlds).
         self.joint_limits_obj = ik.IKObjectiveJointLimit(
-            joint_limit_lower=joint_limit_lower.flatten(),
-            joint_limit_upper=joint_limit_upper.flatten(),
+            joint_limit_lower=self.ik_model.joint_limit_lower,
+            joint_limit_upper=self.ik_model.joint_limit_upper,
             weight=10.0,
         )
         self.ik_solver = ik.IKSolver(
@@ -431,7 +492,7 @@ class Example:
             lambda_initial=0.05,
             jacobian_mode=ik.IKJacobianType.ANALYTIC,
         )
-        self.ik_iters = 24
+        self.ik_iters = self.ik_iterations
 
     # ------------------------------------------------------------------
     # Keyframes
@@ -439,6 +500,7 @@ class Example:
     def _build_keyframes(self):
         cx, cy, cz = CABLE_CENTER[0], CABLE_CENTER[1], CABLE_CENTER[2]
         approach_z = cz + 0.20
+        carry_z = cz + self.carry_height
         # TCP target at the cable centerline so the fingers close around the thin
         # (radius 5 mm) cable rather than above it.
         grasp_z = cz
@@ -452,8 +514,8 @@ class Example:
                 [1.0, cx, cy, approach_z, qx, qy, qz, qw, GRIP_OPEN],  # approach above cable
                 [0.5, cx, cy, grasp_z, qx, qy, qz, qw, GRIP_OPEN],  # descend to cable
                 [1.0, cx, cy, grasp_z, qx, qy, qz, qw, GRIP_CLOSE],  # grasp (capture)
-                [1.0, cx, cy, approach_z, qx, qy, qz, qw, GRIP_HOLD],  # lift (hold pinch)
-                [1.0, tx, ty, approach_z, qx, qy, qz, qw, GRIP_HOLD],  # move to target
+                [1.0, cx, cy, carry_z, qx, qy, qz, qw, GRIP_HOLD],  # lift (hold pinch)
+                [1.0, tx, ty, carry_z, qx, qy, qz, qw, GRIP_HOLD],  # move to target
                 [0.5, tx, ty, grasp_z, qx, qy, qz, qw, GRIP_HOLD],  # lower
                 [0.5, tx, ty, grasp_z, qx, qy, qz, qw, GRIP_HOLD],  # settle (cable comes to rest at target)
                 [1.0, tx, ty, grasp_z, qx, qy, qz, qw, GRIP_OPEN],  # release
@@ -463,6 +525,9 @@ class Example:
         )
         self.targets = poses[:, 1:]
         self.key_times = np.cumsum(poses[:, 0])
+        # The release starts when the first keyframe after the grasp opens the fingers.
+        release_index = next(i for i in range(3, len(poses)) if poses[i, 8] == np.float32(GRIP_OPEN))
+        self.release_time = float(self.key_times[release_index - 1])
 
     def update_ik_targets(self):
         """Interpolate keyframes and update IK target arrays (CPU, before graph launch)."""
@@ -520,7 +585,8 @@ class Example:
             newton.examples.apply_coupled_viewer_forces(self, self.state_0)
             self.collision_pipeline.collide(self.state_0, self.contacts)
             self.solver.step(self.state_0, self.state_1, self.control, self.contacts, self.sim_dt)
-            newton.eval_ik(self.model, self.state_1, self.state_1.joint_q, self.state_1.joint_qd)
+            if not self.native_cable:
+                newton.eval_ik(self.model, self.state_1, self.state_1.joint_q, self.state_1.joint_qd)
             if need_state_copy and substep == self.sim_substeps - 1:
                 self.state_0.assign(self.state_1)
             else:
@@ -541,6 +607,7 @@ class Example:
         self.viewer.end_frame()
 
     def test_final(self):
+        cable_solver.check_capacity(self.solver)
         if self.use_graph:
             assert self.graph is not None, "Graph capture was requested but no graph was captured"
 
@@ -549,17 +616,63 @@ class Example:
         assert np.all(np.isfinite(body_q)), "Body positions contain NaN or inf values"
         assert np.all(np.isfinite(body_qd)), "Body velocities contain NaN or inf values"
 
-        # The cable is grasped at its midpoint and carried to the place target; verify that
-        # the grasped segment was placed within 1 cm of the target (x, y) in every world.
+        # Native Steel checks the released cable itself: jaws open, gripper retracted, cable at rest on the table
+        # with its midpoint within 1 cm of the target.
+        if self.native_cable:
+            franka_cable.check_release(self, CABLE_LENGTH, GRIP_OPEN)
+            return
+        end_time = float(self.key_times[-1]) + SETTLE_TIME
+        assert self.sim_time >= end_time - 1e-3, (
+            f"Test ran {self.sim_time:.2f} s; the sequence plus settling takes {end_time:.2f} s"
+        )
+        assert self._release_checked, "The placement check before release did not run"
+
+        # After release the cable drops onto the ground plane and comes to rest there. Its
+        # centerline rests one radius above the surface, and its xy extent (padded by the
+        # placement tolerance) still spans the place target. The drop bends the cable, so
+        # this is a coarse landed-at-the-target check; the 1 cm placement accuracy is
+        # verified before release in test_post_step.
+        target_xy = np.asarray(self.place_target_xy, dtype=np.float32)
+        z_min = self.surface_z + 0.5 * self.payload_radius
+        z_max = self.surface_z + 3.0 * self.payload_radius
+        for world_idx in range(self.world_count):
+            first = world_idx * self.payload_body_count_per_world
+            positions = body_q[self.payload_bodies[first : first + self.payload_body_count_per_world], :3]
+            z_lo, z_hi = float(positions[:, 2].min()), float(positions[:, 2].max())
+            assert z_min < z_lo and z_hi < z_max, (
+                f"World {world_idx} cable not resting on the ground: z in [{z_lo:.3f}, {z_hi:.3f}] m "
+                f"(expected within ({z_min:.3f}, {z_max:.3f}) m)"
+            )
+            lo = positions[:, :2].min(axis=0) - PLACE_TOLERANCE
+            hi = positions[:, :2].max(axis=0) + PLACE_TOLERANCE
+            assert np.all(lo <= target_xy) and np.all(target_xy <= hi), (
+                f"World {world_idx} cable AABB xy [{lo}, {hi}] (padded by {PLACE_TOLERANCE} m) "
+                f"does not contain the place target {target_xy}"
+            )
+
+    def test_post_step(self):
+        if self.native_cable:
+            franka_cable.check_carry(self, CABLE_LENGTH, lift_key=3, placement_key=6)
+            return
+        # Just before the gripper opens, the carried cable midpoint sits at the place target.
+        if self._release_checked or self.sim_time < self.release_time:
+            return
+        self._release_checked = True
+        body_q = self.state_0.body_q.numpy()
         target_xy = np.asarray(self.place_target_xy, dtype=np.float32)
         for world_idx in range(self.world_count):
             mid_body = self.payload_bodies[world_idx * self.payload_body_count_per_world + self.payload_mid_body_offset]
             dist = float(np.linalg.norm(body_q[mid_body, :2] - target_xy))
-            assert dist < 0.01, f"World {world_idx} cable placed {dist * 100:.1f} cm from target (expected < 1 cm)"
+            assert dist < PLACE_TOLERANCE, (
+                f"World {world_idx} cable midpoint {dist * 100:.2f} cm from target before release "
+                f"(expected < {PLACE_TOLERANCE * 100:.0f} cm)"
+            )
 
     @staticmethod
     def create_parser():
-        parser = newton.examples.create_parser()
+        parser = cable_solver.create_parser(baseline="coupled", solve_mode="colored")
+        # None resolves to the propagation response with pinch blocks (cable_solver.arm_contact_response).
+        parser.set_defaults(contact_response=None)
         newton.examples.add_coupled_view_args(parser)
         newton.examples.add_world_count_arg(parser)
         parser.add_argument(
@@ -569,7 +682,12 @@ class Example:
             default="mujoco",
             help="Solver that owns the Franka arm.",
         )
-        parser.add_argument("--substeps", type=int, default=10, help="Coupled substeps per rendered frame.")
+        parser.add_argument(
+            "--substeps",
+            type=int,
+            default=None,
+            help="Substeps per frame (native Steel: 2; coupled: 4 with a Steel arm, 10 with MuJoCo).",
+        )
         parser.add_argument("--proxy-iterations", type=int, default=1, help="Proxy relaxation passes per substep.")
         parser.add_argument(
             "--mass-scale",
@@ -589,7 +707,12 @@ class Example:
         parser.add_argument("--vbd-iterations", type=int, default=20, help="VBD iterations per coupled substep.")
         parser.add_argument("--mujoco-iterations", type=int, default=100, help="MuJoCo solver iterations.")
         parser.add_argument("--mujoco-ls-iterations", type=int, default=50, help="MuJoCo line-search iterations.")
-        parser.add_argument("--steel-iterations", type=int, default=24, help="Steel PGS iterations.")
+        parser.add_argument(
+            "--steel-iterations",
+            type=int,
+            default=None,
+            help="Steel PGS iterations (native: 10; 12 coupled).",
+        )
         parser.add_argument(
             "--no-graph-capture",
             action="store_false",
@@ -597,12 +720,15 @@ class Example:
             default=True,
             help="Disable graph capture.",
         )
+        parser.add_argument("--ik-iterations", type=int, default=8, help="IK iterations per frame (warm-started).")
         return parser
 
 
 if __name__ == "__main__":
     parser = Example.create_parser()
-    parser.set_defaults(num_frames=330)
+    # Native Steel: the 7 s keyframe sequence plus half a second of settling (franka_cable.check_release). Coupled:
+    # plus SETTLE_TIME (Example.test_final). Explicit --num-frames still overrides either default.
+    parser.set_defaults(num_frames=450 if parser.parse_known_args()[0].solver == "steel" else 480)
     viewer, args = newton.examples.init(parser)
     example = Example(viewer, args)
     newton.examples.run(example, args)

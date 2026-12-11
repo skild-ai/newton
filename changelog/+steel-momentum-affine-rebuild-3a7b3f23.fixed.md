@@ -1,0 +1,1 @@
+Speed up Nesterov momentum in the serial CUDA sweep of `SolverSteel` for large, densely coupled articulations such as closed-loop mechanisms. Small systems and narrow rows keep rebuilding the velocity on every accelerated sweep. Wider systems periodically rebuild it from the stored impulses to limit roundoff during longer solves.

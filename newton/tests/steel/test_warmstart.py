@@ -13,7 +13,7 @@ from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_FRICTION,
     gather_contact_warmstart,
-    prepare_world_impulses,
+    prepare_world_dense_rows,
 )
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_selected_cuda_test_devices
 
@@ -47,15 +47,17 @@ def _build_press(device):
     return builder.finalize(device=device)
 
 
-def _run_press(device, steps: int, warm_kwargs: dict, contact_matching: str | None = "sticky"):
+def _run_press(
+    device, steps: int, warm_kwargs: dict, contact_matching: str | None = "sticky", pipeline_kwargs: dict | None = None
+):
     """Drive the press to a stall and record per-step contact-impulse sums and speeds.
 
     Returns ``(impulse_sum_per_step, |joint_qd|_per_step, final_state)``.
     """
     model = _build_press(device)
     solver = newton.solvers.SolverSteel(model, iterations=8, baumgarte=0.1, **warm_kwargs)
-    pipeline_kwargs = {} if contact_matching is None else {"contact_matching": contact_matching}
-    pipeline = newton.CollisionPipeline(model, **pipeline_kwargs)
+    options = {} if contact_matching is None else {"contact_matching": contact_matching}
+    pipeline = newton.CollisionPipeline(model, **options, **(pipeline_kwargs or {}))
     contacts = pipeline.contacts()
     state_0, state_1 = model.state(), model.state()
     control = model.control()
@@ -120,6 +122,9 @@ def _gather_rows(
             wp.array([[0.0, 0.0, 1.0]] * n, dtype=wp.vec3, device=device),
             wp.array([[0.0, 0.0, 1.0]] * n, dtype=wp.vec3, device=device),
             wp.full((1, max_c), 100.0, dtype=wp.float32, device=device),
+            # No contact units: per-row layouts and friction coefficients.
+            wp.full((1, 1), -1, dtype=wp.int32, device=device),
+            wp.zeros(20, dtype=wp.float32, device=device),
             decay,
             dt_scale,
             # The previous step is 1, so the step ratio is dt_scale; generation 1 of
@@ -141,10 +146,29 @@ def test_noncontact_dense_cache_is_cold_initialized(test, device):
     """Clear every row in the warm-started dense initializer, so no row without an identity carries."""
     impulses = wp.array([[1.0, 2.0, 3.0, 4.0]], dtype=wp.float32, device=device)
     wp.launch(
-        prepare_world_impulses,
-        dim=1,
-        inputs=[wp.array([2], dtype=wp.int32, device=device), 4, 1],
-        outputs=[impulses],
+        prepare_world_dense_rows,
+        dim=4,
+        inputs=[
+            wp.array([2], dtype=wp.int32, device=device),
+            4,
+            wp.zeros((1, 4), dtype=wp.float32, device=device),
+            wp.zeros((1, 4), dtype=wp.int32, device=device),
+            wp.zeros((1, 4), dtype=wp.float32, device=device),
+            wp.full((1, 4), wp.inf, dtype=wp.float32, device=device),
+            0.0,
+            0.2,
+            0.2,
+            1.0,
+            1.0,
+            1.0 / 240.0,
+            1,
+        ],
+        outputs=[
+            wp.zeros((1, 4), dtype=wp.float32, device=device),
+            wp.zeros((1, 4), dtype=wp.float32, device=device),
+            wp.ones((1, 4), dtype=wp.float32, device=device),
+            impulses,
+        ],
         device=device,
     )
     np.testing.assert_array_equal(impulses.numpy()[0], np.zeros(4, dtype=np.float32))
@@ -652,6 +676,31 @@ def test_identity_warmstart_requires_contact_matching(test, device):
         _run_press(device, 3, {"contact_warmstart": True}, contact_matching=None)
 
 
+def test_warmstart_with_key_sorted_matching(test, device):
+    """Matching that sorts only the contact keys holds the press as matching that sorts the contacts.
+
+    The stall pose and impulse ledger agree with and without friction anchors.
+    """
+    steps = 240
+    stall = slice(120, None)
+    keys = {"contact_matching_body_frame": True, "contact_matching_sort": "keys"}
+    for anchors in ({}, {"friction_anchor_beta": 0.0}):
+        with test.subTest(anchors=anchors):
+            warm = {"contact_warmstart": True, **anchors}
+            lam_keys, speed_keys, state_keys = _run_press(device, steps, warm, "latest", keys)
+            lam_sorted, _speed, state_sorted = _run_press(
+                device, steps, warm, "latest", {"contact_matching_body_frame": True}
+            )
+            test.assertTrue(np.isfinite(state_keys.body_q.numpy()).all())
+            growth = lam_keys[-10:].mean() / max(lam_keys[stall][:10].mean(), 1e-12)
+            test.assertLess(growth, 1.25, f"warm-start impulse grew x{growth:.2f} at a stall")
+            test.assertLess(speed_keys[stall].max(), 0.02)
+            np.testing.assert_allclose(lam_keys[-10:].mean(), lam_sorted[-10:].mean(), rtol=0.05)
+            test.assertAlmostEqual(
+                float(state_keys.joint_q.numpy()[0]), float(state_sorted.joint_q.numpy()[0]), delta=1.0e-3
+            )
+
+
 def test_single_flag_enables_dense_and_mf_carry(test, device):
     """Enable the single all-contact warm-start mode with ``contact_warmstart=True``."""
     model = _build_press(device)
@@ -680,7 +729,7 @@ def _resting_box_rows(device, articulated: bool):
         body = builder.add_body(xform=xform)
     builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05, cfg=cfg)
     model = builder.finalize(device=device)
-    pipeline = newton.CollisionPipeline(model, contact_matching="latest", deterministic=True)
+    pipeline = newton.CollisionPipeline(model, contact_matching="latest", deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     solver = newton.solvers.SolverSteel(model, contact_warmstart=True, iterations=12)
     state_0, state_1 = model.state(), model.state()
@@ -746,6 +795,7 @@ for _fn in (
     test_identity_warmstart_holds_static_press,
     test_identity_warmstart_matches_cold_equilibrium,
     test_identity_warmstart_requires_contact_matching,
+    test_warmstart_with_key_sorted_matching,
     test_single_flag_enables_dense_and_mf_carry,
     test_both_row_families_seed_impulses_scaled_by_the_step_ratio,
     test_substeps_reuse_contacts_with_their_own_history,
@@ -773,7 +823,7 @@ def _stack(device, restitution=0.0, drop=False):
         reduce_contacts=True,
         rigid_contact_max=128,
         broad_phase="nxn",
-        deterministic=True,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
         contact_matching="latest",
     )
     solver = newton.solvers.SolverSteel(model, iterations=8, velocity_iterations=2, contact_warmstart=True)
@@ -830,6 +880,8 @@ def test_warm_carry_kernel_scales_rows_exactly(test: unittest.TestCase, device):
                 wp.array([[0.0, 0.0, 1.0]], dtype=wp.vec3),
                 wp.array([[0.0, 0.0, 1.0]], dtype=wp.vec3),
                 wp.full((1, max_c), 100.0, dtype=wp.float32),
+                wp.full((1, 1), -1, dtype=wp.int32),  # no contact units
+                wp.zeros(20, dtype=wp.float32),
                 0.75,
                 4.0,  # dt; the previous step below is 1, so the step ratio is 4
                 wp.ones(1, dtype=float),
@@ -947,7 +999,7 @@ def test_warm_carry_no_kick_after_dt_change_on_impact(test: unittest.TestCase, d
                 reduce_contacts=True,
                 rigid_contact_max=32,
                 broad_phase="nxn",
-                deterministic=True,
+                deterministic=wp.DeterministicMode.RUN_TO_RUN,
                 contact_matching="latest",
             )
             contacts = pipeline.contacts()

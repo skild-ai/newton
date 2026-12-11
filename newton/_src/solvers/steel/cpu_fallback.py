@@ -19,6 +19,7 @@ import warp as wp
 from .friction import friction_pair_candidate
 from .friction_patches import WARP_DETERMINISM_OFF, patch_normal_load
 from .kernels import (
+    PGS_CONSTRAINT_TYPE_CONNECT,
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_FRICTION,
     PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
@@ -43,8 +44,6 @@ def reject_cpu_unsupported_features(solver, *, enable_sleeping: bool) -> None:
         unsupported.append(f"friction_mode={solver._friction_mode!r}")
     if solver._enable_joint_friction:
         unsupported.append("enable_joint_friction=True")
-    if solver._free_rigid_angular_rows:
-        unsupported.append("free-rigid torsional/rolling friction (steel:condim >= 4 or free_rigid_*_friction)")
     if unsupported:
         raise NotImplementedError(
             "SolverSteel on CPU does not support " + ", ".join(unsupported) + "; these features require CUDA."
@@ -497,8 +496,8 @@ def pgs_solve_propagation_contact_cpu(
         residual = jv + propagation_rhs[world, i]
         old_impulse = propagation_impulses[world, i]
         delta = -residual * eff_inv
-        if row_type == PGS_CONSTRAINT_TYPE_CONTACT and regularize != 0:
-            # Regularized rows (weight w < 1) also relax the impulse toward zero.
+        if (row_type == PGS_CONSTRAINT_TYPE_CONTACT and regularize != 0) or row_type == PGS_CONSTRAINT_TYPE_CONNECT:
+            # Regularized rows (weight w < 1) also relax the impulse toward zero; a rod closure always does.
             w = propagation_row_w[world, i]
             delta = delta * w - (1.0 - w) * old_impulse
         new_impulse = old_impulse + omega * delta
