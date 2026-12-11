@@ -1042,31 +1042,39 @@ def coarse_has_face_and_off_plane_inside(
     coarse_points: _SamplePoints,
     coarse_projected: wp.array[wp.vec2f],
     coarse_count: int,
+    anchor: wp.vec3,
+    anchor_projected: wp.vec2,
     other_projected: wp.array[wp.vec2f],
     other_count: int,
 ) -> bool:
-    """Return True if coarse samples already capture the flat face (>=3 points) plus off-plane geometry inside other.
+    """Return True if coarse samples (plus the deepest witness) already capture the flat face (>=3 points) plus off-plane geometry inside other.
 
-    When the other shape is flat and coarse samples already contain both a full supporting face
-    and a recessed vertex inside the other shape's footprint (e.g. a box hull with one corner
-    raised by 20 um resting on a slab), the vertex-face fallback emits exact contacts for all of
-    them. Replacing the feature with only the flat face would drop the raised vertex.
+    When the other shape is flat and the vertex-face fallback (coarse samples + witness anchor)
+    already emits a full supporting face and at least one off-plane vertex inside the other
+    shape's footprint (e.g. a box hull with a raised corner, or an apex-down shallow pyramid),
+    replacing the feature with only the single flat face would drop valid off-plane contacts.
     """
     if other_count < 3:
         return False
     on_plane_inside = int(0)
     off_plane_inside = int(0)
+    anchor_in_coarse = bool(False)
     for i in range(coarse_count):
+        if wp.length_sq(coarse_points[i] - anchor) <= EPS * EPS:
+            anchor_in_coarse = True
         if point_in_contact_polygon(coarse_projected[i], other_projected, other_count):
             offset = wp.dot(face_tracker.normal, coarse_points[i] - face_tracker.reference_point)
             if offset * offset > EPS * EPS * face_tracker.largest_area_sq:
                 off_plane_inside += 1
             else:
                 on_plane_inside += 1
+    if not anchor_in_coarse and point_in_contact_polygon(anchor_projected, other_projected, other_count):
+        on_plane_inside += 1
     return on_plane_inside >= 3 and off_plane_inside > 0
 
 
-@wp.func
+# Out of line to avoid inflating the hot build_manifold kernel for shapes that never enter recovery.
+@wp.func(inline=False)
 def extract_convex_mesh_supporting_face(
     geom: Any,
     local_dir: wp.vec3,
@@ -1082,7 +1090,8 @@ def extract_convex_mesh_supporting_face(
 
     Perturbed support sampling at TILT_ANGLE_RAD jumps past a flat face onto shallow rim bevels
     flatter than the tilt. Reading the mesh topology directly finds the true supporting face
-    regardless of bevel angle or normal error up to TILT_ANGLE_RAD.
+    regardless of bevel angle or normal error up to TILT_ANGLE_RAD, collecting only vertices from
+    triangles coplanar with the chosen facet so distinct nearby facets are never flattened together.
 
     Returns ``(count, points, tracker)`` in A's local frame, or ``count == 0`` if no aligned
     supporting face exists.
@@ -1099,7 +1108,9 @@ def extract_convex_mesh_supporting_face(
         return 0, points, tracker
 
     # Find the mesh triangle through local_anchor whose normal is most aligned with local_dir.
-    best_alignment = float(COS_TILT_ANGLE)
+    # Compare sin^2(angle) = |n x dir|^2 for full float32 precision at small angles, with
+    # tolerance-aware deterministic tie-breaking so CPU and CUDA select the same facet.
+    best_sin_sq = float(1.0)
     best_area_sq = float(0.0)
     found_face = bool(False)
     plane_normal = wp.vec3(0.0)
@@ -1125,13 +1136,15 @@ def extract_convex_mesh_supporting_face(
             continue
         if wp.abs(wp.dot(unit_n, local_anchor - p0)) > EPS:
             continue
+        sin_sq = wp.length_sq(wp.cross(unit_n, local_dir))
+        align_tol = 1.0e-8 + 1.0e-3 * wp.max(sin_sq, best_sin_sq)
         if (
             not found_face
-            or dot_val > best_alignment + 1.0e-6
-            or (wp.abs(dot_val - best_alignment) <= 1.0e-6 and area_sq > best_area_sq)
+            or sin_sq + align_tol < best_sin_sq
+            or (wp.abs(sin_sq - best_sin_sq) <= align_tol and area_sq > best_area_sq * (1.0 + 1.0e-4))
         ):
             found_face = True
-            best_alignment = dot_val
+            best_sin_sq = sin_sq
             best_area_sq = area_sq
             plane_normal = unit_n
             plane_point = p0
@@ -1139,56 +1152,100 @@ def extract_convex_mesh_supporting_face(
     if not found_face:
         return 0, points, tracker
 
-    # Certify that the face plane supports the entire hull and gather coplanar vertices.
+    # Certify that the chosen facet plane supports the entire hull.
+    for i in range(vertex_count):
+        p = wp.cw_mul(mesh.points[i], geom.scale)
+        if wp.dot(p - plane_point, plane_normal) > EPS:
+            return 0, points, tracker
+
+    # Gather vertices only from triangles coplanar with the chosen facet so distinct nearby
+    # facets (e.g. a shallow ridge) are never flattened into one plane. Use a mesh-local tangent
+    # basis for > 5 vertex reduction so the result is independent of A/B pair order.
+    local_tx, local_ty = orthonormal_basis(plane_normal)
     coplanar_count = int(0)
+    more_than_5 = bool(False)
+    raw_indices = _SampleIndices(-1, -1, -1, -1, -1)
     raw_points = _SamplePoints()
     raw_2d_x = _SampleDistances()
     raw_2d_y = _SampleDistances()
     best_idx = _SampleIndices(-1, -1, -1, -1, -1)
     best_dot = _SampleDistances(-1.0e30, -1.0e30, -1.0e30, -1.0e30, -1.0e30)
 
-    for i in range(vertex_count):
-        p = wp.cw_mul(mesh.points[i], geom.scale)
-        signed_off = wp.dot(p - plane_point, plane_normal)
-        if signed_off > EPS:
-            return 0, points, tracker
-        if signed_off >= -EPS:
-            p_a_frame = wp.quat_rotate(rotation, p) + translation
-            projected = p_a_frame - center
-            px = wp.dot(tangent_x, projected)
-            py = wp.dot(tangent_y, projected)
-            if coplanar_count < 5:
-                raw_points[coplanar_count] = p_a_frame
-                raw_2d_x[coplanar_count] = px
-                raw_2d_y[coplanar_count] = py
-            coplanar_count += 1
+    for t in range(tri_count):
+        i0 = int(mesh.indices[3 * t])
+        i1 = int(mesh.indices[3 * t + 1])
+        i2 = int(mesh.indices[3 * t + 2])
+        p0 = wp.cw_mul(mesh.points[i0], geom.scale)
+        p1 = wp.cw_mul(mesh.points[i1], geom.scale)
+        p2 = wp.cw_mul(mesh.points[i2], geom.scale)
+        n = wp.cross(p1 - p0, p2 - p0)
+        area_sq = wp.dot(n, n)
+        if area_sq <= 1.0e-20:
+            continue
+        unit_n = n * (1.0 / wp.sqrt(area_sq))
+        if wp.dot(unit_n, plane_normal) < 0.0:
+            unit_n = -unit_n
+        if wp.length_sq(wp.cross(unit_n, plane_normal)) > 1.0e-10:
+            continue
+        if wp.abs(wp.dot(plane_normal, p0 - plane_point)) > 1.0e-6:
+            continue
 
-            d0 = px * PENT_COS_0 + py * PENT_SIN_0
+        for k in range(3):
+            idx = i0
+            p = p0
+            if k == 1:
+                idx = i1
+                p = p1
+            elif k == 2:
+                idx = i2
+                p = p2
+
+            seen = bool(False)
+            for m in range(coplanar_count):
+                if raw_indices[m] == idx:
+                    seen = True
+                    break
+            if not seen:
+                if coplanar_count < 5:
+                    p_a_frame = wp.quat_rotate(rotation, p) + translation
+                    projected = p_a_frame - center
+                    raw_indices[coplanar_count] = idx
+                    raw_points[coplanar_count] = p_a_frame
+                    raw_2d_x[coplanar_count] = wp.dot(tangent_x, projected)
+                    raw_2d_y[coplanar_count] = wp.dot(tangent_y, projected)
+                    coplanar_count += 1
+                else:
+                    more_than_5 = True
+
+            rel = p - plane_point
+            lx = wp.dot(local_tx, rel)
+            ly = wp.dot(local_ty, rel)
+            d0 = lx * PENT_COS_0 + ly * PENT_SIN_0
             if best_idx[0] < 0 or d0 > best_dot[0]:
                 best_dot[0] = d0
-                best_idx[0] = i
-            d1 = px * PENT_COS_1 + py * PENT_SIN_1
+                best_idx[0] = idx
+            d1 = lx * PENT_COS_1 + ly * PENT_SIN_1
             if best_idx[1] < 0 or d1 > best_dot[1]:
                 best_dot[1] = d1
-                best_idx[1] = i
-            d2 = px * PENT_COS_2 + py * PENT_SIN_2
+                best_idx[1] = idx
+            d2 = lx * PENT_COS_2 + ly * PENT_SIN_2
             if best_idx[2] < 0 or d2 > best_dot[2]:
                 best_dot[2] = d2
-                best_idx[2] = i
-            d3 = px * PENT_COS_3 + py * PENT_SIN_3
+                best_idx[2] = idx
+            d3 = lx * PENT_COS_3 + ly * PENT_SIN_3
             if best_idx[3] < 0 or d3 > best_dot[3]:
                 best_dot[3] = d3
-                best_idx[3] = i
-            d4 = px * PENT_COS_4 + py * PENT_SIN_4
+                best_idx[3] = idx
+            d4 = lx * PENT_COS_4 + ly * PENT_SIN_4
             if best_idx[4] < 0 or d4 > best_dot[4]:
                 best_dot[4] = d4
-                best_idx[4] = i
+                best_idx[4] = idx
 
     if coplanar_count < 3:
         return 0, points, tracker
 
     count = int(0)
-    if coplanar_count <= 5:
+    if not more_than_5:
         # Order the <= 5 face vertices CCW via Jarvis march so every corner (even obtuse) is kept.
         start = int(0)
         for i in range(1, coplanar_count):
@@ -1226,8 +1283,12 @@ def extract_convex_mesh_supporting_face(
                 break
             cur = nxt
     else:
-        # > 5 coplanar vertices: keep the 5 pentagonal extreme vertices in angular order.
-        for e in range(5):
+        # > 5 coplanar vertices: emit the 5 mesh-local pentagonal extremes in CCW order in A's tangent frame.
+        tx_a = wp.quat_rotate(rotation, local_tx)
+        ty_a = wp.quat_rotate(rotation, local_ty)
+        det = wp.dot(tangent_x, tx_a) * wp.dot(tangent_y, ty_a) - wp.dot(tangent_y, tx_a) * wp.dot(tangent_x, ty_a)
+        for step in range(5):
+            e = step if det >= 0.0 else 4 - step
             idx = best_idx[e]
             p = wp.cw_mul(mesh.points[idx], geom.scale)
             p_a_frame = wp.quat_rotate(rotation, p) + translation
@@ -1878,10 +1939,36 @@ def create_build_manifold(
 
         feature_a_flat = not planar_a or contact_feature_supports_anchor(plane_tracker_a, p_a)
         feature_b_flat = not planar_b or contact_feature_supports_anchor(plane_tracker_b, p_b)
+        # A convex mesh's coarse samples can all land on a shallow bevel whose plane passes through
+        # an edge witness yet fails normal-deviation or supporting-plane checks; mark such a coarse
+        # feature invalid so topology recovery can find the true supporting face in either order.
+        if geom_a.shape_type == int(GeoType.CONVEX_MESH) and feature_a_flat and plane_tracker_a.largest_area_sq > 0.0:
+            coarse_proj_a = BodyProjector()
+            coarse_proj_a.normal = plane_tracker_a.normal * (1.0 / wp.sqrt(plane_tracker_a.largest_area_sq))
+            coarse_proj_a.plane_d = -wp.dot(p_a, coarse_proj_a.normal)
+            if excess_normal_deviation(normal, coarse_proj_a.normal) or (
+                wp.length_sq(wp.cross(normal, coarse_proj_a.normal)) > 0.0
+                and not feature_plane_is_supporting(
+                    geom_a, coarse_proj_a, normal, False, relative_orientation_b, relative_position_b, data_provider
+                )
+            ):
+                feature_a_flat = False
+        if geom_b.shape_type == int(GeoType.CONVEX_MESH) and feature_b_flat and plane_tracker_b.largest_area_sq > 0.0:
+            coarse_proj_b = BodyProjector()
+            coarse_proj_b.normal = plane_tracker_b.normal * (1.0 / wp.sqrt(plane_tracker_b.largest_area_sq))
+            coarse_proj_b.plane_d = -wp.dot(p_b, coarse_proj_b.normal)
+            if excess_normal_deviation(normal, coarse_proj_b.normal) or (
+                wp.length_sq(wp.cross(normal, coarse_proj_b.normal)) > 0.0
+                and not feature_plane_is_supporting(
+                    geom_b, coarse_proj_b, normal, True, relative_orientation_b, relative_position_b, data_provider
+                )
+            ):
+                feature_b_flat = False
         # A convex mesh face bordered by shallow rim bevels (< TILT_ANGLE_RAD) looks non-planar to
         # perturbed support samples because tilted queries jump onto the bevelled rim. Recover the
-        # true supporting face directly from the mesh topology unless the coarse samples already
-        # capture both the face and off-plane geometry inside a flat opposing feature.
+        # true supporting face directly from the mesh topology unless the coarse samples (plus the
+        # deepest witness) already capture both the face and off-plane geometry inside a flat
+        # opposing feature.
         coarse_a_flat = feature_a_flat
         coarse_b_flat = feature_b_flat
         need_face_b = geom_b.shape_type == int(GeoType.CONVEX_MESH) and not coarse_b_flat
@@ -1890,6 +1977,7 @@ def create_build_manifold(
             face_scratch = wp.zeros(shape=(5,), dtype=wp.vec2f)
             if need_face_b:
                 local_anchor_b = wp.quat_rotate_inv(relative_orientation_b, p_b - relative_position_b)
+                anchor_b_2d = wp.vec2(wp.dot(tangent_a, p_b - center), wp.dot(tangent_b, p_b - center))
                 mesh_face_count, mesh_face_points, mesh_face_tracker = extract_convex_mesh_supporting_face(
                     geom_b,
                     local_normal_b,
@@ -1908,7 +1996,7 @@ def create_build_manifold(
                     and not (
                         coarse_a_flat
                         and coarse_has_face_and_off_plane_inside(
-                            mesh_face_tracker, points_b, b_buffer, b_count, a_buffer, a_count
+                            mesh_face_tracker, points_b, b_buffer, b_count, p_b, anchor_b_2d, a_buffer, a_count
                         )
                     )
                 ):
@@ -1919,6 +2007,7 @@ def create_build_manifold(
                     plane_tracker_b = mesh_face_tracker
                     feature_b_flat = True
             if need_face_a:
+                anchor_a_2d = wp.vec2(wp.dot(tangent_a, p_a - center), wp.dot(tangent_b, p_a - center))
                 mesh_face_count, mesh_face_points, mesh_face_tracker = extract_convex_mesh_supporting_face(
                     geom_a,
                     normal,
@@ -1937,7 +2026,7 @@ def create_build_manifold(
                     and not (
                         coarse_b_flat
                         and coarse_has_face_and_off_plane_inside(
-                            mesh_face_tracker, points_a, a_buffer, a_count, b_buffer, b_count
+                            mesh_face_tracker, points_a, a_buffer, a_count, p_a, anchor_a_2d, b_buffer, b_count
                         )
                     )
                 ):

@@ -753,34 +753,38 @@ def _make_bevelled_slab_mesh(hx, hy, top, width, bevel_deg):
     return newton.Mesh(np.array(slab), [0, 1, 2], compute_inertia=False).compute_convex_hull()
 
 
+@requires("scipy")
 def test_convex_contact_shallow_bevelled_support(test, device):
     """Give a hull resting on a hull with shallow rim bevels its whole face, not one contact."""
-    # A 1.5 m x 0.7 m slab hull whose top rim drops along a 6 mm bevel. A bevel flatter than the
+    # A 1.5 m x 0.7 m slab hull whose top rim drops along a bevel. A bevel flatter than the
     # 2 deg support tilt makes the tilted samples land on the rim, below the top; a 5 cm box hull
     # resting on the top must still get one contact per bottom corner across bevel angles
-    # (including < 0.05 deg), penetrating poses, corner overlaps, and both shape orders.
+    # (including < 0.05 deg), penetrating poses, edge/corner overlaps, and both shape orders.
     top = 0.034
     hx, hy, width = 0.75, 0.35, 0.006
     cube = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]) * 0.025
     cube_mesh = newton.Mesh(cube, [0, 1, 2], compute_inertia=False).compute_convex_hull()
 
-    for bevel_deg, swap, separation, offset_xy in (
-        (0.5, False, 5.0e-4, (0.1, 0.0)),
-        (1.5, False, 5.0e-4, (0.1, 0.0)),
-        (0.5, True, 5.0e-4, (0.1, 0.0)),
-        # Ultra-shallow bevel (< 0.05 deg) with a penetrating pose (MPR path).
-        (0.01, False, -2.0e-4, (0.1, 0.0)),
+    for bevel_deg, rim_width, swap, separation, offset_xy, yaw in (
+        (0.5, width, False, 5.0e-4, (0.1, 0.0), 0.3),
+        (1.5, width, False, 5.0e-4, (0.1, 0.0), 0.3),
+        (0.5, width, True, 5.0e-4, (0.1, 0.0), 0.3),
+        # Ultra-shallow bevel (< 0.05 deg) with a 0.1 m rim (~17 um drop > EPS) and penetrating pose.
+        (0.01, 0.1, False, -2.0e-4, (0.1, 0.0), 0.3),
         # Cube overlapping the bevelled corner so a coarse rim sample lies inside the cube footprint.
-        (0.5, False, 5.0e-4, (hx - width, hy - width)),
-        (0.5, True, 5.0e-4, (hx - width, hy - width)),
+        (0.5, width, False, 5.0e-4, (hx - width, hy - width), 0.3),
+        (0.5, width, True, 5.0e-4, (hx - width, hy - width), 0.3),
+        # Cube centered over the 1.9 deg bevelled edge where coarse samples can fit the bevel plane.
+        (1.9, width, False, 5.0e-4, (hx - width, 0.0), 0.0),
+        (1.9, width, True, 5.0e-4, (hx - width, 0.0), 0.0),
     ):
-        slab_mesh = _make_bevelled_slab_mesh(hx, hy, top, width, bevel_deg)
+        slab_mesh = _make_bevelled_slab_mesh(hx, hy, top, rim_width, bevel_deg)
         builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
         cfg = builder.ShapeConfig(margin=0.0, gap=0.005)
         body = builder.add_body(
             xform=wp.transform(
                 wp.vec3(offset_xy[0], offset_xy[1], top + 0.025 + separation),
-                wp.quat_from_axis_angle(wp.vec3(0, 0, 1), 0.3),
+                wp.quat_from_axis_angle(wp.vec3(0, 0, 1), yaw),
             )
         )
         if swap:
@@ -790,7 +794,9 @@ def test_convex_contact_shallow_bevelled_support(test, device):
             builder.add_shape_convex_hull(body, mesh=cube_mesh, cfg=cfg)
         model = builder.finalize(device=device)
         state = model.state()
-        with test.subTest(bevel_deg=bevel_deg, swap=swap, separation=separation, offset_xy=offset_xy):
+        with test.subTest(
+            bevel_deg=bevel_deg, rim_width=rim_width, swap=swap, separation=separation, offset_xy=offset_xy
+        ):
             pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
             contacts = pipeline.contacts()
             pipeline.collide(state, contacts)
@@ -835,7 +841,8 @@ def test_convex_contact_shallow_bevelled_support(test, device):
                 newton.eval_rigid_contact_kinematics(model, state, contacts, out_distance=distances)
                 np.testing.assert_allclose(distances.numpy()[:count], separation, atol=1.0e-5)
 
-    # Octagonal (> 5 vertices) flat face with a shallow rim bevel (exercises the > 5 vertex path).
+    # Octagonal (> 5 vertices) flat face with a shallow rim bevel, including a small cube near
+    # a corner to verify pair-order invariance of the mesh-local > 5 vertex reduction.
     n_sides = 8
     r_outer, r_inner = 0.5, 0.49
     drop = (r_outer - r_inner) * math.tan(math.radians(0.5))
@@ -847,27 +854,115 @@ def test_convex_contact_shallow_bevelled_support(test, device):
         oct_verts.append([r_outer * ca, r_outer * sa, top - drop])
         oct_verts.append([r_inner * ca, r_inner * sa, top])
     oct_mesh = newton.Mesh(np.array(oct_verts), [0, 1, 2], compute_inertia=False).compute_convex_hull()
-    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
-    cfg = builder.ShapeConfig(margin=0.0, gap=0.005)
-    separation = 5.0e-4
-    body = builder.add_body(
-        xform=wp.transform(
-            wp.vec3(0.05, 0.03, top + 0.025 + separation), wp.quat_from_axis_angle(wp.vec3(0, 0, 1), 0.3)
-        )
-    )
-    builder.add_shape_convex_hull(-1, mesh=oct_mesh, cfg=cfg)
-    builder.add_shape_convex_hull(body, mesh=cube_mesh, cfg=cfg)
-    model = builder.finalize(device=device)
-    state = model.state()
-    with test.subTest(case="octagonal_bevelled_slab"):
-        pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
-        contacts = pipeline.contacts()
-        pipeline.collide(state, contacts)
-        count = int(contacts.rigid_contact_count.numpy()[0])
-        test.assertEqual(count, 4)
-        distances = wp.empty(contacts.rigid_contact_max, dtype=float, device=device)
-        newton.eval_rigid_contact_kinematics(model, state, contacts, out_distance=distances)
-        np.testing.assert_allclose(distances.numpy()[:count], separation, atol=1.0e-5)
+    tiny_cube_mesh = newton.Mesh(
+        np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]) * 0.002,
+        [0, 1, 2],
+        compute_inertia=False,
+    ).compute_convex_hull()
+    oct_counts = {}
+    for case_name, probe_mesh, probe_half, pos_xy in (
+        ("octagonal_center", cube_mesh, 0.025, (0.05, 0.03)),
+        (
+            "octagonal_corner",
+            tiny_cube_mesh,
+            0.002,
+            (r_inner * math.cos(math.pi / 4.0) - 0.005, r_inner * math.sin(math.pi / 4.0) - 0.005),
+        ),
+    ):
+        for swap in (False, True):
+            builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+            cfg = builder.ShapeConfig(margin=0.0, gap=0.005)
+            separation = 5.0e-4
+            body = builder.add_body(
+                xform=wp.transform(
+                    wp.vec3(pos_xy[0], pos_xy[1], top + probe_half + separation),
+                    wp.quat_from_axis_angle(wp.vec3(0, 0, 1), 0.3),
+                )
+            )
+            if swap:
+                builder.add_shape_convex_hull(body, mesh=probe_mesh, cfg=cfg)
+            builder.add_shape_convex_hull(-1, mesh=oct_mesh, cfg=cfg)
+            if not swap:
+                builder.add_shape_convex_hull(body, mesh=probe_mesh, cfg=cfg)
+            model = builder.finalize(device=device)
+            state = model.state()
+            with test.subTest(case=case_name, swap=swap):
+                pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
+                contacts = pipeline.contacts()
+                pipeline.collide(state, contacts)
+                count = int(contacts.rigid_contact_count.numpy()[0])
+                oct_counts[(case_name, swap)] = count
+                if case_name == "octagonal_center":
+                    test.assertEqual(count, 4)
+                distances = wp.empty(contacts.rigid_contact_max, dtype=float, device=device)
+                newton.eval_rigid_contact_kinematics(model, state, contacts, out_distance=distances)
+                np.testing.assert_allclose(distances.numpy()[:count], separation, atol=1.0e-5)
+    test.assertEqual(oct_counts[("octagonal_corner", False)], oct_counts[("octagonal_corner", True)])
+
+    # Distinct nearby facets (a shallow ridge whose shoulders sit 4.9 um above the ridge, inside
+    # EPS = 10 um) must not be flattened into one horizontal plane that turns separation into
+    # penetration.
+    ridge_profile = [(-0.1, 0.001), (-0.01, 4.9e-6), (0.0, 0.0), (0.01, 4.9e-6), (0.1, 0.001)]
+    ridge_verts = [[x, y, z] for x, z in ridge_profile for y in (-0.1, 0.1)]
+    ridge_mesh = newton.Mesh(np.array(ridge_verts), [0, 1, 2], compute_inertia=False).compute_convex_hull()
+    for swap in (False, True):
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        cfg = builder.ShapeConfig(margin=0.0, gap=1.0e-6)
+        slab_body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, -0.1 + 1.0e-6), wp.quat_identity()))
+        ridge_body = builder.add_body()
+        if swap:
+            builder.add_shape_box(slab_body, hx=0.5, hy=0.5, hz=0.1, cfg=cfg)
+        builder.add_shape_convex_hull(ridge_body, mesh=ridge_mesh, cfg=cfg)
+        if not swap:
+            builder.add_shape_box(slab_body, hx=0.5, hy=0.5, hz=0.1, cfg=cfg)
+        model = builder.finalize(device=device)
+        state = model.state()
+        with test.subTest(case="shallow_ridge_no_phantom_penetration", swap=swap):
+            pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
+            contacts = pipeline.contacts()
+            pipeline.collide(state, contacts)
+            count = int(contacts.rigid_contact_count.numpy()[0])
+            test.assertGreaterEqual(count, 1)
+            distances = wp.empty(contacts.rigid_contact_max, dtype=float, device=device)
+            newton.eval_rigid_contact_kinematics(model, state, contacts, out_distance=distances)
+            shape0 = contacts.rigid_contact_shape0.numpy()[:count]
+            p0 = contacts.rigid_contact_point0.numpy()[:count]
+            p1 = contacts.rigid_contact_point1.numpy()[:count]
+            ridge_pts = np.where((shape0 == int(swap))[:, None], p0, p1)
+            # Shoulder vertices at |x| = 0.01 sit at z = 4.9 um (3.9 um separated > 2 um gap_sum),
+            # so only the single real ridge contact must be emitted, with no shoulder contacts.
+            test.assertEqual(count, 1)
+            test.assertTrue(np.all(np.abs(ridge_pts[:, 0]) < 5.0e-3))
+            expected_z = np.abs(ridge_pts[:, 0]) * (4.9e-6 / 0.01)
+            np.testing.assert_allclose(distances.numpy()[:count], expected_z - 1.0e-6, atol=1.0e-6)
+
+    # Shallow apex-down 5-vertex pyramid resting on a slab in a rotated frame must keep all 5
+    # contacts (apex + 4 rim vertices) instead of replacing them with a single 3-contact facet.
+    for angle_deg, depth in ((0.02, 0.0), (0.05, 1.0e-6)):
+        r = 0.1
+        h = r * math.tan(math.radians(angle_deg))
+        pyr_verts = [[0.0, 0.0, 0.0]] + [[sx * r, sy * r, h] for sx in (-1, 1) for sy in (-1, 1)]
+        pyr_mesh = newton.Mesh(np.array(pyr_verts), [0, 1, 2], compute_inertia=False).compute_convex_hull()
+        for swap in (False, True):
+            builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+            cfg = builder.ShapeConfig(margin=0.0, gap=0.001)
+            slab_body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, -0.1 + depth), wp.quat_identity()))
+            pyr_body = builder.add_body(
+                xform=wp.transform(wp.vec3(0.0, 0.0, 0.0), wp.quat_from_axis_angle(wp.vec3(0, 0, 1), 0.37))
+            )
+            if swap:
+                builder.add_shape_box(slab_body, hx=0.5, hy=0.5, hz=0.1, cfg=cfg)
+            builder.add_shape_convex_hull(pyr_body, mesh=pyr_mesh, cfg=cfg)
+            if not swap:
+                builder.add_shape_box(slab_body, hx=0.5, hy=0.5, hz=0.1, cfg=cfg)
+            model = builder.finalize(device=device)
+            state = model.state()
+            with test.subTest(case="shallow_pyramid", angle_deg=angle_deg, swap=swap):
+                pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
+                contacts = pipeline.contacts()
+                pipeline.collide(state, contacts)
+                count = int(contacts.rigid_contact_count.numpy()[0])
+                test.assertEqual(count, 5)
 
 
 add_function_test(
