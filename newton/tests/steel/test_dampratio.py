@@ -78,6 +78,34 @@ def test_actuator_armature_in_coupled_chain(test, device):
             np.testing.assert_allclose(model.joint_target_kd.numpy()[::2], _native_kv(xml)[0], rtol=1e-5)
 
 
+def test_actuator_armature_in_motion(test, device):
+    """Use the same reflected inertia in the drive gain and the implicit velocity solve."""
+    for drive in (
+        '<position joint="j" kp="100" dampratio="1" armature="3"/>',
+        '<position joint="j" kp="25" kv="10" gear="-2" armature="0.75"/>',
+        '<position joint="j" kp="100" kv="40"/><motor joint="j" gear="-2" armature="0.75"/>',
+    ):
+        with test.subTest(drive=drive):
+            xml = f"""<mujoco><worldbody><body name="slider"><joint name="j" type="slide" axis="1 0 0"/>
+            <geom type="sphere" size="0.1" mass="1"/></body></worldbody><actuator>{drive}</actuator></mujoco>"""
+            model = _model(xml, device, worlds=2)
+            solver = SolverSteel(model, update_mass_matrix_interval=10)
+            np.testing.assert_array_equal(model.joint_armature.numpy(), 0.0)
+            np.testing.assert_allclose(model.joint_target_kd.numpy(), 40.0, rtol=1e-6)
+            state, out = model.state(), model.state()
+            state.joint_q.fill_(0.1)
+            control = model.control()
+            dt = 0.01
+            for extra in (0.0, 1.0):
+                if extra:
+                    model.joint_armature.fill_(extra)
+                    solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES)
+                solver.step(state, out, control, None, dt)
+                # 1 kg slider, 3 kg reflected armature, k = 100 N/m, d = 40 N s/m.
+                expected = -dt * 10.0 / (1.0 + 3.0 + extra + dt * 40.0 + dt * dt * 100.0)
+                np.testing.assert_allclose(out.joint_qd.numpy(), expected, rtol=1e-5)
+
+
 def test_shared_target_damping_is_independent_of_solver_order(test, device):
     """Resolve actuator armature and duplicate position drives identically in either construction order."""
     from newton.solvers import SolverMuJoCo  # noqa: PLC0415
@@ -199,6 +227,7 @@ for _name, _func in (
     ),
     ("test_resolved_drive_steps_like_explicit_damping", test_resolved_drive_steps_like_explicit_damping),
     ("test_kinematic_root_is_held_fixed", test_kinematic_root_is_held_fixed),
+    ("test_actuator_armature_in_motion", test_actuator_armature_in_motion),
     ("test_actuator_armature_in_coupled_chain", test_actuator_armature_in_coupled_chain),
     (
         "test_shared_target_damping_is_independent_of_solver_order",
