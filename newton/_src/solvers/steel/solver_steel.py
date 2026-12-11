@@ -7991,10 +7991,8 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         # Tree joints only: a loop joint must not replace its child's inbound tree joint.
         starts = articulation_start[: model.articulation_count].astype(np.int64)
-        counts = np.maximum(np.asarray(self._model_plan.articulation_joint_end, dtype=np.int64) - starts, 0)
-        tree_articulation = np.repeat(np.arange(model.articulation_count, dtype=np.int64), counts)
-        tree_joint = np.arange(int(counts.sum()), dtype=np.int64)
-        tree_joint += np.repeat(starts - (np.cumsum(counts) - counts), counts)
+        joint_end = np.asarray(self._model_plan.articulation_joint_end, dtype=np.int64)
+        tree_joint, tree_articulation = _concatenated_ranges(starts, joint_end)
         placed = joint_child[tree_joint] >= 0
         tree_joint, tree_articulation = tree_joint[placed], tree_articulation[placed]
         tree_child = joint_child[tree_joint]
@@ -8019,7 +8017,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         mask64 = np.zeros(body_count, dtype=np.uint64)
         one = np.uint64(1)
         # No chain of a well-formed model is longer than its articulation; past that, look for a cycle.
-        cycle_check_level = int(counts.max()) + 1 if counts.size else 0
+        cycle_check_level = int(np.max(joint_end - starts, initial=0)) + 1
         for level in range(model.joint_count + 1):
             if not bodies.size:
                 break
