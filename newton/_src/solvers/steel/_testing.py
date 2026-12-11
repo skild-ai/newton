@@ -19,15 +19,24 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     A solver reads the overrides once at construction and keeps them. Tasks and threads that
     inherit this context see the overrides; others do not. Keys: ``cholesky_kernel``, ``trisolve_kernel``,
     ``hinv_jt_kernel``, ``tile_threads``, ``serial_kernel_block_dim``,
-    ``sparse_mass_matrix``, ``diagonal_mass``, ``propagation_tree_kernel``, ``mass_solve``,
-    ``parallel_tree_ab_factor_max_articulations`` and the ``colored_*`` sweep variants.
-    ``mass_solve="articulated_body"`` replaces the dense Cholesky factor, solve and ``H^-1 J^T`` of
-    the dense articulation groups with articulated-body passes.
-    With it and ``parallel_tree``, ``parallel_tree_ab_factor_max_articulations`` (a non-negative
-    integer, default ``None`` = no cap) factors the articulations of one DOF count over their trees
-    only while there are at most that many of them; more keep the serial articulated-body factor, one
-    thread per articulation, whose fuller warps are faster once the articulations fill the device. The
-    tree tau solve is unaffected, and both factors give the same result bit for bit.
+    ``sparse_mass_matrix``, ``diagonal_mass``, ``propagation_tree_kernel``, ``mass_solve``
+    (``"articulated_body"`` replaces the dense Cholesky factor, solve and ``H^-1 J^T`` of the dense articulation
+    groups with articulated-body passes), ``parallel_tree_ab_factor_max_articulations`` (with
+    ``mass_solve="articulated_body"`` and ``parallel_tree``, a non-negative integer, default ``None`` = no cap:
+    factors the articulations of one DOF count over their trees only while there are at most that many of them;
+    more keep the serial articulated-body factor, one thread per articulation, whose fuller warps are faster once
+    the articulations fill the device. The tree tau solve is unaffected, and both factors give the same result
+    bit for bit), ``contact_unit_sweep`` (``False``
+    keeps rod worlds on the fused row sweep), ``rod_cholesky`` (``"panels"`` factors rod articulations with the
+    double-precision panels), ``split_contact_jacobian`` (``False`` builds rod contact Jacobians one thread per
+    contact), ``propagation_refine_paths`` (``False`` refines same-articulation propagation rows one
+    articulation per thread), ``propagation_split_same_articulation_rows`` (``False`` steps those rows with
+    their exact, unsplit response), ``tree_dynamics`` (``False`` keeps rod trees on the dense unconstrained
+    velocity), ``rod_tree_kernel`` and ``rod_tree_factor``/``rod_tree_response``/``rod_tree_propagate``
+    (``False`` keeps rod trees on the generic multi-DOF tree kernels), ``rod_serial_immediate`` (``False``
+    colors the immediate response of rod worlds in ``solve_mode="colored"``), ``propagation_serial_units``
+    (``False`` keeps the serial propagation sweep on its row-at-a-time kernel) and the ``colored_*`` sweep
+    variants.
 
     ``closure_direct_factor="sparse"`` replaces the serial sweep over loop-closure rows by the
     experimental sparse direct solve (see ``closure_direct_sparse.py``), tuned by
@@ -88,7 +97,7 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     mass solve dominates the step (the Hoberman flower at resolution 2, one world: 199 ms per frame against
     2.37 ms with ``mass_solve="articulated_body"``), so pair it with the articulated-body solve there. Past the
     device's shared memory for its tiled triangular solve (157 DOFs at 99 KiB per block), the Cholesky
-    mass solve raises :class:`ValueError` at construction and suggests the articulated-body solve.
+    mass solve takes one thread block per articulation instead.
     """
     token = _KERNEL_OVERRIDES.set(dict(overrides))
     try:

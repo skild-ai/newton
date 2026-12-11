@@ -29,6 +29,7 @@ from .kernels import (
     PGS_CONSTRAINT_TYPE_FRICTION,
     PGS_CONSTRAINT_TYPE_TORSION,
     WARP_DETERMINISM_OFF,
+    offset64,
 )
 
 # SolverSteel rejects models with ``requires_grad``, so no kernel needs an adjoint.
@@ -105,8 +106,10 @@ def configure_contact_torsion(solver):
 
 def _validate_torsion_mode(solver):
     """Reject unsupported construction and runtime mode combinations."""
-    if not solver.model.device.is_cuda or solver.model.requires_grad or solver._contact_warmstart:
-        raise ValueError("Contact torsion requires a non-differentiable CUDA model and contact_warmstart=False")
+    # Torsion rows carry no history: every step clears its rows before the warm-start gather, which seeds only
+    # contact and friction rows, so a warm-started solve starts each torsion row cold.
+    if not solver.model.device.is_cuda or solver.model.requires_grad:
+        raise ValueError("Contact torsion requires a non-differentiable CUDA model")
     if solver._friction_mode != "fixed_normal":
         raise ValueError(
             f"Contact torsion requires SolverSteel(friction_mode='fixed_normal'), got {solver._friction_mode!r}"
@@ -207,7 +210,8 @@ def _contact_groups(solver, state, contacts):
             continue
         # Point friction gives every admitted normal its tangent pair. Patches give
         # tangent rows only to the selected anchors; other normals occupy one slot.
-        anchor = int(slots_needed[c]) == 3
+        # An articulated rolling pair (slots 3 and 4) follows the tangent pair without changing it.
+        anchor = int(slots_needed[c]) >= 3
         if (
             world < 0
             or world >= len(row_counts)
@@ -507,25 +511,32 @@ def torque_links_shared_bytes(max_constraints):
     return 2 * ((max_constraints * (2 if max_constraints <= 32767 else 4) + 3) // 4 * 4)
 
 
-def torque_links_source(max_constraints):
+def torque_links_source(max_constraints, *, global_lists=False):
     """Return the once-per-launch build of the torsion row lists the sweep walks.
 
-    Defines ``torsion_head``, the first torsion row, and two shared arrays: for a torsion row,
-    ``s_torsion_next`` is the next torsion row and ``s_torsion_first`` its first member contact row;
-    for a member, ``s_torsion_next`` is the next member. Every list ascends, so the sweep visits rows
-    in the order of a full scan.
+    Defines ``torsion_head``, the first torsion row, and two arrays: for a torsion row,
+    ``torsion_next`` is the next torsion row and ``torsion_first`` its first member contact row;
+    for a member, ``torsion_next`` is the next member. Every list ascends, so the sweep visits rows
+    in the order of a full scan. ``global_lists`` keeps the arrays in the world's slice of
+    ``torsion_link_rows`` (``2 * max_constraints`` per world) instead of static shared memory.
     """
-    index_type = "short" if max_constraints <= 32767 else "int"
-    return f"""
-    __shared__ {index_type} s_torsion_next[{max_constraints}];
-    __shared__ {index_type} s_torsion_first[{max_constraints}];
+    if global_lists:
+        lists = f"""
+    int* torsion_next = &torsion_link_rows.data[{offset64("world", 2 * max_constraints)}];
+    int* torsion_first = torsion_next + {max_constraints};"""
+    else:
+        index_type = "short" if max_constraints <= 32767 else "int"
+        lists = f"""
+    __shared__ {index_type} torsion_next[{max_constraints}];
+    __shared__ {index_type} torsion_first[{max_constraints}];"""
+    return f"""{lists}
     int torsion_head = -1;
     if (contact_rows) {{
         if (lane == 0) {{
             for (int n = m_dense - 1; n >= 0; --n) {{
                 if (world_row_type.data[off_dense + n] != {PGS_CONSTRAINT_TYPE_TORSION}) continue;
-                s_torsion_next[n] = torsion_head;
-                s_torsion_first[n] = -1;
+                torsion_next[n] = torsion_head;
+                torsion_first[n] = -1;
                 torsion_head = n;
             }}
             if (torsion_head >= 0) {{
@@ -534,8 +545,8 @@ def torque_links_source(max_constraints):
                     int spin = world_torsion_group.data[off_dense + n];
                     if (spin < 0 || spin >= m_dense ||
                         world_row_type.data[off_dense + spin] != {PGS_CONSTRAINT_TYPE_TORSION}) continue;
-                    s_torsion_next[n] = s_torsion_first[spin];
-                    s_torsion_first[spin] = n;
+                    torsion_next[n] = torsion_first[spin];
+                    torsion_first[spin] = n;
                 }}
             }}
         }}
@@ -552,8 +563,8 @@ def torque_sweep_source(dofs, *, linked=False):
     for torsion rows and their members, in the same ascending order.
     """
     if linked:
-        torsion_rows = "for (int spin = torsion_head; spin >= 0; spin = s_torsion_next[spin]) {"
-        members = "for (int n = s_torsion_first[spin]; n >= 0; n = s_torsion_next[n]) {"
+        torsion_rows = "for (int spin = torsion_head; spin >= 0; spin = torsion_next[spin]) {"
+        members = "for (int n = torsion_first[spin]; n >= 0; n = torsion_next[n]) {"
         non_member = ""
     else:
         torsion_rows = f"""for (int spin = 0; spin < m_dense; ++spin) {{

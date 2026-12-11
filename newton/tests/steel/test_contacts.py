@@ -139,6 +139,7 @@ def _launch_contact_allocator(
             wp.zeros((1,), dtype=wp.int32, device=device),
             wp.zeros((1,), dtype=wp.float32, device=device),
             wp.zeros((1,), dtype=wp.float32, device=device),
+            wp.zeros((1,), dtype=wp.float32, device=device),
             0,
             wp.zeros((1,), dtype=wp.float32, device=device),
             0,
@@ -217,6 +218,7 @@ def _launch_articulation_pair_contact_allocator(
             _disabled_patches(device),
             AngularFrictionStatus(),
             wp.zeros((1,), dtype=wp.int32, device=device),
+            wp.zeros((1,), dtype=wp.float32, device=device),
             wp.zeros((1,), dtype=wp.float32, device=device),
             wp.zeros((1,), dtype=wp.float32, device=device),
             0,
@@ -471,6 +473,7 @@ def _launch_dense_contact_builders(
             body_q,
             patches,
             *anchors,
+            0,
         ],
         outputs=[serial],
         device=device,
@@ -546,6 +549,7 @@ def _launch_dense_contact_builders(
             0,  # restitution_combine
             None,
             wp.full((3,), wp.inf, dtype=wp.float32, device=device),
+            wp.zeros((2,), dtype=wp.float32, device=device),  # articulated_mu_rolling
         ],
         outputs=list(metadata.values()),
         device=device,

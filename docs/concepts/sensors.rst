@@ -106,7 +106,7 @@ link filters are matched against the final path component of each label.
 Available Sensors
 -----------------
 
-Newton provides five sensor types. See the
+Newton provides six sensor types. See the
 :doc:`API reference <../api/newton_sensors>` for constructor arguments,
 attributes, and usage examples.
 
@@ -116,6 +116,10 @@ attributes, and usage examples.
 * :class:`~newton.sensors.SensorIMU` -- linear acceleration and angular velocity at site frames.
 * :class:`~newton.sensors.SensorTactile` -- per-taxel normal skin deformation of compliant hydroelastic shapes,
   evaluated from the collision pipeline's pressure law, with per-taxel status flags for readings that are not resolved.
+* :class:`~newton.sensors.SensorHydroelasticTactile` -- pressure [Pa] and shear [Pa] images of hydroelastic sensor pads,
+  rasterized from the contact-surface faces that the collision pipeline keeps with
+  ``HydroelasticSDF.Config(output_pressure_faces=True)``; per counterpart, the shear distributes the solver's friction force and torque
+  over the pressure image.
 * :class:`~newton.sensors.SensorCamera` -- raytraced color, HDR color, depth, forward-depth, normal, albedo, and
   shape-index rendering; one view per camera transform, mapped to worlds via a per-view selector. Deformable
   visual meshes render too; see :ref:`deformable-visual-camera-output`. Installing ``newton[optix]`` enables

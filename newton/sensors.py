@@ -15,6 +15,11 @@ from ._src.sensors.sensor_frame_transform import (
     SensorFrameTransform,
 )
 
+# Hydroelastic tactile images
+from ._src.sensors.sensor_hydroelastic_tactile import (
+    SensorHydroelasticTactile,
+)
+
 # IMU sensors
 from ._src.sensors.sensor_imu import (
     SensorIMU,
@@ -34,6 +39,7 @@ __all__ = [
     "SensorCamera",
     "SensorContact",
     "SensorFrameTransform",
+    "SensorHydroelasticTactile",
     "SensorIMU",
     "SensorTactile",
     "SensorTiledCamera",
