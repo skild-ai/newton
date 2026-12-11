@@ -17,6 +17,12 @@ from newton._src.solvers.steel import (
     differentiable_rows_adjoint as rows_adj,
 )
 from newton._src.solvers.steel.differentiable import DifferentiableOptions
+from newton._src.solvers.steel.differentiable_implicit import ROW_ACTIVE, ROW_SPIN_SLIDE
+from newton._src.solvers.steel.kernels import (
+    PGS_CONSTRAINT_TYPE_CONTACT,
+    PGS_CONSTRAINT_TYPE_FRICTION,
+    PGS_CONSTRAINT_TYPE_TORSION,
+)
 from newton.solvers import SolverSteel
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
@@ -786,6 +792,275 @@ def test_transform_point_adj_matches_warp_native(test, device):
     test.assertLess(float(np.max(np.abs(native - custom))), 1e-5)
 
 
+def test_compact128_tier_handles_65_to_128_active_rows(test, device):
+    """65..128-row worlds use the compact QR tier and match central FD."""
+    test.assertGreaterEqual(int(implicit_mf.COMPACT_MAX), 128)
+    b = newton.ModelBuilder()
+    b.add_ground_plane()
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.3)
+    for k in range(8):
+        bd = b.add_body(xform=wp.transform(wp.vec3((k % 4) * 0.35, (k // 4) * 0.35, 0.049), wp.quat_identity()))
+        b.add_shape_box(bd, hx=0.05, hy=0.05, hz=0.05, cfg=cfg)
+    m = newton.ModelBuilder()
+    m.replicate(b, 2)
+    model = m.finalize(device=device, requires_grad=True)
+    solver = SolverSteel(
+        model,
+        iterations=100,
+        nesterov_momentum=False,
+        contact_warmstart=False,
+        friction_anchor_beta=0.0,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        differentiable=True,
+        differentiable_options=DifferentiableOptions(
+            pgs_adjoint="implicit",
+            forward="production",
+            implicit_regularization=1e-4,
+        ),
+    )
+    s0, s1 = model.state(), model.state()
+    rng = np.random.default_rng(11)
+    qd0 = rng.uniform(-0.2, 0.2, size=s0.joint_qd.numpy().shape).astype(np.float32)
+    qd0[0::6] = 2.0
+    qd0[2::6] = -0.5
+    q0 = s0.joint_q.numpy().copy()
+    s0.joint_q.assign(q0)
+    s0.joint_qd.assign(qd0)
+    newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+    ctl = model.control()
+    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    contacts = pipeline.contacts()
+    pipeline.collide(s0, contacts)
+    w_np = rng.normal(size=s0.joint_qd.numpy().shape).astype(np.float32)
+    w_wp = wp.array(w_np, dtype=wp.float32, device=device)
+
+    tape = wp.Tape()
+    with tape:
+        solver.step(s0, s1, ctl, contacts, 0.01)
+    wp.copy(s1.joint_qd.grad, w_wp)
+    tape.backward()
+    wp.synchronize_device(device)
+    g_adj = s0.joint_qd.grad.numpy().copy()
+
+    sc = solver._differentiable_step._mf_implicit_scratch
+    ac = sc["active_count"].numpy()
+    test.assertTrue(np.all((ac > 64) & (ac <= int(implicit_mf.COMPACT_MAX))), f"Expected 65..128 active rows, got {ac}")
+    test.assertTrue(np.all(np.isfinite(g_adj)))
+
+    eps = 1e-4
+    fd_vals, adj_vals = [], []
+    for dof in range(0, 48, 4):
+        vals = []
+        for sign in (+1.0, -1.0):
+            sp, op = model.state(), model.state()
+            qd_p = qd0.copy()
+            qd_p[dof] += sign * eps
+            sp.joint_q.assign(q0)
+            sp.joint_qd.assign(qd_p)
+            newton.eval_fk(model, sp.joint_q, sp.joint_qd, sp)
+            solver.reset(sp)
+            solver.step(sp, op, ctl, contacts, 0.01)
+            wp.synchronize_device(device)
+            vals.append(float(np.dot(op.joint_qd.numpy(), w_np)))
+        fd_vals.append((vals[0] - vals[1]) / (2.0 * eps))
+        adj_vals.append(float(g_adj[dof]))
+    adj_v, fd_v = np.array(adj_vals), np.array(fd_vals)
+    cos = float(np.dot(adj_v, fd_v) / (np.linalg.norm(adj_v) * np.linalg.norm(fd_v) + 1e-30))
+    test.assertGreater(cos, 0.99, f"Compact-128 FD cosine too low: {cos}")
+
+
+def test_contact_island_decoupling_fd_and_graph_capture(test, device):
+    """Worlds with >128 active rows decouple into independent islands on compact QR, match FD, and capture cleanly."""
+    b = newton.ModelBuilder()
+    b.add_ground_plane()
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.3)
+    for k in range(20):
+        bd = b.add_body(xform=wp.transform(wp.vec3((k % 5) * 0.35, (k // 5) * 0.35, 0.049), wp.quat_identity()))
+        b.add_shape_box(bd, hx=0.05, hy=0.05, hz=0.05, cfg=cfg)
+    m = newton.ModelBuilder()
+    m.replicate(b, 2)
+    model = m.finalize(device=device, requires_grad=True)
+    solver = SolverSteel(
+        model,
+        iterations=100,
+        nesterov_momentum=False,
+        contact_warmstart=False,
+        friction_anchor_beta=0.0,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        differentiable=True,
+        differentiable_options=DifferentiableOptions(
+            pgs_adjoint="implicit",
+            forward="production",
+            implicit_regularization=1e-4,
+        ),
+    )
+    s0, s1 = model.state(), model.state()
+    rng = np.random.default_rng(7)
+    qd0 = rng.uniform(-0.2, 0.2, size=s0.joint_qd.numpy().shape).astype(np.float32)
+    qd0[0::6] = 2.0
+    qd0[2::6] = -0.5
+    q0 = s0.joint_q.numpy().copy()
+    s0.joint_q.assign(q0)
+    s0.joint_qd.assign(qd0)
+    newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+    ctl = model.control()
+    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    contacts = pipeline.contacts()
+    pipeline.collide(s0, contacts)
+    w_np = rng.normal(size=s0.joint_qd.numpy().shape).astype(np.float32)
+    w_wp = wp.array(w_np, dtype=wp.float32, device=device)
+
+    tape = wp.Tape()
+    with tape:
+        solver.step(s0, s1, ctl, contacts, 0.01)
+    wp.copy(s1.joint_qd.grad, w_wp)
+    tape.backward()
+    wp.synchronize_device(device)
+    g_eager = s0.joint_qd.grad.numpy().copy()
+
+    sc = solver._differentiable_step._mf_implicit_scratch
+    test.assertIn("island_count", sc)
+    ac = sc["active_count"].numpy()
+    ic = sc["island_count"].numpy()
+    gac = sc["gmres_active_count"].numpy()
+    test.assertTrue(np.all(ac > int(implicit_mf.COMPACT_MAX)), f"Expected >128 active rows, got {ac}")
+    test.assertTrue(np.all(ic == 20), f"Expected 20 islands, got {ic}")
+    test.assertTrue(np.all(gac == 0), f"Expected 0 GMRES fallback, got {gac}")
+    test.assertTrue(np.all(np.isfinite(g_eager)))
+
+    eps = 1e-4
+    fd_vals, adj_vals = [], []
+    for dof in range(0, 120, 10):
+        vals = []
+        for sign in (+1.0, -1.0):
+            sp, op = model.state(), model.state()
+            qd_p = qd0.copy()
+            qd_p[dof] += sign * eps
+            sp.joint_q.assign(q0)
+            sp.joint_qd.assign(qd_p)
+            newton.eval_fk(model, sp.joint_q, sp.joint_qd, sp)
+            solver.reset(sp)
+            solver.step(sp, op, ctl, contacts, 0.01)
+            wp.synchronize_device(device)
+            vals.append(float(np.dot(op.joint_qd.numpy(), w_np)))
+        fd_vals.append((vals[0] - vals[1]) / (2.0 * eps))
+        adj_vals.append(float(g_eager[dof]))
+    adj_v, fd_v = np.array(adj_vals), np.array(fd_vals)
+    cos = float(np.dot(adj_v, fd_v) / (np.linalg.norm(adj_v) * np.linalg.norm(fd_v) + 1e-30))
+    test.assertGreater(cos, 0.99, f"Split-world FD cosine too low: {cos}")
+
+    if wp.get_device(device).is_cuda:
+        s0_g, s1_g = model.state(requires_grad=True), model.state(requires_grad=True)
+        s0_g.joint_q.assign(q0)
+        s0_g.joint_qd.assign(qd0)
+        newton.eval_fk(model, s0_g.joint_q, s0_g.joint_qd, s0_g)
+        c_g = pipeline.contacts()
+        tape_w = wp.Tape()
+        pipeline.collide(s0_g, c_g)
+        with tape_w:
+            solver.step(s0_g, s1_g, ctl, c_g, 0.01)
+        wp.copy(s1_g.joint_qd.grad, w_wp)
+        tape_w.backward()
+        tape_w.zero()
+
+        s0_g.joint_q.assign(q0)
+        s0_g.joint_qd.assign(qd0)
+        newton.eval_fk(model, s0_g.joint_q, s0_g.joint_qd, s0_g)
+        tape_g = wp.Tape()
+        with wp.ScopedCapture(device=device) as cap_f:
+            pipeline.collide(s0_g, c_g)
+            with tape_g:
+                solver.step(s0_g, s1_g, ctl, c_g, 0.01)
+        g_out = wp.zeros_like(s0_g.joint_qd)
+        with wp.ScopedCapture(device=device) as cap_b:
+            tape_g.backward()
+            wp.copy(g_out, s0_g.joint_qd.grad)
+            tape_g.zero()
+
+        s0_g.joint_q.assign(q0)
+        s0_g.joint_qd.assign(qd0)
+        newton.eval_fk(model, s0_g.joint_q, s0_g.joint_qd, s0_g)
+        wp.capture_launch(cap_f.graph)
+        wp.copy(s1_g.joint_qd.grad, w_wp)
+        wp.capture_launch(cap_b.graph)
+        wp.synchronize_device(device)
+        g_graph = g_out.numpy().copy()
+        test.assertTrue(np.all(np.isfinite(g_graph)))
+        test.assertTrue(np.all(sc["gmres_active_count"].numpy() == 0))
+        test.assertLess(float(np.max(np.abs(g_graph - g_eager))), 5e-4)
+
+
+def test_contact_island_finalize_torsion_preserves_independent_islands(test, device):
+    """Torsion spin rows must only union with contacts/friction referencing that spin row, never with -1 singletons."""
+    m_act = int(implicit_mf.COMPACT_MAX) + 2  # 130 > COMPACT_MAX
+    row_type_np = np.full((1, m_act), int(PGS_CONSTRAINT_TYPE_CONTACT), dtype=np.int32)
+    row_parent_np = np.full((1, m_act), -1, dtype=np.int32)
+    torsion_group_np = np.full((1, m_act), -1, dtype=np.int32)
+    row_class_np = np.full((1, m_act), int(ROW_ACTIVE), dtype=np.int32)
+
+    # Island 0 (size 2): torsion spin row 0 + contact normal row 1 with torsion_group[1] == 0.
+    row_type_np[0, 0] = int(PGS_CONSTRAINT_TYPE_TORSION)
+    row_class_np[0, 0] = int(ROW_SPIN_SLIDE)
+    torsion_group_np[0, 1] = 0
+
+    # Island 1 (size 3): torsion spin row 2 + contact normal row 3 + friction row 4 (parent=3).
+    row_type_np[0, 2] = int(PGS_CONSTRAINT_TYPE_TORSION)
+    row_class_np[0, 2] = int(ROW_SPIN_SLIDE)
+    torsion_group_np[0, 3] = 2
+    row_type_np[0, 4] = int(PGS_CONSTRAINT_TYPE_FRICTION)
+    row_parent_np[0, 4] = 3
+
+    # Remaining m_act - 5 = 125 rows are unrelated active singletons with torsion_group == -1.
+    row_type = wp.array(row_type_np, dtype=wp.int32, device=device)
+    row_parent = wp.array(row_parent_np, dtype=wp.int32, device=device)
+    torsion_group = wp.array(torsion_group_np, dtype=wp.int32, device=device)
+    ring = wp.zeros((1, m_act), dtype=wp.int32, device=device)
+    row_class = wp.array(row_class_np, dtype=wp.int32, device=device)
+    active_rows = wp.array(np.arange(m_act, dtype=np.int32)[None, :], dtype=wp.int32, device=device)
+    row_to_active = wp.array(np.arange(m_act, dtype=np.int32)[None, :], dtype=wp.int32, device=device)
+    active_count = wp.array([m_act], dtype=wp.int32, device=device)
+    unsupported = wp.zeros(1, dtype=wp.int32, device=device)
+    island_parent = wp.array(np.arange(m_act, dtype=np.int32)[None, :], dtype=wp.int32, device=device)
+    island_id = wp.zeros((1, m_act), dtype=wp.int32, device=device)
+    island_rows = wp.zeros((1, m_act), dtype=wp.int32, device=device)
+    island_offsets = wp.zeros((1, m_act), dtype=wp.int32, device=device)
+    island_sizes = wp.zeros((1, m_act), dtype=wp.int32, device=device)
+    island_count = wp.zeros(1, dtype=wp.int32, device=device)
+    gmres_active_count = wp.zeros(1, dtype=wp.int32, device=device)
+
+    wp.launch(
+        implicit_mf.mf_islands_finalize,
+        dim=1,
+        inputs=[
+            row_type,
+            row_parent,
+            torsion_group,
+            0,
+            ring,
+            row_class,
+            active_rows,
+            row_to_active,
+            active_count,
+            unsupported,
+            1,
+            island_parent,
+            island_id,
+        ],
+        outputs=[island_rows, island_offsets, island_sizes, island_count, gmres_active_count],
+        device=device,
+    )
+    wp.synchronize_device(device)
+
+    n_isl = int(island_count.numpy()[0])
+    gac = int(gmres_active_count.numpy()[0])
+    sizes = sorted(island_sizes.numpy()[0, :n_isl].tolist())
+    test.assertEqual(gac, 0, f"Unexpected GMRES fallback: gmres_active_count={gac}")
+    test.assertEqual(
+        n_isl, m_act - 3, f"Expected {m_act - 3} islands (size 2, size 3, and {m_act - 5} singletons), got {n_isl}"
+    )
+    test.assertEqual(sizes, [1] * (m_act - 5) + [2, 3])
+
+
 devices = get_test_devices()
 
 
@@ -839,6 +1114,24 @@ add_function_test(
     TestSteelDifferentiableBwdOpt,
     "test_transform_point_adj_matches_warp_native",
     test_transform_point_adj_matches_warp_native,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableBwdOpt,
+    "test_compact128_tier_handles_65_to_128_active_rows",
+    test_compact128_tier_handles_65_to_128_active_rows,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableBwdOpt,
+    "test_contact_island_decoupling_fd_and_graph_capture",
+    test_contact_island_decoupling_fd_and_graph_capture,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableBwdOpt,
+    "test_contact_island_finalize_torsion_preserves_independent_islands",
+    test_contact_island_finalize_torsion_preserves_independent_islands,
     devices=devices,
 )
 
