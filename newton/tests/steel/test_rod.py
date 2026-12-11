@@ -721,6 +721,66 @@ add_function_test(
 )
 
 
+def test_rod_unsupported_combinations_and_serial_units_default(test, device):
+    """Rod models reject positive velocity_terms_theta and sparse direct closures; non-rod models keep serial units off."""
+    from newton._src.solvers.steel._testing import kernel_overrides  # noqa: PLC0415
+
+    # 1. velocity_terms_theta > 0 raises for rod models under both immediate and propagation.
+    rod_model, _tip = _clamped_rod(device)
+    for response in ("immediate", "propagation"):
+        with test.assertRaisesRegex(NotImplementedError, "velocity_terms_theta"):
+            newton.solvers.SolverSteel(
+                rod_model,
+                articulated_contact_response=response,
+                velocity_terms_theta=0.5,
+                propagation_constraint_max=64 if response == "propagation" else None,
+            )
+
+    # 2. closure_direct_factor="sparse" raises for a rod model with a loop closure.
+    loop_builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    bodies, _ = loop_builder.add_rod(
+        rod=newton.Rod.create_straight(
+            start=(0.0, 0.0, 1.0), direction=(1.0, 0.0, 0.0), length=0.3, segment_count=3, radius=0.01
+        ),
+        inextensible=True,
+    )
+    loop_builder.add_joint_ball(-1, bodies[-1], parent_xform=wp.transform_identity())
+    loop_model = loop_builder.finalize(device=device)
+    with (
+        kernel_overrides({"closure_direct_factor": "sparse"}),
+        test.assertRaisesRegex(NotImplementedError, "rod joints"),
+    ):
+        newton.solvers.SolverSteel(loop_model, velocity_iterations=0, contact_warmstart=False)
+
+    # 3. propagation_serial_units defaults on for rod models and off for non-rod models (overridable).
+    rod_serial = newton.solvers.SolverSteel(
+        rod_model, solve_mode="serial", articulated_contact_response="propagation", propagation_constraint_max=64
+    )
+    test.assertTrue(rod_serial._propagation_serial_units)
+
+    box_builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    box = box_builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01))
+    box_builder.add_shape_box(box, hx=0.1, hy=0.1, hz=0.1)
+    box_model = box_builder.finalize(device=device)
+    box_serial = newton.solvers.SolverSteel(
+        box_model, solve_mode="serial", articulated_contact_response="propagation", propagation_constraint_max=64
+    )
+    test.assertFalse(box_serial._propagation_serial_units)
+    with kernel_overrides({"propagation_serial_units": True}):
+        box_override = newton.solvers.SolverSteel(
+            box_model, solve_mode="serial", articulated_contact_response="propagation", propagation_constraint_max=64
+        )
+    test.assertTrue(box_override._propagation_serial_units)
+
+
+add_function_test(
+    TestSteelRod,
+    "test_rod_unsupported_combinations_and_serial_units_default",
+    test_rod_unsupported_combinations_and_serial_units_default,
+    devices=get_cuda_test_devices(),
+)
+
+
 def _pushed_cable_penetration(device, momentum, iterations=8, steps=60, dt=1.0 / 120.0, speed=0.6):
     """Deepest penetration of a kinematic capsule driven sideways through a 40-link cable lying on the ground."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))

@@ -4213,9 +4213,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 arts = self._group_to_art[size].numpy()
                 if len(arts) and bool(np.all(spatial[arts])):
                     self._tree_dynamics_sizes.add(int(size))
-        if self._ivt_buffers is not None and self._tree_dynamics_sizes:
-            # The derivative pass reuses stage 3's mass solves on its own force; a rod group takes its acceleration
-            # from the step's factorization walk, which reads only the step's joint_tau.
+        if self._velocity_terms_theta > 0.0 and self._rod_material is not None:
             raise NotImplementedError("velocity_terms_theta does not yet support models with rod joints")
         if self._rod_material is not None and all(
             size in self._tree_dynamics_sizes for size in (*self._rod_material.layout, *self._rod_material.loop_groups)
@@ -4318,11 +4316,13 @@ class SolverSteel(SolverBase, CouplingInterface):
                 or self._contact_warmstart
                 or self._has_drive_rows
                 or self._distance_limit_count
+                or self._rod_material is not None
             ):
                 raise NotImplementedError(
                     "closure_direct_factor='sparse' supports only articulations with loop-closure rows: no free "
-                    "rigid bodies, velocity_iterations=0, the dense mass solve, no bilateral pre-elimination, "
-                    "immediate contact response, no contact warm start, no PGS drive rows and no distance limits"
+                    "rigid bodies, no rod joints, velocity_iterations=0, the dense mass solve, no bilateral "
+                    "pre-elimination, immediate contact response, no contact warm start, no PGS drive rows and no "
+                    "distance limits"
                 )
             self._closure_direct_sparse = closure_direct_sparse.DirectSparseBuffers(self)
             buf = self._closure_direct_sparse
@@ -15574,7 +15574,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             and self._friction_mode == "fixed_normal"
             and not self._contact_compliance
             and _serial_units.fits(self._max_propagation_bodies)
-            and bool(self._kernel_overrides.get("propagation_serial_units", True))
+            and bool(self._kernel_overrides.get("propagation_serial_units", self._rod_material is not None))
         )
         if self._propagation_serial_units:
             self._propagation_needs_body_map = True
