@@ -288,8 +288,8 @@ class DifferentiableOptions:
     """Record per-world adjoint norms and non-finite flags for every step; read them with
     :meth:`~newton.solvers.SolverSteel.differentiable_diagnostics`."""
     contact_geometry_derivatives: bool = False
-    """Differentiate analytic contact witnesses and turning normals (sphere, capsule, plane, box) wrt body_q. Skipped
-    automatically when the model contains no supported shape pair."""
+    """Differentiate analytic contact witnesses and turning normals (sphere, capsule, plane, box) with respect to
+    ``body_q``. Requires ``pgs_adjoint="implicit"``. Skipped automatically for models without a supported pair."""
     zero_nonfinite_adjoints: bool = False
     """Drop a step's contribution to a world's input-state and control adjoints when the backward leaves it with a
     non-finite one, so one diverged world cannot spread NaN to the batch. Requires :attr:`world_diagnostics`."""
@@ -322,6 +322,8 @@ class DifferentiableOptions:
     def __post_init__(self):
         if self.pgs_adjoint not in ("unrolled", "truncated", "implicit", "barrier"):
             raise ValueError(f"unknown pgs_adjoint {self.pgs_adjoint!r}")
+        if self.contact_geometry_derivatives and self.pgs_adjoint != "implicit":
+            raise ValueError("contact_geometry_derivatives requires pgs_adjoint='implicit'")
         if self.truncated_sweeps < 1:
             raise ValueError(f"truncated_sweeps must be at least 1, got {self.truncated_sweeps}")
         if not (math.isfinite(self.implicit_regularization) and self.implicit_regularization >= 0.0):
@@ -594,10 +596,8 @@ class DifferentiableStep:
         # Cumulative [dropped_rank_sum, incompatible_rhs_worlds] for compact QR solves.
         self.implicit_rank_deficient = wp.zeros(2, dtype=wp.int32, device=device)
         self.world_diagnostics = options.world_diagnostics
-        self.contact_geometry_derivatives = (
-            options.contact_geometry_derivatives
-            and options.pgs_adjoint == "implicit"
-            and _model_supports_contact_geometry(model)
+        self.contact_geometry_derivatives = options.contact_geometry_derivatives and _model_supports_contact_geometry(
+            model
         )
         self.zero_nonfinite_adjoints = options.zero_nonfinite_adjoints
         self.production_forward = options.forward == "production"
@@ -5171,12 +5171,18 @@ class _StepBuffers:
 
     def adjoint_snapshots(self, inputs: tuple) -> tuple:
         """Per-step copies of the input-state and control adjoints, taken before this step's backward."""
+        # An output state may be reused on a new tape with different gradient-enabled inputs.
         if self._adjoint_snapshots is None:
-            self._adjoint_snapshots = tuple(
-                None if array is None or array.grad is None else wp.empty_like(array.grad, requires_grad=False)
-                for array in inputs
-            )
-        return self._adjoint_snapshots
+            self._adjoint_snapshots = [None] * len(inputs)
+        snapshots = []
+        for i, array in enumerate(inputs):
+            if array is None or array.grad is None:
+                snapshots.append(None)
+                continue
+            if self._adjoint_snapshots[i] is None:
+                self._adjoint_snapshots[i] = wp.empty_like(array.grad, requires_grad=False)
+            snapshots.append(self._adjoint_snapshots[i])
+        return tuple(snapshots)
 
     def observable_buffers(self) -> _ObservableBuffers:
         if self.observables is None:
