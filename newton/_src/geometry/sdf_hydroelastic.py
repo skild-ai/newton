@@ -543,6 +543,35 @@ class HydroelasticSDF:
         See :ref:`hydroelastic damping <hydroelastic-contact-damping>`.
         """
 
+        output_pressure_faces: bool = False
+        """Whether to keep every penetrating contact-surface face, before reduction, in
+        :class:`PressureFaceData` (world centroid, normal, force-carrying area and pressure).
+
+        The faces are those the hydroelastic force integrates over, including the ones
+        that pre-pruning and reduction drop, so a tactile sensor can rasterize the
+        pressure field (see :class:`~newton.sensors.SensorHydroelasticTactile`). Costs one
+        atomic per penetrating face per step and 40 bytes per buffered face; the buffer
+        size is set by :attr:`pressure_face_buffer_fraction`. Read it with
+        :meth:`HydroelasticSDF.get_pressure_faces`. The face order depends on
+        thread scheduling, also in deterministic mode.
+
+        .. experimental::
+        """
+        pressure_face_buffer_fraction: float = 0.05
+        """Fraction of the face contact buffer estimate to allocate for the pressure faces
+        when ``output_pressure_faces`` is True. Range: (0, 1].
+
+        The estimate, ``2 * buffer_mult_contact`` faces per iso-voxel of capacity, bounds
+        what any scene can write and is far above what scenes write in practice: a pad
+        pressed flat over its whole 24 x 24 mm face wrote 2.1 % of it, a sphere or a cube
+        pressed into a pad 0.1 to 0.2 %. Faces past the buffer are dropped and the
+        pipeline warns periodically; raise this fraction, or ``buffer_mult_contact``,
+        when :attr:`PressureFaceData.count` exceeds :attr:`PressureFaceData.capacity`.
+        Only applied when ``output_pressure_faces`` is True.
+
+        .. experimental::
+        """
+
         def __post_init__(self):
             # NaN fails both bounds (NaN comparisons return False) and lands here too.
             if not (0.0 <= float(self.mc_edge_clamp_min) <= 0.5):
@@ -574,6 +603,36 @@ class HydroelasticSDF:
         """Array containing the number of face contacts."""
         max_num_face_contacts: int
         """Maximum number of face contacts (buffer size)."""
+
+    @dataclass
+    class PressureFaceData:
+        """Penetrating hydroelastic contact-surface faces of the last :meth:`launch`, before reduction.
+
+        Entry ``i < min(count[0], capacity)`` is one marching-cubes face on the
+        iso-pressure surface of a shape pair. The hydroelastic force of the face is
+        ``area[i] * pressure[i] * normal[i]`` [N] on ``shape_pair[i][1]`` and its negative
+        on ``shape_pair[i][0]``; summed over all faces of a pair it gives the unreduced
+        hydroelastic force of that pair. The order of the faces depends on GPU thread
+        scheduling, also in deterministic mode. All arrays have shape ``(capacity,)``.
+
+        .. experimental::
+        """
+
+        point: wp.array[wp.vec3f]
+        """World-space face centroid [m]."""
+        normal: wp.array[wp.vec3f]
+        """World-space unit face normal, pointing from ``shape_pair[0]`` to ``shape_pair[1]``."""
+        area: wp.array[wp.float32]
+        """Penetrating part of the face area [m^2]."""
+        pressure: wp.array[wp.float32]
+        """Hydroelastic pressure at the face centroid [Pa]."""
+        shape_pair: wp.array[wp.vec2i]
+        """Shape pair ``(shape_a, shape_b)`` of each face."""
+        count: wp.array[wp.int32]
+        """Number of faces generated, shape ``(1,)``; above ``capacity`` the excess faces were dropped
+        (the pipeline also warns about it periodically)."""
+        capacity: int
+        """Buffer size."""
 
     def __init__(
         self,
@@ -627,6 +686,9 @@ class HydroelasticSDF:
         contact_frac = float(self.config.contact_buffer_fraction)
         if contact_frac <= 0.0 or contact_frac > 1.0:
             raise ValueError(f"HydroelasticSDF.Config.contact_buffer_fraction must be in (0, 1], got {contact_frac}")
+        face_frac = float(self.config.pressure_face_buffer_fraction)
+        if not 0.0 < face_frac <= 1.0:  # also rejects NaN
+            raise ValueError(f"HydroelasticSDF.Config.pressure_face_buffer_fraction must be in (0, 1], got {face_frac}")
 
         self.max_num_blocks_broad = max(
             int(self.total_num_tiles * self.config.buffer_mult_broad * frac),
@@ -700,6 +762,26 @@ class HydroelasticSDF:
                 self.iso_vertex_depth = wp.empty((0,), dtype=wp.float32)
                 self.iso_vertex_shape_pair = wp.empty((0,), dtype=wp.vec2i)
 
+            # Unreduced penetrating faces for tactile output: a fraction of the face
+            # buffer estimate before pre-pruning, since every penetrating face is kept.
+            n_faces = (
+                max(
+                    int(
+                        config.buffer_mult_contact * _FACE_CONTACTS_PER_ISO_VOXEL * self.max_num_iso_voxels * face_frac
+                    ),
+                    64,
+                )
+                if config.output_pressure_faces
+                else 0
+            )
+            self._pressure_face_capacity = n_faces
+            self._pressure_face_count = wp.zeros((1,), dtype=wp.int32)
+            self._pressure_face_point = wp.empty((n_faces,), dtype=wp.vec3f)
+            self._pressure_face_normal = wp.empty((n_faces,), dtype=wp.vec3f)
+            self._pressure_face_area = wp.empty((n_faces,), dtype=wp.float32)
+            self._pressure_face_pressure = wp.empty((n_faces,), dtype=wp.float32)
+            self._pressure_face_shape_pair = wp.empty((n_faces,), dtype=wp.vec2i)
+
             self.mc_tables = get_mc_tables(device)
 
             # Placeholder empty arrays for kernel parameters unused in no-prune mode
@@ -740,6 +822,7 @@ class HydroelasticSDF:
 
             self.generate_contacts_kernel = get_generate_contacts_kernel(
                 output_vertices=self.config.output_contact_surface,
+                output_pressure_faces=self.config.output_pressure_faces,
                 pre_prune=self.config.reduce_contacts and self.config.pre_prune_contacts,
                 reduce_contacts=self.config.reduce_contacts,
                 deterministic_reduction=bool(self.deterministic) and self.config.reduce_contacts,
@@ -928,6 +1011,28 @@ class HydroelasticSDF:
             max_num_face_contacts=self.max_num_face_contacts,
         )
 
+    def get_pressure_faces(self) -> PressureFaceData | None:
+        """Get the unreduced penetrating faces of the last :meth:`launch`.
+
+        .. experimental::
+
+        Returns:
+            A :class:`PressureFaceData` view of device buffers that the next
+            :meth:`launch` overwrites, or None if
+            :attr:`~newton.geometry.HydroelasticSDF.Config.output_pressure_faces` is False.
+        """
+        if not self.config.output_pressure_faces:
+            return None
+        return self.PressureFaceData(
+            point=self._pressure_face_point,
+            normal=self._pressure_face_normal,
+            area=self._pressure_face_area,
+            pressure=self._pressure_face_pressure,
+            shape_pair=self._pressure_face_shape_pair,
+            count=self._pressure_face_count,
+            capacity=self._pressure_face_capacity,
+        )
+
     def launch(
         self,
         texture_sdf_data: wp.array[TextureSDFData],
@@ -1048,6 +1153,16 @@ class HydroelasticSDF:
                     NewtonWarning,
                     stacklevel=2,
                 )
+            if self.config.output_pressure_faces:
+                face_count = int(self._pressure_face_count.numpy()[0])
+                if face_count > self._pressure_face_capacity:
+                    warnings.warn(
+                        f"Hydroelastic pressure faces overflowed: {face_count} generated, "
+                        f"{self._pressure_face_capacity} kept. Increase "
+                        "HydroelasticSDF.Config.pressure_face_buffer_fraction.",
+                        NewtonWarning,
+                        stacklevel=2,
+                    )
 
     def _broadphase_sdfs(
         self,
@@ -1225,6 +1340,8 @@ class HydroelasticSDF:
             shape_local_aabb_upper = self._empty_vec3
         if shape_voxel_resolution is None:
             shape_voxel_resolution = self._empty_vec3i
+        if self.config.output_pressure_faces:
+            self._pressure_face_count.zero_()
 
         wp.launch(
             kernel=self.generate_contacts_kernel,
@@ -1252,6 +1369,13 @@ class HydroelasticSDF:
                 self.iso_vertex_point,
                 self.iso_vertex_depth,
                 self.iso_vertex_shape_pair,
+                self._pressure_face_count,
+                self._pressure_face_capacity,
+                self._pressure_face_point,
+                self._pressure_face_normal,
+                self._pressure_face_area,
+                self._pressure_face_pressure,
+                self._pressure_face_shape_pair,
             ],
             block_dim=HYDRO_GENERATE_BLOCK_DIM,
             device=self.device,
@@ -1966,6 +2090,7 @@ def get_decode_contacts_kernel(writer_func: Any = None):
 
 def get_generate_contacts_kernel(
     output_vertices: bool,
+    output_pressure_faces: bool = False,
     pre_prune: bool = False,
     reduce_contacts: bool = True,
     deterministic_reduction: bool = False,
@@ -1993,6 +2118,8 @@ def get_generate_contacts_kernel(
 
     Args:
         output_vertices: Whether to output contact surface vertices for visualization.
+        output_pressure_faces: Whether to append every penetrating face to the
+            pressure-face buffers (see :attr:`HydroelasticSDF.Config.output_pressure_faces`).
         pre_prune: Whether to perform local-first face compaction.
         reduce_contacts: Whether generated contacts are reduced before export.
         deterministic_reduction: Whether aggregate accumulation is deferred
@@ -2040,6 +2167,14 @@ def get_generate_contacts_kernel(
         iso_vertex_point: wp.array[wp.vec3f],
         iso_vertex_depth: wp.array[wp.float32],
         iso_vertex_shape_pair: wp.array[wp.vec2i],
+        # Outputs for tactile sensing (optional): every penetrating face
+        pressure_face_count: wp.array[wp.int32],
+        pressure_face_capacity: int,
+        pressure_face_point: wp.array[wp.vec3f],
+        pressure_face_normal: wp.array[wp.vec3f],
+        pressure_face_area: wp.array[wp.float32],
+        pressure_face_pressure: wp.array[wp.float32],
+        pressure_face_shape_pair: wp.array[wp.vec2i],
     ):
         """Generate marching cubes contacts and write to GlobalContactReducer."""
         offset = wp.tid()
@@ -2171,6 +2306,15 @@ def get_generate_contacts_kernel(
                         wp.static(pressure_func)(adjusted_sdf_shape_b, shape_b, pressure_data),
                         0.0,
                     )
+                if wp.static(output_pressure_faces):
+                    if pair_separation < 0.0 and force_area > 0.0:
+                        face_idx = wp.atomic_add(pressure_face_count, 0, 1)
+                        if face_idx < pressure_face_capacity:
+                            pressure_face_point[face_idx] = wp.transform_point(X_ws_b, face_center)
+                            pressure_face_normal[face_idx] = wp.transform_vector(X_ws_b, normal)
+                            pressure_face_area[face_idx] = force_area
+                            pressure_face_pressure[face_idx] = face_pressure
+                            pressure_face_shape_pair[face_idx] = pair
                 # Accumulate stats per normal bin
                 if pair_separation < 0.0 and wp.static(reduce_contacts and not deterministic_reduction):
                     bin_id = get_slot(normal)

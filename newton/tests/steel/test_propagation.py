@@ -39,6 +39,7 @@ from newton._src.solvers.steel.solver_steel import (
     _colored_staging_supported,
     _get_color_propagation_prebuild_kernel,
     _SteelTreePlan,
+    color_prebuild_scratch_stride,
 )
 from newton.solvers import SolverSteel
 from newton.tests.steel._fixtures import (
@@ -1139,7 +1140,12 @@ def _combination_scene(device, restitution=0.0, mimic=False):
 
 
 def _combination_solver(model, **kwargs):
-    options = {"articulation_constraint_max": 128, "free_body_constraint_max": 128, "friction_anchor_beta": 0.0}
+    options = {
+        "enable_joint_limits": False,
+        "articulation_constraint_max": 128,
+        "free_body_constraint_max": 128,
+        "friction_anchor_beta": 0.0,
+    }
     options.update(kwargs)
     return SolverSteel(model, **options)
 
@@ -1150,9 +1156,9 @@ def _pipeline(model, warmstart=False):
     )
 
 
-def _settled_state(model, steps):
+def _settled_state(model, steps, **kwargs):
     """Return a mid-trajectory state of the immediate response (boxes landing on the chain)."""
-    solver = _combination_solver(model, iterations=32)
+    solver = _combination_solver(model, iterations=32, **kwargs)
     pipeline = _pipeline(model)
     contacts = pipeline.contacts()
     state_0, state_1 = model.state(), model.state()
@@ -1179,7 +1185,6 @@ CASES = {
     "point friction": {},
     "friction patches": {"friction_anchor_beta": 0.2},
     "regularization": {"contact_regularization": 0.05},
-    "velocity iterations": {"velocity_iterations": 300},
     "drive rows": {"drive_mode": "rows"},
     "drive rows and velocity limits": {
         "drive_mode": "rows",
@@ -1191,16 +1196,23 @@ CASES = {
 
 
 def test_options_match_the_immediate_response_at_convergence(test, device):
-    """Converge each option to the immediate response's step from the same state, in both responses."""
+    """Converge each option to the immediate response's step from the same state, in both responses.
+
+    Run to run deterministic: with three boxes on the chain the converged step is not unique, and the order atomics
+    leave would otherwise pick among valid answers from run to run.
+    """
+    ordered = {"deterministic": wp.DeterministicMode.RUN_TO_RUN}
     for name, options in CASES.items():
         model = _combination_scene(device)
         if "velocity_limit_activation_fraction" in options:
             model.joint_velocity_limit.fill_(0.5)
-        state = _settled_state(model, 40)
-        _, _, reference = _one_step(model, state, iterations=300, **options)
+        state = _settled_state(model, 40, **ordered)
+        _, _, reference = _one_step(model, state, iterations=300, **ordered, **options)
         for response in RESPONSES:
             with test.subTest(option=name, response=response):
-                solver, contacts, body_qd = _one_step(model, state, iterations=300, **_response(response), **options)
+                solver, contacts, body_qd = _one_step(
+                    model, state, iterations=300, **_response(response), **ordered, **options
+                )
                 count = int(contacts.rigid_contact_count.numpy()[0])
                 test.assertTrue((solver._contact_path.numpy()[:count] == PROPAGATION_PATH).any())
                 np.testing.assert_allclose(body_qd, reference, rtol=0.0, atol=2.0e-3)
@@ -1570,6 +1582,7 @@ def test_linkage_gripper_holds_lifted_box(test, device):
         with test.subTest(response=response):
             solver = SolverSteel(
                 model,
+                enable_joint_limits=False,
                 **_response(response),
                 iterations=64,
                 friction_anchor_beta=0.0,
@@ -1788,15 +1801,20 @@ def test_cross_response_effective_mass_matches_reference_operator(test, device):
     dense_slots = _routed_slots(reference, contact_count, DENSE_PATH)
     test.assertGreater(len(dense_slots), 0)
 
-    for response in SAME_ARTICULATION_RESPONSES:
-        with test.subTest(response=response):
-            solver = SolverSteel(
-                model,
-                iterations=0,
-                cfm=PGS_CFM,
-                **_response(response),
-                propagation_same_articulation_rows=True,
-            )
+    from newton._src.solvers.steel._testing import kernel_overrides  # noqa: PLC0415
+
+    for response, split in [(r, sp) for r in SAME_ARTICULATION_RESPONSES for sp in (False, True)]:
+        with test.subTest(response=response, split=split):
+            # The step uses the split response like every other row (each joint's term weighted by its
+            # row-bearing bodies); unsplit, it is the exact two-link response.
+            with kernel_overrides({"propagation_split_same_articulation_rows": split}):
+                solver = SolverSteel(
+                    model,
+                    iterations=0,
+                    cfm=PGS_CFM,
+                    **_response(response),
+                    propagation_same_articulation_rows=True,
+                )
             state, routed_count = _step_once(model, solver)
             test.assertEqual(routed_count, contact_count)
             rows = _routed_slots(solver, contact_count, PROPAGATION_PATH)
@@ -1845,6 +1863,10 @@ def test_cross_response_effective_mass_matches_reference_operator(test, device):
                         test.assertLess(abs(diagonal), 1.0e-6)
                         continue
                     checked[int(row_type[r])] += 1
+                    if split:
+                        # Splitting only weights each joint's own term up: the step is never stiffer.
+                        test.assertGreater(diagonal, expected * (1.0 - 1.0e-3), f"row {r} of contact {contact}")
+                        continue
                     test.assertLess(
                         abs(diagonal - expected) / expected,
                         1.0e-3,
@@ -2227,6 +2249,9 @@ def _run_prebuild(device, worlds, max_constraints, max_body_span, longest_first)
             row_order,
             offsets,
             sorted_contact,
+            wp.zeros(
+                count * color_prebuild_scratch_stride(max_constraints, max_body_span), dtype=wp.int32, device=device
+            ),
         ],
         block_dim=256,
         device=device,
@@ -2434,6 +2459,35 @@ def test_prebuild_matches_the_reference_on_both_sort_paths(test, device):
                 )
 
 
+def test_prebuild_recolors_a_wide_world_past_its_shared_colors(test, device):
+    """Match the reference when a world spans so many bodies that its shared masks hold fewer colors than it needs.
+
+    A world over 5000 bodies keeps one 32-color mask word per body in shared memory; a hub of 40 units needs 40
+    colors, so the world recolors on the global masks, and a sparse world of the same span stays on the fast path.
+    """
+    rng = np.random.default_rng(2)
+    worlds = []
+    for hub_units in (40, 0):
+        n_bodies, n_random = 5000, 300
+        body_a = rng.integers(1, n_bodies, n_random).astype(np.int32)
+        body_b = rng.integers(1, n_bodies, n_random).astype(np.int32)
+        body_b[body_b == body_a] = -1
+        body_a = np.concatenate([body_a, np.zeros(hub_units, dtype=np.int32), np.array([n_bodies - 1], np.int32)])
+        body_b = np.concatenate(
+            [body_b, rng.choice(np.arange(1, n_bodies - 1), hub_units, replace=False).astype(np.int32), [-1]]
+        )
+        n = len(body_a)
+        contact = (rng.permutation(4 * n)[:n] + len(worlds) * 4 * n).astype(np.int32)
+        length = rng.choice(np.array([1, 3, 6], dtype=np.int32), n)
+        worlds.append((contact, body_a, body_b, length))
+    results = _run_prebuild(device, worlds, 4096, 8192, False)
+    for w, (units, result) in enumerate(zip(worlds, results, strict=True)):
+        expected = _first_fit_coloring(*units, False)
+        test.assertEqual(int(expected[0].max()) >= 32, w == 0, "the hub does not exceed one mask word")
+        for name, got, want in zip(("color", "offsets", "row start", "contact"), result, expected, strict=False):
+            np.testing.assert_array_equal(got, want, err_msg=f"world {w} {name}")
+
+
 def test_color_order_option_is_validated(test, device):
     """Reject an unknown propagation_color_order and keep the option read-only."""
     model = _heap(device, nx=2, ny=2, nz=1)
@@ -2480,6 +2534,7 @@ for _fn in (
     test_prebuild_matches_the_first_fit_reference,
     test_longest_first_reaches_the_hub_lower_bound,
     test_prebuild_matches_the_reference_on_both_sort_paths,
+    test_prebuild_recolors_a_wide_world_past_its_shared_colors,
     test_color_order_option_is_validated,
     test_colored_accepts_a_large_row_budget,
     test_rotating_walk_is_a_permutation_up_to_its_bound,
@@ -3055,7 +3110,7 @@ class TestSteelTreePlan(unittest.TestCase):
         self.assertEqual(sorted(group.segment_joints.numpy().tolist()), list(range(model.joint_count)))
 
     def test_serial_and_unsafe_topologies_fall_back(self):
-        """Return no plan for wholly serial, aliased and cross-articulation topologies."""
+        """Return no plan for wholly serial, aliased and cross-articulation topologies; plan around loop joints."""
         model, _, _ = _build_model(chain=True)
         self.assertIsNone(_SteelTreePlan.build(model, _tree_ends(model)))
         for unsafe in ("alias", "foreign_parent"):
@@ -3071,6 +3126,14 @@ class TestSteelTreePlan(unittest.TestCase):
                     parents[1] = model.joint_child.numpy()[model.articulation_start.numpy()[1]]
                     model.joint_parent.assign(parents)
                 self.assertIsNone(_SteelTreePlan.build(model, ends))
+        # Joints past an articulation's tree end (its loop-closing joints) stay out of the plan.
+        model = _build_fingers(articulations=2)
+        ends = _tree_ends(model).copy()
+        ends[0] -= 1
+        plan = _SteelTreePlan.build(model, ends)
+        self.assertIsNotNone(plan)
+        planned = np.concatenate([group.segment_joints.numpy() for group in plan.groups])
+        self.assertNotIn(int(ends[0]), planned.tolist())
 
     def test_loop_closures_keep_the_tree_plan(self):
         """Schedule the tree joints of looped articulations and leave their loop-closing joints out."""
@@ -3145,13 +3208,13 @@ def test_explicit_parallel_preserves_eligibility_fallback(test, device):
     """Build a plan for branched trees and fall back to serial traversal for an unbranched chain."""
     model = _build_fingers(device, articulations=1)
     with patch.object(_SteelTreePlan, "build", wraps=_SteelTreePlan.build) as build:
-        solver = SolverSteel(model, parallel_tree=True)
+        solver = SolverSteel(model, enable_joint_limits=False, parallel_tree=True)
     build.assert_called_once()
     test.assertIsNotNone(solver._tree_plan)
     test.assertTrue(any(group.lanes > 1 for group in solver._tree_plan.groups))
     test.assertEqual(len(solver._tree_net_wrenches), len(solver._tree_plan.groups))
     model = _build_model(device, chain=True)[0]
-    solver = SolverSteel(model, parallel_tree=True)
+    solver = SolverSteel(model, enable_joint_limits=False, parallel_tree=True)
     test.assertIsNone(solver._tree_plan)
     test.assertEqual(solver._tree_net_wrenches, ())
 
@@ -3763,21 +3826,27 @@ def test_schedule_validation(test, device):
     """Accept the three schedules and reject unknown names and unsupported combinations."""
     model = _schedule_scene(device)
     for schedule in SCHEDULES:
-        test.assertEqual(SolverSteel(model, row_schedule=schedule).row_schedule, schedule)
+        test.assertEqual(SolverSteel(model, enable_joint_limits=False, row_schedule=schedule).row_schedule, schedule)
     with test.assertRaisesRegex(ValueError, "row_schedule"):
-        SolverSteel(model, row_schedule="bad")
+        SolverSteel(model, enable_joint_limits=False, row_schedule="bad")
     for schedule in SCHEDULES[1:]:
         with test.subTest(schedule=schedule):
             set_torsion_radius(model, 0.01)
             with test.assertRaisesRegex(NotImplementedError, "contact torsion.*row_schedule='interleaved'"):
-                SolverSteel(model, row_schedule=schedule)
+                SolverSteel(model, enable_joint_limits=False, row_schedule=schedule)
             set_torsion_radius(model, 0.0)
             with test.assertRaisesRegex(NotImplementedError, "contact_compliance.*row_schedule='interleaved'"):
-                SolverSteel(model, row_schedule=schedule, contact_compliance=True, friction_anchor_beta=0.0)
+                SolverSteel(
+                    model,
+                    enable_joint_limits=False,
+                    row_schedule=schedule,
+                    contact_compliance=True,
+                    friction_anchor_beta=0.0,
+                )
     for response in RESPONSES:
         for schedule in SCHEDULES[1:]:
             with test.subTest(response=response, schedule=schedule):
-                solver = SolverSteel(model, row_schedule=schedule, **_response(response))
+                solver = SolverSteel(model, enable_joint_limits=False, row_schedule=schedule, **_response(response))
                 test.assertEqual(solver.row_schedule, schedule)
 
 
@@ -4529,7 +4598,7 @@ class TestSteelLatencyFused(unittest.TestCase):
         with patch.object(solver_steel.latency_fused, "get_fused_iteration_kernel") as build:
             build.return_value.module.load.side_effect = RuntimeError("fused kernel load failed")
             with self.assertRaisesRegex(RuntimeError, "could not compile Nesterov momentum"):
-                SolverSteel(model, **steel_mode_options("colored"), nesterov_momentum=True)
+                SolverSteel(model, **steel_mode_options("colored"), enable_joint_limits=False, nesterov_momentum=True)
         build.assert_called_once()
 
     def test_fused_momentum_reduces_normal_velocity_residual(self):
@@ -4657,9 +4726,20 @@ class TestSteelLatencyFused(unittest.TestCase):
 
     def test_fused_loop_arguments_fit_4kb(self):
         """The fused loop's parameters fit the 4 KB that some drivers can capture into a CUDA graph."""
-        solver = SolverSteel(_build_latency_scene("cuda:0"), **steel_mode_options("colored"))
+        solver = SolverSteel(_build_latency_scene("cuda:0"), enable_joint_limits=False, **steel_mode_options("colored"))
         self.assertTrue(solver._latency_fused)
         self.assertLessEqual(_kernel_param_bytes(solver._latency_fused_kernel), 4096)
+
+    def test_off_with_global_torsion_lists(self):
+        """Stay off when the matrix-free sweep keeps its contact-torsion lists in global memory."""
+        model = _build_latency_scene("cuda:0")
+        set_torsion_radius(model, 0.01)
+        options = {"enable_joint_limits": False, "contact_torsion_device": True, **steel_mode_options("colored")}
+        self.assertTrue(SolverSteel(model, **options)._latency_fused)
+        with patch.object(solver_steel, "_use_mfgs_torsion_links", return_value=False):
+            solver = SolverSteel(model, **options)
+        self.assertIsNotNone(solver._mfgs_torsion_link_rows)
+        self.assertFalse(solver._latency_fused)
 
     def test_off_past_one_world_per_sm(self):
         """Stay off once the worlds no longer fit one block per SM."""

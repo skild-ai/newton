@@ -1,0 +1,5 @@
+`SolverSteel` solves the dense response of articulations wider than 128 DOFs (a cable mechanism mixing rod and revolute joints) with one thread block per articulation or row instead of one thread; the `cable_cross_slide_table` example runs native Steel under the propagation response at about 240 ms per frame instead of 2 s.
+
+`SolverSteel` sleeping and contact torsion run with `contact_warmstart`: torsion rows start each step cold, and a woken island's contacts start cold. A ROD joint's target gains are its material, not a drive, so cables can sleep. Nesterov momentum runs in the immediate response's contact-unit sweep instead of switching it off.
+
+The native Steel `franka_cable_ik_pick_place` and `franka_bimanual_cable` examples use the propagation contact response with pinch blocks for pick-and-place, twist and wrap (2x10, 2x6 and 5x12); the bimanual knot (3x4) and the native `mujoco_franka_vbd_cable_admm_solver` example keep the immediate response. `--contact-response` still chooses either (immediate presets: twist 3x3, wrap 4x3, pick-and-place 2x4).

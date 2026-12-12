@@ -139,6 +139,7 @@ def _launch_contact_allocator(
             wp.zeros((1,), dtype=wp.int32, device=device),
             wp.zeros((1,), dtype=wp.float32, device=device),
             wp.zeros((1,), dtype=wp.float32, device=device),
+            wp.zeros((1,), dtype=wp.float32, device=device),
             0,
             wp.zeros((1,), dtype=wp.float32, device=device),
             0,
@@ -217,6 +218,7 @@ def _launch_articulation_pair_contact_allocator(
             _disabled_patches(device),
             AngularFrictionStatus(),
             wp.zeros((1,), dtype=wp.int32, device=device),
+            wp.zeros((1,), dtype=wp.float32, device=device),
             wp.zeros((1,), dtype=wp.float32, device=device),
             wp.zeros((1,), dtype=wp.float32, device=device),
             0,
@@ -471,6 +473,7 @@ def _launch_dense_contact_builders(
             body_q,
             patches,
             *anchors,
+            0,
         ],
         outputs=[serial],
         device=device,
@@ -546,6 +549,7 @@ def _launch_dense_contact_builders(
             0,  # restitution_combine
             None,
             wp.full((3,), wp.inf, dtype=wp.float32, device=device),
+            wp.zeros((2,), dtype=wp.float32, device=device),  # articulated_mu_rolling
         ],
         outputs=list(metadata.values()),
         device=device,
@@ -2851,6 +2855,7 @@ def _pressed_solver(model, response, drive_mode="augmented"):
         solve_mode="colored" if response == "colored" else "serial",
         articulated_contact_response="propagation" if response == "colored" else response,
         drive_mode=drive_mode,
+        enable_joint_limits=False,
     )
 
 
@@ -4489,8 +4494,8 @@ def test_nesterov_momentum_on_articulated_rows(test, device):
     builder.add_shape_box(box, hx=0.05, hy=0.05, hz=0.05, cfg=newton.ModelBuilder.ShapeConfig(density=4000.0))
     model = builder.finalize(device=device)
 
-    plain_solver = SolverSteel(model, nesterov_momentum=False)
-    accelerated_solver = SolverSteel(model, nesterov_momentum=True)
+    plain_solver = SolverSteel(model, enable_joint_limits=False, nesterov_momentum=False)
+    accelerated_solver = SolverSteel(model, enable_joint_limits=False, nesterov_momentum=True)
     test.assertTrue(plain_solver._local_internal_fast_path)
     for name in (
         "_local_internal_fast_path",

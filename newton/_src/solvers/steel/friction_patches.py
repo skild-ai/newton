@@ -144,6 +144,18 @@ def free_rigid_angular_friction_coefficients(
     return torsional, rolling
 
 
+@wp.func
+def articulated_rolling_coefficient(shape_a: int, shape_b: int, articulated_mu_rolling: wp.array[float]):
+    """Return an articulated pair's rolling coefficient [m]: the larger of its shapes' (zero for a shape whose friction
+    mode has no rolling, and everywhere without ``articulated_rolling_friction``)."""
+    rolling = float(0.0)
+    if shape_a >= 0:
+        rolling = wp.max(rolling, articulated_mu_rolling[shape_a])
+    if shape_b >= 0:
+        rolling = wp.max(rolling, articulated_mu_rolling[shape_b])
+    return rolling
+
+
 @wp.kernel(enable_backward=False)
 def _prepare(
     count: wp.array[int],
@@ -760,7 +772,7 @@ def _build(
 
     # Binary search the previous pair, avoiding a scan over other worlds/pairs.
     lo = int(0)
-    hi = prev.center.shape[0]
+    hi = prev.valid.shape[0]
     while lo < hi:
         mid = (lo + hi) // 2
         if prev.keys[mid] < key:
@@ -772,7 +784,7 @@ def _build(
     # Index valid history once per pair rather than rescanning all old contacts
     # for every new friction location. Keep sorted order for matching ties.
     prev_anchor_stop = prev_start
-    while prev_stop < prev.center.shape[0] and prev.keys[prev_stop] == key:
+    while prev_stop < prev.valid.shape[0] and prev.keys[prev_stop] == key:
         p = prev.indices[prev_stop]
         prev.used[p] = 0
         if prev.valid[p] != 0:
@@ -1462,6 +1474,10 @@ _CARRIED_HISTORY_FIELDS = frozenset(
 )
 
 
+# Fields of the previous frame that _build and _check_frozen_carry write as scratch.
+_PREVIOUS_SCRATCH_FIELDS = frozenset(("used", "members"))
+
+
 @wp.kernel(enable_backward=False)
 def _copy_carried_history(
     src: _PatchFrame,
@@ -1517,9 +1533,9 @@ class _FrictionPatchState:
         self._changed_shapes = wp.zeros(model.shape_body.shape[0], dtype=int, device=device)
         self._changed_bodies = wp.zeros(model.body_count, dtype=int, device=device)
         self.current = self._frame(capacity, device)
-        self.previous = self._frame(capacity, device)
-        # Only the current frame flags failed carries.
-        self.previous.carry_failed = wp.zeros(0, dtype=int, device=device)
+        # The previous frame holds the carried history and the two fields _build and _check_frozen_carry use as
+        # scratch on it; the rest only the current frame builds and reads.
+        self.previous = self._frame(capacity, device, _CARRIED_HISTORY_FIELDS | _PREVIOUS_SCRATCH_FIELDS)
         self.previous_q = wp.zeros(model.body_count, dtype=wp.transform, device=device)
         # Body pairs large enough for the warp flood: at most one per _FLOOD_MIN_CONTACTS + 1
         # contacts, grown by a fixed grid of warps so the launch does not scale with capacity.
@@ -1572,10 +1588,15 @@ class _FrictionPatchState:
             )
 
     @staticmethod
-    def _frame(n, device):
+    def _frame(n, device, fields=None):
+        """A patch frame of ``n`` slots; with ``fields``, every other field is empty."""
         frame = _PatchFrame()
-        frame.keys = wp.full(2 * n, 0x7FFFFFFFFFFFFFFF, dtype=wp.int64, device=device)
-        frame.indices = wp.zeros(2 * n, dtype=int, device=device)
+
+        def size(name, count):
+            return count if fields is None or name in fields else 0
+
+        frame.keys = wp.full(size("keys", 2 * n), 0x7FFFFFFFFFFFFFFF, dtype=wp.int64, device=device)
+        frame.indices = wp.zeros(size("indices", 2 * n), dtype=int, device=device)
         for field in (
             "center",
             "normal",
@@ -1586,13 +1607,13 @@ class _FrictionPatchState:
             "surface_b",
             "tangent_impulse",
         ):
-            setattr(frame, field, wp.zeros(n, dtype=wp.vec3, device=device))
-        frame.mu = wp.zeros(n, dtype=wp.vec2, device=device)
-        frame.angular = wp.zeros(n, dtype=wp.vec2, device=device)
-        frame.radius = wp.zeros(n, dtype=float, device=device)
-        frame.support_gap_limit = wp.zeros(n, dtype=float, device=device)
-        frame.gap = wp.zeros(n, dtype=float, device=device)
-        frame.separation = wp.zeros(n, dtype=float, device=device)
+            setattr(frame, field, wp.zeros(size(field, n), dtype=wp.vec3, device=device))
+        frame.mu = wp.zeros(size("mu", n), dtype=wp.vec2, device=device)
+        frame.angular = wp.zeros(size("angular", n), dtype=wp.vec2, device=device)
+        frame.radius = wp.zeros(size("radius", n), dtype=float, device=device)
+        frame.support_gap_limit = wp.zeros(size("support_gap_limit", n), dtype=float, device=device)
+        frame.gap = wp.zeros(size("gap", n), dtype=float, device=device)
+        frame.separation = wp.zeros(size("separation", n), dtype=float, device=device)
         for field in (
             "body_a",
             "body_b",
@@ -1610,7 +1631,7 @@ class _FrictionPatchState:
             "second",
             "carry_failed",
         ):
-            setattr(frame, field, wp.zeros(n, dtype=int, device=device))
+            setattr(frame, field, wp.zeros(size(field, n), dtype=int, device=device))
         return frame
 
     def build(

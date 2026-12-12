@@ -44,6 +44,7 @@ def test_warp_reduction_matches_scalar_branched_trees(test, device):
             wp.ones(2, dtype=wp.int32, device=device),
             joint_ancestor,
             joint_child,
+            None,
             body_inertia,
         ],
         outputs=[scalar],
@@ -219,33 +220,42 @@ _DENSE_LOOP_KERNELS = {
 
 def test_fixed_base_sibling_branches_detect_diagonal_mass_topology(test, device):
     """Detect independent fixed-base branches, and keep coupled topologies off the diagonal path."""
-    solver = SolverSteel(_build_fixed_base_star_model(device), articulation_constraint_max=16)
+    solver = SolverSteel(
+        _build_fixed_base_star_model(device), enable_joint_limits=False, articulation_constraint_max=16
+    )
     test.assertEqual(solver._diagonal_mass_sizes, frozenset((16,)))
     test.assertTrue(solver._execution_plan.use_diagonal_mass(16))
     test.assertIsNone(solver._sparse_mass_matrix_size)
     # A serial chain couples every DOF, and pinned kernels disable the selection.
-    chain = SolverSteel(_build_chain_model(device, num_links=3), articulation_constraint_max=16)
+    chain = SolverSteel(
+        _build_chain_model(device, num_links=3), enable_joint_limits=False, articulation_constraint_max=16
+    )
     test.assertEqual(chain._diagonal_mass_sizes, frozenset())
     pinned = _star_solver(
-        _build_fixed_base_star_model(device), {"cholesky_kernel": "loop"}, articulation_constraint_max=16
+        _build_fixed_base_star_model(device),
+        {"cholesky_kernel": "loop"},
+        enable_joint_limits=False,
+        articulation_constraint_max=16,
     )
     test.assertEqual(pinned._diagonal_mass_sizes, frozenset())
     # The DOFs of one multi-DOF joint are coupled.
-    ball = SolverSteel(_build_fixed_base_star_model(device, num_branches=4, ball_branch=True))
+    ball = SolverSteel(
+        _build_fixed_base_star_model(device, num_branches=4, ball_branch=True), enable_joint_limits=False
+    )
     test.assertEqual(ball._diagonal_mass_sizes, frozenset())
 
 
 def test_fixed_base_sibling_branches_use_diagonal_mass_path(test, device):
     """Match the dense reference while selecting independent branch solves."""
     model = _build_fixed_base_star_model(device)
-    optimized = SolverSteel(model, articulation_constraint_max=16)
+    optimized = SolverSteel(model, enable_joint_limits=False, articulation_constraint_max=16)
     test.assertEqual(optimized._diagonal_mass_sizes, frozenset((16,)))
     test.assertTrue(optimized._execution_plan.use_diagonal_mass(16))
     test.assertIsNone(optimized._cholesky_kernels_by_size[16])
     test.assertIsNone(optimized._triangular_solve_kernels_by_size[16])
     test.assertIsNone(optimized._hinv_jt_kernels_by_size[16])
 
-    reference = _star_solver(model, _DENSE_LOOP_KERNELS, articulation_constraint_max=16)
+    reference = _star_solver(model, _DENSE_LOOP_KERNELS, enable_joint_limits=False, articulation_constraint_max=16)
     test.assertFalse(reference._execution_plan.use_diagonal_mass(16))
     test.assertIsNone(reference._sparse_mass_matrix_size)
 
@@ -304,7 +314,13 @@ def test_sleeping_diagonal_dynamics_skip_is_exact(test, device):
     runs = []
     for skip in (False, True):
         model = _build_fixed_base_star_model(device, num_branches=3, ground=True)
-        solver = SolverSteel(model, enable_sleeping=True, sleep_quiet_time=0.05, articulation_constraint_max=64)
+        solver = SolverSteel(
+            model,
+            enable_joint_limits=False,
+            enable_sleeping=True,
+            sleep_quiet_time=0.05,
+            articulation_constraint_max=64,
+        )
         test.assertTrue(solver._execution_plan.use_diagonal_mass(3))
         solver._sleeping.skip_dynamics = skip
         pipeline = newton.CollisionPipeline(model)
@@ -1586,8 +1602,8 @@ def test_articulated_body_solve_matches_cholesky_on_a_four_bar(test, device):
     builder.replicate(_build_four_bar(tip_limits=(-0.2, 0.2)), 2)
     builder.joint_target_q[0] = 0.6
     model = builder.finalize(device=device)
-    _, expected = _run_mass_solve(model, "cholesky", 120, 1.0 / 240.0)
-    solver, result = _run_mass_solve(model, "articulated_body", 120, 1.0 / 240.0)
+    _, expected = _run_mass_solve(model, "cholesky", 120, 1.0 / 240.0, enable_joint_limits=True)
+    solver, result = _run_mass_solve(model, "articulated_body", 120, 1.0 / 240.0, enable_joint_limits=True)
     test.assertTrue(solver._articulated_body_sizes)
     np.testing.assert_allclose(result.joint_q.numpy(), expected.joint_q.numpy(), rtol=0.0, atol=2.0e-4)
     test.assertLess(_loop_anchor_gap(model, result), 1.0e-3)
@@ -1837,20 +1853,30 @@ def test_articulated_body_solve_follows_the_refresh_interval(test, device):
         np.testing.assert_array_equal(getattr(runs[0][1], name).numpy(), getattr(runs[1][1], name).numpy())
 
 
-def test_cholesky_mass_solve_rejects_a_trisolve_past_shared_memory(test, device):
-    """A chain whose tiled triangular solve exceeds shared memory raises at construction and suggests the AB solve.
+def test_cholesky_mass_solve_falls_back_past_shared_memory(test, device):
+    """A chain whose tiled triangular solve exceeds shared memory builds and launches on one block per articulation.
 
-    The tiled solve keeps the whole ``n x n`` float32 factor in shared memory and has no fallback kernel, so
-    without the check the first step fails to launch. The chain is the smallest whose factor alone exceeds the
-    device's per-block limit.
+    The tiled solve keeps the whole ``n x n`` float32 factor in shared memory; the chain is the smallest whose factor
+    alone exceeds the device's per-block limit, so the solver builds no tiled solve for it and its steps take the
+    block solve instead of failing to launch. A ball chain this long is too ill-conditioned for the float32 Cholesky
+    factor to stay finite (a 120-link chain on the tiled solve is not either); the articulated-body solve steps it.
     """
     dofs = math.isqrt(int(device.max_shared_memory_per_block) // 4) + 1
     model = _build_chain_model(device, num_links=dofs, num_worlds=1)
-    with test.assertRaisesRegex(ValueError, rf"{dofs}-DOF articulation .* mass_solve='articulated_body'"):
-        SolverSteel(model)
+    solver = SolverSteel(model)
+    test.assertIn(dofs, solver._size_groups)
+    test.assertIsNone(solver._triangular_solve_kernels_by_size[dofs])
+    state_0, state_1, control = model.state(), model.state(), model.control()
+    solver.step(state_0, state_1, control, None, 1.0 / 240.0)
+    wp.synchronize_device(device)
     with kernel_overrides({"mass_solve": "articulated_body"}):
         solver = SolverSteel(model)
     test.assertIn(dofs, solver._articulated_body_sizes)
+    state_0, state_1 = model.state(), model.state()
+    for _ in range(4):
+        solver.step(state_0, state_1, control, None, 1.0 / 240.0)
+        state_0, state_1 = state_1, state_0
+    test.assertTrue(np.all(np.isfinite(state_0.joint_qd.numpy())))
 
 
 class TestSteelArticulatedBodySolve(unittest.TestCase):
@@ -1871,7 +1897,7 @@ for _func in (
 # The local and paired solves and the tiled triangular solve run on CUDA only.
 for _func in (
     test_articulated_body_solve_keeps_local_and_paired_groups_on_cholesky,
-    test_cholesky_mass_solve_rejects_a_trisolve_past_shared_memory,
+    test_cholesky_mass_solve_falls_back_past_shared_memory,
 ):
     add_function_test(TestSteelArticulatedBodySolve, _func.__name__, _func, devices=get_cuda_test_devices())
 

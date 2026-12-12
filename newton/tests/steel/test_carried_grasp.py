@@ -110,12 +110,14 @@ def _twist_deg(
     color_order: str = "contact",
     seconds: float = 2.5,
     worlds: int = 4,
+    pinch_blocks: bool | None = None,
 ) -> tuple[np.ndarray, float | None]:
     """Per-world rotation of the box in the hand frame over ``seconds``, and the share of finger contacts matched.
 
     The rotation is measured from the start for a held pinch and from the end of the 0.5 s squeeze for a lift.
 
     With ``lift_speed`` the hand rises and returns on a cosine profile whose peak speed is ``lift_speed``.
+    ``pinch_blocks`` is the solver's option (off by default here: the model has no rods).
     """
     lift = lift_speed > 0.0
     model, bodies, coords, box = _build_pinch(device, worlds, lift)
@@ -129,6 +131,7 @@ def _twist_deg(
         friction_anchor_beta=0.0,
         propagation_constraint_max=4096,
         propagation_color_order=color_order,
+        pinch_blocks=pinch_blocks,
     )
     matching = "latest" if warmstart else "disabled"
     pipeline = newton.CollisionPipeline(
@@ -214,17 +217,21 @@ def test_rotating_color_order_holds_pinch_from_sorted_contacts(test, device):
     """Hold the pinch from a sorted contact stream with the rotating color order.
 
     The fixed contact order over the same sorted stream is the control: it twists the box several times more.
-    Both streams are sorted, so both twists are deterministic; 8 deg is about twice an unsorted stream's twist.
+    Both streams are sorted, so both twists are deterministic; 8 deg is about twice an unsorted stream's twist. The
+    pinch block (opted in) solves the pinch whole, so with it the fixed order holds too.
     """
-    fixed, _ = _twist_deg(device, warmstart=False, lift_speed=0.0, seconds=2.0, deterministic=True)
-    rotating, _ = _twist_deg(
-        device, warmstart=False, lift_speed=0.0, seconds=2.0, deterministic=True, color_order="rotating"
-    )
+    sweep = {"warmstart": False, "lift_speed": 0.0, "seconds": 2.0, "deterministic": True}
+    fixed, _ = _twist_deg(device, **sweep)
+    rotating, _ = _twist_deg(device, **sweep, color_order="rotating")
+    blocks, _ = _twist_deg(device, **sweep, pinch_blocks=True)
     test.assertLess(float(np.median(rotating)), 8.0, f"rotating order twisted the box {np.round(rotating, 2)} deg")
     test.assertGreater(
         float(np.median(fixed)),
         3.0 * float(np.median(rotating)),
         f"fixed order twisted {np.round(fixed, 2)} deg against {np.round(rotating, 2)} rotating",
+    )
+    test.assertLess(
+        float(np.median(blocks)), 8.0, f"fixed order with pinch blocks twisted the box {np.round(blocks, 2)} deg"
     )
 
 
