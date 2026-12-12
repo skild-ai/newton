@@ -1,0 +1,1 @@
+Fix `SensorHydroelasticTactile` images shifting by the pad's travel during a step when a solver such as `SolverVBD` or `SolverXPBD` changes the poses of its input state: the image frame and the contact points now use the shape poses of the collision pass, kept in the new `HydroelasticSDF.PressureFaceData.shape_transform`. The `state` argument of `update()` is no longer read.

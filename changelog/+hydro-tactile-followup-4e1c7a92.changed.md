@@ -1,0 +1,1 @@
+Keep the `solver_pressure` and `shear` images of `SensorHydroelasticTactile` at zero for a counterpart whose pressure field carries less than `min_field_share` (default 10 %) of the solver's normal force from it, instead of putting the whole solver force on a few faces. Pass `min_field_share=0.0` for the previous behavior.

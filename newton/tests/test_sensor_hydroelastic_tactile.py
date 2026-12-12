@@ -158,11 +158,16 @@ def test_images_carry_each_counterparts_solver_wrench(test, device):
     sensor = SensorHydroelasticTactile(
         model, pipeline, [pad], image_xform=PAD_TOP, resolution=(28, 28), extent=(0.028, 0.028)
     )
+    # The same images without the field-share rule.
+    ungated = SensorHydroelasticTactile(
+        model, pipeline, [pad], image_xform=PAD_TOP, resolution=(28, 28), extent=(0.028, 0.028), min_field_share=0.0
+    )
     observables = solver.observables(kinds=sensor.solver_observable_kinds, contacts=contacts)
     states = [model.state(), model.state()]
     control = model.control()
     wrench = np.zeros((2, 6), np.float32)
-    steps = 360
+    steps, window = 360, 60
+    drags = []
     for step in range(steps):
         ramp = min(1.0, 3.0 * step / steps)
         wrench[0] = [0.5 * ramp, 0.0, -5.0 * ramp, 0.0, 0.0, 0.0]
@@ -170,9 +175,12 @@ def test_images_carry_each_counterparts_solver_wrench(test, device):
         states[0].body_f.assign(wrench)
         pipeline.collide(states[0], contacts)
         solver.step(states[0], states[1], control, contacts, 1.0 / 240.0, observables=observables)
+        if step >= steps - window:
+            sensor.update(states[0], contacts, observables=observables)
+            drags.append(sensor.counterpart_solver_force.numpy()[0, :, 0].copy())
         if step < steps - 1:
             states.reverse()
-    sensor.update(states[0], contacts, observables=observables)
+    ungated.update(states[0], contacts, observables=observables)
 
     with test.assertRaisesRegex(ValueError, "contacts"):
         sensor.update(states[0], None, observables=observables)
@@ -183,12 +191,20 @@ def test_images_carry_each_counterparts_solver_wrench(test, device):
     counterparts = sensor.counterparts.numpy()[0]
     slots = [int(np.flatnonzero(counterparts == shape)[0]) for shape in (1, 2)]
     force = sensor.counterpart_solver_force.numpy()[0]
-    # The cubes still bounce on the soft pad, so the solver forces are only checked for direction: both press,
-    # and their drags on the pad point in opposite directions.
+    # The cubes still bounce on the soft pad, so one step's drag can dip through zero. Averaged over the last
+    # quarter second, while the pushes act, each cube's friction carries its push: the first cube is pushed along
+    # +x, so its drag on the pad points along +x, and the second cube's along -x.
     test.assertTrue(np.all(force[slots, 2] < -1.0))
-    test.assertLess(force[slots[0], 0] * force[slots[1], 0], 0.0)
-    # The first cube is pushed along +x, so its friction drags the pad along +x.
-    test.assertGreater(force[slots[0], 0], 0.0)
+    mean_drag = np.mean(drags, axis=0)[slots]
+    test.assertGreater(mean_drag[0], 0.0)
+    test.assertLess(mean_drag[1], 0.0)
+    np.testing.assert_allclose(mean_drag, [0.5, -0.5], rtol=0.15)
+    # The field carries the load here, so the field-share rule leaves the images as they are (up to the order of
+    # the float atomics).
+    for name in ("pressure", "solver_pressure", "shear"):
+        image, reference = getattr(sensor, name).numpy(), getattr(ungated, name).numpy()
+        test.assertGreater(np.abs(reference).max(), 0.0, msg=name)
+        np.testing.assert_allclose(image, reference, rtol=1.0e-4, atol=1.0e-5 * np.abs(reference).max(), err_msg=name)
     # Left half of the image is the first cube's, right half the second's.
     shear = sensor.shear.numpy()[0]
     half = shear.shape[1] // 2
@@ -227,12 +243,20 @@ def test_pressure_faces_off_by_default(test, device):
         sdf_hydroelastic_config=HydroelasticSDF.Config(output_pressure_faces=True),
     )
     test.assertIsNone(off.hydroelastic_sdf.get_pressure_faces())
+    # Nothing is allocated for the faces with the option off, the counter included.
+    for name in ("count", "point", "normal", "area", "pressure", "shape_pair", "shape_transform"):
+        test.assertEqual(getattr(off.hydroelastic_sdf, f"_pressure_face_{name}").size, 0, msg=name)
     with test.assertRaisesRegex(ValueError, "output_pressure_faces"):
         SensorHydroelasticTactile(model, off, pads, image_xform=PAD_TOP, resolution=(8, 8), extent=(0.024, 0.024))
     with test.assertRaisesRegex(ValueError, "image_xform"):
         SensorHydroelasticTactile(
             model, on, pads, image_xform=[PAD_TOP, PAD_TOP], resolution=(8, 8), extent=(0.02, 0.02)
         )
+    for bad in (-0.1, 1.5, float("nan")):
+        with test.assertRaisesRegex(ValueError, "min_field_share"):
+            SensorHydroelasticTactile(
+                model, on, pads, image_xform=PAD_TOP, resolution=(8, 8), extent=(0.02, 0.02), min_field_share=bad
+            )
 
     state = model.state()
     _press(model, state, 3.0e-4)
@@ -272,10 +296,11 @@ def test_torque_of_a_pressure_spot_narrower_than_a_pixel(test, device):
             wp.launch(tactile_kernels._slot_moments_kernel, (1, 1, rows, cols), [normal_force, half], [moments])
             wp.launch(tactile_kernels._center_of_pressure_kernel, (1, 1), [moments], [cop, w])
             wp.launch(tactile_kernels._polar_moment_kernel, (1, 1, rows, cols), [normal_force, cop, half], [j])
+            field = wp.array([[1.0 + spread]], dtype=wp.float32)
             wp.launch(
                 tactile_kernels._slot_coefficients_kernel,
                 (1, 1),
-                [w, cop, j, force, torque, 0.01 * pixel_area],
+                [w, cop, j, force, torque, 0.01 * pixel_area, field, 0.1],
                 [mn, q],
             )
             wp.launch(
@@ -394,11 +419,13 @@ def test_images_are_empty_without_penetrating_faces(test, device):
     sensor.update(states[0], contacts, observables=observables)
     slot = int(np.flatnonzero(sensor.counterparts.numpy()[0] == 1)[0])
     weight = 9.81
-    # The solver carries the cube's weight while the pressure field carries almost none of it. solver_pressure and
-    # shear are not checked: when a few faces carry a trace of pressure, they put the whole solver force on them.
+    # The solver carries the cube's weight while the pressure field carries almost none of it, so the scaled
+    # images stay empty: without the field-share rule a few faces with a trace of pressure would carry it all.
     np.testing.assert_allclose(-sensor.counterpart_solver_force.numpy()[0, slot, 2], weight, rtol=0.02)
     test.assertLess(float(sensor.counterpart_normal_force.numpy()[0, slot]), 1.0e-3 * weight)
     test.assertLess(float(sensor.pressure.numpy().sum()) * sensor.pixel_area, 1.0e-3 * weight)
+    np.testing.assert_array_equal(sensor.solver_pressure.numpy(), 0.0)
+    np.testing.assert_array_equal(sensor.shear.numpy(), 0.0)
 
 
 def test_pressure_face_buffer_size(test, device):
@@ -425,10 +452,153 @@ def test_pressure_face_buffer_size(test, device):
     test.assertEqual(
         build(output_pressure_faces=True, pressure_face_buffer_fraction=1.0e-9).get_pressure_faces().capacity, 64
     )
-    test.assertIsNone(build().get_pressure_faces())
+    off = build()
+    test.assertIsNone(off.get_pressure_faces())
+    for name in ("count", "point", "normal", "area", "pressure", "shape_pair", "shape_transform"):
+        test.assertEqual(getattr(off, f"_pressure_face_{name}").size, 0, msg=name)
+    test.assertEqual(full.get_pressure_faces().count.size, 1)
+    test.assertEqual(full.get_pressure_faces().shape_transform.size, 2)
     for bad in (0.0, 1.5, float("nan")):
         with test.assertRaisesRegex(ValueError, "pressure_face_buffer_fraction"):
             build(output_pressure_faces=True, pressure_face_buffer_fraction=bad)
+
+
+def test_image_frame_is_the_collision_pose(test, device):
+    """A pad sliding under a fixed sphere: the image uses the collision pose, whatever state update() gets."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    cfg = _shape_config(1.0e10)
+    cfg.mu = 0.0  # no friction, so the pad keeps its speed
+    body = builder.add_body(xform=wp.transform((0.0, 0.0, -0.005), wp.quat_identity()))
+    pad = builder.add_shape_box(body, hx=0.015, hy=0.015, hz=0.005, cfg=cfg)
+    # a heavy pad, so the sphere's push barely moves it along the normal
+    builder.body_mass[body] = 1.0
+    builder.body_inv_mass[body] = 1.0
+    builder.body_inertia[body] = wp.mat33(np.eye(3) * 1.0e-4)
+    builder.body_inv_inertia[body] = wp.mat33(np.eye(3) * 1.0e4)
+    depth, offset = 5.0e-4, 0.002
+    sphere_xform = wp.transform((offset, 0.0, RADIUS - depth), wp.quat_identity())
+    builder.add_shape_sphere(-1, xform=sphere_xform, radius=RADIUS, cfg=cfg)
+    builder.color()
+    model = builder.finalize(device=device)
+    pipeline = _pipeline(model, output_pressure_faces=True)
+    sensor = SensorHydroelasticTactile(
+        model, pipeline, [pad], image_xform=PAD_TOP, resolution=(16, 16), extent=(0.016, 0.016)
+    )
+    contacts = pipeline.contacts()
+    state_0, state_1 = model.state(), model.state()
+    # 0.25 m/s for 4 ms moves the pad by one 1 mm pixel.
+    state_0.body_qd.assign(np.array([[0.25, 0.0, 0.0, 0.0, 0.0, 0.0]], np.float32))
+    pipeline.collide(state_0, contacts)
+    # SolverVBD can also move the poses of its input state during the step.
+    newton.solvers.SolverVBD(model).step(state_0, state_1, None, contacts, 0.004)
+    test.assertGreater(abs(float(state_1.body_q.numpy()[0, 0])), 5.0e-4)
+    for state in (state_0, state_1, None):
+        sensor.update(state)
+        # The sphere sits 2 mm along x from the pad centre at the collision pose.
+        np.testing.assert_allclose(sensor.counterpart_center_of_pressure.numpy()[0, 0], [offset, 0.0], atol=1.0e-4)
+        test.assertGreater(float(sensor.counterpart_normal_force.numpy()[0, 0]), 1.0)
+
+
+def test_scaled_images_need_a_share_of_the_solver_force(test, device):
+    """Keep a counterpart's solver_pressure and shear at zero when its field carries too little of the solver force."""
+    rows = cols = 4
+    half = wp.vec2(0.002, 0.002)  # 1 mm pixels
+    pixel_area = 1.0e-6
+    image = np.zeros((1, 1, rows, cols), np.float32)
+    image[0, 0, 1:3, 1:3] = 0.01  # 0.04 N in the image
+    for field_force, share, kept in ((0.04, 0.1, False), (0.2, 0.1, True), (0.04, 0.0, True), (0.1, 0.1, True)):
+        with wp.ScopedDevice(device):
+            normal_force = wp.array(image, dtype=wp.float32)
+            moments = wp.zeros((1, 1), dtype=wp.vec3)
+            cop = wp.zeros((1, 1), dtype=wp.vec2)
+            w = wp.zeros((1, 1), dtype=wp.float32)
+            j = wp.zeros((1, 1), dtype=wp.float32)
+            mn = wp.zeros((1, 1), dtype=wp.float32)
+            q = wp.zeros((1, 1), dtype=wp.vec4)
+            # the solver presses the pad with 1 N and drags it with 0.3 N
+            force = wp.array([[wp.vec3(0.3, 0.0, -1.0)]], dtype=wp.vec3)
+            torque = wp.zeros((1, 1), dtype=wp.vec3)
+            field = wp.array([[field_force]], dtype=wp.float32)
+            out = [wp.zeros((1, rows, cols), dtype=wp.float32) for _ in range(2)] + [
+                wp.zeros((1, rows, cols), dtype=wp.vec2)
+            ]
+            wp.launch(tactile_kernels._slot_moments_kernel, (1, 1, rows, cols), [normal_force, half], [moments])
+            wp.launch(tactile_kernels._center_of_pressure_kernel, (1, 1), [moments], [cop, w])
+            wp.launch(tactile_kernels._polar_moment_kernel, (1, 1, rows, cols), [normal_force, cop, half], [j])
+            wp.launch(
+                tactile_kernels._slot_coefficients_kernel,
+                (1, 1),
+                [w, cop, j, force, torque, 0.01 * pixel_area, field, share],
+                [mn, q],
+            )
+            wp.launch(
+                tactile_kernels._pixels_kernel, (1, rows, cols), [normal_force, cop, q, half, 1.0 / pixel_area], out
+            )
+        pressure, solver_pressure, shear = (a.numpy()[0] for a in out)
+        np.testing.assert_allclose(pressure.sum() * pixel_area, 0.04, rtol=1.0e-5)
+        if kept:
+            np.testing.assert_allclose(solver_pressure.sum() * pixel_area, 1.0, rtol=1.0e-5)
+            np.testing.assert_allclose(shear.sum(axis=(0, 1)) * pixel_area, [0.3, 0.0], rtol=1.0e-5, atol=1.0e-7)
+        else:
+            np.testing.assert_array_equal(solver_pressure, 0.0)
+            np.testing.assert_array_equal(shear, 0.0)
+
+
+def test_field_force_counts_faces_outside_the_image(test, device):
+    """Sum each counterpart's field force over all its faces, also those outside the image."""
+    with wp.ScopedDevice(device):
+        # Two faces of pair (1, 0) pressing pad 0 along -z: one in the image, one 5 mm beside it.
+        point = wp.array([wp.vec3(0.0, 0.0, 0.0), wp.vec3(0.005, 0.0, 0.0)], dtype=wp.vec3f)
+        normal = wp.array([wp.vec3(0.0, 0.0, -1.0)] * 2, dtype=wp.vec3f)
+        area = wp.array([1.0e-6, 1.0e-6], dtype=wp.float32)
+        pressure = wp.array([1.0e5, 3.0e5], dtype=wp.float32)
+        pair = wp.array([wp.vec2i(1, 0)] * 2, dtype=wp.vec2i)
+        image = wp.zeros((1, 1, 4, 4), dtype=wp.float32)
+        outside = wp.zeros(1, dtype=wp.vec3)
+        field = wp.zeros((1, 1), dtype=wp.float32)
+        wp.launch(
+            tactile_kernels._splat_faces_kernel,
+            2,
+            [
+                wp.array([2], dtype=wp.int32),
+                2,
+                point,
+                normal,
+                area,
+                pressure,
+                pair,
+                wp.array([0, -1], dtype=wp.int32),
+                wp.array([[1]], dtype=wp.int32),
+                wp.array([wp.transform_identity()], dtype=wp.transform),
+                wp.vec2(0.002, 0.002),
+                0.005,
+            ],
+            [image, outside, field],
+        )
+    np.testing.assert_allclose(image.numpy().sum(), 0.1, rtol=1.0e-6)
+    np.testing.assert_allclose(outside.numpy()[0], [0.0, 0.0, -0.3], rtol=1.0e-6)
+    np.testing.assert_allclose(field.numpy()[0, 0], 0.4, rtol=1.0e-6)
+
+
+def test_pipeline_must_belong_to_the_model(test, device):
+    """Reject a pipeline built for another model, also one with the same shape indices."""
+
+    def build():
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        builder.add_shape_box(-1, hx=0.015, hy=0.015, hz=0.005, label="pad")
+        body = builder.add_body()
+        builder.add_shape_sphere(body, radius=RADIUS)
+        return builder.finalize(device=device)
+
+    model, other = build(), build()
+    pipeline = newton.CollisionPipeline(other)
+    with test.assertRaisesRegex(ValueError, "belong to the sensor's model"):
+        SensorHydroelasticTactile(model, pipeline, [0], image_xform=PAD_TOP, resolution=(8, 8), extent=(0.02, 0.02))
+    # The pipeline of the sensor's own model passes this check and fails on the missing faces.
+    with test.assertRaisesRegex(ValueError, "output_pressure_faces"):
+        SensorHydroelasticTactile(
+            model, newton.CollisionPipeline(model), [0], image_xform=PAD_TOP, resolution=(8, 8), extent=(0.02, 0.02)
+        )
 
 
 class TestSensorHydroelasticTactile(unittest.TestCase):
@@ -443,6 +613,7 @@ for _fn in (
     test_pressure_faces_off_by_default,
     test_worlds_are_separate,
     test_images_are_empty_without_penetrating_faces,
+    test_image_frame_is_the_collision_pose,
 ):
     add_function_test(TestSensorHydroelasticTactile, _fn.__name__, _fn, devices=devices)
 add_function_test(
@@ -452,18 +623,14 @@ add_function_test(
     devices=devices,
     requires=("mujoco", "mujoco_warp"),
 )
-add_function_test(
-    TestSensorHydroelasticTactile,
-    "test_pressure_face_buffer_size",
+for _fn in (
     test_pressure_face_buffer_size,
-    devices=get_test_devices(),
-)
-add_function_test(
-    TestSensorHydroelasticTactile,
-    "test_torque_of_a_pressure_spot_narrower_than_a_pixel",
     test_torque_of_a_pressure_spot_narrower_than_a_pixel,
-    devices=get_test_devices(),
-)
+    test_scaled_images_need_a_share_of_the_solver_force,
+    test_field_force_counts_faces_outside_the_image,
+    test_pipeline_must_belong_to_the_model,
+):
+    add_function_test(TestSensorHydroelasticTactile, _fn.__name__, _fn, devices=get_test_devices())
 
 
 if __name__ == "__main__":

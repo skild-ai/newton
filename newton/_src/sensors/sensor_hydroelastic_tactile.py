@@ -35,16 +35,16 @@ def _contact_torque_is_couple(observables: SolverBase.Observables) -> bool:
 
 
 @wp.func
-def _shape_world(
-    body_q: wp.array[wp.transform],
+def _body_world(
+    shape_world: wp.array[wp.transform],
     shape_transform: wp.array[wp.transform],
     shape_body: wp.array[wp.int32],
     shape: int,
 ) -> wp.transform:
-    body = shape_body[shape]
-    if body >= 0:
-        return wp.transform_multiply(body_q[body], shape_transform[shape])
-    return shape_transform[shape]
+    """World pose of ``shape``'s body from the shape's world pose, identity for a static shape."""
+    if shape_body[shape] < 0:
+        return wp.transform_identity()
+    return wp.transform_multiply(shape_world[shape], wp.transform_inverse(shape_transform[shape]))
 
 
 @wp.func
@@ -57,16 +57,14 @@ def _counterpart_slot(counterparts: wp.array2d[wp.int32], s: int, shape: int) ->
 
 @wp.kernel(enable_backward=False)
 def _image_frames_kernel(
-    body_q: wp.array[wp.transform],
-    shape_transform: wp.array[wp.transform],
-    shape_body: wp.array[wp.int32],
+    shape_world: wp.array[wp.transform],
     sensing_shapes: wp.array[wp.int32],
     image_xform: wp.array[wp.transform],
     # outputs
     world_to_image: wp.array[wp.transform],
 ):
     s = wp.tid()
-    x_wi = wp.transform_multiply(_shape_world(body_q, shape_transform, shape_body, sensing_shapes[s]), image_xform[s])
+    x_wi = wp.transform_multiply(shape_world[sensing_shapes[s]], image_xform[s])
     world_to_image[s] = wp.transform_inverse(x_wi)
 
 
@@ -87,8 +85,12 @@ def _splat_faces_kernel(
     # outputs
     slot_normal_force: wp.array4d[wp.float32],
     outside_force: wp.array[wp.vec3],
+    slot_field_force: wp.array2d[wp.float32],
 ):
-    """Bilinear splat of each face's compressive normal force [N] on the pad onto its counterpart's image."""
+    """Bilinear splat of each face's compressive normal force [N] on the pad onto its counterpart's image.
+
+    ``slot_field_force`` sums the normal force of all faces of each counterpart, inside the image or not.
+    """
     rows = slot_normal_force.shape[2]
     cols = slot_normal_force.shape[3]
     n = wp.min(face_count[0], face_capacity)
@@ -108,6 +110,7 @@ def _splat_faces_kernel(
             x = world_to_image[s]
             f = wp.transform_vector(x, f)
             p = wp.transform_point(x, face_point[i])
+            wp.atomic_add(slot_field_force, s, k, -f[2])
             if wp.abs(p[2]) > max_depth or wp.abs(p[0]) > half_extent[0] or wp.abs(p[1]) > half_extent[1]:
                 wp.atomic_add(outside_force, s, f)
                 continue
@@ -138,7 +141,8 @@ def _solver_wrench_kernel(
     contact_offset1: wp.array[wp.vec3],
     contact_f: wp.array[wp.spatial_vector],
     torque_is_couple: int,
-    body_q: wp.array[wp.transform],
+    shape_world: wp.array[wp.transform],
+    shape_transform: wp.array[wp.transform],
     body_com: wp.array[wp.vec3],
     shape_body: wp.array[wp.int32],
     shape_sensor: wp.array[wp.int32],
@@ -152,7 +156,7 @@ def _solver_wrench_kernel(
 
     ``contact_f`` holds the force on shape 0's body and its torque about that body's centre of mass (the world
     origin for a static shape 0), or, with ``torque_is_couple``, a pure couple whose force acts at the contact
-    point.
+    point. Body poses are those of the collision pass, recovered from its shape poses ``shape_world``.
     """
     c = wp.tid()
     if c >= contact_count[0]:
@@ -164,9 +168,8 @@ def _solver_wrench_kernel(
     if shape_sensor[shape0] < 0 and shape_sensor[shape1] < 0:
         return
     body0 = shape_body[shape0]
-    body1 = shape_body[shape1]
-    x0 = wp.where(body0 >= 0, body_q[wp.max(body0, 0)], wp.transform_identity())
-    x1 = wp.where(body1 >= 0, body_q[wp.max(body1, 0)], wp.transform_identity())
+    x0 = _body_world(shape_world, shape_transform, shape_body, shape0)
+    x1 = _body_world(shape_world, shape_transform, shape_body, shape1)
     f0 = wp.spatial_top(contact_f[c])
     # moment of the wrench on body 0 about the world origin
     reference = wp.vec3(0.0)
@@ -262,13 +265,16 @@ def _slot_coefficients_kernel(
     slot_force: wp.array2d[wp.vec3],
     slot_torque: wp.array2d[wp.vec3],
     min_polar_moment_per_force: float,
+    slot_field_force: wp.array2d[wp.float32],
+    min_field_share: float,
     # outputs
     normal_torque: wp.array2d[wp.float32],
     coefficients: wp.array2d[wp.vec4],
 ):
     """Per sensor and counterpart: the shear and pressure coefficients of a pixel's normal force fn.
 
-    Translation ``fn / w * F_t``, rotation ``fn * M_n / J * z x (x - c)``, normal ``fn * (-F_n / w)``.
+    Translation ``fn / w * F_t``, rotation ``fn * M_n / J * z x (x - c)``, normal ``fn * (-F_n / w)``. All
+    are zero when the field's normal force is below ``min_field_share`` of the solver's.
     """
     s, k = wp.tid()
     w = normal_force[s, k]
@@ -280,7 +286,7 @@ def _slot_coefficients_kernel(
     mn = t[2] - (cop[0] * f[1] - cop[1] * f[0])
     normal_torque[s, k] = mn
     q = wp.vec4(0.0)
-    if w > 0.0:
+    if w > 0.0 and slot_field_force[s, k] >= min_field_share * wp.max(-f[2], 0.0):
         q = wp.vec4(f[0] / w, f[1] / w, 0.0, -f[2] / w)
         # A pressure spot narrower than a fraction of a pixel cannot carry a torque.
         if j > min_polar_moment_per_force * w:
@@ -362,12 +368,15 @@ class SensorHydroelasticTactile:
     :class:`~newton.solvers.SolverSteel`, ``contact_compliance=True`` and a ``kh`` soft
     enough for the load. Under a law that keeps the penetration near zero (SolverSteel's
     default), :attr:`pressure` is empty or covers only a sliver of the true contact area,
-    with a magnitude far below the load; :attr:`solver_pressure` and :attr:`shear` then
-    put the solver's whole force on whatever faces exist, so they do not show the
-    contact area either. To check, compare :attr:`counterpart_normal_force` (the field)
-    with :attr:`counterpart_solver_force`: when the field carries only a small fraction
-    of the solver's normal force, the images do not represent the contact, and a pad
-    with solver force but no field force carries load the images cannot show.
+    with a magnitude far below the load. Scaling such a sliver to the solver's force
+    would put the whole load on a few faces, so a counterpart's part of
+    :attr:`solver_pressure` and :attr:`shear` stays zero when the field's normal force
+    from that counterpart (all its faces, inside the image or not) is below
+    ``min_field_share`` (default 10 %) of the solver's normal force from it. The solver
+    outputs per counterpart are still reported. To check a contact, compare
+    :attr:`counterpart_normal_force` (the field in the image) with
+    :attr:`counterpart_solver_force`; a pad with solver force but no field force
+    carries load the images cannot show.
 
     Keep the pixels no smaller than the SDF voxels: each face is splatted at its
     centroid, so finer pixels make the images spiky, although their totals stay right.
@@ -395,9 +404,12 @@ class SensorHydroelasticTactile:
     tractions [Pa] that integrate to contact forces, so the two differ in inputs,
     cost and outputs and are separate classes.
 
-    Pass :meth:`update` the state that was given to
-    :meth:`~newton.CollisionPipeline.collide`: the faces are in world space at that
-    pose, and a later pose would shift them in the image.
+    The image frame and the contact points use the shape poses of the last collision
+    pass (:attr:`~newton.geometry.HydroelasticSDF.PressureFaceData.shape_transform`),
+    the poses at which the faces were written. Solvers such as
+    :class:`~newton.solvers.SolverVBD` and :class:`~newton.solvers.SolverXPBD` change
+    the body poses of their input state during a step, so reading the pads' poses
+    from a state after the step would shift the image.
 
     Memory: the per-counterpart images take ``4 * S * C * H * W`` bytes, with ``C`` the
     largest number of counterparts of one sensor (every hydroelastic shape the
@@ -429,10 +441,10 @@ class SensorHydroelasticTactile:
             )
             observables = solver.observables(kinds=sensor.solver_observable_kinds, contacts=contacts)
 
-            # each step: collide, step, then read the sensor at the collision pose
+            # each step: collide, step, then read the sensor (at the collision poses)
             pipeline.collide(state_0, contacts)
             solver.step(state_0, state_1, control, contacts, dt, observables=observables)
-            sensor.update(state_0, contacts, observables=observables)
+            sensor.update(contacts=contacts, observables=observables)
             state_0, state_1 = state_1, state_0
             pressure = sensor.pressure.numpy()  # (S, 32, 32) [Pa]
     """
@@ -457,6 +469,7 @@ class SensorHydroelasticTactile:
         counterpart_shapes: str | list[str] | re.Pattern[str] | list[int] | None = None,
         max_counterparts: int | None = None,
         max_depth: float = 0.005,
+        min_field_share: float = 0.1,
     ):
         """Initialize SensorHydroelasticTactile.
 
@@ -478,13 +491,20 @@ class SensorHydroelasticTactile:
                 construction fails if a sensor has more.
             max_depth: Faces farther than this from the image plane, along its normal, are
                 ignored [m].
+            min_field_share: Smallest share of the solver's normal force from a
+                counterpart that the pressure field must carry for that counterpart to
+                enter :attr:`solver_pressure` and :attr:`shear`, in [0, 1]. Zero keeps
+                every counterpart with any field force.
 
         Raises:
-            ValueError: If the pipeline keeps no pressure faces, no or duplicate sensing
-                shapes match, a sensing shape is not hydroelastic, a sensor has more than
-                ``max_counterparts`` counterparts, ``max_depth`` is negative, or
+            ValueError: If the pipeline belongs to another model or keeps no pressure
+                faces, no or duplicate sensing shapes match, a sensing shape is not
+                hydroelastic, a sensor has more than ``max_counterparts`` counterparts,
+                ``max_depth`` is negative, ``min_field_share`` is outside [0, 1], or
                 ``image_xform``, ``resolution`` or ``extent`` are malformed.
         """
+        if getattr(collision_pipeline, "model", None) is not model:
+            raise ValueError("The collision pipeline must belong to the sensor's model")
         hydro = getattr(collision_pipeline, "hydroelastic_sdf", None)
         if hydro is None or hydro.get_pressure_faces() is None:
             raise ValueError("SensorHydroelasticTactile needs HydroelasticSDF.Config(output_pressure_faces=True)")
@@ -513,6 +533,8 @@ class SensorHydroelasticTactile:
             raise ValueError(f"extent must be positive, got {extent!r}")
         if not float(max_depth) >= 0.0:
             raise ValueError(f"max_depth must be non-negative, got {max_depth!r}")
+        if not 0.0 <= float(min_field_share) <= 1.0:  # also rejects NaN
+            raise ValueError(f"min_field_share must be in [0, 1], got {min_field_share!r}")
         table = _hydroelastic_counterpart_table(model, collision_pipeline, shapes, counterpart_shapes)
         counterpart_count = int(np.max(np.sum(table >= 0, axis=1))) if table.size else 0
         if max_counterparts is not None and counterpart_count > int(max_counterparts):
@@ -536,6 +558,8 @@ class SensorHydroelasticTactile:
         """Area of one pixel [m²]."""
         self.max_depth = float(max_depth)
         """Largest distance [m] of a rasterized face from the image plane."""
+        self.min_field_share = float(min_field_share)
+        """Smallest share of a counterpart's solver normal force the field must carry for the scaled images."""
         shape_sensor = np.full(model.shape_count, -1, np.int32)
         shape_sensor[shapes] = np.arange(S, dtype=np.int32)
         C = table.shape[1]
@@ -546,6 +570,7 @@ class SensorHydroelasticTactile:
             self._world_to_image = wp.zeros(S, dtype=wp.transform)
             self._slot_normal_force = wp.zeros((S, C, rows, cols), dtype=wp.float32)
             self._moments = wp.zeros((S, C), dtype=wp.vec3)
+            self._slot_field_force = wp.zeros((S, C), dtype=wp.float32)
             self._coefficients = wp.zeros((S, C), dtype=wp.vec4)
             self.counterparts = wp.array(table, dtype=wp.int32)
             """Counterpart shape of each slot, ``-1`` for an empty slot, shape ``(S, C)``, dtype ``int32``."""
@@ -587,7 +612,7 @@ class SensorHydroelasticTactile:
 
     def update(
         self,
-        state: State,
+        state: State | None = None,
         contacts: Contacts | None = None,
         *,
         observables: SolverBase.Observables | None = None,
@@ -597,7 +622,8 @@ class SensorHydroelasticTactile:
         Performs no host synchronization.
 
         Args:
-            state: The state passed to the collision pass (pad poses).
+            state: Not read. The pad and body poses are those of the last collision
+                pass, kept with its faces, so any state (or None) gives the same images.
             contacts: The contacts of that pass, required with ``observables``.
             observables: Solver observables with
                 :attr:`~newton.solvers.SolverBase.Observables.contact_f` for ``contacts``.
@@ -634,14 +660,20 @@ class SensorHydroelasticTactile:
         rows, cols = self.resolution
         half = wp.vec2(0.5 * self.extent[0], 0.5 * self.extent[1])
         d = self._device
-        for array in (self._slot_normal_force, self._moments, self.outside_force, self.counterpart_polar_moment):
+        for array in (
+            self._slot_normal_force,
+            self._moments,
+            self._slot_field_force,
+            self.outside_force,
+            self.counterpart_polar_moment,
+        ):
             array.zero_()
         self.counterpart_solver_force.zero_()
         self.counterpart_solver_torque.zero_()
         wp.launch(
             _image_frames_kernel,
             dim=S,
-            inputs=[state.body_q, model.shape_transform, model.shape_body, self._sensing_shapes, self._image_xform],
+            inputs=[faces.shape_transform, self._sensing_shapes, self._image_xform],
             outputs=[self._world_to_image],
             device=d,
         )
@@ -662,7 +694,7 @@ class SensorHydroelasticTactile:
                 half,
                 self.max_depth,
             ],
-            outputs=[self._slot_normal_force, self.outside_force],
+            outputs=[self._slot_normal_force, self.outside_force, self._slot_field_force],
             device=d,
         )
         if contact_f is not None:
@@ -679,7 +711,8 @@ class SensorHydroelasticTactile:
                     contacts.rigid_contact_offset1,
                     contact_f,
                     torque_is_couple,
-                    state.body_q,
+                    faces.shape_transform,
+                    model.shape_transform,
                     model.body_com,
                     model.shape_body,
                     self._shape_sensor,
@@ -720,6 +753,8 @@ class SensorHydroelasticTactile:
                 self.counterpart_solver_force,
                 self.counterpart_solver_torque,
                 0.01 * self.pixel_area,
+                self._slot_field_force,
+                self.min_field_share,
             ],
             outputs=[self.counterpart_normal_torque, self._coefficients],
             device=d,

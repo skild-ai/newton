@@ -561,12 +561,20 @@ class HydroelasticSDF:
         """Fraction of the face contact buffer estimate to allocate for the pressure faces
         when ``output_pressure_faces`` is True. Range: (0, 1].
 
-        The estimate, ``2 * buffer_mult_contact`` faces per iso-voxel of capacity, bounds
-        what any scene can write and is far above what scenes write in practice: a pad
-        pressed flat over its whole 24 x 24 mm face wrote 2.1 % of it, a sphere or a cube
-        pressed into a pad 0.1 to 0.2 %. Faces past the buffer are dropped and the
-        pipeline warns periodically; raise this fraction, or ``buffer_mult_contact``,
-        when :attr:`PressureFaceData.count` exceeds :attr:`PressureFaceData.capacity`.
+        The estimate is ``2 * buffer_mult_contact`` faces per iso-voxel of capacity. It is
+        not a hard bound: marching cubes emits up to 5 faces per voxel, so only
+        ``5 * buffer_mult_contact`` faces per voxel of capacity would be one. In practice
+        the voxels a scene uses are far fewer than the capacity: a pad pressed flat over
+        its whole 24 x 24 mm face wrote 2.1 % of the estimate, a sphere or a cube pressed
+        into a pad 0.1 to 0.2 %. Faces past the buffer are dropped and the pipeline warns
+        periodically; raise this fraction, or ``buffer_mult_contact``, when
+        :attr:`PressureFaceData.count` exceeds :attr:`PressureFaceData.capacity`.
+
+        With ``deterministic=wp.DeterministicMode.RUN_TO_RUN`` the iso-voxel capacity is
+        capped at 419,430 voxels and does not grow with the world count. At the default
+        fraction and ``buffer_mult_contact = 1`` the buffer then holds at most 41,943
+        faces, whatever the number of worlds. Scenes with many worlds need a larger
+        fraction; check the face count against the capacity.
         Only applied when ``output_pressure_faces`` is True.
 
         .. experimental::
@@ -633,6 +641,10 @@ class HydroelasticSDF:
         (the pipeline also warns about it periodically)."""
         capacity: int
         """Buffer size."""
+        shape_transform: wp.array[wp.transform]
+        """World transform of each shape in the pass that wrote the faces, shape ``(shape_count,)``.
+        The faces are in world space at these poses, which can differ from the state a solver
+        step leaves behind."""
 
     def __init__(
         self,
@@ -775,7 +787,12 @@ class HydroelasticSDF:
                 else 0
             )
             self._pressure_face_capacity = n_faces
-            self._pressure_face_count = wp.zeros((1,), dtype=wp.int32)
+            # Empty when the option is off. Only the face writes (compiled out when off), the
+            # counter reset, the overflow poll and get_pressure_faces() use these, all with the option on.
+            on = config.output_pressure_faces
+            self._pressure_face_count = wp.zeros((1 if on else 0,), dtype=wp.int32)
+            # World transform of each shape in the pass that wrote the faces.
+            self._pressure_face_shape_transform = wp.zeros((n_shapes if on else 0,), dtype=wp.transform)
             self._pressure_face_point = wp.empty((n_faces,), dtype=wp.vec3f)
             self._pressure_face_normal = wp.empty((n_faces,), dtype=wp.vec3f)
             self._pressure_face_area = wp.empty((n_faces,), dtype=wp.float32)
@@ -1031,6 +1048,7 @@ class HydroelasticSDF:
             shape_pair=self._pressure_face_shape_pair,
             count=self._pressure_face_count,
             capacity=self._pressure_face_capacity,
+            shape_transform=self._pressure_face_shape_transform,
         )
 
     def launch(
@@ -1342,6 +1360,8 @@ class HydroelasticSDF:
             shape_voxel_resolution = self._empty_vec3i
         if self.config.output_pressure_faces:
             self._pressure_face_count.zero_()
+            # The faces are written in world space at these poses; keep them with the faces.
+            wp.copy(self._pressure_face_shape_transform, shape_transform)
 
         wp.launch(
             kernel=self.generate_contacts_kernel,
