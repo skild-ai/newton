@@ -139,6 +139,7 @@ def _launch_contact_allocator(
             wp.zeros((1,), dtype=wp.int32, device=device),
             wp.zeros((1,), dtype=wp.float32, device=device),
             wp.zeros((1,), dtype=wp.float32, device=device),
+            wp.zeros((1,), dtype=wp.float32, device=device),
             0,
             wp.zeros((1,), dtype=wp.float32, device=device),
             0,
@@ -217,6 +218,7 @@ def _launch_articulation_pair_contact_allocator(
             _disabled_patches(device),
             AngularFrictionStatus(),
             wp.zeros((1,), dtype=wp.int32, device=device),
+            wp.zeros((1,), dtype=wp.float32, device=device),
             wp.zeros((1,), dtype=wp.float32, device=device),
             wp.zeros((1,), dtype=wp.float32, device=device),
             0,
@@ -471,6 +473,7 @@ def _launch_dense_contact_builders(
             body_q,
             patches,
             *anchors,
+            0,
         ],
         outputs=[serial],
         device=device,
@@ -546,6 +549,7 @@ def _launch_dense_contact_builders(
             0,  # restitution_combine
             None,
             wp.full((3,), wp.inf, dtype=wp.float32, device=device),
+            wp.zeros((2,), dtype=wp.float32, device=device),  # articulated_mu_rolling
         ],
         outputs=list(metadata.values()),
         device=device,
@@ -4769,8 +4773,9 @@ def test_nesterov_momentum_keeps_a_large_mimic_star_stable(test, device):
 
     # Two followers make no star. Eight followers of a 50 kg leader are diagonally dominant and keep per-sweep momentum.
     test.assertFalse(SolverSteel(build_star(3), nesterov_momentum=True)._symmetric_momentum)
-    test.assertFalse(SolverSteel(build_star(9, leader_mass=50.0), nesterov_momentum=True)._symmetric_momentum)
-    test.assertTrue(SolverSteel(build_star(9), nesterov_momentum=True)._symmetric_momentum)
+    for leader_mass, flags in ((50.0, [0]), (0.5, [1])):
+        solver = SolverSteel(build_star(9, leader_mass=leader_mass), nesterov_momentum=True)
+        test.assertEqual(solver._world_symmetric_momentum.numpy().tolist(), flags)
 
 
 def test_nesterov_momentum_keeps_a_split_mimic_star_stable(test, device):
@@ -4966,6 +4971,63 @@ def test_nesterov_momentum_mimic_coupling_includes_armature(test, device):
     # 1e-3 kg m^2 follower armature raises the cosine to 0.6.
     test.assertEqual(star_flags(0.0), [0])
     test.assertEqual(star_flags(1.0e-3), [1])
+
+
+def test_nesterov_momentum_mimic_coupling_follows_notified_inertia(test, device):
+    """Re-pair a world after an eager notification makes its mimic rows strongly coupled, and unpair it again."""
+    inertia = wp.mat33(np.eye(3, dtype=np.float32) * 1.0e-3)
+
+    def build(equality: bool):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+        joints = []
+        # A 2 g leader with 50 kg of armature, and three 1 kg followers.
+        for mass, armature in ((0.002, 50.0), (1.0, 0.0), (1.0, 0.0), (1.0, 0.0)):
+            link = builder.add_link(mass=mass, inertia=inertia, lock_inertia=True)
+            joints.append(builder.add_joint_prismatic(parent=-1, child=link, axis=(1.0, 0.0, 0.0), armature=armature))
+        builder.add_articulation(joints)
+        for joint in joints[1:]:
+            if equality:
+                newton.solvers.mujoco.add_equality_joint(builder, joint, joints[0])
+            else:
+                builder.set_joint_mimic(joint, joints[0])
+        return builder.finalize(device=device)
+
+    def run(model, solver, steps: int) -> float:
+        s0, s1 = model.state(), model.state()
+        s0.joint_qd.assign(np.full(4, 4.8333, dtype=np.float32))
+        newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+        control = model.control()
+        control.joint_f.assign(np.array([0.0, -145.0, 140.0, 5.0], dtype=np.float32))
+        for _ in range(steps):
+            solver.step(s0, s1, control, None, 1.0 / 60.0)
+            s0, s1 = s1, s0
+        qd = s0.joint_qd.numpy().astype(np.float64)
+        return float(np.max(np.abs(qd[1:] - qd[0])))
+
+    def flags(model, solver, equality: bool) -> list[int]:
+        # Joint-equality worlds are flagged during a step.
+        run(model, solver, 1 if equality else 0)
+        return solver._world_symmetric_momentum.numpy().tolist()
+
+    for equality in (False, True):
+        with test.subTest(equality=equality):
+            model = build(equality)
+            solver = SolverSteel(model, iterations=8, nesterov_momentum=True)
+            test.assertEqual(flags(model, solver, equality), [0])
+            # After each edit the notified solver selects the schedule of a solver built on the edited model.
+            model.joint_armature.zero_()
+            solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES)
+            test.assertEqual(flags(model, solver, equality), [1])
+            test.assertEqual(flags(model, SolverSteel(model, iterations=8, nesterov_momentum=True), equality), [1])
+            if not equality:
+                # Per-sweep momentum reaches hundreds of m/s on this star by step 960.
+                test.assertLess(run(model, solver, 960), 1.0)
+            model.body_mass.assign(np.array([50.0, 1.0, 1.0, 1.0], dtype=np.float32))
+            model.body_inv_mass.assign(np.array([0.02, 1.0, 1.0, 1.0], dtype=np.float32))
+            solver.notify_model_changed(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
+            test.assertEqual(flags(model, solver, equality), [0])
+            test.assertEqual(flags(model, SolverSteel(model, iterations=8, nesterov_momentum=True), equality), [0])
 
 
 def test_nesterov_momentum_mimic_star_is_per_world(test, device):
@@ -5258,6 +5320,7 @@ for _name in (
     "test_nesterov_momentum_mimic_coupling_tolerates_a_singular_mass_matrix",
     "test_nesterov_momentum_keeps_small_coupled_mimic_stars_stable",
     "test_nesterov_momentum_mimic_coupling_includes_armature",
+    "test_nesterov_momentum_mimic_coupling_follows_notified_inertia",
     "test_nesterov_momentum_mimic_star_is_per_world",
     "test_nesterov_momentum_tracks_runtime_equality_enabled",
     "test_nesterov_momentum_deferred_rebuild_cadence_is_per_world",
