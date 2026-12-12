@@ -2484,8 +2484,8 @@ Shape material properties control contact resolution. Configure via :class:`~Mod
      - :attr:`~Model.shape_material_mu`
    * - ``mu_static``
      - Coefficient of static (break-away) friction; ``None`` keeps a single
-       coefficient (``mu``), and a value below ``mu`` is rejected. Not used by
-       any built-in solver yet.
+       coefficient (``mu``), and a value below ``mu`` is rejected. Used by
+       :class:`~newton.solvers.SolverSteel` with ``stick_slip_friction=True``.
      - None
      - :attr:`~ModelBuilder.ShapeConfig.mu_static`
      - :attr:`~Model.shape_material_mu_static`

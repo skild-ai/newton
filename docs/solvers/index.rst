@@ -242,10 +242,12 @@ formulation.
   the LOX backend of :class:`~newton.solvers.SolverKamino`, and the free-body
   contacts of :class:`~newton.solvers.SolverSteel` (larger of the two shapes),
   on contacts whose ``friction_mode`` enables them.
-- ``mu_static``: stored as :attr:`~newton.Model.shape_material_mu_static` and
-  carried into :class:`~newton.solvers.SolverKamino`'s material tables, but no
-  built-in solver distinguishes static from dynamic friction in its contact
-  model yet; all of them use ``mu``.
+- ``mu_static``: stored as :attr:`~newton.Model.shape_material_mu_static`.
+  :class:`~newton.solvers.SolverSteel` with the experimental
+  ``stick_slip_friction=True`` bounds sticking friction-patch anchors by it and
+  sliding ones by ``mu``; it is off by default. :class:`~newton.solvers.SolverKamino`
+  carries it into its material tables but uses ``mu`` in its contact model, as
+  the other solvers do.
 - ``kh``: consumed by hydroelastic contact generation for Newton-generated
   contacts used by :class:`~newton.solvers.SolverFeatherstone`,
   :class:`~newton.solvers.SolverSemiImplicit`, and

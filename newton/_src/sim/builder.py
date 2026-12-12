@@ -1352,7 +1352,8 @@ class ModelBuilder:
         """The coefficient of static friction [dimensionless], the break-away threshold for sticking
         contacts. ``None`` uses :attr:`mu` (no static/dynamic distinction); a set value must not be
         below :attr:`mu`, so code that overrides :attr:`mu` alone has to resolve this field as well.
-        No built-in solver models stick-slip friction yet; the value is stored for solvers that do."""
+        :class:`~newton.solvers.SolverSteel` models stick-slip friction on its friction patches when constructed
+        with ``stick_slip_friction=True``; otherwise the built-in solvers use :attr:`mu` alone."""
         restitution: float = 0.0
         """The coefficient of restitution.
 
