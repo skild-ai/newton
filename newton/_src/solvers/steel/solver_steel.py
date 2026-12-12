@@ -8736,12 +8736,15 @@ class SolverSteel(SolverBase, CouplingInterface):
         response_dof_total = np.zeros(body_count, dtype=np.int64)
         mask64 = np.zeros(body_count, dtype=np.uint64)
         one = np.uint64(1)
-        # No chain of a well-formed model is longer than its articulation; past that, look for a cycle.
-        cycle_check_level = int(np.max(joint_end - starts, initial=0)) + 1
+        # No chain of a well-formed model is longer than its articulation; the first one that is prompts a
+        # single search for cycles.
+        chain_limit = (joint_end - starts)[body_to_articulation[bodies]]
+        cycles_ruled_out = False
         for level in range(model.joint_count + 1):
             if not bodies.size:
                 break
-            if level == cycle_check_level:
+            if not cycles_ruled_out and (chain_limit <= level).any():
+                cycles_ruled_out = True
                 # Joints whose ancestor chain never ends, by pointer doubling.
                 endless = joint_ancestor.astype(np.int64)
                 for _ in range(int(model.joint_count).bit_length() + 1):
@@ -8764,7 +8767,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             ancestor_joint = joint_ancestor[ancestor_joint].astype(np.int64)
             alive = ancestor_joint >= 0
             if not alive.all():
-                bodies, ancestor_joint = bodies[alive], ancestor_joint[alive]
+                bodies, ancestor_joint, chain_limit = bodies[alive], ancestor_joint[alive], chain_limit[alive]
                 response_start, response_end = response_start[alive], response_end[alive]
         else:
             self._raise_cyclic_ancestry(int(bodies[0]), body_to_joint, body_to_articulation, joint_ancestor)

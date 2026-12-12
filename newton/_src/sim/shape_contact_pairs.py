@@ -61,8 +61,9 @@ class _ShapeContactPairs:
     def _candidate_filters(self, retain: bool) -> tuple[np.ndarray, np.ndarray]:
         """Filter pairs that would collide if both shapes were active; independent of the active mask.
 
-        ``retain`` keeps the result for later calls. Only masked counts ask for that: they come
-        in batches, while a model that never requests one should not hold the decoded pairs.
+        ``retain`` keeps the result for later calls. Only the cached masked counts of
+        :func:`_shape_contact_pair_counts` ask for that: they come in batches, while a model
+        that never requests one should not hold the decoded pairs.
         """
         # Cached outside the instance: recordings serialize the instance attributes.
         cached = _CANDIDATE_FILTERS.get(self)
@@ -98,8 +99,12 @@ class _ShapeContactPairs:
         *,
         categories: np.ndarray | None = None,
         weights: np.ndarray | None = None,
+        retain_filters: bool = False,
     ) -> np.ndarray:
-        """Count pairs or sum symmetric category weights without enumerating pairs."""
+        """Count pairs or sum symmetric category weights without enumerating pairs.
+
+        ``retain_filters`` keeps the decoded filter pairs for later counts under other masks.
+        """
         active = self._active(shape_mask)
         indices = np.flatnonzero(active)
         counts = np.zeros(self.world_count + 1, dtype=np.int64)
@@ -164,7 +169,7 @@ class _ShapeContactPairs:
                 cross = np.sum(weighted[valid] * hist[globals_][clipped[valid]], axis=1)
                 np.add.at(values, rows[valid], coefficients[valid] * cross)
         np.add.at(counts, context_slots, np.where(context_owners == 0, values, -values))
-        first, second = self._active_filters(active, retain=shape_mask is not None)
+        first, second = self._active_filters(active, retain=retain_filters)
         np.subtract.at(
             counts,
             np.maximum(self.shape_world[first], self.shape_world[second]) + 1,
@@ -511,7 +516,7 @@ def _shape_contact_pair_counts(model: Model | ModelView, *, shape_mask: np.ndarr
                 counts = np.bincount(np.max(worlds[pairs], axis=1) + 1, minlength=model.world_count + 1)
     else:
         topology = _shape_contact_pair_topology(model)
-        counts = topology.counts if shape_mask is None else topology.count_pairs(shape_mask)
+        counts = topology.counts if shape_mask is None else topology.count_pairs(shape_mask, retain_filters=True)
     counts.setflags(write=False)
     if cache is not None:
         cache[key] = counts
