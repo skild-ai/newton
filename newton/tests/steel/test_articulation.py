@@ -5526,7 +5526,10 @@ def test_tumbling_revolute_closure_keeps_out_of_plane_error_out_of_plane(test, d
         return worst
 
     reference = worst_in_plane(0.0)
-    test.assertLess(worst_in_plane(dn), reference + 1.0e-3 * _BETA * dn)
+    # The misses are float32 rounding of anchors about 0.4 m out: the reference alone varies by 1.6e-8 m between
+    # runs, so allow two float32 steps at 0.4 m (6e-8 m) on top. A leak of dn is orders of magnitude larger.
+    float32_floor = 2.0 * float(np.spacing(np.float32(0.4)))
+    test.assertLess(worst_in_plane(dn), reference + 1.0e-3 * _BETA * dn + float32_floor)
     test.assertGreater(worst_in_plane(dn, closure_row_basis="world"), 10.0 * _BETA * dn)
 
 
