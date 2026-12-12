@@ -5005,25 +5005,29 @@ def test_nesterov_momentum_mimic_coupling_follows_notified_inertia(test, device)
         qd = s0.joint_qd.numpy().astype(np.float64)
         return float(np.max(np.abs(qd[1:] - qd[0])))
 
+    def flags(model, solver, equality: bool) -> list[int]:
+        # Joint-equality worlds are flagged during a step.
+        run(model, solver, 1 if equality else 0)
+        return solver._world_symmetric_momentum.numpy().tolist()
+
     for equality in (False, True):
         with test.subTest(equality=equality):
             model = build(equality)
             solver = SolverSteel(model, iterations=8, nesterov_momentum=True)
-            steps = 1 if equality else 0
-            run(model, solver, steps)
-            test.assertEqual(solver._world_symmetric_momentum.numpy().tolist(), [0])
+            test.assertEqual(flags(model, solver, equality), [0])
+            # After each edit the notified solver selects the schedule of a solver built on the edited model.
             model.joint_armature.zero_()
             solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES)
-            run(model, solver, steps)
-            test.assertEqual(solver._world_symmetric_momentum.numpy().tolist(), [1])
+            test.assertEqual(flags(model, solver, equality), [1])
+            test.assertEqual(flags(model, SolverSteel(model, iterations=8, nesterov_momentum=True), equality), [1])
             if not equality:
                 # Per-sweep momentum reaches hundreds of m/s on this star by step 960.
                 test.assertLess(run(model, solver, 960), 1.0)
             model.body_mass.assign(np.array([50.0, 1.0, 1.0, 1.0], dtype=np.float32))
             model.body_inv_mass.assign(np.array([0.02, 1.0, 1.0, 1.0], dtype=np.float32))
             solver.notify_model_changed(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
-            run(model, solver, steps)
-            test.assertEqual(solver._world_symmetric_momentum.numpy().tolist(), [0])
+            test.assertEqual(flags(model, solver, equality), [0])
+            test.assertEqual(flags(model, SolverSteel(model, iterations=8, nesterov_momentum=True), equality), [0])
 
 
 def test_nesterov_momentum_mimic_star_is_per_world(test, device):
