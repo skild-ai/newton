@@ -1504,6 +1504,12 @@ For hydroelastic and SDF-based contacts, use :class:`~geometry.HydroelasticSDF.C
    * - ``anchor_contact``
      - Adds an anchor contact at the center of pressure for each normal bin to better preserve moments.
        Default: False.
+   * - ``speculative_stiffness``
+     - Activation stiffness of speculative contacts (:class:`~geometry.HydroelasticSDF.SpeculativeStiffness`).
+       ``CONSTANT`` uses a fixed activation area of 0.01 m\ :sup:`2`; ``PATCH`` gives every speculative
+       contact of a pair that already has penetrating contacts its own face area, and a grazing
+       penetrating contact the face-area stiffness instead of zero, so a compliant contact
+       law settles where the pressure integral balances the load. Experimental. Default: ``CONSTANT``.
 
 .. _Shape Configuration:
 
@@ -2317,7 +2323,9 @@ Hydroelastic contacts use the same three margin-and-gap bands described in
 Contacts in the gap region are speculative. Their separation is nonnegative,
 so they do not produce force in the current state. Newton assigns them a contact
 stiffness from the two materials' hydroelastic stiffness and a fixed
-activation area of 0.01 m\ :sup:`2`.
+activation area of 0.01 m\ :sup:`2`. With ``speculative_stiffness=SpeculativeStiffness.PATCH``,
+every speculative contact of a pair that already has penetrating contacts uses its own face area
+instead.
 
 To recover the closest equivalent of the earlier geometric-surface behavior,
 set both ``margin=0.0`` and ``gap=0.0`` on the participating shapes. This is a

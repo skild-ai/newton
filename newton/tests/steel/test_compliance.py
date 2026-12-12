@@ -309,6 +309,79 @@ def test_runtime_shape_restitution_is_rejected(test, device):
             test.assertTrue(np.isfinite(states[0].body_q.numpy()).all())
 
 
+def _hydro_box_rest_depth(device, speculative_stiffness, load=2.0, kh=1.0e8, steps=360, mass=0.02):
+    """Press a free 10 mm hydroelastic cube of ``mass`` [kg] onto a fixed hydroelastic pad; return its rest depth [m].
+
+    The load [N] ramps over the first third of the steps. Both shapes have stiffness ``kh`` [N/m^3], so
+    the pair's linear pressure law is ``p = (kh / 2) * d`` and the field balances the load at
+    ``d = load / ((kh / 2) * A)`` with ``A`` the 1e-4 m^2 cube face.
+    """
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    cfg = newton.ModelBuilder.ShapeConfig(
+        density=1000.0,
+        mu=0.8,
+        is_hydroelastic=True,
+        kh=kh,
+        gap=0.002,
+        sdf_max_resolution=64,
+        sdf_narrow_band_range=(-0.01, 0.01),
+        sdf_padding=0.005,
+    )
+    builder.add_shape_box(
+        -1, xform=wp.transform((0.0, 0.0, -0.005), wp.quat_identity()), hx=0.015, hy=0.015, hz=0.005, cfg=cfg
+    )
+    body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.005), wp.quat_identity()))
+    builder.add_shape_box(body, hx=0.005, hy=0.005, hz=0.005, cfg=cfg)
+    builder.body_mass[body] = mass
+    builder.body_inv_mass[body] = 1.0 / mass
+    inertia = mass * 0.01**2 / 6.0  # solid 10 mm cube
+    builder.body_inertia[body] = wp.mat33(np.eye(3) * inertia)
+    builder.body_inv_inertia[body] = wp.mat33(np.eye(3) / inertia)
+    model = builder.finalize(device=device)
+    pipeline = newton.CollisionPipeline(
+        model,
+        rigid_contact_max=4096,
+        sdf_hydroelastic_config=HydroelasticSDF.Config(
+            reduce_contacts=True, speculative_stiffness=speculative_stiffness
+        ),
+    )
+    solver = SolverSteel(model, contact_compliance=True, friction_anchor_beta=0.0, free_body_constraint_max=8192)
+    contacts = pipeline.contacts()
+    states = [model.state(), model.state()]
+    control = model.control()
+    force = np.zeros((1, 6), np.float32)
+    depths = []
+    for step in range(steps):
+        force[0, 2] = -load * min(1.0, 3.0 * step / steps)
+        states[0].body_f.assign(force)
+        pipeline.collide(states[0], contacts)
+        solver.step(states[0], states[1], control, contacts, 1.0 / 240.0)
+        states.reverse()
+        depths.append(0.005 - float(states[0].body_q.numpy()[0, 2]))
+    # mean over the last sixth, past the ramp
+    return float(np.mean(depths[-steps // 6 :])), load / (0.5 * kh * 1.0e-4)
+
+
+def test_hydro_speculative_stiffness_rest_depth(test, device):
+    """Settle a compliant hydroelastic contact at the field's depth only with ``"patch"`` speculative stiffness."""
+    depth, field_depth = _hydro_box_rest_depth(device, HydroelasticSDF.SpeculativeStiffness.CONSTANT)
+    # The 0.01 m^2 speculative layer holds the cube at first touch, far above the field's depth.
+    test.assertLess(depth, 0.1 * field_depth)
+    # The SDF rounds the cube's edges, so its pressed area is a little below A and it sinks up to ~17 % deeper.
+    depth, field_depth = _hydro_box_rest_depth(device, HydroelasticSDF.SpeculativeStiffness.PATCH)
+    np.testing.assert_allclose(depth, field_depth, rtol=0.2)
+    # A light load on a heavier cube: it came to rest at first touch on grazing contacts that exported zero
+    # stiffness, which a compliant solver treats as rigid; PATCH gives them their face-area stiffness.
+    depth, field_depth = _hydro_box_rest_depth(
+        device, HydroelasticSDF.SpeculativeStiffness.CONSTANT, load=1.0, kh=2.4e8, mass=0.5
+    )
+    test.assertLess(depth, 0.1 * field_depth)
+    depth, field_depth = _hydro_box_rest_depth(
+        device, HydroelasticSDF.SpeculativeStiffness.PATCH, load=1.0, kh=2.4e8, mass=0.5
+    )
+    np.testing.assert_allclose(depth, field_depth, rtol=0.2)
+
+
 class TestContactComplianceIntegration(unittest.TestCase):
     """Gate the experimental compliance against the dense and free-body contact rows."""
 
@@ -329,6 +402,7 @@ for _fn in (
     test_explicit_patch_compliance_conflict_fails_before_step,
     test_shape_restitution_is_rejected,
     test_runtime_shape_restitution_is_rejected,
+    test_hydro_speculative_stiffness_rest_depth,
 ):
     add_function_test(TestContactComplianceIntegration, _fn.__name__, _fn, devices=devices)
 

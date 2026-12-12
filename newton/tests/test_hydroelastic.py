@@ -2834,6 +2834,109 @@ class TestHydroelastic(unittest.TestCase):
 
 # --- Register tests ---
 
+
+def _pad_and_box(device, overlap=2.0e-4):
+    """A fixed hydroelastic pad and a 10 mm cube that sinks ``overlap`` [m] into it, so the pair has
+    penetrating faces surrounded by speculative ones."""
+    builder = newton.ModelBuilder()
+    cfg = newton.ModelBuilder.ShapeConfig(
+        is_hydroelastic=True, kh=1.0e8, gap=0.002, sdf_max_resolution=64, sdf_narrow_band_range=(-0.01, 0.01)
+    )
+    builder.add_shape_box(
+        -1, xform=wp.transform((0.0, 0.0, -0.005), wp.quat_identity()), hx=0.015, hy=0.015, hz=0.005, cfg=cfg
+    )
+    body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.005 - overlap), wp.quat_identity()))
+    builder.add_shape_box(body, hx=0.005, hy=0.005, hz=0.005, cfg=cfg)
+    model = builder.finalize(device=device)
+    return model, model.state()
+
+
+def _deterministic_contacts(model, state, deterministic=True, **config):
+    """Collide once; return contact arrays and each contact's separation [m]."""
+    pipeline = newton.CollisionPipeline(
+        model,
+        rigid_contact_max=4096,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN if deterministic else wp.DeterministicMode.NOT_GUARANTEED,
+        sdf_hydroelastic_config=HydroelasticSDF.Config(reduce_contacts=True, **config),
+    )
+    contacts = pipeline.contacts()
+    pipeline.collide(state, contacts)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    names = ("rigid_contact_shape0", "rigid_contact_point0", "rigid_contact_normal", "rigid_contact_stiffness")
+    out = {name: getattr(contacts, name).numpy()[:count] for name in names}
+    shape_body = model.shape_body.numpy()
+    body_q = state.body_q.numpy()
+
+    def world(points, shapes):
+        result = points.copy()
+        for i, shape in enumerate(shapes):
+            body = shape_body[shape]
+            if body >= 0:
+                xform = wp.transform(wp.vec3(*body_q[body, :3]), wp.quat(*body_q[body, 3:]))
+                result[i] = np.array(wp.transform_point(xform, wp.vec3(*points[i])))
+        return result
+
+    p0 = world(contacts.rigid_contact_point0.numpy()[:count], contacts.rigid_contact_shape0.numpy()[:count])
+    p1 = world(contacts.rigid_contact_point1.numpy()[:count], contacts.rigid_contact_shape1.numpy()[:count])
+    out["separation"] = np.einsum("ij,ij->i", out["rigid_contact_normal"], p1 - p0)
+    return out
+
+
+def test_speculative_stiffness_default_is_constant(test, device):
+    """Pin speculative contacts to the fixed activation stiffness by default, also next to penetration."""
+    model, state = _pad_and_box(device)
+    contacts = _deterministic_contacts(model, state)
+    speculative = contacts["separation"] >= 0.0
+    test.assertTrue(speculative.any())
+    test.assertTrue((~speculative).any())
+    k_eff = 0.5e8  # series combination of two 1e8 N/m^3 shapes
+    np.testing.assert_allclose(contacts["rigid_contact_stiffness"][speculative], 1.0e-2 * k_eff, rtol=1.0e-5)
+    with test.assertRaisesRegex(ValueError, "speculative_stiffness"):
+        HydroelasticSDF.Config(speculative_stiffness="area")
+    with test.assertRaisesRegex(ValueError, "reduce_contacts"):
+        HydroelasticSDF.Config(speculative_stiffness="patch", reduce_contacts=False)
+    config = HydroelasticSDF.Config(speculative_stiffness=HydroelasticSDF.SpeculativeStiffness.PATCH)
+    config.reduce_contacts = False  # changed after construction: rejected where the config is used
+    with test.assertRaisesRegex(ValueError, "reduce_contacts"):
+        newton.CollisionPipeline(model, sdf_hydroelastic_config=config)
+
+
+def test_speculative_stiffness_patch(test, device):
+    """Give every speculative contact of a pressing pair its face-area stiffness, in both determinism modes."""
+    model, state = _pad_and_box(device)
+    patch = HydroelasticSDF.SpeculativeStiffness.PATCH
+    k_eff = 0.5e8  # series combination of two 1e8 N/m^3 shapes
+    # A marching-cubes triangle is at most a diagonal cross-section of a voxel of the finer grid it was cut from.
+    sdf_index = model._shape_sdf_index.numpy()
+    voxel_size = model._texture_sdf_data.numpy()["voxel_size"]
+    voxel = max(float(np.max(voxel_size[sdf_index[shape]])) for shape in range(2))
+    area_max = np.sqrt(2.0) * voxel**2
+
+    constant = _deterministic_contacts(model, state)
+    lowered = _deterministic_contacts(model, state, speculative_stiffness=patch)
+    again = _deterministic_contacts(model, state, speculative_stiffness=patch)
+    for name, values in lowered.items():
+        np.testing.assert_array_equal(values, again[name], err_msg=name)
+    np.testing.assert_array_equal(constant["rigid_contact_point0"], lowered["rigid_contact_point0"])
+    speculative = constant["separation"] >= 0.0
+    test.assertTrue(speculative.any())
+    test.assertTrue((~speculative).any())
+    k_constant = constant["rigid_contact_stiffness"]
+    k_patch = lowered["rigid_contact_stiffness"]
+    np.testing.assert_array_equal(k_patch[~speculative], k_constant[~speculative])
+    # The pair penetrates, so exactly the speculative contacts drop to (face area) * k_eff.
+    np.testing.assert_array_equal(k_patch < k_constant, speculative)
+    test.assertTrue(np.all(k_patch[speculative] > 0.0))
+    test.assertTrue(np.all(k_patch[speculative] <= area_max * k_eff))
+
+    # Without determinism the contact set can vary between runs; check the same law on one run.
+    lowered = _deterministic_contacts(model, state, deterministic=False, speculative_stiffness=patch)
+    speculative = lowered["separation"] >= 0.0
+    test.assertTrue(speculative.any())
+    test.assertTrue(np.all(lowered["rigid_contact_stiffness"][speculative] > 0.0))
+    test.assertTrue(np.all(lowered["rigid_contact_stiffness"][speculative] <= area_max * k_eff))
+
+
 add_function_test(
     TestHydroelastic,
     "test_hydroelastic_contact_band_boundaries",
@@ -3872,6 +3975,19 @@ add_function_test(
     test_hydroelastic_traversal_buffers_have_headroom,
     devices=cuda_devices,
     check_output=False,
+)
+
+add_function_test(
+    TestHydroelastic,
+    "test_speculative_stiffness_default_is_constant",
+    test_speculative_stiffness_default_is_constant,
+    devices=cuda_devices,
+)
+add_function_test(
+    TestHydroelastic,
+    "test_speculative_stiffness_patch",
+    test_speculative_stiffness_patch,
+    devices=cuda_devices,
 )
 
 
