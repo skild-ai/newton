@@ -413,6 +413,46 @@ def test_mf_classify_and_compact_tiled_parity(test, device):
             test.assertEqual(int(r2a_out[w, row_idx]), -1)
 
 
+def test_small_dense_solve_parity(test, device):
+    """Check both substitutions, permuted DOF offsets, zero diagonals and additive adjoints."""
+    rng = np.random.default_rng(77)
+    for n in (16, 35, 48):
+        groups = 3
+        matrix = rng.normal(size=(groups, n, n)).astype(np.float32)
+        lower = np.linalg.cholesky(matrix @ matrix.transpose(0, 2, 1) + np.eye(n) * 2).astype(np.float32)
+        lower[1, n // 2, n // 2] = 0
+        order = wp.array(np.array([1, 2, 0], dtype=np.int32), device=device)
+        starts = wp.array(np.arange(groups, dtype=np.int32) * (n + 2), device=device)
+        factor = wp.array(lower, device=device)
+        shape = groups * (n + 2)
+        rhs, grad = [wp.array(rng.normal(size=shape).astype(np.float32), device=device) for _ in range(2)]
+        base = wp.full(shape, 3.0, dtype=float, device=device)
+        actual = wp.clone(base)
+        wp.launch(
+            steel_diff._solve_dense,
+            dim=groups,
+            inputs=[factor, order, starts, n, rhs, wp.empty_like(rhs)],
+            outputs=[base],
+            device=device,
+        )
+        wp.launch(
+            rows_adj.solve_small,
+            dim=groups * 32,
+            block_dim=32,
+            inputs=[factor, rhs, None, order, starts, n],
+            outputs=[None, None, None, None, actual],
+            device=device,
+        )
+        np.testing.assert_array_equal(actual.numpy(), base.numpy())
+        inputs = [factor, rhs, grad, order, starts, n]
+        reference = [wp.zeros((groups, n), dtype=float, device=device) for _ in range(4)] + [wp.clone(base)]
+        result = [wp.clone(v) for v in reference]
+        wp.launch(rows_adj.dense_solve_adjoint_rows, dim=groups, inputs=inputs, outputs=reference, device=device)
+        wp.launch(rows_adj.solve_small, dim=groups * 32, block_dim=32, inputs=inputs, outputs=result, device=device)
+        for expected, got in zip(reference, result, strict=True):
+            np.testing.assert_array_equal(got.numpy(), expected.numpy())
+
+
 def test_hinv_jt_adjoint_sparse_y_bar_parity(test, device):
     """Early-skip of zero Y_bar rows zeroes U/Wt properly and matches exact analytical J_bar and L_bar."""
     n_arts, rows, n = 2, 16, 6
@@ -1133,6 +1173,13 @@ add_function_test(
     "test_contact_island_finalize_torsion_preserves_independent_islands",
     test_contact_island_finalize_torsion_preserves_independent_islands,
     devices=devices,
+)
+
+add_function_test(
+    TestSteelDifferentiableBwdOpt,
+    "test_small_dense_solve_parity",
+    test_small_dense_solve_parity,
+    devices=[d for d in devices if d.is_cuda],
 )
 
 if __name__ == "__main__":

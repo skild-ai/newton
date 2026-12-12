@@ -503,3 +503,85 @@ def composite_inertia_adjoint(
     for e in range(start, end):
         total += body_I_c_bar[ancestors[e]]
     body_I_s_bar[body] = body_I_s_bar[body] + total
+
+
+# A single 32-thread block stages one small system. Its two RHS columns
+# are independent. Keep each dot product in exactly the serial kernel order.
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+    const int g = tid / 32;
+    const int lane = tid % 32;
+    const int start = starts.data[groups.data[g]];
+    __shared__ float factor[48 * 48];
+    __shared__ float lo[2][48], hi[2][48];
+    for (int i = lane; i < n*n; i += 32)
+        factor[i] = L.data[g*n*n + i];
+    const int count = (grad.data != nullptr) ? 2 : 1;
+    for (int i = lane; i < n; i += 32) {
+        lo[0][i] = rhs.data[start+i];
+        if (count == 2) lo[1][i] = grad.data[start+i];
+    }
+    __syncwarp();
+    if (lane < count) {
+        for (int i = 0; i < n; ++i) {
+            float v = lo[lane][i];
+            #pragma unroll 4
+            for (int k = 0; k < i; ++k)
+                v -= factor[i*n+k] * lo[lane][k];
+            float d = factor[i*n+i];
+            lo[lane][i] = d != 0.0f ? v / d : 0.0f;
+        }
+        for (int i = n-1; i >= 0; --i) {
+            float v = lo[lane][i];
+            #pragma unroll 4
+            for (int k = i+1; k < n; ++k)
+                v -= factor[k*n+i] * hi[lane][k];
+            float d = factor[i*n+i];
+            hi[lane][i] = d != 0.0f ? v / d : 0.0f;
+        }
+    }
+    __syncwarp();
+    for (int i = lane; i < n; i += 32) {
+        if (count == 1) {
+            out.data[start+i] = hi[0][i];
+        } else {
+            z.data[g*n+i] = lo[0][i];
+            x.data[g*n+i] = hi[0][i];
+            w.data[g*n+i] = lo[1][i];
+            u.data[g*n+i] = hi[1][i];
+            out.data[start+i] += hi[1][i];
+        }
+    }
+#endif
+""")
+def _solve_small_native(
+    tid: int,
+    L: wp.array3d[float],
+    groups: wp.array[int],
+    starts: wp.array[int],
+    n: int,
+    rhs: wp.array[float],
+    grad: wp.array[float],
+    z: wp.array2d[float],
+    x: wp.array2d[float],
+    w: wp.array2d[float],
+    u: wp.array2d[float],
+    out: wp.array[float],
+): ...
+
+
+@wp.kernel
+def solve_small(
+    L: wp.array3d[float],
+    rhs: wp.array[float],
+    grad: wp.array[float],
+    groups: wp.array[int],
+    starts: wp.array[int],
+    n: int,
+    z: wp.array2d[float],
+    x: wp.array2d[float],
+    w: wp.array2d[float],
+    u: wp.array2d[float],
+    out: wp.array[float],
+):
+    _solve_small_native(wp.tid(), L, groups, starts, n, rhs, grad, z, x, w, u, out)

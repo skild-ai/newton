@@ -20,6 +20,7 @@ from newton.tests.steel.test_differentiable import (
     _arm_on_box_inputs,
     _build_arm_on_box_stack,
     _build_box_chain_on_plane,
+    _build_gripper,
     _build_limited_chain,
     _build_slider_on_plane,
     _contact_inputs,
@@ -672,6 +673,65 @@ def test_default_options_run_the_production_forward(test, device):
     test.assertGreater(float(np.abs(result[0].joint_qd.grad.numpy()).max()), 0.0)
 
 
+def test_branch_level_adjoint(test, device):
+    """Compare joint gradients of branched contact chains with and without level scheduling."""
+    model = _build_gripper(device, worlds=2)
+    rng = np.random.default_rng(74)
+    inputs = {
+        "joint_q": model.joint_q.numpy(),
+        "joint_qd": rng.normal(0, 0.015, model.joint_dof_count).astype(np.float32),
+        "joint_f": rng.normal(0, 0.1, model.joint_dof_count).astype(np.float32),
+    }
+    weights = (rng.normal(size=model.joint_coord_count), rng.normal(size=model.joint_dof_count))
+    results = []
+    for ordered in (True, False):
+        solver = _solver(
+            model,
+            {"parallel_tree": True, "iterations": 8},
+            _options(deterministic_adjoint=ordered),
+        )
+        results.append(_loss_gradient(model, solver, inputs, 2, weights))
+        test.assertEqual(bool(solver._differentiable_step._kinematic_levels), not ordered)
+    (expected, contacts, _), (actual, other_contacts, _) = results
+    test.assertEqual(contacts, other_contacts)
+    test.assertGreater(min(contacts), 0)
+    for name in expected:
+        test.assertTrue(np.isfinite(actual[name]).all())
+        np.testing.assert_allclose(actual[name], expected[name], rtol=1e-4, atol=1e-5)
+
+
+def test_detached_body_outputs(test, device):
+    """Preserve body values and joint gradients without recording unused output kinematics."""
+    model = _build_box_chain_on_plane(device)
+    options = {**_CONTACT_OPTIONS, "iterations": 16}
+    inputs = _contact_inputs(model)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64)
+    contacts = pipeline.contacts()
+    results = []
+    for detach in (False, True):
+        solver = _solver(model, options, _options())
+        s0, s1 = model.state(), model.state()
+        s0.joint_q.assign(inputs["joint_q"])
+        s0.joint_qd.assign(inputs["joint_qd"])
+        newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+        pipeline.collide(s0, contacts)
+        if detach:
+            s1.body_q.requires_grad = False
+            s1.body_qd.requires_grad = False
+        control = model.control()
+        control.joint_f.assign(inputs["joint_f"])
+        with wp.Tape() as tape:
+            solver.step(s0, s1, control, contacts, _DT)
+        tape.backward(grads={s1.joint_qd: wp.ones_like(s1.joint_qd)})
+        results.append((len(tape.launches), s1, s0.joint_qd.grad.numpy(), control.joint_f.grad.numpy()))
+    ref, fast = results
+    for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
+        np.testing.assert_array_equal(getattr(ref[1], name).numpy(), getattr(fast[1], name).numpy())
+    for a, b in zip(ref[2:], fast[2:], strict=True):
+        np.testing.assert_allclose(a, b, rtol=1e-5, atol=1e-6)
+    test.assertLess(fast[0], ref[0])
+
+
 def test_reused_state_clears_implicit_error(test, device):
     """A state stepped into again without rows reports no implicit error, as a fresh one does, after the backward."""
     model = _build_box_chain_on_plane(device)
@@ -829,6 +889,7 @@ for _device in get_test_devices():
         test_implicit_refinement_removes_damping_bias,
         test_production_rigid_velocity_limits_are_gathered,
         test_default_options_run_the_production_forward,
+        test_detached_body_outputs,
         test_reused_state_clears_implicit_error,
         test_residual_guard_sweeps_velocity_limit_rows,
         test_untaped_step_invalidates_diagnostics,
@@ -836,6 +897,12 @@ for _device in get_test_devices():
     ):
         add_function_test(TestSteelDifferentiableProduction, _test.__name__, _test, devices=[_device])
     if _device.is_cuda:
+        add_function_test(
+            TestSteelDifferentiableProduction,
+            test_branch_level_adjoint.__name__,
+            test_branch_level_adjoint,
+            devices=[_device],
+        )
         # Contact torsion is CUDA-only.
         add_function_test(
             TestSteelDifferentiableProduction,
