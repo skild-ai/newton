@@ -22813,6 +22813,13 @@ def _get_pgs_solve_mf_gs_kernel(
                 float old_sib = s_lam_dense[sib];
                 if (radius == 0.0f && old_impulse == 0.0f && old_sib == 0.0f) {{
 {dense_prefetch_next_block}
+                    // Every lane has read this pair's old impulses before any lane overwrites them.
+                    __syncwarp();
+                    if (lane == 0) {{
+                        s_lam_dense[i] = 0.0f;
+                        s_lam_dense[sib] = 0.0f;
+                    }}
+                    __syncwarp();
                     continue;
                 }}
                 long long sib_row_base = jy_world_base + sib * {D};

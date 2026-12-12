@@ -4046,22 +4046,26 @@ def test_mfgs_fastpath_edge_branches_and_d_regimes(test, device):
     pair_types = [PGS_CONSTRAINT_TYPE_CONTACT, PGS_CONSTRAINT_TYPE_FRICTION, PGS_CONSTRAINT_TYPE_FRICTION]
     pair_parents = [-1, 0, 0]
 
-    # 1. Warm-started radius == 0 release: separating normal zeros both tangents and subtracts Y @ old from v.
+    # 1. Warm-started radius == 0 release: separating normal zeros both tangents (with +0.0 sign bits,
+    # including T2-only and -0.0 seeds) and subtracts Y @ old from v.
     for pair_cache, shared_meta in ((False, True), (True, True), (False, False)):
-        with test.subTest(case="warmstart_zero_radius", pair_cache=pair_cache, shared_metadata=shared_meta):
-            imp, vel = _launch_mfgs_unit_block(
-                device,
-                num_dofs=3,
-                num_rows=3,
-                row_types=pair_types,
-                parents=pair_parents,
-                rhs=[1.0, 0.0, 0.0],
-                initial=[0.0, 0.4, -0.3],
-                pair_cache=pair_cache,
-                shared_metadata=shared_meta,
-            )
-            np.testing.assert_array_equal(imp, np.zeros(3, dtype=np.float32))
-            np.testing.assert_allclose(vel, np.zeros(3, dtype=np.float32), atol=1.0e-6)
+        for initial in ([0.0, 0.4, -0.3], [0.0, 0.0, -0.3], [0.0, -0.0, -0.0]):
+            with test.subTest(
+                case="warmstart_zero_radius", pair_cache=pair_cache, shared_metadata=shared_meta, initial=initial
+            ):
+                imp, vel = _launch_mfgs_unit_block(
+                    device,
+                    num_dofs=3,
+                    num_rows=3,
+                    row_types=pair_types,
+                    parents=pair_parents,
+                    rhs=[1.0, 0.0, 0.0],
+                    initial=initial,
+                    pair_cache=pair_cache,
+                    shared_metadata=shared_meta,
+                )
+                np.testing.assert_array_equal(imp.view(np.uint32), np.zeros(3, dtype=np.uint32))
+                np.testing.assert_allclose(vel, np.zeros(3, dtype=np.float32), atol=1.0e-6)
 
     # 2. friction_start_iteration > 0 zeros both T1 and T2 impulses on the first sweep.
     imp_fsi, _ = _launch_mfgs_unit_block(
@@ -4448,6 +4452,39 @@ def test_mfgs_fastpath_and_mf_lanes_match_non_fastpath_bitwise(test, device):
     with test.subTest(case="mf_unified_lanes_vs_dense_legacy"):
         np.testing.assert_array_equal(mf_only_imp[1].view(np.uint32), leg_mf_di[:3].view(np.uint32))
         np.testing.assert_array_equal(mf_only_imp[2].view(np.uint32), leg_mf_v[:12].view(np.uint32))
+
+    # 4. Separating (radius == 0) contacts seeded with -0.0 or T2-only impulses match legacy dense_friction_update
+    # bit-for-bit (clearing -0.0 to +0.0, 0x00000000, on the zero-load early exit).
+    blk_zero = _build_coupled_mfgs_block(num_dofs=36, capacity=40, num_dense_contacts=11, include_mf=False)
+    blk_zero["v_init"] = np.zeros((36,), dtype=np.float32)
+    blk_zero["imp"].fill(0.0)
+    for c in range(11):
+        blk_zero["rhs"][0, 3 * c] = np.float32(16.0)
+        blk_zero["rhs"][0, 3 * c + 1] = np.float32(0.0)
+        blk_zero["rhs"][0, 3 * c + 2] = np.float32(0.0)
+    neg_zero = np.float32(-0.0)
+    blk_zero["imp"][0, 1:3] = [neg_zero, neg_zero]
+    blk_zero["imp"][0, 4:6] = [neg_zero, np.float32(0.0)]
+    blk_zero["imp"][0, 7:9] = [np.float32(0.0), neg_zero]
+    blk_zero["imp"][0, 10:12] = [np.float32(0.0), np.float32(-0.3)]
+    leg_z_di, _, leg_z_v = _launch_coupled_mfgs_block(
+        device, blk_zero, iterations=1, nesterov_momentum=True, pair_cache=False, shared_metadata=True
+    )
+    for pair_cache, shared_meta in ((False, True), (True, True), (False, False)):
+        with test.subTest(
+            case="zero_radius_negative_zero_vs_legacy", pair_cache=pair_cache, shared_metadata=shared_meta
+        ):
+            fast_z_di, _, fast_z_v = _launch_coupled_mfgs_block(
+                device,
+                blk_zero,
+                iterations=1,
+                nesterov_momentum=False,
+                pair_cache=pair_cache,
+                shared_metadata=shared_meta,
+            )
+            np.testing.assert_array_equal(fast_z_di.view(np.uint32), leg_z_di.view(np.uint32))
+            np.testing.assert_array_equal(fast_z_di.view(np.uint32), np.zeros(33, dtype=np.uint32))
+            np.testing.assert_array_equal(fast_z_v.view(np.uint32), leg_z_v.view(np.uint32))
 
 
 class TestSteelMfgsFrictionPrefetch(unittest.TestCase):
