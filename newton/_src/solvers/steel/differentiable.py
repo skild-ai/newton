@@ -448,6 +448,24 @@ class DifferentiableStep:
 
         body_to_joint = {int(joint_child[j]): j for j in range(model.joint_count)}
 
+        # The production tree plan has verified that all parents precede
+        # their children. Require one world-parented root per articulation
+        # so its origin is available to every other level.
+        self._kinematic_levels = ()
+        if (
+            solver._tree_plan is not None
+            and not options.deterministic_adjoint
+            and np.count_nonzero(joint_parent < 0) == model.articulation_count
+        ):
+            depths = np.zeros(model.joint_count, dtype=np.int32)
+            for j, parent in enumerate(joint_parent):
+                if parent >= 0:
+                    depths[j] = depths[body_to_joint[int(parent)]] + 1
+            self._kinematic_levels = tuple(
+                wp.array(np.flatnonzero(depths == d), dtype=wp.int32, device=device)
+                for d in range(int(depths.max()) + 1)
+            )
+
         def is_ancestor_or_self(ancestor: int, joint: int) -> bool:
             while joint >= 0:
                 if joint == ancestor:
@@ -817,30 +835,42 @@ class DifferentiableStep:
                 device=device,
             )
             stage_qd = b.qd_prescaled
-        # The serial pass is the joint-chain kinematics only; the bodies' inertia and bias wrenches, a third of
-        # its work and most of its adjoint's, run one body per thread.
-        wp.launch(
-            _eval_fk_kinematics_uncached,
-            dim=model.articulation_count,
-            inputs=[
-                model.articulation_start,
-                model.joint_type,
-                model.joint_parent,
-                model.joint_child,
-                model.joint_q_start,
-                model.joint_qd_start,
-                state_in.joint_q,
-                stage_qd,
-                model.joint_X_p,
-                model.joint_X_c,
-                solver._body_X_com,
-                model.joint_axis,
-                model.joint_dof_dim,
-                model.body_com,
-            ],
-            outputs=[b.body_q, b.body_q_com, b.articulation_origin, b.joint_S_s, b.body_v_s, b.body_a_s],
-            device=device,
-        )
+        fk_inputs = [
+            model.articulation_start,
+            model.joint_type,
+            model.joint_parent,
+            model.joint_child,
+            model.joint_q_start,
+            model.joint_qd_start,
+            state_in.joint_q,
+            stage_qd,
+            model.joint_X_p,
+            model.joint_X_c,
+            solver._body_X_com,
+            model.joint_axis,
+            model.joint_dof_dim,
+            model.body_com,
+        ]
+        fk_outputs = [b.body_q, b.body_q_com, b.articulation_origin, b.joint_S_s, b.body_v_s, b.body_a_s]
+        if self._kinematic_levels:
+            # Separate launches provide the dependency barriers in both
+            # directions. Siblings accumulate adjoints into shared parents.
+            for joints in self._kinematic_levels:
+                wp.launch(
+                    _eval_fk_level,
+                    dim=joints.shape[0],
+                    inputs=[joints, model.joint_articulation, *fk_inputs],
+                    outputs=fk_outputs,
+                    device=device,
+                )
+        else:
+            wp.launch(
+                _eval_fk_kinematics_uncached,
+                dim=model.articulation_count,
+                inputs=fk_inputs,
+                outputs=fk_outputs,
+                device=device,
+            )
         wp.launch(
             self._ordered(_body_dynamics),
             dim=model.body_count,
@@ -979,22 +1009,24 @@ class DifferentiableStep:
                 )
             if self._parallel_cholesky_adjoint:
                 self._record_cholesky_adjoint(b.H[size], b.L[size], b.factor_tmp[size], size, n_arts)
+            # A few dozen serial substitutions leave most of the GPU idle.
+            # Stage one contiguous small factor per block for low batch counts.
+            small = device.is_cuda and 16 <= size <= 48 and n_arts <= 128
+            layout = [solver._group_to_art[size], solver._articulation_dof_start, size]
+            if small:
+                args = [b.L[size], b.tau, None, *layout]
+            else:
+                args = [b.L[size], *layout, b.tau, b.solve_tmp]
             wp.launch(
-                _solve_dense,
-                dim=n_arts,
-                inputs=[
-                    b.L[size],
-                    solver._group_to_art[size],
-                    solver._articulation_dof_start,
-                    size,
-                    b.tau,
-                    b.solve_tmp,
-                ],
-                outputs=[b.joint_qdd],
+                rows_adjoint.solve_small if small else _solve_dense,
+                dim=n_arts * 32 if small else n_arts,
+                block_dim=32 if small else 256,
+                inputs=args,
+                outputs=[None, None, None, None, b.joint_qdd] if small else [b.joint_qdd],
                 device=device,
                 record_tape=False,
             )
-            self._record_dense_solve_adjoint(b, size, n_arts)
+            self._record_dense_solve_adjoint(b, size, n_arts, small)
         wp.launch(
             _taped_compute_velocity_predictor,
             dim=model.joint_dof_count,
@@ -1091,10 +1123,13 @@ class DifferentiableStep:
         )
         if self.production_forward:
             self._adopt_forward(b, state_out)
-        eval_fk(model, state_out.joint_q, state_out.joint_qd, state_out)
-        if self.production_forward:
-            wp.copy(state_out.body_q, b.forward_body_q)
-            wp.copy(state_out.body_qd, b.forward_body_qd)
+        # The production step already published both body arrays. The extra FK
+        # connects body losses to the joint tape only when an output needs gradients.
+        if not self.production_forward or state_out.body_q.requires_grad or state_out.body_qd.requires_grad:
+            eval_fk(model, state_out.joint_q, state_out.joint_qd, state_out)
+            if self.production_forward:
+                wp.copy(state_out.body_q, b.forward_body_q)
+                wp.copy(state_out.body_qd, b.forward_body_qd)
         self._publish_observables(b, state_in, state_out, contacts, dt, observables, stage_qd)
         self.finish_friction_patches(b, state_out, contacts, dt)
         if self.world_diagnostics:
@@ -1940,7 +1975,7 @@ class DifferentiableStep:
 
         tape.record_func(backward, [b.joint_S_s, b.body_I_c, H])
 
-    def _record_dense_solve_adjoint(self, b: _StepBuffers, size: int, n_arts: int) -> None:
+    def _record_dense_solve_adjoint(self, b: _StepBuffers, size: int, n_arts: int, small: bool) -> None:
         """Record the atomic-free adjoint of one size group's qdd = H^-1 tau into tau and the Cholesky factor."""
         tape = wp._src.context.runtime.tape
         if tape is None:
@@ -1956,8 +1991,9 @@ class DifferentiableStep:
 
         def backward():
             wp.launch(
-                rows_adjoint.dense_solve_adjoint_rows,
-                dim=n_arts,
+                rows_adjoint.solve_small if small else rows_adjoint.dense_solve_adjoint_rows,
+                dim=n_arts * 32 if small else n_arts,
+                block_dim=32 if small else 256,
                 inputs=[L, b.tau, b.joint_qdd.grad, solver._group_to_art[size], solver._articulation_dof_start, size],
                 outputs=[Z, X, Wt, U, b.tau.grad],
                 device=device,
@@ -5585,6 +5621,91 @@ def _eval_fk_kinematics_uncached(
             body_v_s,
             body_a_s,
         )
+
+
+@wp.kernel
+def _eval_fk_level(
+    joints: wp.array[int],
+    joint_articulation: wp.array[int],
+    articulation_start: wp.array[int],
+    joint_type: wp.array[int],
+    joint_parent: wp.array[int],
+    joint_child: wp.array[int],
+    joint_q_start: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_q: wp.array[float],
+    joint_qd: wp.array[float],
+    joint_X_p: wp.array[wp.transform],
+    joint_X_c: wp.array[wp.transform],
+    body_X_com: wp.array[wp.transform],
+    joint_axis: wp.array[wp.vec3],
+    joint_dof_dim: wp.array2d[int],
+    body_com: wp.array[wp.vec3],
+    # outputs
+    body_q: wp.array[wp.transform],
+    body_q_com: wp.array[wp.transform],
+    articulation_origin: wp.array[wp.vec3],
+    joint_S_s: wp.array[wp.spatial_vector],
+    body_v_s: wp.array[wp.spatial_vector],
+    body_a_s: wp.array[wp.spatial_vector],
+):
+    """Process one level of independent joints on the production shadow tape."""
+    i = joints[wp.tid()]
+    art = joint_articulation[i]
+    start = articulation_start[art]
+    compute_link_transform(
+        i,
+        joint_type,
+        joint_parent,
+        joint_child,
+        joint_q_start,
+        joint_qd_start,
+        joint_q,
+        joint_X_p,
+        joint_X_c,
+        body_X_com,
+        joint_axis,
+        joint_dof_dim,
+        body_q,
+        body_q_com,
+    )
+
+    origin = wp.vec3()
+    if i == start:
+        child = joint_child[i]
+        origin = wp.transform_point(body_q[child], body_com[child])
+        articulation_origin[art] = origin
+    else:
+        origin = articulation_origin[art]
+
+    parent = joint_parent[i]
+    parent_v_s = wp.spatial_vector()
+    parent_a_s = wp.spatial_vector()
+    if parent >= 0:
+        parent_v_s = body_v_s[parent]
+        parent_a_s = body_a_s[parent]
+    compute_link_kinematics(
+        i,
+        parent,
+        joint_child[i],
+        parent_v_s,
+        parent_a_s,
+        origin,
+        start,
+        joint_type,
+        joint_q_start,
+        joint_qd_start,
+        joint_q,
+        joint_qd,
+        joint_axis,
+        joint_dof_dim,
+        body_q,
+        body_q_com,
+        joint_X_p,
+        joint_S_s,
+        body_v_s,
+        body_a_s,
+    )
 
 
 @wp.kernel
