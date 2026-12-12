@@ -3136,6 +3136,27 @@ class TestModelJoints(unittest.TestCase):
             if parent >= 0:
                 self.assertLess(parent, child, builder.joint_label[j])
 
+    def test_collapse_keeps_rod_velocity_layout(self):
+        """Collapsing a fixed payload onto a rod's link keeps the rod joint's velocity layout: three relative angular
+        velocities for an inextensible rod joint, six for an extensible one."""
+        for inextensible in (True, False):
+            with self.subTest(inextensible=inextensible):
+                builder = newton.ModelBuilder()
+                link = builder.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()))
+                builder.add_shape_sphere(link, radius=0.05)
+                payload = builder.add_link(xform=wp.transform(wp.vec3(0.1, 0.0, 1.0), wp.quat_identity()))
+                builder.add_shape_sphere(payload, radius=0.05)
+                rod = builder.add_joint_rod(parent=-1, child=link, inextensible=inextensible)
+                fixed = builder.add_joint_fixed(
+                    parent=link, child=payload, parent_xform=wp.transform(wp.vec3(0.1, 0.0, 0.0), wp.quat_identity())
+                )
+                builder.add_articulation([rod, fixed])
+                builder.collapse_fixed_joints()
+                model = builder.finalize(device="cpu")
+                dofs = 3 if inextensible else 6
+                self.assertEqual(model.joint_dof_count, dofs)
+                self.assertEqual(model.joint_qd.shape[0], dofs)
+
     def test_collapse_keeps_parallel_joints(self):
         """Two joints between the same body pair (e.g. an attachment with two point
         sites) both survive collapse."""

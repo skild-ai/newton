@@ -1482,7 +1482,10 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
                 )
             model = builder.finalize()
             with self.subTest(rolling_shape=rolling_shape, free_sphere=free_sphere):
-                with self.assertWarnsRegex(NewtonWarning, "does not support rolling friction on articulated contacts"):
+                with self.assertWarnsRegex(
+                    NewtonWarning,
+                    "does not support rolling friction on articulated contacts",
+                ):
                     solver = SolverSteel(model)
                 self.assertEqual(solver._free_rigid_angular_rows, free_sphere)
                 pipeline = newton.CollisionPipeline(model, deterministic=_RUN_TO_RUN)
@@ -1787,11 +1790,17 @@ class TestFreeRigidAngularFrictionOverrides(unittest.TestCase):
         values = model.shape_material_mu_rolling.numpy()
         values[hinged] = 1.0e38
         model.shape_material_mu_rolling.assign(values)
-        with self.assertWarnsRegex(NewtonWarning, "does not support rolling friction on articulated contacts"):
+        with self.assertWarnsRegex(
+            NewtonWarning,
+            "does not support rolling friction on articulated contacts",
+        ):
             solver = SolverSteel(model, contact_friction_scale=4.0)
         self.assertTrue(solver._free_rigid_angular_rows)
         model.shape_material_mu_rolling.fill_(4.0e-3)
-        with self.assertWarnsRegex(NewtonWarning, "does not support rolling friction on articulated contacts"):
+        with self.assertWarnsRegex(
+            NewtonWarning,
+            "does not support rolling friction on articulated contacts",
+        ):
             solver = SolverSteel(model, contact_friction_scale=4.0)
         with wp.ScopedCapture(model.device) as capture:
             solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
@@ -1864,11 +1873,17 @@ class TestFreeRigidAngularFrictionOverrides(unittest.TestCase):
         values = model.shape_material_mu_rolling.numpy()
         values[plane] = 1.0e38
         model.shape_material_mu_rolling.assign(values)
-        with self.assertWarnsRegex(NewtonWarning, "does not support rolling friction on articulated contacts"):
+        with self.assertWarnsRegex(
+            NewtonWarning,
+            "does not support rolling friction on articulated contacts",
+        ):
             solver = SolverSteel(model, contact_friction_scale=4.0)
         self.assertTrue(solver._free_rigid_angular_rows)
         model.shape_material_mu_rolling.fill_(4.0e-3)
-        with self.assertWarnsRegex(NewtonWarning, "does not support rolling friction on articulated contacts"):
+        with self.assertWarnsRegex(
+            NewtonWarning,
+            "does not support rolling friction on articulated contacts",
+        ):
             solver = SolverSteel(model, contact_friction_scale=4.0)
         with wp.ScopedCapture(model.device) as capture:
             solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
@@ -2985,16 +3000,19 @@ def test_rolling_only_shape_takes_no_torsion_from_a_default_ground(test, device)
 
 
 def test_parent_wrench_reads_only_the_contact_row_family(test, device):
-    """Report each contact's spin torque from its own row family, never from the other family's rows."""
+    """Report each contact's angular torque from its own row family (dense, free-body or propagation), never from
+    another family's rows."""
     spin = int(PGS_CONSTRAINT_TYPE_CONTACT_SPIN)
-    for path in (1, 2):
-        own = (wp.full((1, 4), spin, dtype=int, device=device), wp.full((1, 4), 0.5, dtype=wp.float32, device=device))
-        # The other family holds spin rows with a far larger impulse, which would dominate the wrench if read.
-        other = (
-            wp.full((1, 4), spin, dtype=int, device=device),
-            wp.full((1, 4), 100.0, dtype=wp.float32, device=device),
-        )
-        mf, propagation = (own, other) if path == 1 else (other, own)
+    for path in (0, 1, 2):
+        # The other families hold spin rows with a far larger impulse, which would dominate the wrench if read.
+        families = [
+            (
+                wp.full((1, 4), spin, dtype=int, device=device),
+                wp.full((1, 4), 0.5 if family == path else 100.0, dtype=wp.float32, device=device),
+            )
+            for family in range(3)
+        ]
+        dense, mf, propagation = families
         counts = wp.array([4], dtype=wp.int32, device=device)
         wrench = wp.zeros(1, dtype=wp.spatial_vector, device=device)
         wp.launch(
@@ -3015,6 +3033,8 @@ def test_parent_wrench_reads_only_the_contact_row_family(test, device):
                 *mf,
                 counts,
                 *propagation,
+                counts,
+                *dense,
                 2.0,
             ],
             outputs=[wrench],

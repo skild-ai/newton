@@ -659,6 +659,62 @@ def _make_tactile_kernel(pressure_func: Any) -> Any:
     return tactile_kernel
 
 
+def _hydroelastic_counterpart_table(
+    model: Model, pipeline: CollisionPipeline, sensing_indices: list[int], counterpart_shapes: Any
+) -> np.ndarray:
+    """Collect, per sensor, the partners of the pipeline's hydroelastic pairs.
+
+    The sensor reads exactly the pairs ``pipeline`` routes to hydroelastic
+    contact, restricted to pairs touching a sensor shape, so it reports no
+    deformation where the pipeline applies none.
+    """
+    flags = model.shape_flags.numpy()
+    world = model.shape_world.numpy()
+    sdf_index = model._shape_sdf_index.numpy()
+    is_hydro = (flags & int(ShapeFlags.HYDROELASTIC)) != 0
+    sensors = np.asarray(sensing_indices, dtype=np.int64)
+    is_sensor = np.zeros(model.shape_count, dtype=bool)
+    is_sensor[sensors] = True
+    explicit = pipeline.broad_phase_mode == "explicit"
+    # The same enumeration the pipeline sizes its hydroelastic pair buffer from: its
+    # explicit pair array, or the pairs the NXN and SAP broad phases can emit.
+    if explicit:
+        pairs = _shape_contact_pairs_for_mask(model, is_hydro, shape_pairs=pipeline.shape_pairs_filtered)
+    else:
+        pairs = _shape_contact_pair_broad_phase_topology(model).build_pairs(is_hydro)
+    pairs = pairs.astype(np.int64)
+    # Shapes on one body, and two static shapes, never collide, so the pipeline never routes them.
+    body = model.shape_body.numpy()
+    pairs = pairs[body[pairs[:, 0]] != body[pairs[:, 1]]]
+    # Each pair read from both ends: (sensor, partner).
+    sensor = np.concatenate([pairs[:, 0], pairs[:, 1]])
+    other = np.concatenate([pairs[:, 1], pairs[:, 0]])
+    keep = is_sensor[sensor] & is_hydro[other] & (sdf_index[other] >= 0)
+    if not explicit:
+        # An explicit pair list may pair worlds on purpose; otherwise one side is global or both share a world.
+        keep &= (world[other] == -1) | (world[sensor] == -1) | (world[other] == world[sensor])
+    if counterpart_shapes is not None:
+        allowed = match_labels(model.shape_label, counterpart_shapes)
+        if not len(allowed):
+            raise ValueError(f"No counterpart shapes matched {counterpart_shapes!r}")
+        if min(allowed) < 0 or max(allowed) >= model.shape_count:
+            raise ValueError(f"counterpart_shapes indices must be in [0, {model.shape_count})")
+        allowed = np.asarray(allowed, dtype=np.int64)
+        is_allowed = np.zeros(model.shape_count, dtype=bool)
+        is_allowed[allowed] = True
+        keep &= is_allowed[other]
+    row_of = np.full(model.shape_count, -1, dtype=np.int64)
+    row_of[sensors] = np.arange(len(sensors))
+    rows = np.unique(np.column_stack([row_of[sensor[keep]], other[keep]]), axis=0)
+    width = max(1, int(np.bincount(rows[:, 0], minlength=1).max()) if len(rows) else 1)
+    table = np.full((len(sensing_indices), width), -1, dtype=np.int32)
+    if len(rows):
+        # rows is sorted by (row, shape); place each shape at its rank within the row.
+        starts = np.searchsorted(rows[:, 0], rows[:, 0])
+        table[rows[:, 0], np.arange(len(rows)) - starts] = rows[:, 1]
+    return table
+
+
 class SensorTactile:
     """Tactile sensor reading normal skin deformation of compliant hydroelastic shapes.
 
@@ -998,58 +1054,8 @@ class SensorTactile:
             )
 
     def _resolve_counterparts(self, counterpart_shapes: Any, pipeline: CollisionPipeline) -> np.ndarray:
-        """Collect, per sensor, the partners of the pipeline's hydroelastic pairs.
-
-        The sensor reads exactly the pairs ``pipeline`` routes to hydroelastic
-        contact, restricted to pairs touching a sensor shape, so it reports no
-        deformation where the pipeline applies none.
-        """
-        model = self._model
-        flags = model.shape_flags.numpy()
-        world = model.shape_world.numpy()
-        sdf_index = model._shape_sdf_index.numpy()
-        is_hydro = (flags & int(ShapeFlags.HYDROELASTIC)) != 0
-        sensors = np.asarray(self.sensing_indices, dtype=np.int64)
-        is_sensor = np.zeros(model.shape_count, dtype=bool)
-        is_sensor[sensors] = True
-        explicit = pipeline.broad_phase_mode == "explicit"
-        # The same enumeration the pipeline sizes its hydroelastic pair buffer from: its
-        # explicit pair array, or the pairs the NXN and SAP broad phases can emit.
-        if explicit:
-            pairs = _shape_contact_pairs_for_mask(model, is_hydro, shape_pairs=pipeline.shape_pairs_filtered)
-        else:
-            pairs = _shape_contact_pair_broad_phase_topology(model).build_pairs(is_hydro)
-        pairs = pairs.astype(np.int64)
-        # Shapes on one body, and two static shapes, never collide, so the pipeline never routes them.
-        body = model.shape_body.numpy()
-        pairs = pairs[body[pairs[:, 0]] != body[pairs[:, 1]]]
-        # Each pair read from both ends: (sensor, partner).
-        sensor = np.concatenate([pairs[:, 0], pairs[:, 1]])
-        other = np.concatenate([pairs[:, 1], pairs[:, 0]])
-        keep = is_sensor[sensor] & is_hydro[other] & (sdf_index[other] >= 0)
-        if not explicit:
-            # An explicit pair list may pair worlds on purpose; otherwise one side is global or both share a world.
-            keep &= (world[other] == -1) | (world[sensor] == -1) | (world[other] == world[sensor])
-        if counterpart_shapes is not None:
-            allowed = match_labels(model.shape_label, counterpart_shapes)
-            if not len(allowed):
-                raise ValueError(f"No counterpart shapes matched {counterpart_shapes!r}")
-            if min(allowed) < 0 or max(allowed) >= model.shape_count:
-                raise ValueError(f"counterpart_shapes indices must be in [0, {model.shape_count})")
-            allowed = np.asarray(allowed, dtype=np.int64)
-            is_allowed = np.zeros(model.shape_count, dtype=bool)
-            is_allowed[allowed] = True
-            keep &= is_allowed[other]
-        row_of = np.full(model.shape_count, -1, dtype=np.int64)
-        row_of[sensors] = np.arange(len(sensors))
-        rows = np.unique(np.column_stack([row_of[sensor[keep]], other[keep]]), axis=0)
-        width = max(1, int(np.bincount(rows[:, 0], minlength=1).max()) if len(rows) else 1)
-        table = np.full((self.sensor_count, width), -1, dtype=np.int32)
-        if len(rows):
-            # rows is sorted by (row, shape); place each shape at its rank within the row.
-            starts = np.searchsorted(rows[:, 0], rows[:, 0])
-            table[rows[:, 0], np.arange(len(rows)) - starts] = rows[:, 1]
-        return table
+        """Collect, per sensor, the partners of the pipeline's hydroelastic pairs."""
+        return _hydroelastic_counterpart_table(self._model, pipeline, self.sensing_indices, counterpart_shapes)
 
     def _validate_shapes(self):
         """Check that sensors and counterparts support hydroelastic sampling."""

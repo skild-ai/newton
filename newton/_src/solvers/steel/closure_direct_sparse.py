@@ -186,13 +186,19 @@ class DirectSparseBuffers:
                 last_dof[j] = pd
         if int((joint_of >= 0).sum()) != D or np.any(parent >= np.arange(D)):
             raise NotImplementedError("closure_direct_factor='sparse': unexpected DOF layout")
+        # Every world runs world 0's static plan: check every articulation of the group (joint tree and DOFs per
+        # joint), not a sample; a world left out would be solved with another tree's factor.
         rel = (ancestor_of[j0:j1] - j0).astype(np.int64)
-        sample = g2a if W <= 64 else g2a[np.linspace(0, W - 1, 64).astype(int)]
-        for art in sample:
-            ja, jb = int(art_start[art]), int(joint_end[art])
-            other = (ancestor_of[ja:jb] - ja).astype(np.int64)
-            if jb - ja != len(rel) or not np.array_equal(np.where(other < 0, -1, other), np.where(rel < 0, -1, rel)):
-                raise NotImplementedError("closure_direct_factor='sparse' needs identical articulations")
+        ja = art_start[g2a].astype(np.int64)
+        if np.any(joint_end[g2a].astype(np.int64) - ja != j1 - j0):
+            raise NotImplementedError("closure_direct_factor='sparse' needs identical articulations")
+        tree_joints = ja[:, None] + np.arange(j1 - j0, dtype=np.int64)[None, :]
+        other = ancestor_of[tree_joints] - ja[:, None]
+        dofs_per_joint = qd_start[tree_joints + 1] - qd_start[tree_joints]
+        if not np.array_equal(np.where(other < 0, -1, other), np.broadcast_to(np.where(rel < 0, -1, rel), other.shape)):
+            raise NotImplementedError("closure_direct_factor='sparse' needs identical articulations")
+        if np.any(dofs_per_joint != dofs_per_joint[:1]):
+            raise NotImplementedError("closure_direct_factor='sparse' needs identical articulations")
 
         # Closures: contiguous per world, the same local list in every world.
         nk = solver._connect_count
@@ -236,8 +242,21 @@ class DirectSparseBuffers:
             return sup, side, mid, int(rows_np[k])
 
         locs = [local_closure(k) for k in range(KL)]
-        check_worlds = [W - 1] if W <= 1 else sorted({1, W // 2, W - 1})
-        for w in check_worlds:
+        # Every world's closures against world 0's. With identical trees a closure's support is fixed by its end
+        # bodies' local joints, its parent being prescribed and the kinematic DOFs on its paths, so worlds that match
+        # world 0 on those are accepted at once. A mismatch does not prove the plans differ (fixed siblings declared
+        # in another order move an end body's local joint but not its DOFs), so those worlds, like worlds whose
+        # kinematic DOFs differ, are compared closure by closure.
+        c_j0 = art_start[c_art].astype(np.int64)
+        local_p = np.where(body_p < 0, -1, body_to_joint[np.maximum(body_p, 0)].astype(np.int64) - c_j0)
+        local_c = body_to_joint[body_c].astype(np.int64) - c_j0
+        signature = np.stack(
+            [prescribed.astype(np.int64), np.where(prescribed != 0, -2, local_p), local_c, rows_np.astype(np.int64)],
+            axis=1,
+        ).reshape(W, KL, 4)
+        kin_local = kin_mask[dof_start[g2a].astype(np.int64)[:, None] + np.arange(D, dtype=np.int64)[None, :]] != 0
+        compare = np.any(signature != signature[:1], axis=(1, 2)) | np.any(kin_local != kin_local[:1], axis=1)
+        for w in np.flatnonzero(compare):
             for kl in range(KL):
                 k = int(world_closure_start[w]) + kl
                 if local_closure(k) != locs[kl]:
@@ -266,7 +285,7 @@ class DirectSparseBuffers:
                 mim_kl[k] = KL + len(per_world.setdefault(w, []))
                 per_world[w].append((int(mim_local0[k]), int(mim_local1[k])))
             ref = per_world[0]
-            for w in check_worlds:
+            for w in range(W):
                 if per_world[w] != ref:
                     raise NotImplementedError("closure_direct_factor='sparse': mimic rows differ between worlds")
             # Leader on the follower's root path: one side, at its depth; else a second side.
@@ -842,15 +861,20 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
     // them along the world axes, so (phi, target) of the group are world vectors and rotate with E.
     // Then one Jacobi rotation of the two smaller rows, from the Gram matrix of those rows turned into the eigenbasis,
     // so a weak live row and a null one are told apart (see kernels.rebasis_connect_rows_for_size).
+    // A zero weight drops its component of (phi, target), as kernels._rotate_rows.
+    auto live = [](float w, float x) {{ return w != 0.0f ? x : 0.0f; }};
     for (int grp = 0; grp < (rows == 6 ? 2 : 1); grp++) {{
         float g6[6] = {{0.f, 0.f, 0.f, 0.f, 0.f, 0.f}};
         #pragma unroll
         for (int sl = 0; sl < {SL}; sl++) {{
             const float sp = (side[sl] & 1) ? 1.0f : 0.0f, sc = (side[sl] & 2) ? 1.0f : 0.0f;
+            // Each lever arm only on its own side's DOFs, as the rows take it, so an unused one stays out of the Gram.
+            float lv[3];
+            for (int q = 0; q < 3; q++) lv[q] = ((side[sl] & 1) ? pa[sl][q] : 0.0f) - ((side[sl] & 2) ? pb[sl][q] : 0.0f);
             // Only the DOFs that respond: a direction reachable only through kinematic DOFs is a null row.
-            const float x0 = fr[sl] * (grp ? (sp - sc) * ang[sl][0] : sp * pa[sl][0] - sc * pb[sl][0]);
-            const float x1 = fr[sl] * (grp ? (sp - sc) * ang[sl][1] : sp * pa[sl][1] - sc * pb[sl][1]);
-            const float x2 = fr[sl] * (grp ? (sp - sc) * ang[sl][2] : sp * pa[sl][2] - sc * pb[sl][2]);
+            const float x0 = fr[sl] * (grp ? (sp - sc) * ang[sl][0] : lv[0]);
+            const float x1 = fr[sl] * (grp ? (sp - sc) * ang[sl][1] : lv[1]);
+            const float x2 = fr[sl] * (grp ? (sp - sc) * ang[sl][2] : lv[2]);
             g6[0] += x0 * x0; g6[1] += x1 * x1; g6[2] += x2 * x2; g6[3] += x0 * x1; g6[4] += x0 * x2; g6[5] += x1 * x2;
         }}
         for (int q = 0; q < 6; q++) for (int o = {W // 2}; o > 0; o >>= 1) g6[q] += __shfl_xor_sync(gmask, g6[q], o);
@@ -860,9 +884,11 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
         #pragma unroll
         for (int sl = 0; sl < {SL}; sl++) {{
             const float sp = (side[sl] & 1) ? 1.0f : 0.0f, sc = (side[sl] & 2) ? 1.0f : 0.0f;
-            const float x0 = fr[sl] * (grp ? (sp - sc) * ang[sl][0] : sp * pa[sl][0] - sc * pb[sl][0]);
-            const float x1 = fr[sl] * (grp ? (sp - sc) * ang[sl][1] : sp * pa[sl][1] - sc * pb[sl][1]);
-            const float x2 = fr[sl] * (grp ? (sp - sc) * ang[sl][2] : sp * pa[sl][2] - sc * pb[sl][2]);
+            float lv[3];
+            for (int q = 0; q < 3; q++) lv[q] = ((side[sl] & 1) ? pa[sl][q] : 0.0f) - ((side[sl] & 2) ? pb[sl][q] : 0.0f);
+            const float x0 = fr[sl] * (grp ? (sp - sc) * ang[sl][0] : lv[0]);
+            const float x1 = fr[sl] * (grp ? (sp - sc) * ang[sl][1] : lv[1]);
+            const float x2 = fr[sl] * (grp ? (sp - sc) * ang[sl][2] : lv[2]);
             const float y1 = Eg[1][0] * x0 + Eg[1][1] * x1 + Eg[1][2] * x2;
             const float y2 = Eg[2][0] * x0 + Eg[2][1] * x1 + Eg[2][2] * x2;
             m11 += y1 * y1; m22 += y2 * y2; m12 += y1 * y2;
@@ -886,8 +912,9 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
         const float t0 = tg[b0], t1 = tg[b0 + 1], t2 = tg[b0 + 2];
         for (int i = 0; i < 3; i++) {{
             ed[b0 + i][0] = Eg[i][0]; ed[b0 + i][1] = Eg[i][1]; ed[b0 + i][2] = Eg[i][2];
-            ph[b0 + i] = Eg[i][0] * p0 + Eg[i][1] * p1 + Eg[i][2] * p2;
-            tg[b0 + i] = Eg[i][0] * t0 + Eg[i][1] * t1 + Eg[i][2] * t2;
+            const float* w = Eg[i];
+            ph[b0 + i] = w[0] * live(w[0], p0) + w[1] * live(w[1], p1) + w[2] * live(w[2], p2);
+            tg[b0 + i] = w[0] * live(w[0], t0) + w[1] * live(w[1], t1) + w[2] * live(w[2], t2);
         }}
     }}
 """
@@ -922,8 +949,8 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
         for (int q = 0; q < 3; q++) {{ e3[q] = c * ed[3][q] + s * ed[4][q]; e4[q] = -s * ed[3][q] + c * ed[4][q]; }}
         for (int q = 0; q < 3; q++) {{ ed[3][q] = e3[q]; ed[4][q] = e4[q]; }}
         const float p3 = ph[3], p4 = ph[4], t3 = tg[3], t4 = tg[4];
-        ph[3] = c * p3 + s * p4; ph[4] = -s * p3 + c * p4;
-        tg[3] = c * t3 + s * t4; tg[4] = -s * t3 + c * t4;
+        ph[3] = c * live(c, p3) + s * live(s, p4); ph[4] = -s * live(s, p3) + c * live(c, p4);
+        tg[3] = c * live(c, t3) + s * live(s, t4); tg[4] = -s * live(s, t3) + c * live(c, t4);
     }}
 """
     # A row's entry on a support DOF is e . (point velocity at the parent's lever arm), minus e . (at the child's),
@@ -943,9 +970,8 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
             if (side[sl] & 2) x -= vc;"""
 
     def scaled(v: str) -> str:
-        # Under EIG an inert row is written as zeros (not scaled by zero), so a non-finite row stays inert; the
-        # world-axis rows keep their arithmetic.
-        return f"(inv != 0.0f ? {v} * inv : 0.0f)" if EIG else f"{v} * inv"
+        # An inert row is written as zeros (not scaled by zero), so a non-finite row stays inert on both bases.
+        return f"(inv != 0.0f ? {v} * inv : 0.0f)"
 
     snippet = f"""
 #if defined(__CUDA_ARCH__)
@@ -1043,7 +1069,8 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
             world_row_type.data[wr] = {PGS_CONSTRAINT_TYPE_CONNECT};
             world_row_parent.data[wr] = -1;
             world_row_mu.data[wr] = 0.0f;
-            world_phi.data[wr] = fminf(fmaxf({scaled("ph[r]")}, -{CONNECT_PHI_MAX}f), {CONNECT_PHI_MAX}f);
+            const float phi = {scaled("ph[r]")};
+            world_phi.data[wr] = wp::isfinite(phi) ? fminf(fmaxf(phi, -{CONNECT_PHI_MAX}f), {CONNECT_PHI_MAX}f) : phi;
             world_target_velocity.data[wr] = {scaled("tg[r]")};
             connect_row_inv_norm.data[k * {CONNECT_MAX_ROWS} + r] = inv;
             float* dr = (float*)&connect_row_dir.data[k * {CONNECT_MAX_ROWS} + r];

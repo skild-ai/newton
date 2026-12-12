@@ -246,6 +246,7 @@ class TestSteelFrictionAnchors(unittest.TestCase):
 
     def _check_anchor_drift(self, momentum):
         squeeze = functools.partial(_run_squeeze, nesterov_momentum=momentum)
+
         steps = int(3.0 / 0.005)
         drift_off, _, _ = squeeze(5.0, steps, friction_anchor_beta=0.0)
         drift_on, solver_on, _ = squeeze(5.0, steps, friction_anchor_beta=0.05)
@@ -728,6 +729,7 @@ def _solve_contact_block(device, tangent_mass, rhs, initial, capacity=32):
         kernel,
         dim=[1],
         inputs=[
+            None,  # No global torsion lists.
             wp.array([3], dtype=int, device=device),
             wp.array([[0, 1, 2]], dtype=int, device=device),
             wp.array(rhs_rows, dtype=float, device=device),
@@ -1140,6 +1142,7 @@ def _mf_block(device, block, friction_mode="coulomb_newton"):
         kernel,
         dim=[1],
         inputs=[
+            None,  # No global torsion lists.
             wp.zeros((1,), dtype=int, device=device),
             wp.array([np.arange(6)], dtype=int, device=device),
             *(wp.zeros((1, 1), dtype=float, device=device) for _ in range(3)),
@@ -3991,6 +3994,7 @@ def _launch_mfgs_unit_block(
         kernel,
         dim=[1],
         inputs=[
+            None,
             wp.array([num_rows], dtype=int, device=device),
             wp.array([list(range(num_dofs))], dtype=int, device=device),
             wp.array(rhs_arr, dtype=float, device=device),
@@ -4295,6 +4299,7 @@ def _launch_coupled_mfgs_block(
         kernel,
         dim=[1],
         inputs=[
+            None,
             wp.array([blk["num_rows"]], dtype=int, device=device),
             wp.array([list(range(D))], dtype=int, device=device),
             wp.array(blk["rhs"], dtype=float, device=device),
