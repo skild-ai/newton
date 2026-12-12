@@ -67,6 +67,9 @@ class _PatchFrame:
     normal: wp.array[wp.vec3]
     displacement: wp.array[wp.vec3]
     mu: wp.array[wp.vec2]
+    # Per contact, the pair's static bound with stick-slip friction, zero for a pair without one. Only the
+    # current frame of a solver with stick-slip friction holds it; it is empty otherwise.
+    mu_static: wp.array[float]
     # Gated free-rigid (torsional, rolling) pair coefficients [m]; zero unless angular rows are enabled.
     angular: wp.array[wp.vec2]
     radius: wp.array[float]
@@ -302,6 +305,8 @@ def _compatible(frame: _PatchFrame, seed: int, c: int):
         wp.dot(frame.normal[seed], frame.normal[c]) >= 0.995
         and frame.mu[seed][0] == frame.mu[c][0]
         and frame.mu[seed][1] == frame.mu[c][1]
+        # A patch has one static bound, so with stick-slip friction its contacts must share it.
+        and (frame.mu_static.shape[0] == 0 or frame.mu_static[seed] == frame.mu_static[c])
         and frame.angular[seed][0] == frame.angular[c][0]
         and frame.angular[seed][1] == frame.angular[c][1]
         and wp.abs(wp.dot(d, frame.normal[seed])) <= 0.02 * r
@@ -439,6 +444,8 @@ _FLOOD_CUDA = """
         wp::vec3 first_center = seed_center;
         const wp::vec3 seed_normal = normal.data[seed];
         const wp::vec2 seed_mu = mu.data[seed];
+        const bool has_static = mu_static.shape[0] > 0;
+        const float seed_mu_static = has_static ? mu_static.data[seed] : 0.0f;
         const wp::vec2 seed_angular = angular.data[seed];
         const float r = radius.data[seed];
         int cursor = seed;
@@ -466,6 +473,7 @@ _FLOOD_CUDA = """
                             const wp::vec2 cangular = angular.data[c];
                             const bool compatible = wp::dot(seed_normal, normal.data[c]) >= 0.995f
                                 && seed_mu[0] == cmu[0] && seed_mu[1] == cmu[1]
+                                && (!has_static || seed_mu_static == mu_static.data[c])
                                 && seed_angular[0] == cangular[0] && seed_angular[1] == cangular[1]
                                 && wp::abs(wp::dot(d, seed_normal)) <= 0.02f * r
                                 && wp::length_sq(d) <= 4.0f * r * r;
@@ -618,6 +626,7 @@ def _flood_native(
     center: wp.array[wp.vec3],
     normal: wp.array[wp.vec3],
     mu: wp.array[wp.vec2],
+    mu_static: wp.array[float],
     angular: wp.array[wp.vec2],
     radius: wp.array[float],
     shape_a: wp.array[int],
@@ -716,6 +725,7 @@ def _flood_regions(
         frame.center,
         frame.normal,
         frame.mu,
+        frame.mu_static,
         frame.angular,
         frame.radius,
         frame.shape_a,
@@ -1609,6 +1619,8 @@ class _FrictionPatchState:
         ):
             setattr(frame, field, wp.zeros(size(field, n), dtype=wp.vec3, device=device))
         frame.mu = wp.zeros(size("mu", n), dtype=wp.vec2, device=device)
+        # Stick-slip friction alone stores static bounds: :meth:`reserve_static_bounds`.
+        frame.mu_static = wp.zeros(0, dtype=float, device=device)
         frame.angular = wp.zeros(size("angular", n), dtype=wp.vec2, device=device)
         frame.radius = wp.zeros(size("radius", n), dtype=float, device=device)
         frame.support_gap_limit = wp.zeros(size("support_gap_limit", n), dtype=float, device=device)
@@ -1653,7 +1665,9 @@ class _FrictionPatchState:
         ``angular_mu`` is ``(torsional, rolling, route, modes)`` with free-rigid angular rows: the per-shape
         coefficients [m], a per-body flag of the bodies whose contacts take the free-rigid route and the
         per-shape friction modes that enable the rows. Such
-        contacts then share a patch only if their pair coefficients match.
+        contacts then share a patch only if their pair coefficients match. After :meth:`reserve_static_bounds`,
+        contacts share a patch only if their static bounds, written into the current frame before this call, match
+        too.
         """
         wp.launch(
             _prepare,
@@ -1759,6 +1773,14 @@ class _FrictionPatchState:
             ],
             device=model.device,
         )
+
+    def reserve_static_bounds(self):
+        """Give the current frame one static bound per contact slot, for stick-slip friction.
+
+        The previous frame does not read the bounds, so it keeps an empty array.
+        """
+        if self.view.enabled:
+            self.current.mu_static = wp.zeros(self.capacity, dtype=float, device=self.previous_q.device)
 
     def reserve_history_snapshot(self):
         """Allocate the buffers :meth:`snapshot_history` writes; call outside graph capture."""
