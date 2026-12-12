@@ -3614,5 +3614,891 @@ for _fn in (
     add_function_test(TestSteelColoredFrictionMode, _fn.__name__, _fn, devices=get_cuda_test_devices())
 
 
+def _build_loaded_mfgs_model(
+    device,
+    *,
+    num_worlds: int = 2,
+    num_arms: int = 4,
+    links_per_arm: int = 2,
+    num_boxes: int = 4,
+) -> newton.Model:
+    """Build a ground-loaded articulated (+ optional free-box) scene with active friction from step 0."""
+    wb = newton.ModelBuilder()
+    # Root box rests slightly penetrating z = 0 (hz = 0.06, center z = 0.059) for immediate dense contacts.
+    root = wb.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.059), wp.quat_identity()))
+    wb.add_shape_box(root, hx=0.16, hy=0.14, hz=0.06)
+    joints = [wb.add_joint_free(root)]
+    for bi in range(num_arms):
+        ang = 2.0 * np.pi * bi / float(num_arms)
+        dx, dy = float(np.cos(ang)), float(np.sin(ang))
+        parent = root
+        for li in range(links_per_arm):
+            # Vertical capsules (radius=0.025, half_height=0.035 -> half-extent 0.06). Keep at most the
+            # distal 2 links per arm near the ground (inner links at z=0.25 > rigid_gap + 0.06) so large
+            # articulated-only scenes stay comfortably under 256 rows without overflow warnings.
+            z_link = 0.059 if li >= links_per_arm - 2 else 0.25
+            pos = wp.vec3(dx * (0.20 + 0.09 * li), dy * (0.20 + 0.09 * li), z_link)
+            body = wb.add_link(xform=wp.transform(pos, wp.quat_identity()))
+            wb.add_shape_capsule(body, radius=0.025, half_height=0.035)
+            prev_z = 0.059 if (li == 0 or (li - 1) >= links_per_arm - 2) else 0.25
+            p_off = wp.vec3(dx * (0.16 if li == 0 else 0.09), dy * (0.16 if li == 0 else 0.09), z_link - prev_z)
+            joints.append(
+                wb.add_joint_revolute(
+                    parent=parent,
+                    child=body,
+                    parent_xform=wp.transform(p_off, wp.quat_identity()),
+                    child_xform=wp.transform(wp.vec3(0.0, 0.0, 0.0), wp.quat_identity()),
+                    axis=wp.vec3(-dy, dx, 0.0),
+                )
+            )
+            parent = body
+    wb.add_articulation(joints)
+    for bi in range(num_boxes):
+        # Free boxes (hz=0.06, z=0.059) touch ground immediately so MF friction pairs carry real normal load.
+        b = wb.add_body(xform=wp.transform(wp.vec3(0.45 + 0.18 * bi, 0.45, 0.059), wp.quat_identity()))
+        wb.add_shape_box(b, hx=0.06, hy=0.06, hz=0.06)
+
+    scene = newton.ModelBuilder()
+    scene.add_ground_plane()
+    for w in range(num_worlds):
+        scene.add_world(wb, xform=wp.transform(wp.vec3(w * 3.0, 0.0, 0.0), wp.quat_identity()))
+    return scene.finalize(device=device)
+
+
+def _init_tangential_state(model: newton.Model, robot_dofs: int, num_boxes: int) -> newton.State:
+    """Create a state with tangential velocities producing both sliding and sticking friction pairs."""
+    state = model.state()
+    qd = state.joint_qd.numpy().copy()
+    world_dofs = robot_dofs + 6 * num_boxes
+    num_worlds = qd.shape[0] // world_dofs
+    for w in range(num_worlds):
+        base = w * world_dofs
+        qd[base] = 0.45
+        qd[base + 1] = -0.20
+        for bi in range(num_boxes):
+            b_base = base + robot_dofs + 6 * bi
+            # First half slide faster; second half start near sticking threshold.
+            qd[b_base] = 0.65 if bi < num_boxes // 2 else 0.04
+            qd[b_base + 1] = 0.25 if bi < num_boxes // 2 else -0.02
+    state.joint_qd.assign(qd)
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    return state
+
+
+def _max_friction_impulse(row_types: np.ndarray, impulses: np.ndarray, counts: np.ndarray) -> float:
+    """Return the maximum absolute friction impulse across all active rows."""
+    max_val = 0.0
+    for w, count in enumerate(counts):
+        c = int(count)
+        if c <= 0:
+            continue
+        rt = row_types[w, :c]
+        imp = impulses[w, :c]
+        mask = rt == PGS_CONSTRAINT_TYPE_FRICTION
+        if np.any(mask):
+            max_val = max(max_val, float(np.max(np.abs(imp[mask]))))
+    return max_val
+
+
+def test_mfgs_resident_and_streamed_metadata_agree_bitwise(test, device):
+    """Resident and streamed MF-GS sweeps match bit-for-bit on loaded friction contacts and agree with CPU."""
+    robot_dofs, num_boxes = 14, 4
+    model = _build_loaded_mfgs_model(device, num_boxes=num_boxes)
+    model_cpu = _build_loaded_mfgs_model("cpu", num_boxes=num_boxes)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+    pipeline_cpu = newton.CollisionPipeline(model_cpu, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+
+    for momentum in (False, True):
+        with test.subTest(nesterov_momentum=momentum):
+            # Assert pair_cache matches so resident (256) vs streamed (512) isolates metadata storage only.
+            common = {
+                "articulated_contact_response": "immediate",
+                "iterations": 12,
+                "enable_joint_velocity_limits": True,
+                "nesterov_momentum": momentum,
+                "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+            }
+            s_res = SolverSteel(model, articulation_constraint_max=256, **common)
+            s_str = SolverSteel(model, articulation_constraint_max=512, **common)
+            s_cpu = SolverSteel(model_cpu, articulation_constraint_max=256, **common) if not momentum else None
+
+            test.assertTrue(s_res._mfgs_shared_metadata)
+            test.assertFalse(s_str._mfgs_shared_metadata)
+            test.assertEqual(s_res._mfgs_pair_cache, s_str._mfgs_pair_cache)
+            test.assertGreater(s_res._max_world_dofs, 32)
+
+            contacts_res = pipeline.contacts()
+            contacts_str = pipeline.contacts()
+            contacts_cpu = pipeline_cpu.contacts() if s_cpu is not None else None
+            st_a = _init_tangential_state(model, robot_dofs, num_boxes)
+            st_b = _init_tangential_state(model, robot_dofs, num_boxes)
+            st_c = _init_tangential_state(model_cpu, robot_dofs, num_boxes) if s_cpu is not None else None
+            st_a_out, st_b_out = model.state(), model.state()
+            st_c_out = model_cpu.state() if s_cpu is not None else None
+            ctrl = model.control()
+            ctrl_cpu = model_cpu.control() if s_cpu is not None else None
+
+            max_dense_fric = 0.0
+            max_mf_fric = 0.0
+            for _ in range(16):
+                pipeline.collide(st_a, contacts_res)
+                s_res.step(st_a, st_a_out, ctrl, contacts_res, 1.0 / 240.0)
+                pipeline.collide(st_b, contacts_str)
+                s_str.step(st_b, st_b_out, ctrl, contacts_str, 1.0 / 240.0)
+                if s_cpu is not None:
+                    pipeline_cpu.collide(st_c, contacts_cpu)
+                    s_cpu.step(st_c, st_c_out, ctrl_cpu, contacts_cpu, 1.0 / 240.0)
+                    st_c, st_c_out = st_c_out, st_c
+                max_dense_fric = max(
+                    max_dense_fric,
+                    _max_friction_impulse(
+                        s_res._row_type.numpy(), s_res._impulses.numpy(), s_res._constraint_count.numpy()
+                    ),
+                )
+                max_mf_fric = max(
+                    max_mf_fric,
+                    _max_friction_impulse(
+                        s_res._mf_row_type.numpy(), s_res._mf_impulses.numpy(), s_res._mf_constraint_count.numpy()
+                    ),
+                )
+                st_a, st_a_out = st_a_out, st_a
+                st_b, st_b_out = st_b_out, st_b
+
+            test.assertGreater(max_dense_fric, 1.0e-4, "Expected non-zero dense friction impulses")
+            test.assertGreater(max_mf_fric, 1.0e-4, "Expected non-zero MF friction impulses")
+            np.testing.assert_array_equal(st_a.joint_q.numpy(), st_b.joint_q.numpy())
+            np.testing.assert_array_equal(st_a.joint_qd.numpy(), st_b.joint_qd.numpy())
+            if s_cpu is not None:
+                np.testing.assert_allclose(st_a.joint_q.numpy(), st_c.joint_q.numpy(), atol=5.0e-3, rtol=5.0e-3)
+                np.testing.assert_allclose(st_a.joint_qd.numpy(), st_c.joint_qd.numpy(), atol=2.0e-2, rtol=2.0e-2)
+
+
+def test_mfgs_phased_coupled_and_eager_rebuild_match_reference(test, device):
+    """Phased, coupled friction modes, and articulated-only eager_rebuild (m_mf=0, D>32) match reference solves."""
+    robot_dofs, num_boxes = 14, 4
+    model = _build_loaded_mfgs_model(device, num_boxes=num_boxes)
+    model_cpu = _build_loaded_mfgs_model("cpu", num_boxes=num_boxes)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+    pipeline_cpu = newton.CollisionPipeline(model_cpu, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+
+    # 1. Phased fixed_normal matches independent CPU fallback and streamed metadata bit-for-bit.
+    with test.subTest(row_schedule="phased", friction_mode="fixed_normal"):
+        common = {
+            "articulated_contact_response": "immediate",
+            "iterations": 10,
+            "enable_joint_velocity_limits": True,
+            "nesterov_momentum": False,
+            "row_schedule": "phased",
+            "friction_mode": "fixed_normal",
+            "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+        }
+        s_res = SolverSteel(model, articulation_constraint_max=256, **common)
+        s_str = SolverSteel(model, articulation_constraint_max=512, **common)
+        s_cpu = SolverSteel(model_cpu, articulation_constraint_max=256, **common)
+        test.assertTrue(s_res._mfgs_shared_metadata)
+        test.assertFalse(s_str._mfgs_shared_metadata)
+
+        cr, cs, cc = pipeline.contacts(), pipeline.contacts(), pipeline_cpu.contacts()
+        a0 = _init_tangential_state(model, robot_dofs, num_boxes)
+        b0 = _init_tangential_state(model, robot_dofs, num_boxes)
+        c0 = _init_tangential_state(model_cpu, robot_dofs, num_boxes)
+        a1, b1, c1 = model.state(), model.state(), model_cpu.state()
+        ctrl_gpu, ctrl_cpu = model.control(), model_cpu.control()
+
+        max_dense_fric = 0.0
+        max_mf_fric = 0.0
+        for step in range(10):
+            pipeline.collide(a0, cr)
+            s_res.step(a0, a1, ctrl_gpu, cr, 1.0 / 240.0)
+            pipeline.collide(b0, cs)
+            s_str.step(b0, b1, ctrl_gpu, cs, 1.0 / 240.0)
+            if step < 4:
+                pipeline_cpu.collide(c0, cc)
+                s_cpu.step(c0, c1, ctrl_cpu, cc, 1.0 / 240.0)
+                c0, c1 = c1, c0
+            max_dense_fric = max(
+                max_dense_fric,
+                _max_friction_impulse(
+                    s_res._row_type.numpy(), s_res._impulses.numpy(), s_res._constraint_count.numpy()
+                ),
+            )
+            max_mf_fric = max(
+                max_mf_fric,
+                _max_friction_impulse(
+                    s_res._mf_row_type.numpy(), s_res._mf_impulses.numpy(), s_res._mf_constraint_count.numpy()
+                ),
+            )
+            a0, a1 = a1, a0
+            b0, b1 = b1, b0
+            if step == 3:
+                np.testing.assert_allclose(a0.joint_q.numpy(), c0.joint_q.numpy(), atol=5.0e-4, rtol=5.0e-4)
+                np.testing.assert_allclose(a0.joint_qd.numpy(), c0.joint_qd.numpy(), atol=5.0e-3, rtol=5.0e-3)
+
+        test.assertGreater(max_dense_fric, 1.0e-4)
+        test.assertGreater(max_mf_fric, 1.0e-4)
+        np.testing.assert_array_equal(a0.joint_q.numpy(), b0.joint_q.numpy())
+        np.testing.assert_array_equal(a0.joint_qd.numpy(), b0.joint_qd.numpy())
+
+    # 2. CUDA-only coupled friction modes (bisection, coulomb_newton) agree across resident vs streamed metadata.
+    for friction_mode in ("bisection", "coulomb_newton"):
+        with test.subTest(row_schedule="interleaved", friction_mode=friction_mode):
+            common = {
+                "articulated_contact_response": "immediate",
+                "iterations": 10,
+                "enable_joint_velocity_limits": True,
+                "row_schedule": "interleaved",
+                "friction_mode": friction_mode,
+                "friction_anchor_beta": 0.0,
+                "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+            }
+            s_res = SolverSteel(model, articulation_constraint_max=256, **common)
+            s_str = SolverSteel(model, articulation_constraint_max=512, **common)
+            test.assertTrue(s_res._mfgs_shared_metadata)
+            test.assertFalse(s_str._mfgs_shared_metadata)
+            test.assertEqual(s_res._mfgs_pair_cache, s_str._mfgs_pair_cache)
+
+            cr, cs = pipeline.contacts(), pipeline.contacts()
+            a0 = _init_tangential_state(model, robot_dofs, num_boxes)
+            b0 = _init_tangential_state(model, robot_dofs, num_boxes)
+            a1, b1 = model.state(), model.state()
+            ctrl_gpu = model.control()
+
+            max_dense_fric = 0.0
+            max_mf_fric = 0.0
+            for _ in range(10):
+                pipeline.collide(a0, cr)
+                s_res.step(a0, a1, ctrl_gpu, cr, 1.0 / 240.0)
+                pipeline.collide(b0, cs)
+                s_str.step(b0, b1, ctrl_gpu, cs, 1.0 / 240.0)
+                max_dense_fric = max(
+                    max_dense_fric,
+                    _max_friction_impulse(
+                        s_res._row_type.numpy(), s_res._impulses.numpy(), s_res._constraint_count.numpy()
+                    ),
+                )
+                max_mf_fric = max(
+                    max_mf_fric,
+                    _max_friction_impulse(
+                        s_res._mf_row_type.numpy(), s_res._mf_impulses.numpy(), s_res._mf_constraint_count.numpy()
+                    ),
+                )
+                a0, a1 = a1, a0
+                b0, b1 = b1, b0
+
+            test.assertGreater(max_dense_fric, 1.0e-4)
+            test.assertGreater(max_mf_fric, 1.0e-4)
+            # Resident and streamed metadata compile distinct kernels; the coupled root searches
+            # (bisection / coulomb_newton) turn 1-ULP codegen differences into bracket-level steps,
+            # so compare layouts within solver tolerance rather than bit-for-bit (cf. _MODE_TOLERANCE).
+            np.testing.assert_allclose(a0.joint_q.numpy(), b0.joint_q.numpy(), atol=_MODE_TOLERANCE, rtol=0.0)
+            np.testing.assert_allclose(a0.joint_qd.numpy(), b0.joint_qd.numpy(), atol=1.0e-3, rtol=0.0)
+
+    # 3. Articulated-only D=34 (>32), M_D>32, m_mf=0, nesterov_momentum=True exercises dense_first_sweep_scan_guard.
+    with test.subTest(case="articulated_only_eager_rebuild_scan_guard"):
+        art_dofs = 6 + 4 * 7
+        m_art = _build_loaded_mfgs_model(device, num_worlds=2, num_arms=4, links_per_arm=7, num_boxes=0)
+        p_art = newton.CollisionPipeline(m_art, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+        opts_art = {
+            "articulated_contact_response": "immediate",
+            "iterations": 12,
+            "nesterov_momentum": True,
+            "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+        }
+        # Force dense MF-GS rather than sparse solve so _get_pgs_solve_mf_gs_kernel runs with m_mf == 0.
+        with kernel_overrides({"sparse_mass_matrix": False}):
+            s_res = SolverSteel(m_art, articulation_constraint_max=256, **opts_art)
+            s_str = SolverSteel(m_art, articulation_constraint_max=512, **opts_art)
+        test.assertGreater(s_res._max_world_dofs, 32)
+        test.assertGreater(s_res._articulation_constraint_max, 32)
+        test.assertTrue(s_res._mfgs_shared_metadata)
+        test.assertFalse(s_str._mfgs_shared_metadata)
+        test.assertEqual(s_res._mfgs_pair_cache, s_str._mfgs_pair_cache)
+
+        cr, cs = p_art.contacts(), p_art.contacts()
+        g0 = _init_tangential_state(m_art, art_dofs, 0)
+        h0 = _init_tangential_state(m_art, art_dofs, 0)
+        g1, h1 = m_art.state(), m_art.state()
+        ctrl_g = m_art.control()
+        max_rows = 0
+        max_fric = 0.0
+        for _ in range(10):
+            p_art.collide(g0, cr)
+            s_res.step(g0, g1, ctrl_g, cr, 1.0 / 240.0)
+            p_art.collide(h0, cs)
+            s_str.step(h0, h1, ctrl_g, cs, 1.0 / 240.0)
+            max_rows = max(max_rows, int(s_res._constraint_count.numpy().max()))
+            test.assertEqual(int(s_res._mf_constraint_count.numpy().max()), 0)
+            max_fric = max(
+                max_fric,
+                _max_friction_impulse(
+                    s_res._row_type.numpy(), s_res._impulses.numpy(), s_res._constraint_count.numpy()
+                ),
+            )
+            g0, g1 = g1, g0
+            h0, h1 = h1, h0
+        test.assertGreater(max_rows, 32, "Expected m_dense > 32 to trigger eager_rebuild support scan")
+        test.assertGreater(max_fric, 1.0e-4)
+        np.testing.assert_array_equal(g0.joint_q.numpy(), h0.joint_q.numpy())
+        np.testing.assert_array_equal(g0.joint_qd.numpy(), h0.joint_qd.numpy())
+
+
+def _launch_mfgs_unit_block(
+    device,
+    *,
+    num_dofs: int,
+    num_rows: int,
+    row_types: list[int],
+    parents: list[int],
+    rhs: list[float],
+    initial: list[float],
+    iterations: int = 1,
+    friction_start_iteration: int = 0,
+    nesterov_momentum: bool = False,
+    pair_cache: bool = False,
+    shared_metadata: bool = True,
+    capacity: int = 32,
+):
+    """Launch _get_pgs_solve_mf_gs_kernel on a synthetic unit-Jacobian block with controllable edge cases."""
+    J = np.zeros((1, capacity, num_dofs), dtype=np.float32)
+    Y = np.zeros((1, capacity, num_dofs), dtype=np.float32)
+    for r in range(num_rows):
+        J[0, r, r] = 1.0
+        Y[0, r, r] = 1.0
+    rt = np.full((1, capacity), -1, dtype=np.int32)
+    rt[0, :num_rows] = row_types
+    par = np.full((1, capacity), -1, dtype=np.int32)
+    par[0, :num_rows] = parents
+    rhs_arr = np.zeros((1, capacity), dtype=np.float32)
+    rhs_arr[0, :num_rows] = rhs
+    diag_arr = np.zeros((1, capacity), dtype=np.float32)
+    diag_arr[0, :num_rows] = 1.0
+    imp_np = np.zeros((1, capacity), dtype=np.float32)
+    imp_np[0, :num_rows] = initial
+    v_init = np.zeros((num_dofs,), dtype=np.float32)
+    v_init[:num_rows] = initial
+
+    impulses = wp.array(imp_np, dtype=float, device=device)
+    v_out = wp.array(v_init, dtype=float, device=device)
+    mom_scratch = wp.zeros((1, 2 * (capacity + 1)), dtype=float, device=device) if nesterov_momentum else None
+    kernel = _get_pgs_solve_mf_gs_kernel(
+        capacity,
+        1,
+        num_dofs,
+        wp.get_device(device).arch,
+        has_dense_velocity_limit_rows=False,
+        shared_metadata=shared_metadata,
+        pair_cache=pair_cache,
+        nesterov_momentum=nesterov_momentum,
+    )
+    wp.launch_tiled(
+        kernel,
+        dim=[1],
+        inputs=[
+            None,
+            wp.array([num_rows], dtype=int, device=device),
+            wp.array([list(range(num_dofs))], dtype=int, device=device),
+            wp.array(rhs_arr, dtype=float, device=device),
+            wp.array(diag_arr, dtype=float, device=device),
+            impulses,
+            wp.array(J, dtype=float, device=device),
+            wp.array(Y, dtype=float, device=device),
+            wp.array(rt, dtype=int, device=device),
+            wp.array(par, dtype=int, device=device),
+            wp.full((1, capacity), 0.5, dtype=float, device=device),
+            *(wp.zeros((1, 1), dtype=float, device=device) for _ in range(5)),
+            wp.full((2,), -1, dtype=int, device=device),
+            wp.zeros((2,), dtype=float, device=device),
+            wp.zeros((1,), dtype=int, device=device),
+            wp.zeros((1,), dtype=int, device=device),
+            wp.zeros((1, 4), dtype=int, device=device),
+            wp.zeros((1, 1), dtype=float, device=device),
+            wp.zeros((1, 1, 6), dtype=float, device=device),
+            wp.zeros((1, 1, 6), dtype=float, device=device),
+            wp.zeros((1, 1, 6), dtype=float, device=device),
+            wp.zeros((1, 1, 6), dtype=float, device=device),
+            wp.zeros((1, 1), dtype=float, device=device),
+            wp.ones((1, 1), dtype=float, device=device),
+            wp.ones((1, 1), dtype=float, device=device),
+            wp.full((1, 1), -1, dtype=int, device=device),
+            wp.zeros((1, 1), dtype=float, device=device),
+            wp.zeros((1, 1), dtype=float, device=device),
+            wp.zeros((1, 1), dtype=float, device=device),
+            mom_scratch,
+            None,
+            wp.zeros((1,), dtype=int, device=device),
+            iterations,
+            1.0,
+            0,
+            0,
+            0,
+            friction_start_iteration,
+            0,
+        ],
+        outputs=[v_out],
+        block_dim=32,
+        device=device,
+    )
+    return impulses.numpy()[0, :num_rows], v_out.numpy()[:num_rows]
+
+
+def test_mfgs_fastpath_edge_branches_and_d_regimes(test, device):
+    """Cover warmstart radius==0 release, friction_start_iteration, trailing T1, and D<=32/33..128/>128 regimes."""
+    pair_types = [PGS_CONSTRAINT_TYPE_CONTACT, PGS_CONSTRAINT_TYPE_FRICTION, PGS_CONSTRAINT_TYPE_FRICTION]
+    pair_parents = [-1, 0, 0]
+
+    # 1. Warm-started radius == 0 release: separating normal zeros both tangents (with +0.0 sign bits,
+    # including T2-only and -0.0 seeds) and subtracts Y @ old from v.
+    for pair_cache, shared_meta in ((False, True), (True, True), (False, False)):
+        for initial in ([0.0, 0.4, -0.3], [0.0, 0.0, -0.3], [0.0, -0.0, -0.0]):
+            with test.subTest(
+                case="warmstart_zero_radius", pair_cache=pair_cache, shared_metadata=shared_meta, initial=initial
+            ):
+                imp, vel = _launch_mfgs_unit_block(
+                    device,
+                    num_dofs=3,
+                    num_rows=3,
+                    row_types=pair_types,
+                    parents=pair_parents,
+                    rhs=[1.0, 0.0, 0.0],
+                    initial=initial,
+                    pair_cache=pair_cache,
+                    shared_metadata=shared_meta,
+                )
+                np.testing.assert_array_equal(imp.view(np.uint32), np.zeros(3, dtype=np.uint32))
+                np.testing.assert_allclose(vel, np.zeros(3, dtype=np.float32), atol=1.0e-6)
+
+    # 2. friction_start_iteration > 0 zeros both T1 and T2 impulses on the first sweep.
+    imp_fsi, _ = _launch_mfgs_unit_block(
+        device,
+        num_dofs=3,
+        num_rows=3,
+        row_types=pair_types,
+        parents=pair_parents,
+        rhs=[-2.0, 1.0, -1.0],
+        initial=[1.0, 0.25, -0.25],
+        iterations=1,
+        friction_start_iteration=2,
+    )
+    np.testing.assert_array_equal(imp_fsi[1:3], np.zeros(2, dtype=np.float32))
+
+    # 3. Trailing T1 truncated at dense_main_end (m_dense=2, no T2 row) falls back cleanly without OOB.
+    imp_trunc, vel_trunc = _launch_mfgs_unit_block(
+        device,
+        num_dofs=3,
+        num_rows=2,
+        row_types=[PGS_CONSTRAINT_TYPE_CONTACT, PGS_CONSTRAINT_TYPE_FRICTION],
+        parents=[-1, 0],
+        rhs=[-2.0, 0.5],
+        initial=[0.0, 0.0],
+    )
+    test.assertTrue(np.all(np.isfinite(imp_trunc)))
+    test.assertTrue(np.all(np.isfinite(vel_trunc)))
+    test.assertAlmostEqual(float(imp_trunc[0]), 2.0, places=5)
+
+    # 4. Momentum unroll regimes (D=3, 40, 136) and pair_cache=True/False agree on active sliding friction.
+    ref_imp, ref_vel = _launch_mfgs_unit_block(
+        device,
+        num_dofs=3,
+        num_rows=3,
+        row_types=pair_types,
+        parents=pair_parents,
+        rhs=[-2.0, 3.0, -4.0],
+        initial=[0.0, 0.0, 0.0],
+        iterations=4,
+        nesterov_momentum=True,
+    )
+    test.assertGreater(float(np.max(np.abs(ref_imp[1:3]))), 0.1)
+    imp_pc, vel_pc = _launch_mfgs_unit_block(
+        device,
+        num_dofs=3,
+        num_rows=3,
+        row_types=pair_types,
+        parents=pair_parents,
+        rhs=[-2.0, 3.0, -4.0],
+        initial=[0.0, 0.0, 0.0],
+        iterations=4,
+        pair_cache=True,
+        nesterov_momentum=True,
+    )
+    np.testing.assert_allclose(imp_pc, ref_imp, atol=1.0e-6)
+    np.testing.assert_allclose(vel_pc, ref_vel, atol=1.0e-6)
+    for num_dofs in (40, 136):
+        with test.subTest(case="momentum_d_regime", num_dofs=num_dofs):
+            imp_d, vel_d = _launch_mfgs_unit_block(
+                device,
+                num_dofs=num_dofs,
+                num_rows=3,
+                row_types=pair_types,
+                parents=pair_parents,
+                rhs=[-2.0, 3.0, -4.0],
+                initial=[0.0, 0.0, 0.0],
+                iterations=4,
+                nesterov_momentum=True,
+            )
+            np.testing.assert_array_equal(imp_d, ref_imp)
+            np.testing.assert_array_equal(vel_d, ref_vel)
+
+
+def _lcg_ints(count: int, seed: int = 20261208) -> np.ndarray:
+    """Deterministic integer draws in [-3, 3] independent of NumPy RNG versions and host BLAS."""
+    state = seed & 0x7FFFFFFF
+    out = np.empty(count, dtype=np.int64)
+    for i in range(count):
+        state = (state * 1103515245 + 12345) & 0x7FFFFFFF
+        out[i] = ((state >> 16) % 7) - 3
+    return out
+
+
+def _build_coupled_mfgs_block(
+    *,
+    num_dofs: int,
+    capacity: int,
+    num_dense_contacts: int,
+    include_mf: bool,
+    unit_diag_first_contact: bool = False,
+) -> dict:
+    """Build a deterministic coupled dense (+ optional MF) sliding friction block using exact integer math."""
+    # Exact int64 draws and matrix products scaled by powers of 2 avoid host BLAS/RNG differences across CPUs.
+    n_blocks = (num_dofs + 5) // 6
+    draws = _lcg_ints(n_blocks * 36 + num_dense_contacts * 18 + 36 + num_dofs)
+    pos = 0
+
+    M_inv_int = np.zeros((num_dofs, num_dofs), dtype=np.int64)
+    for b in range(0, num_dofs, 6):
+        sz = min(6, num_dofs - b)
+        A = draws[pos : pos + sz * sz].reshape(sz, sz)
+        pos += sz * sz
+        M_inv_int[b : b + sz, b : b + sz] = A @ A.T + np.eye(sz, dtype=np.int64) * 12
+
+    num_rows = num_dense_contacts * 3
+    J = np.zeros((1, capacity, num_dofs), dtype=np.float32)
+    Y = np.zeros((1, capacity, num_dofs), dtype=np.float32)
+    rt = np.full((1, capacity), -1, dtype=np.int32)
+    par = np.full((1, capacity), -1, dtype=np.int32)
+    rhs = np.zeros((1, capacity), dtype=np.float32)
+    diag = np.zeros((1, capacity), dtype=np.float32)
+    imp = np.zeros((1, capacity), dtype=np.float32)
+    mu = np.full((1, capacity), 0.35, dtype=np.float32)
+
+    for c in range(num_dense_contacts):
+        r0 = 3 * c
+        rt[0, r0 : r0 + 3] = [PGS_CONSTRAINT_TYPE_CONTACT, PGS_CONSTRAINT_TYPE_FRICTION, PGS_CONSTRAINT_TYPE_FRICTION]
+        par[0, r0 + 1 : r0 + 3] = r0
+        d0 = 6 * (c % (num_dofs // 6))
+        Jc_int = draws[pos : pos + 18].reshape(3, 6).copy()
+        pos += 18
+        Jc_int[0, 0] += 4
+        Jc_int[1, 1] += 4
+        Jc_int[2, 2] += 4
+        J_row_int = np.zeros((3, num_dofs), dtype=np.int64)
+        J_row_int[:, d0 : d0 + 6] = Jc_int
+        Y_row_int = J_row_int @ M_inv_int
+        J[0, r0 : r0 + 3] = (J_row_int / np.float64(4.0)).astype(np.float32)
+        Y[0, r0 : r0 + 3] = (Y_row_int / np.float64(64.0)).astype(np.float32)
+        for k in range(3):
+            diag_int = int(np.sum(J_row_int[k] * Y_row_int[k]))
+            diag[0, r0 + k] = np.float32(diag_int / np.float64(256.0))
+        rhs[0, r0] = np.float32(-2.75 - 0.125 * c)
+        rhs[0, r0 + 1] = np.float32((3.25 if c % 2 == 0 else -3.25) + 0.125 * c)
+        rhs[0, r0 + 2] = np.float32((-2.75 if c % 3 == 0 else 2.75) - 0.125 * c)
+        imp[0, r0] = np.float32(0.75 + 0.0625 * c)
+        imp[0, r0 + 1] = np.float32(0.25 if c % 2 == 0 else -0.25)
+        imp[0, r0 + 2] = np.float32(-0.1875 if c % 2 == 0 else 0.1875)
+
+    mf_cap = 8 if include_mf else 1
+    mf_count = 3 if include_mf else 0
+    mf_meta = np.zeros((1, mf_cap * 4), dtype=np.int32)
+    mf_imp = np.zeros((1, mf_cap), dtype=np.float32)
+    mf_Ja = np.zeros((1, mf_cap, 6), dtype=np.float32)
+    mf_Jb = np.zeros((1, mf_cap, 6), dtype=np.float32)
+    mf_Ma = np.zeros((1, mf_cap, 6), dtype=np.float32)
+    mf_Mb = np.zeros((1, mf_cap, 6), dtype=np.float32)
+    mf_mu = np.full((1, mf_cap), 0.35, dtype=np.float32)
+    if include_mf:
+        dof_a, dof_b = 0, 6
+        packed_dofs = np.int32(((dof_a & 0xFFFF) << 16) | (dof_b & 0xFFFF))
+        mf_Ja_int = draws[pos : pos + 18].reshape(3, 6).copy()
+        pos += 18
+        mf_Jb_int = draws[pos : pos + 18].reshape(3, 6).copy()
+        pos += 18
+        mf_Ja_int[:, :3] += np.eye(3, dtype=np.int64) * 4
+        mf_Jb_int[:, :3] -= np.eye(3, dtype=np.int64) * 4
+        mf_Ma_int = mf_Ja_int @ M_inv_int[0:6, 0:6]
+        mf_Mb_int = mf_Jb_int @ M_inv_int[6:12, 6:12]
+        mf_Ja[0, :3] = (mf_Ja_int / np.float64(4.0)).astype(np.float32)
+        mf_Jb[0, :3] = (mf_Jb_int / np.float64(4.0)).astype(np.float32)
+        mf_Ma[0, :3] = (mf_Ma_int / np.float64(64.0)).astype(np.float32)
+        mf_Mb[0, :3] = (mf_Mb_int / np.float64(64.0)).astype(np.float32)
+        mf_rhs_vals = [np.float32(-3.25), np.float32(3.75), np.float32(-2.75)]
+        mf_imp[0, :3] = [np.float32(0.75), np.float32(0.1875), np.float32(-0.25)]
+        mf_rts = [PGS_CONSTRAINT_TYPE_CONTACT, PGS_CONSTRAINT_TYPE_FRICTION, PGS_CONSTRAINT_TYPE_FRICTION]
+        mf_pars = [-1, 0, 0]
+        for k in range(3):
+            if unit_diag_first_contact:
+                # Exact power-of-2 diagonal so 1.0f / (1.0f / d) == d bit-for-bit between dense and MF paths.
+                d_k = np.float32(2.0)
+            else:
+                d_int = int(np.sum(mf_Ja_int[k] * mf_Ma_int[k]) + np.sum(mf_Jb_int[k] * mf_Mb_int[k]))
+                d_k = np.float32(d_int / np.float64(256.0))
+            inv_d = np.float32(np.float32(1.0) / d_k)
+            mf_meta[0, k * 4 + 0] = packed_dofs
+            mf_meta[0, k * 4 + 1] = inv_d.view(np.int32)
+            mf_meta[0, k * 4 + 2] = mf_rhs_vals[k].view(np.int32)
+            mf_meta[0, k * 4 + 3] = np.int32((mf_pars[k] << MF_META_ROW_TYPE_BITS) | mf_rts[k])
+
+    v_init = (draws[pos : pos + num_dofs] / np.float64(4.0)).astype(np.float32)
+    return {
+        "num_dofs": num_dofs,
+        "capacity": capacity,
+        "num_rows": num_rows,
+        "J": J,
+        "Y": Y,
+        "rt": rt,
+        "par": par,
+        "rhs": rhs,
+        "diag": diag,
+        "imp": imp,
+        "mu": mu,
+        "mf_cap": mf_cap,
+        "mf_count": mf_count,
+        "mf_meta": mf_meta,
+        "mf_imp": mf_imp,
+        "mf_Ja": mf_Ja,
+        "mf_Jb": mf_Jb,
+        "mf_Ma": mf_Ma,
+        "mf_Mb": mf_Mb,
+        "mf_mu": mf_mu,
+        "v_init": v_init,
+    }
+
+
+def _launch_coupled_mfgs_block(
+    device,
+    blk: dict,
+    *,
+    iterations: int,
+    nesterov_momentum: bool,
+    pair_cache: bool,
+    shared_metadata: bool,
+):
+    """Run _get_pgs_solve_mf_gs_kernel on a coupled dense (+ optional MF) block and return raw float32 outputs."""
+    cap = blk["capacity"]
+    mf_cap = blk["mf_cap"]
+    D = blk["num_dofs"]
+    impulses = wp.array(blk["imp"].copy(), dtype=float, device=device)
+    mf_impulses = wp.array(blk["mf_imp"].copy(), dtype=float, device=device)
+    v_out = wp.array(blk["v_init"].copy(), dtype=float, device=device)
+    mom_scratch = wp.zeros((1, 2 * (cap + mf_cap)), dtype=float, device=device) if nesterov_momentum else None
+    kernel = _get_pgs_solve_mf_gs_kernel(
+        cap,
+        mf_cap,
+        D,
+        wp.get_device(device).arch,
+        has_dense_velocity_limit_rows=False,
+        shared_metadata=shared_metadata,
+        pair_cache=pair_cache,
+        nesterov_momentum=nesterov_momentum,
+    )
+    wp.launch_tiled(
+        kernel,
+        dim=[1],
+        inputs=[
+            None,
+            wp.array([blk["num_rows"]], dtype=int, device=device),
+            wp.array([list(range(D))], dtype=int, device=device),
+            wp.array(blk["rhs"], dtype=float, device=device),
+            wp.array(blk["diag"], dtype=float, device=device),
+            impulses,
+            wp.array(blk["J"], dtype=float, device=device),
+            wp.array(blk["Y"], dtype=float, device=device),
+            wp.array(blk["rt"], dtype=int, device=device),
+            wp.array(blk["par"], dtype=int, device=device),
+            wp.array(blk["mu"], dtype=float, device=device),
+            *(wp.zeros((1, 1), dtype=float, device=device) for _ in range(5)),
+            wp.full((2,), -1, dtype=int, device=device),
+            wp.zeros((2,), dtype=float, device=device),
+            wp.array([blk["mf_count"]], dtype=int, device=device),
+            wp.array([blk["mf_count"]], dtype=int, device=device),
+            wp.array(blk["mf_meta"], dtype=int, device=device),
+            mf_impulses,
+            wp.array(blk["mf_Ja"], dtype=float, device=device),
+            wp.array(blk["mf_Jb"], dtype=float, device=device),
+            wp.array(blk["mf_Ma"], dtype=float, device=device),
+            wp.array(blk["mf_Mb"], dtype=float, device=device),
+            wp.array(blk["mf_mu"], dtype=float, device=device),
+            wp.ones((1, cap), dtype=float, device=device),
+            wp.ones((1, mf_cap), dtype=float, device=device),
+            wp.full((1, 1), -1, dtype=int, device=device),
+            wp.zeros((1, 1), dtype=float, device=device),
+            wp.zeros((1, 1), dtype=float, device=device),
+            wp.zeros((1, 1), dtype=float, device=device),
+            mom_scratch,
+            None,
+            wp.zeros((1,), dtype=int, device=device),
+            iterations,
+            1.0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
+        outputs=[v_out],
+        block_dim=32,
+        device=device,
+    )
+    return (
+        impulses.numpy()[0, : blk["num_rows"]].copy(),
+        mf_impulses.numpy()[0, : blk["mf_count"]].copy(),
+        v_out.numpy().copy(),
+    )
+
+
+def test_mfgs_fastpath_and_mf_lanes_match_non_fastpath_bitwise(test, device):
+    """Pin dense fast-path, MF unified lanes, and momentum unroll bit-for-bit against non-fast-path references."""
+    # 1. Dense fast-path vs legacy dense_friction_update (1-sweep and 4-sweep, across pair_cache & shared_metadata).
+    # Each of the 11 coupled sliding contacts (33 rows > 32, D=36 > 32, m_mf=0) touches only 6 DOFs (<= 32), so
+    # launching iterations=1 with nesterov_momentum=True stays on eager_rebuild=True during iter 0 and runs the
+    # legacy dense_friction_update path without ever entering dense_friction_pair_fastpath. Repeating that 1-sweep
+    # legacy launch k times carries only (imp, v_out) and gives a same-GPU, Warp-version-independent bitwise
+    # reference for k-sweep dense_friction_pair_fastpath runs. Reversing self-before-sibling fails all 6 subtests.
+    blk_dense = _build_coupled_mfgs_block(num_dofs=36, capacity=40, num_dense_contacts=11, include_mf=False)
+    for sweeps in (1, 4):
+        leg_blk = {**blk_dense, "imp": blk_dense["imp"].copy(), "v_init": blk_dense["v_init"].copy()}
+        for _ in range(sweeps):
+            leg_di, _, leg_v = _launch_coupled_mfgs_block(
+                device, leg_blk, iterations=1, nesterov_momentum=True, pair_cache=False, shared_metadata=True
+            )
+            leg_blk["imp"][0, : blk_dense["num_rows"]] = leg_di
+            leg_blk["v_init"] = leg_v
+        for pair_cache, shared_meta in ((False, True), (True, True), (False, False)):
+            with test.subTest(case="fast_vs_legacy", sweeps=sweeps, pair_cache=pair_cache, shared_metadata=shared_meta):
+                fast_di, _, fast_v = _launch_coupled_mfgs_block(
+                    device,
+                    blk_dense,
+                    iterations=sweeps,
+                    nesterov_momentum=False,
+                    pair_cache=pair_cache,
+                    shared_metadata=shared_meta,
+                )
+                np.testing.assert_array_equal(fast_di.view(np.uint32), leg_di.view(np.uint32))
+                np.testing.assert_array_equal(fast_v.view(np.uint32), leg_v.view(np.uint32))
+
+    # 2. Momentum unroll (D=12 / D=36, ELEMS_PER_LANE <= 4) vs unmodified warp_momentum loop (D=136, ELEMS_PER_LANE=5)
+    # on coupled sliding dense + MF contacts with identical leading 12 DOFs.
+    blk_base = _build_coupled_mfgs_block(num_dofs=12, capacity=32, num_dense_contacts=2, include_mf=True)
+
+    def _pad_block_dofs(src: dict, target_dofs: int) -> dict:
+        J_pad = np.zeros((1, src["capacity"], target_dofs), dtype=np.float32)
+        Y_pad = np.zeros((1, src["capacity"], target_dofs), dtype=np.float32)
+        J_pad[:, :, :12] = src["J"]
+        Y_pad[:, :, :12] = src["Y"]
+        v_pad = np.zeros((target_dofs,), dtype=np.float32)
+        v_pad[:12] = src["v_init"]
+        return {**src, "num_dofs": target_dofs, "J": J_pad, "Y": Y_pad, "v_init": v_pad}
+
+    ref_di, ref_mi, ref_v = _launch_coupled_mfgs_block(
+        device,
+        _pad_block_dofs(blk_base, 136),
+        iterations=4,
+        nesterov_momentum=True,
+        pair_cache=False,
+        shared_metadata=True,
+    )
+    for target_dofs in (12, 36):
+        with test.subTest(case="momentum_unroll_vs_d136", num_dofs=target_dofs):
+            di, mi, v = _launch_coupled_mfgs_block(
+                device,
+                _pad_block_dofs(blk_base, target_dofs),
+                iterations=4,
+                nesterov_momentum=True,
+                pair_cache=False,
+                shared_metadata=True,
+            )
+            np.testing.assert_array_equal(di.view(np.uint32), ref_di.view(np.uint32))
+            np.testing.assert_array_equal(mi.view(np.uint32), ref_mi.view(np.uint32))
+            np.testing.assert_array_equal(v[:12].view(np.uint32), ref_v[:12].view(np.uint32))
+
+    # 3. MF unified lanes (0..5 / 6..11, sib_MiJt reuse, int4 sib_meta) vs legacy dense_friction_update on the
+    # exact same 2-body coupled sliding contact (exact power-of-2 diag so 1.0f / (1.0f / d) == d bit-for-bit).
+    blk_mf = _build_coupled_mfgs_block(
+        num_dofs=12, capacity=32, num_dense_contacts=0, include_mf=True, unit_diag_first_contact=True
+    )
+    mf_only_imp = _launch_coupled_mfgs_block(
+        device, blk_mf, iterations=1, nesterov_momentum=False, pair_cache=False, shared_metadata=True
+    )
+    # Build matching legacy dense block: contact 0 carries the exact same 12-DOF J/Y/rhs/imp/diag, padded with
+    # 10 dummy zero-Jacobian contacts (33 rows > 32, D=36 > 32, m_mf=0, mom=True) to stay on the legacy path.
+    blk_leg_mf = _build_coupled_mfgs_block(num_dofs=36, capacity=40, num_dense_contacts=11, include_mf=False)
+    blk_leg_mf["J"].fill(0.0)
+    blk_leg_mf["Y"].fill(0.0)
+    blk_leg_mf["rhs"].fill(0.0)
+    blk_leg_mf["diag"].fill(0.0)
+    blk_leg_mf["imp"].fill(0.0)
+    blk_leg_mf["rt"][0, 3:33] = PGS_CONSTRAINT_TYPE_CONTACT
+    blk_leg_mf["par"][0, 3:33] = -1
+    blk_leg_mf["v_init"] = np.zeros((36,), dtype=np.float32)
+    blk_leg_mf["v_init"][:12] = blk_mf["v_init"]
+    blk_leg_mf["J"][0, :3, 0:6] = blk_mf["mf_Ja"][0, :3]
+    blk_leg_mf["J"][0, :3, 6:12] = blk_mf["mf_Jb"][0, :3]
+    blk_leg_mf["Y"][0, :3, 0:6] = blk_mf["mf_Ma"][0, :3]
+    blk_leg_mf["Y"][0, :3, 6:12] = blk_mf["mf_Mb"][0, :3]
+    blk_leg_mf["rhs"][0, :3] = [np.float32(-3.25), np.float32(3.75), np.float32(-2.75)]
+    blk_leg_mf["diag"][0, :3] = np.float32(2.0)
+    blk_leg_mf["imp"][0, :3] = blk_mf["mf_imp"][0, :3]
+    leg_mf_di, _, leg_mf_v = _launch_coupled_mfgs_block(
+        device, blk_leg_mf, iterations=1, nesterov_momentum=True, pair_cache=False, shared_metadata=True
+    )
+    with test.subTest(case="mf_unified_lanes_vs_dense_legacy"):
+        np.testing.assert_array_equal(mf_only_imp[1].view(np.uint32), leg_mf_di[:3].view(np.uint32))
+        np.testing.assert_array_equal(mf_only_imp[2].view(np.uint32), leg_mf_v[:12].view(np.uint32))
+
+    # 4. Separating (radius == 0) contacts seeded with -0.0 or T2-only impulses match legacy dense_friction_update
+    # bit-for-bit (clearing -0.0 to +0.0, 0x00000000, on the zero-load early exit).
+    blk_zero = _build_coupled_mfgs_block(num_dofs=36, capacity=40, num_dense_contacts=11, include_mf=False)
+    blk_zero["v_init"] = np.zeros((36,), dtype=np.float32)
+    blk_zero["imp"].fill(0.0)
+    for c in range(11):
+        blk_zero["rhs"][0, 3 * c] = np.float32(16.0)
+        blk_zero["rhs"][0, 3 * c + 1] = np.float32(0.0)
+        blk_zero["rhs"][0, 3 * c + 2] = np.float32(0.0)
+    neg_zero = np.float32(-0.0)
+    blk_zero["imp"][0, 1:3] = [neg_zero, neg_zero]
+    blk_zero["imp"][0, 4:6] = [neg_zero, np.float32(0.0)]
+    blk_zero["imp"][0, 7:9] = [np.float32(0.0), neg_zero]
+    blk_zero["imp"][0, 10:12] = [np.float32(0.0), np.float32(-0.3)]
+    leg_z_di, _, leg_z_v = _launch_coupled_mfgs_block(
+        device, blk_zero, iterations=1, nesterov_momentum=True, pair_cache=False, shared_metadata=True
+    )
+    for pair_cache, shared_meta in ((False, True), (True, True), (False, False)):
+        with test.subTest(
+            case="zero_radius_negative_zero_vs_legacy", pair_cache=pair_cache, shared_metadata=shared_meta
+        ):
+            fast_z_di, _, fast_z_v = _launch_coupled_mfgs_block(
+                device,
+                blk_zero,
+                iterations=1,
+                nesterov_momentum=False,
+                pair_cache=pair_cache,
+                shared_metadata=shared_meta,
+            )
+            np.testing.assert_array_equal(fast_z_di.view(np.uint32), leg_z_di.view(np.uint32))
+            np.testing.assert_array_equal(fast_z_di.view(np.uint32), np.zeros(33, dtype=np.uint32))
+            np.testing.assert_array_equal(fast_z_v.view(np.uint32), leg_z_v.view(np.uint32))
+
+
+class TestSteelMfgsFrictionPrefetch(unittest.TestCase):
+    """Regression tests for MF-GS fused friction-pair prefetch reuse, streamed metadata, and momentum sweeps."""
+
+
+for _fn in (
+    test_mfgs_resident_and_streamed_metadata_agree_bitwise,
+    test_mfgs_phased_coupled_and_eager_rebuild_match_reference,
+    test_mfgs_fastpath_edge_branches_and_d_regimes,
+    test_mfgs_fastpath_and_mf_lanes_match_non_fastpath_bitwise,
+):
+    add_function_test(TestSteelMfgsFrictionPrefetch, _fn.__name__, _fn, devices=get_cuda_test_devices())
+
+
 if __name__ == "__main__":
     unittest.main()
