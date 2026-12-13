@@ -1,0 +1,1 @@
+Speed up `SolverSteel`'s dense triangular solve for large articulations (above 128 DOFs), such as cable mechanisms, by sweeping 16-wide panels and batching multiple right-hand sides per thread block. Measured on an RTX 5090 with CUDA graphs, a 256-world knotting scene steps 2.47x faster. Results are bitwise identical to the previous solve. No migration is required.

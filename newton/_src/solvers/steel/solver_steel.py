@@ -13578,8 +13578,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self.model.device.is_cuda and 128 < size <= _dense_trisolve.MAX_DOFS:
             # A large articulation (a cable mechanism of rod and other joints): one block per articulation instead of
             # one thread walking all n^2 terms.
+            maxn, _, block_dim = _dense_trisolve.launch_config(size)
             wp.launch_tiled(
-                _dense_trisolve.trisolve_block_kernel(),
+                _dense_trisolve.trisolve_block_kernel(maxn, block_dim),
                 dim=[self._n_arts_by_size[size]],
                 inputs=[
                     self._L_by_size[size],
@@ -13590,7 +13591,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._dynamics_art_active,
                 ],
                 outputs=[state_aug._joint_qdd],
-                block_dim=_dense_trisolve.BLOCK_DIM,
+                block_dim=block_dim,
                 device=self.model.device,
             )
             return
@@ -15283,10 +15284,14 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
             return
         if self.model.device.is_cuda and 128 < size <= _dense_trisolve.MAX_DOFS:
-            # A large articulation: each row's two substitutions in a block of its own.
+            # A large articulation: solve a chunk of rows per block to amortize L reads and block barriers.
+            maxn, rhs_batch, block_dim = _dense_trisolve.launch_config(
+                size, self._articulation_constraint_max, n_arts=n_arts
+            )
+            chunks = _dense_trisolve.chunk_count(self._articulation_constraint_max, rhs_batch)
             wp.launch_tiled(
-                _dense_trisolve.hinv_jt_block_kernel(),
-                dim=[n_arts * self._articulation_constraint_max],
+                _dense_trisolve.hinv_jt_block_kernel(maxn, rhs_batch, block_dim),
+                dim=[n_arts * chunks],
                 inputs=[
                     self._L_by_size[size],
                     self._J_by_size[size],
@@ -15300,7 +15305,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     int(self._hinv_jt_writes_world),
                 ],
                 outputs=[self._Y_by_size[size], self._J_world, self._Y_world],
-                block_dim=_dense_trisolve.BLOCK_DIM,
+                block_dim=block_dim,
                 device=self.model.device,
             )
             return
