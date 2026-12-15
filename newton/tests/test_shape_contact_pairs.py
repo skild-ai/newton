@@ -4,6 +4,7 @@
 import gc
 import itertools
 import unittest
+import weakref
 from unittest import mock
 
 import numpy as np
@@ -13,6 +14,7 @@ import newton
 from newton._src.sim.collide import _estimate_rigid_contact_max_per_world, _estimate_rigid_contacts_per_pair_world
 from newton._src.sim.model import _pack_shape_pair_codes, _ShapeCollisionFilterPairs
 from newton._src.sim.shape_contact_pairs import (
+    _CANDIDATE_FILTERS,
     _shape_contact_pair_count_for_mask,
     _shape_contact_pair_counts,
     _shape_contact_pairs_for_mask,
@@ -309,6 +311,45 @@ class TestShapeContactPairs(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "shape_pairs_filtered must be provided"):
             newton.CollisionPipeline(model)
 
+    def test_decoded_filter_pairs_are_kept_only_for_cached_masked_counts(self):
+        """Hold the decoded filter pairs only once a cached masked count asks for them.
+
+        Finalizing a model, direct counts and pair building leave nothing behind, and
+        the held pairs go away with the model.
+        """
+        builder = _make_builder()
+        expected = _reference_builder_pairs(builder)
+        worlds = np.asarray(builder.shape_world)
+        model = builder.finalize(device="cpu")
+        topology = model._shape_contact_pair_data
+        mask = np.arange(model.shape_count) % 3 != 0
+
+        def masked_reference(shape_mask):
+            counts = np.zeros(model.world_count + 1, dtype=np.int64)
+            for a, b in expected:
+                if shape_mask[a] and shape_mask[b]:
+                    counts[max(worlds[a], worlds[b]) + 1] += 1
+            return counts
+
+        _shape_contact_pair_counts(model)
+        topology.count_pairs()
+        np.testing.assert_array_equal(topology.count_pairs(mask), masked_reference(mask))
+        self.assertEqual(len(topology.build_pairs(mask)), int(masked_reference(mask).sum()))
+        self.assertNotIn(topology, _CANDIDATE_FILTERS)
+
+        np.testing.assert_array_equal(_shape_contact_pair_counts(model, shape_mask=mask), masked_reference(mask))
+        self.assertIn(topology, _CANDIDATE_FILTERS)
+        # Later counts under other masks read the held pairs and stay exact.
+        for other in (~mask, np.arange(model.shape_count) % 2 == 0):
+            np.testing.assert_array_equal(topology.count_pairs(other), masked_reference(other))
+            np.testing.assert_array_equal(_shape_contact_pair_counts(model, shape_mask=other), masked_reference(other))
+        self.assertNotIn("_candidate_filters", vars(topology))
+
+        released = weakref.ref(topology)
+        del model, topology
+        gc.collect()
+        self.assertIsNone(released())
+
     def test_view_and_supplied_pair_count_sources(self):
         """Count view-local replacement arrays without generating base pairs."""
         model = _make_builder().finalize(device="cpu")
@@ -381,7 +422,7 @@ class TestShapeContactPairs(unittest.TestCase):
         for view in views:
             self.assertIs(view.shape_contact_pairs, model.shape_contact_pairs)
             if view.shape_count == model.shape_count:
-                self.assertEqual(compute_required_contact_capacity(view, include_shape_contact_pairs=True), capacity)
+                self.assertEqual(compute_required_contact_capacity(view), capacity)
 
     def test_supplied_pair_array_replacements(self):
         """Refresh per-world and masked capacity estimates after replacing supplied pairs."""
@@ -513,7 +554,7 @@ class TestShapeContactPairs(unittest.TestCase):
         self.assertEqual(_estimate_rigid_contact_max_per_world(model, 10000), expected_estimate)
 
     def test_kamino_single_world_normalization(self):
-        """Match lazy and exact conversion capacities when globals join the only world."""
+        """Size conversion capacities without enumerating pairs when globals join the only world."""
         for device, global_count in itertools.product(get_test_devices(), (0, 2, 4)):
             with self.subTest(device=device, global_count=global_count):
                 builder = newton.ModelBuilder()
@@ -538,13 +579,10 @@ class TestShapeContactPairs(unittest.TestCase):
                 with mock.patch.object(
                     _ShapeContactPairs, "build_pairs", side_effect=AssertionError("Enumerated pairs")
                 ):
-                    lazy = ModelKamino.from_newton(model, include_shape_contact_pairs=False)
-                self.assertEqual(lazy.geoms.model_minimum_contacts, expected)
-                self.assertEqual(lazy.geoms.world_minimum_contacts, [expected])
+                    kamino = ModelKamino.from_newton(model)
+                self.assertEqual(kamino.geoms.model_minimum_contacts, expected)
+                self.assertEqual(kamino.geoms.world_minimum_contacts, [expected])
                 self.assertIsNone(model._shape_contact_pairs)
-                exact = ModelKamino.from_newton(model)
-                self.assertEqual(exact.geoms.model_minimum_contacts, expected)
-                self.assertEqual(exact.geoms.world_minimum_contacts, [expected])
 
     def test_kamino_pair_replacements(self):
         """Honor replacement pair arrays and contact caps on models and inherited views."""
@@ -615,7 +653,6 @@ class TestShapeContactPairs(unittest.TestCase):
             global_model = global_builder.finalize(device=device)
             normalized = ModelView(global_model, "single_world")
             normalized.shape_world = wp.zeros(global_model.shape_count, dtype=wp.int32, device=device)
-            cases = []
             for source, candidate, pairs in (
                 ("multiworld", model, expected),
                 ("supplied", supplied, supplied.shape_contact_pairs.numpy()),
@@ -639,7 +676,6 @@ class TestShapeContactPairs(unittest.TestCase):
                         if world_cap is not None:
                             required = np.minimum(required, world_cap)
                         capacity = (int(required.sum()), required.tolist())
-                        cases.append((source, candidate, pair_cap, world_cap, capacity))
                         with (
                             mock.patch.object(
                                 _ShapeContactPairs, "build_pairs", side_effect=AssertionError("Enumerated pairs")
@@ -654,17 +690,6 @@ class TestShapeContactPairs(unittest.TestCase):
                             )
             self.assertIsNone(model._shape_contact_pairs)
             self.assertIsNone(global_model._shape_contact_pairs)
-            with mock.patch.object(_ShapeContactPairs, "count_pairs", side_effect=AssertionError("Repeated counting")):
-                for source, candidate, pair_cap, world_cap, capacity in cases:
-                    with self.subTest(
-                        device=device, source=source, pair_cap=pair_cap, world_cap=world_cap, explicit=True
-                    ):
-                        self.assertEqual(
-                            compute_required_contact_capacity(
-                                candidate, pair_cap, world_cap, include_shape_contact_pairs=True
-                            ),
-                            capacity,
-                        )
             model.shape_contact_pairs = None
             with mock.patch.object(
                 _ShapeContactPairs, "count_pairs", side_effect=AssertionError("Counted disabled pairs")

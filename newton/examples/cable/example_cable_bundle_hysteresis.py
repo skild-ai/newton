@@ -313,6 +313,7 @@ class Example:
         self.collision_pipeline = newton.CollisionPipeline(
             self.model,
             rigid_contact_max=self.contacts_per_world * self.model.world_count,
+            include_static_kinematic_pairs=True,
             **cable_solver.pipeline_options(args),
         )
         self.clamps.bind(self.model)

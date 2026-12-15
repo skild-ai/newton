@@ -1,0 +1,1 @@
+Scale the default `closure_direct_pivot_floor` of Steel's sparse direct closure solve with `closure_direct_eps` (`1e-4 * min(1, eps / 1e-3)`), so a small `closure_direct_eps` no longer shifts every sound factor and degrades the solve; the default at `eps >= 1e-3` is unchanged. A `closure_direct_eps` that is not positive and finite now raises a `ValueError` that names it.

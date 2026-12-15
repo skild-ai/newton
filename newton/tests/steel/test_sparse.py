@@ -1752,9 +1752,12 @@ def _mixed_problem():
 
 
 class TestSteelSparsePGS(unittest.TestCase):
-    @unittest.skipUnless(wp.is_cuda_available(), "sparse PGS requires CUDA")
-    def test_cuda_free_velocity_limit_is_stateless(self):
-        """Clamp the free x velocity independently of an accelerated y contact in the same world."""
+    def _free_velocity_limit_sweep(self, *, stateless, nesterov_momentum):
+        """Sweep a free x velocity-limit row and a y contact in two worlds, both limits holding 3 N s on entry.
+
+        World 0 moves at -2 m/s along x (violated lower limit), world 1 at +2 m/s (inside the limit); both approach
+        the contact at 2 m/s. Returns the stored impulses and the velocity change.
+        """
         device = "cuda:0"
 
         def array(value, dtype=float):
@@ -1774,8 +1777,16 @@ class TestSteelSparsePGS(unittest.TestCase):
         velocity[:, 1] = -2.0
         impulses = array([[0.0, 3.0], [0.0, 3.0]])
         delta = wp.zeros((2, 6), device=device)
+        kernel = _get_pgs_solve_sparse_kernel(
+            1,
+            6,
+            6,
+            free_body_constraint_max=2,
+            nesterov_momentum=nesterov_momentum,
+            stateless_velocity_limits=stateless,
+        )
         wp.launch_tiled(
-            _get_pgs_solve_sparse_kernel(1, 6, 6, free_body_constraint_max=2, nesterov_momentum=True),
+            kernel,
             dim=[1],
             inputs=[
                 2,
@@ -1808,13 +1819,37 @@ class TestSteelSparsePGS(unittest.TestCase):
             block_dim=64,
             device=device,
         )
-        result = delta.numpy()
-        # Four unrelaxed projections halve the negative x velocity four times.
-        np.testing.assert_array_equal(impulses.numpy()[:, 1], [0.125, 0.0])
+        return impulses.numpy(), delta.numpy()
+
+    @unittest.skipUnless(wp.is_cuda_available(), "sparse PGS requires CUDA")
+    def test_cuda_free_velocity_limit_is_stateless(self):
+        """Clamp the free x velocity independently of an accelerated y contact in the same world (stateless mode)."""
+        impulses, result = self._free_velocity_limit_sweep(stateless=True, nesterov_momentum=True)
+        # Four unrelaxed projections halve the negative x velocity four times; the entry impulse is ignored.
+        np.testing.assert_array_equal(impulses[:, 1], [0.125, 0.0])
         np.testing.assert_array_equal(result[:, 0], [1.875, 0.0])
         np.testing.assert_array_equal(result[:, 2:], 0.0)
         self.assertEqual(result[0, 1], result[1, 1])
-        np.testing.assert_array_equal(impulses.numpy()[:, 0], result[:, 1])
+        np.testing.assert_array_equal(impulses[:, 0], result[:, 1])
+
+    @unittest.skipUnless(wp.is_cuda_available(), "sparse PGS requires CUDA")
+    def test_cuda_free_velocity_limit_releases_its_impulse(self):
+        """Accumulate a violated free velocity limit's impulse and release a satisfied one's, unrelaxed.
+
+        Each projection moves the row's impulse by half the residual speed (inverse diagonal 0.5, unit response):
+        world 0 adds impulse while its speed is below the limit, world 1 releases the 3 N s it holds while its speed
+        is inside the limit, so the two worlds mirror each other. With Nesterov momentum the stored impulses still
+        account for every x velocity change.
+        """
+        impulses, result = self._free_velocity_limit_sweep(stateless=False, nesterov_momentum=False)
+        np.testing.assert_array_equal(impulses[:, 1], [4.875, 1.125])
+        np.testing.assert_array_equal(result[:, 0], [1.875, -1.875])
+        np.testing.assert_array_equal(result[:, 2:], 0.0)
+        self.assertEqual(result[0, 1], result[1, 1])
+        impulses, result = self._free_velocity_limit_sweep(stateless=False, nesterov_momentum=True)
+        self.assertTrue(np.all(impulses[:, 1] >= 0.0))
+        np.testing.assert_allclose(result[:, 0], impulses[:, 1] - 3.0, atol=1.0e-6)
+        np.testing.assert_allclose(result[:, 1], impulses[:, 0], atol=1.0e-6)
 
     @unittest.skipUnless(wp.is_cuda_available(), "sparse PGS requires CUDA")
     def test_cuda_free_patch_friction_pools_the_linked_normal_load(self):
@@ -2170,6 +2205,7 @@ def _build_model(
     free_count=0,
     free_first=False,
     robot_count=1,
+    robot_spacing=(0.105, 0.0),
     prescribed=False,
     heterogeneous=False,
     boxes=False,
@@ -2210,7 +2246,7 @@ def _build_model(
     for robot in range(robot_count):
         robot_q_start = len(env.joint_q)
         root = env.add_link(
-            xform=wp.transform(wp.vec3(robot * 0.105, 0, 0.16), wp.quat_identity()),
+            xform=wp.transform(wp.vec3(robot * robot_spacing[0], robot * robot_spacing[1], 0.16), wp.quat_identity()),
             mass=2.0,
             inertia=wp.mat33(np.eye(3) * 0.03),
         )
@@ -2775,6 +2811,63 @@ class TestSteelSparseSolver(unittest.TestCase):
             self.assert_states_close(sparse[2], dense[2])
         for name in STATE_FIELDS:
             self.assertTrue(np.all(np.isfinite(getattr(dense[2], name).numpy())), name)
+
+    def test_dense_row_bound_leaves_out_every_group_under_sparse_factors(self):
+        """Admit sparse rows that fit their 32-bit indices although a group's articulations x rows would not."""
+        # 2 worlds x 512 rows x support 14 fit the lowered limit; 40 tripods or 40 free bodies x 512 rows pass it.
+        limit = "newton._src.solvers.steel.solver_steel._INT32_INDEX_MAX"
+        options = {
+            "articulation_constraint_max": 512,
+            "free_body_constraint_max": 512,
+            "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+        }
+        for free_count in (0, 20):
+            with self.subTest(free_count=free_count):
+                cases = []
+                for index_max in (2**31 - 1, 16_000):
+                    # Tripods 1 m apart touch only the ground, their own feet and the free bodies.
+                    model = _build_model(robot_count=20, robot_spacing=(0.0, 1.0), free_count=free_count)
+                    with mock.patch(limit, index_max):
+                        solver = _make_solver(model, True, **options)
+                    self.assertEqual(solver._sparse_mass_matrix_size, 9)
+                    state, out = model.state(), model.state()
+                    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+                    pipeline = newton.CollisionPipeline(
+                        model, rigid_contact_max=512, deterministic=wp.DeterministicMode.RUN_TO_RUN
+                    )
+                    cases.append((model, solver, state, out, model.control(), pipeline, pipeline.contacts()))
+                self.assertEqual(cases[1][1]._sparse_row_dof.size, 14_336)
+                for _ in range(4):
+                    for case in cases:
+                        _step(case)
+                        self.assertLessEqual(case[6].rigid_contact_count.numpy()[0], case[6].rigid_contact_max)
+                        self.assertFalse(case[1].constraint_overflow.numpy().any())
+                for name in STATE_FIELDS:
+                    values = getattr(cases[1][2], name).numpy()
+                    self.assertTrue(np.all(np.isfinite(values)), name)
+                    np.testing.assert_array_equal(getattr(cases[0][2], name).numpy(), values, err_msg=name)
+                # The dense factors launch these rows.
+                with mock.patch(limit, 16_000), self.assertRaisesRegex(ValueError, "dense row launches"):
+                    _make_solver(model, False, **options)
+        # Free bodies alone take the dense launch.
+        model = _build_model(robot_count=0, free_count=20)
+        with mock.patch(limit, 16_000), self.assertRaisesRegex(ValueError, "dense row launches"):
+            _make_solver(model, True, **options)
+
+    def test_free_body_rows_are_checked_before_the_sparse_rows_are_allocated(self):
+        """Reject free-body rows past their 32-bit indices before the sparse factor setup allocates its rows."""
+        model = _build_model(free_count=1)
+        options = {"articulation_constraint_max": 64, "free_body_constraint_max": 512}
+        self.assertEqual(_make_solver(model, True, **options)._sparse_mass_matrix_size, 9)
+        # 2 worlds x 512 free-body rows x 6 pass the lowered limit; 2 worlds x 64 rows x support 13 fit it.
+        setup = SolverSteel._setup_sparse_mass_matrix
+        with (
+            mock.patch("newton._src.solvers.steel.solver_steel._INT32_INDEX_MAX", 2 * 512 * 6 - 1),
+            mock.patch.object(SolverSteel, "_setup_sparse_mass_matrix", autospec=True, side_effect=setup) as spy,
+            self.assertRaisesRegex(ValueError, "free-body row Jacobians"),
+        ):
+            _make_solver(model, True, **options)
+        spy.assert_not_called()
 
     def test_free_body_angular_rows_keep_dense_factors(self):
         """Keep dense factors, and solve the angular rows, when a free body has the rolling friction mode."""

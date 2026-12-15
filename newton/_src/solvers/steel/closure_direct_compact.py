@@ -3,10 +3,11 @@
 
 """Compact contact rows for the sparse direct closure solve (``closure_direct_contacts="elim"``).
 
-The contact rows' responses ``Y = K^-1 J^T`` come from the closure factor, so a contact impulse moves the velocity
-along the closures' (regularized) constraint manifold; the closure rows are not swept again, but the sweep adds the
-closures' reaction to their impulses (``-W J_c dv``, see :func:`get_compact_pgs_kernel`). Only the contact and
-friction rows are stored, in a compact layout:
+The contact rows' responses ``Y = K^-1 J^T`` come from the closure factor, refined
+``closure_direct_contact_refinements`` times toward the response with the closures held exactly, so a contact
+impulse moves the velocity along the closures' constraint manifold; the closure rows are not swept again, but the
+sweep adds the closures' reaction to their impulses (``-W J_c dv``, or ``-W J_c sum_r cZ_r dlambda_r`` for refined
+responses, see :func:`get_compact_pgs_kernel`). Only the contact and friction rows are stored, in a compact layout:
 
 - ``J`` on its support. A contact row on body ``b`` is nonzero only on ``b``'s DOF root path, so it is stored by depth
   from the path's deepest DOF ``h``: ``cJ[w, r, s]`` is ``J`` at the ``s``-th ancestor of ``h`` (``s < na[h]``). The
@@ -617,6 +618,7 @@ def get_compact_pgs_kernel(
     CF: int,
     G: int = 1,
     NES: bool = False,
+    REF: bool = False,
 ) -> wp.Kernel:
     """Projected Gauss-Seidel over a world's compact contact rows, ``G`` worlds per warp.
 
@@ -634,6 +636,9 @@ def get_compact_pgs_kernel(
     it splits as ``H dv = J_n^T lambda_n + J_c^T (-W J_c dv)``, so each closure row's impulse gains ``-W J_c dv``
     (from the closure solve's scaled rows ``sqrt(W) J_c`` and ``sqrt(W)``). The accumulated impulses then satisfy
     ``H (v_out - v_hat) = J^T lambda`` over all rows, which the outputs that read them (``body_parent_f``) rely on.
+    With refined responses (``REF``, ``closure_direct_contact_refinements``) a row's response ``y_n`` satisfies
+    ``H y_n = J_r^T - J_c^T W J_c sum_k y_k`` instead, so the closure rows gain ``-W J_c sum_r cZ_r dlambda_r`` over
+    the launch's impulse changes, with ``cZ_r = sum_k y_k`` from the closure solve.
     """
     if G not in WORLDS_PER_WARP_CHOICES:
         raise ValueError(f"G must be one of {WORLDS_PER_WARP_CHOICES}, got {G}")
@@ -678,6 +683,25 @@ def get_compact_pgs_kernel(
         iteration="iter",
         restart="iter == friction_start_iteration",
     )
+    # Refined responses: each row's impulse change over the launch replaces its impulse in s_lam, then
+    # s_v = sum_r cZ_r dlambda_r replaces dv, so the closure rows' share below is -W J_c sum_r cZ_r dlambda_r.
+    write_impulses = f"    for (int r = lane; r < nc; r += {L}) impulses.data[wrow + r] = s_lam[r];"
+    if REF:
+        write_impulses = f"""    for (int r = lane; r < nc; r += {L}) {{
+        const float lam = s_lam[r];
+        const float change = lam - impulses.data[wrow + r];
+        impulses.data[wrow + r] = lam;
+        s_lam[r] = change;
+    }}
+    __syncwarp(MASK);
+    {{
+        const float* Zw = &cZ.data[(size_t)world * {C * D}];
+        for (int d = lane; d < {D}; d += {L}) {{
+            float acc = 0.0f;
+            for (int q = 0; q < nc; q++) acc += Zw[(size_t)q * {D} + d] * s_lam[q];
+            s_v[d] = acc;
+        }}
+    }}"""
     snippet = f"""
 #if defined(__CUDA_ARCH__)
 {FRICTION_PAIR_CUDA}
@@ -809,7 +833,7 @@ def get_compact_pgs_kernel(
         }}
         s_v[d] = dv;
     }}
-    for (int r = lane; r < nc; r += {L}) impulses.data[wrow + r] = s_lam[r];
+{write_impulses}
     __syncwarp(MASK);
     // The closure rows' share of the contact impulses, one row per lane: lambda_c -= W J_c dv, with sqrt(W) J_c and
     // sqrt(W) from the closure solve.
@@ -860,6 +884,7 @@ def get_compact_pgs_kernel(
         sup_dof: wp.array[int],
         closure_J: wp.array2d[float],
         closure_sw: wp.array2d[float],
+        cZ: wp.array3d[float],
         v_out: wp.array[float],
         impulses: wp.array2d[float],
     ): ...
@@ -891,6 +916,7 @@ def get_compact_pgs_kernel(
         sup_dof: wp.array[int],
         closure_J: wp.array2d[float],
         closure_sw: wp.array2d[float],
+        cZ: wp.array3d[float],
         v_out: wp.array[float],
         impulses: wp.array2d[float],
     ):
@@ -923,11 +949,15 @@ def get_compact_pgs_kernel(
             sup_dof,
             closure_J,
             closure_sw,
+            cZ,
             v_out,
             impulses,
         )
 
-    name = f"closure_ds_compact_pgs_{D}_{C}_{KS}_{KZ}_{NA}_{M_D}_{SIDES}_{KL}_{MAXR}_{KJ}_g{G}{'_nes' if NES else ''}"
+    name = (
+        f"closure_ds_compact_pgs_{D}_{C}_{KS}_{KZ}_{NA}_{M_D}_{SIDES}_{KL}_{MAXR}_{KJ}_g{G}"
+        f"{'_nes' if NES else ''}{'_ref' if REF else ''}"
+    )
     compact_pgs.__name__ = name
     compact_pgs.__qualname__ = name
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(compact_pgs)
@@ -1090,7 +1120,8 @@ def launch_restitution(solver, dt: float) -> None:
 
 
 def launch_sweeps(solver, rhs: wp.array, iterations: int, friction_start_iteration: int) -> None:
-    """Contact PGS on the compact rows after the sparse direct closure solve."""
+    """Contact PGS on the compact rows after the sparse direct closure solve: ``iterations`` sweeps, friction rows
+    solved from sweep ``friction_start_iteration`` on."""
     buf = solver._closure_direct_sparse
     kernel = get_compact_pgs_kernel(
         buf.D,
@@ -1106,6 +1137,7 @@ def launch_sweeps(solver, rhs: wp.array, iterations: int, friction_start_iterati
         CLOSURE_FLOATS,
         buf.compact_g,
         solver._nesterov_momentum,
+        buf.refine > 0,
     )
     wp.launch_tiled(
         kernel,
@@ -1135,6 +1167,7 @@ def launch_sweeps(solver, rhs: wp.array, iterations: int, friction_start_iterati
             buf.sup_dof,
             buf.Jw,
             buf.swrow,
+            buf.cZ,
         ],
         outputs=[solver._v_out, solver._impulses],
         block_dim=32,

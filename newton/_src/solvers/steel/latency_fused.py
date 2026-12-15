@@ -394,13 +394,16 @@ def _update_rows(
     rows: MomentumRows,
     offset: int,
     beta: float,
-    has_velocity_limits: bool,
+    stateless_velocity_limits: bool,
     h: SplitSweep,
 ):
     for i in range(lane, wp.min(rows.count[world], rows.impulses.shape[1]), stride):
         x = rows.impulses[world, i]
         e = float(0.0)
-        if beta != 0.0 and (not has_velocity_limits or rows.kind[world, i] != PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT):
+        # A stateless velocity-limit row stores only its last clamp; releasable ones are extrapolated.
+        if beta != 0.0 and (
+            not stateless_velocity_limits or rows.kind[world, i] != PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT
+        ):
             y = x + beta * (x - h.history[world, offset + i][0])
             rows.impulses[world, i] = y
             e = y - x
@@ -469,9 +472,19 @@ def _rod_inject_row(world: int, i: int, offset: int, h: SplitSweep):
 
 @cache
 def get_split_momentum(
-    warps: int, propagation: bool, torsion: bool, ordered: bool, patch_anchors: bool, rods: bool = False
+    warps: int,
+    propagation: bool,
+    torsion: bool,
+    ordered: bool,
+    patch_anchors: bool,
+    rods: bool = False,
+    stateless_velocity_limits: bool = False,
 ):
-    """Use the owner block to advance the iterate before its first row phase."""
+    """Use the owner block to advance the iterate before its first row phase.
+
+    ``stateless_velocity_limits`` (``SolverSteel(velocity_limit_mode="stateless")``) leaves the
+    velocity-limit rows out of the extrapolation; the sweep removes their clamps from the velocity history.
+    """
     stride = 32 * warps
 
     @wp.func(module="unique")
@@ -492,9 +505,10 @@ def get_split_momentum(
                             value = rows.impulses[world, i]
                             sums[0] += value * value
                     continue
-            if not propagation_rows:
-                if rows.kind[world, i] == PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT:
-                    continue
+            if wp.static(stateless_velocity_limits):
+                if not propagation_rows:
+                    if rows.kind[world, i] == PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT:
+                        continue
             previous = h.history[world, offset + i]
             move = rows.impulses[world, i] - previous[0]
             correction = move - previous[1]
@@ -564,8 +578,8 @@ def get_split_momentum(
                     anchor_sq = h.anchor_sq[world]
                 age = next_momentum_age(previous_age, sums[0], friction_transition or sums[3] == 0.0)
                 beta = momentum_beta(age, sums[0], sums[1], sums[2], sums[4], sums[5], anchor_sq)
-        _update_rows(world, lane, stride, h.dense, 0, beta, True, h)
-        _update_rows(world, lane, stride, h.free, free_offset, beta, True, h)
+        _update_rows(world, lane, stride, h.dense, 0, beta, wp.static(stateless_velocity_limits), h)
+        _update_rows(world, lane, stride, h.free, free_offset, beta, wp.static(stateless_velocity_limits), h)
         if wp.static(propagation):
             _update_rows(world, lane, stride, h.prop, prop_offset, beta, False, h)
             if wp.static(rods):
@@ -617,8 +631,9 @@ def get_advance_split_sweep(
     patch_anchors: bool,
     rods: bool = False,
     symmetric_momentum: bool = False,
+    stateless_velocity_limits: bool = False,
 ) -> wp.Kernel:
-    advance = get_split_momentum(1, propagation, torsion, ordered, patch_anchors, rods)
+    advance = get_split_momentum(1, propagation, torsion, ordered, patch_anchors, rods, stateless_velocity_limits)
 
     @wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
     def advance_split_sweep(
@@ -665,6 +680,7 @@ def get_fused_iteration_kernel(
     ordered: bool = False,
     patch_anchors: bool = False,
     symmetric_momentum: bool = False,
+    stateless_velocity_limits: bool = False,
 ) -> wp.Kernel:
     """Build the fused loop kernel for one solver configuration.
 
@@ -686,7 +702,9 @@ def get_fused_iteration_kernel(
     momentum_step = momentum_step_native(block_threads) if momentum else None
     # SolverSteel(nesterov_momentum=True): the split sweep's own Nesterov, for solves without rod-tree momentum.
     advance_momentum = (
-        get_split_momentum(warps, split_propagation, torsion, ordered, patch_anchors, split_rods)
+        get_split_momentum(
+            warps, split_propagation, torsion, ordered, patch_anchors, split_rods, stateless_velocity_limits
+        )
         if split_momentum
         else None
     )

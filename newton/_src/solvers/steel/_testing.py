@@ -43,9 +43,9 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     ``closure_direct_eps`` (row regularization, default ``1e-3``), ``closure_direct_bias``
     (``"baumgarte"`` or ``"implicit"`` with ``closure_direct_timeconst`` [s] and
     ``closure_direct_dampratio``), ``closure_direct_pivot_floor`` and ``closure_direct_pivot_shift``
-    (defaults ``1e-4`` and ``1e-3``: a world whose factor meets a pivot at or below the floor times its
-    diagonal entry of ``K``, which float32 cannot resolve, is factored again with the shift times
-    ``diag(K)`` added, also in the refinements' proximal term; ``_closure_direct_sparse.status[0]``
+    (defaults ``1e-4 * min(1, closure_direct_eps / 1e-3)`` and ``1e-3``: a world whose factor meets a pivot at or
+    below the floor times its diagonal entry of ``K``, which float32 cannot resolve, is factored again with the shift
+    times ``diag(K)`` added, also in the refinements' proximal term; ``_closure_direct_sparse.status[0]``
     counts those refactors), ``closure_ds_threads`` (threads per world block),
     ``closure_ds_bc`` (update columns per pass) and ``closure_ds_timing`` (per-world phase times).
     The shift trades accuracy along the nearly singular direction for a finite factor: on a flat scissor's
@@ -70,16 +70,27 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     ``closure_direct_contacts="elim"`` adds contact rows to it: their responses come from the
     closure factor and ``closure_direct_contact_sweeps`` (default 16) sweeps solve them
     (``closure_ds_contact_warps`` and ``closure_ds_contact_rows_per_warp`` shape the response phase).
+    ``closure_direct_contact_refinements`` (a non-negative integer, default 1) refines each contact row's response
+    ``y_0 = K^-1 J^T`` that many times, ``(K + S) y_k = (H + S) y_(k-1)`` (``S`` the pivot shift, when it fires), as
+    the closure solve refines its own rows. The fixed point moves the closure rows not at all, ``J_c y = 0``; ``y_0``
+    alone lets each closure give like a spring of compliance about ``closure_direct_eps`` while the contacts push on
+    it. From the same state, one step of the resting landing four-bar opens its closure about 5 um at the default
+    ``closure_direct_eps=1e-3`` and 0.5 um at ``1e-4`` (the serial sweep: 0.01 um), its resting trajectory ends 0.1
+    to 1 mm off the serial sweep's however many sweeps run, and that offset depends on the closure row basis.
+    Substeps shrink the opening only with the square of the step. One refinement brings a step to the serial
+    sweep's 0.01 um and costs 7 to 11% of a step on mechanisms with many closures and contacts (the 55-DOF,
+    24-closure Strandbeest walker), 1 to 9% on smaller ones; more refinements cost more and are not more accurate
+    (each adds float32 rounding of the solve). 0 keeps the earlier responses.
     The closure rows' impulses include their share of each contact push, so ``H (v_out - v_hat) = J^T lambda`` holds
     over all rows whenever the pivot shift does not fire (when it does, the contact responses use the shifted ``K``
     and the balance misses the shift's share), and ``body_parent_f`` carries the contact loads. Where a closure has
     redundant rows (a BALL closure on a planar loop needs two of its three), the regularization, not the physics,
     sets how the reaction splits along the redundant direction: the split is self-balancing and leaves
     ``J^T lambda`` unchanged, but ``body_parent_f`` can differ from the serial sweep's along that axis. On the
-    landing four-bar at rest that is a hinge-axial squeeze of about 3 N at ``closure_direct_eps=1e-3`` and 0.07 N at
-    ``1e-4``; under the landing impact it reaches about 200 N on the non-root bodies, about half the serial sweep's
-    parent force, while the in-plane part stays within the serial sweeps' own spread (about 0.1% of the closure
-    force at ``1e-4`` with 64 sweeps).
+    landing four-bar (eigenbasis closure rows, refined responses) the parent forces at rest agree with the serial
+    sweep's to about 1e-3 N of 4.9 to 6.9 N per body, and a step taken from the serial sweep's state to 1e-4 of them;
+    through the landing, where the feet touch down at slightly different times, they differ by up to 0.4 N at
+    ``closure_direct_eps=1e-3`` and 2 to 6 N at ``1e-4`` against impact forces of up to 88 N (unrefined: 7 N and 6 N).
     With ``closure_direct_contacts="elim"`` the solve also takes joint-limit rows and mimic rows: like contact
     rows, their responses come from the closure factor and the same sweeps solve them, the limit rows projected to a
     non-negative impulse and the mimic rows bilateral. ``closure_direct_mimic="factor"`` instead adds each mimic row to
@@ -87,6 +98,35 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     ``SolverSteel(nesterov_momentum=True)`` adds Steel's Nesterov momentum to them, which on a gripper holding an
     object lets one substep reach what plain sweeps need many substeps for. Without ``"elim"``, joint limits and swept
     mimic rows raise :class:`NotImplementedError`, as does a free rigid body or more than one articulation per world.
+    ``closure_direct_contacts="sweep"`` instead keeps every other row (contacts and their friction and torsion, joint
+    limits, joint friction, mimic rows, PGS drive rows, joint velocity limits, DISTANCE joint limits and mesh recovery
+    contacts, with contact compliance and adhesion, on any articulation or free rigid body of the world) on Steel's
+    regular row builders and sweeps them with Steel's regular matrix-free Gauss-Seidel kernel after the closure solve,
+    for ``closure_direct_contact_sweeps`` sweeps; only the mechanism's block of each row's response is ``K^-1 J^T``,
+    refined ``closure_direct_contact_refinements`` times as for ``"elim"``, and the closure rows take their share of the
+    swept impulses afterwards. It accepts contact warm start, ``nesterov_momentum=True`` and ``velocity_iterations``
+    (the velocity-only pass solves the closures again from the position pass's velocity with the unbiased right-hand
+    side and the same factor, then sweeps the other rows with the position pass's responses). The drive rows'
+    descriptors are formed after the closure factor, and the direct solve's mass matrix keeps the implicit passive joint
+    damping. Joint velocity limits are the serial sweep's stateless corrections: a correction is never released once
+    applied. With the closures factored a correction moves only the mechanism's free motion, so on a looped mechanism
+    alone the limits hold where the constrained solution has them (matched to 3e-7 rad/s on a four-bar and 8e-5 rad/s
+    on a Robotiq 2F-85 before contact, where the serial sweep keeps corrections fired on the unconverged loop's
+    transient rates and is 0.1-0.45 rad/s off). When other rows such as contacts slow a limited joint after a correction
+    fired in the same solve, neither path releases it: both brake the joint below its limit and their fixed points
+    differ. ``status[7]`` of the direct solve counts only the worlds whose limits still fail after the sweep. It
+    refuses, with :class:`NotImplementedError` at
+    construction, the options that replace that sweep or its response path or split it: ``row_schedule`` other than
+    ``"interleaved"``, bilateral pre-elimination (use ``closure_direct_mimic="factor"``), rod joints and
+    ``solve_mode="colored"``, and as guards ``articulated_contact_response="propagation"`` (the constructor already
+    rejects it with loop-closing joints), the sparse mass matrix and the sparse-diagonal contact solve (chosen only
+    without loop-closing joints) and the paired response (not chosen for the loop-closed mechanism). It needs one
+    loop-closed articulation per world, identical across worlds and in world order, and no other articulation of its DOF
+    count (a free rigid body counts as six). ``closure_sweep_row_offset=True`` stores no ``J`` / ``Y`` row of each
+    world's leading factored rows (same results bit for bit, less memory); it raises :class:`NotImplementedError` with
+    ``drive_mode="rows"`` (the drive rows come before the factored rows) and :class:`ValueError` when the factored rows
+    leave no slot of ``articulation_constraint_max``. In either layout a closure or factored mimic row disabled at
+    runtime keeps its slots as inert placeholders, so the other rows never move into the factored rows' slots.
     ``closure_compact_worlds_per_warp`` packs that many worlds into each warp of those sweeps (1, 2, 4, 8,
     16 or 32, each world on ``32 / G`` lanes; same results to float32 rounding, bitwise when ``32 / G`` lanes
     cover the longest DOF path). The default ``"auto"`` keeps one world per warp until the warps no longer fit

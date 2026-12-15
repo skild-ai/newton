@@ -229,42 +229,6 @@ def _build_chain_model(device, num_links=3, num_worlds=2, *, with_free_body=Fals
     return main.finalize(device=device)
 
 
-def _build_limited_chain_on_ground(device, num_links, num_worlds=2, *, with_free_body=False):
-    """A hanging chain of driven, limited capsule links above the ground, optionally with a falling box."""
-    world = newton.ModelBuilder()
-    world.add_ground_plane()
-    joints = []
-    parent = -1
-    top = 0.3 * num_links + 0.2
-    for i in range(num_links):
-        link = world.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, top - 0.3 * i), wp.quat_identity()))
-        world.add_shape_capsule(link, radius=0.04, half_height=0.12)
-        joints.append(
-            world.add_joint_revolute(
-                parent,
-                link,
-                axis=wp.vec3(0.0, 1.0, 0.0),
-                parent_xform=wp.transform(
-                    wp.vec3(0.0, 0.0, top + 0.15) if parent < 0 else wp.vec3(0.0, 0.0, -0.15), wp.quat_identity()
-                ),
-                child_xform=wp.transform(wp.vec3(0.0, 0.0, 0.15), wp.quat_identity()),
-                limit_lower=-0.6,
-                limit_upper=0.6,
-                target_ke=200.0,
-                target_kd=5.0,
-                target_q=0.3,
-            )
-        )
-        parent = link
-    world.add_articulation(joints)
-    if with_free_body:
-        body = world.add_body(xform=wp.transform(wp.vec3(0.3, 0.0, 0.3), wp.quat_rpy(0.2, 0.1, 0.3)))
-        world.add_shape_box(body, hx=0.1, hy=0.08, hz=0.06)
-    builder = newton.ModelBuilder()
-    builder.replicate(world, num_worlds)
-    return builder.finalize(device=device)
-
-
 def _build_heterogeneous_world_model(device):
     free_template = newton.ModelBuilder()
     free_body = free_template.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
@@ -296,6 +260,7 @@ def test_defaults(test, device):
     test.assertIsNone(solver.joint_limit_activation_gap)
     test.assertFalse(solver.enable_joint_velocity_limits)
     test.assertEqual(solver.velocity_limit_activation_fraction, 0.0)
+    test.assertEqual(solver.velocity_limit_mode, "releasable")
     test.assertEqual(solver.articulation_constraint_max, 32)
     test.assertEqual(solver.free_body_constraint_max, 512)
     test.assertTrue(solver.warn_constraint_overflow)
@@ -313,6 +278,7 @@ def test_constructor_validates_options(test, device):
         ({"velocity_limit_activation_fraction": -0.1}, "velocity_limit_activation_fraction"),
         ({"velocity_limit_activation_fraction": 1.5}, "velocity_limit_activation_fraction"),
         ({"velocity_limit_activation_fraction": float("nan")}, "velocity_limit_activation_fraction"),
+        ({"velocity_limit_mode": "clamp"}, "velocity_limit_mode"),
         ({"articulation_constraint_max": 0}, "articulation_constraint_max"),
         ({"articulation_constraint_max": _DENSE_META_MAX_PARENT + 2}, "articulation_constraint_max"),
         ({"free_body_constraint_max": 0}, "free_body_constraint_max"),
@@ -853,11 +819,17 @@ class TestSteelLaunchConfig(unittest.TestCase):
 
     def test_mfgs_metadata_budget_counts_drive_arrays(self):
         """Count the drive-row and fused-clamp arrays in the resident metadata budget."""
-        # The resident budget is 4 KiB: 128 rows hold 8 arrays (4 KiB) but not 9.
+        # The resident budget is 4 KiB: four arrays per row, and the drive rows' four (five with the fused clamp)
+        # arrays for at most one row per DOF. With 29 DOFs, 219 rows fit with every drive array (4,096 B), 220 do not.
         self.assertTrue(_use_resident_mfgs_metadata(128, 64, 29, 101376))
         self.assertTrue(_use_resident_mfgs_metadata(128, 64, 29, 101376, has_drive_rows=True))
-        self.assertFalse(_use_resident_mfgs_metadata(128, 64, 29, 101376, has_drive_rows=True, fuse_vel_limits=True))
-        self.assertFalse(_use_resident_mfgs_metadata(256, 64, 29, 101376, has_drive_rows=True))
+        self.assertTrue(_use_resident_mfgs_metadata(219, 64, 29, 101376, has_drive_rows=True, fuse_vel_limits=True))
+        self.assertFalse(_use_resident_mfgs_metadata(220, 64, 29, 101376, has_drive_rows=True, fuse_vel_limits=True))
+        self.assertFalse(_use_resident_mfgs_metadata(257, 64, 29, 101376))
+        # An explicit drive-row bound replaces the DOF count.
+        self.assertFalse(
+            _use_resident_mfgs_metadata(128, 64, 29, 101376, has_drive_rows=True, fuse_vel_limits=True, drive_rows=128)
+        )
 
 
 def test_drive_mode_validation(test, device):
@@ -907,7 +879,7 @@ def test_fuse_joint_velocity_limits_clamps_driven_dofs_without_rows(test, device
     num_links = 3
     qdot_max = 1.0
 
-    def run(fuse):
+    def run(fuse, velocity_limit_mode="releasable"):
         model = _build_chain_model(device, num_links=num_links, num_worlds=1)
         n = model.joint_dof_count
         model.joint_target_ke.assign(np.full(n, 200.0, dtype=np.float32))
@@ -919,6 +891,7 @@ def test_fuse_joint_velocity_limits_clamps_driven_dofs_without_rows(test, device
             drive_mode="rows",
             enable_joint_velocity_limits=True,
             fuse_joint_velocity_limits=fuse,
+            velocity_limit_mode=velocity_limit_mode,
             iterations=64,
             articulation_constraint_max=16,
             free_body_constraint_max=16,
@@ -935,11 +908,14 @@ def test_fuse_joint_velocity_limits_clamps_driven_dofs_without_rows(test, device
         return max_speed, int(solver._constraint_count.numpy()[0])
 
     fused_speed, fused_rows = run(True)
-    dedicated_speed, dedicated_rows = run(False)
-    # Both formulations are stateless passes at the end of each iteration and leave the
-    # same small Gauss-Seidel residual above the limit on a coupled chain.
-    test.assertLessEqual(fused_speed, dedicated_speed * 1.05)
+    stateless_speed, dedicated_rows = run(False, "stateless")
+    releasable_speed, _ = run(False)
+    # The fused clamp and stateless rows are both stateless passes at the end of each iteration
+    # and leave the same small Gauss-Seidel residual above the limit on a coupled chain.
+    test.assertLessEqual(fused_speed, stateless_speed * 1.05)
     test.assertLessEqual(fused_speed, qdot_max * 1.25)
+    # Releasable rows (the default) converge onto the limit.
+    test.assertLessEqual(releasable_speed, qdot_max * 1.001)
     # The fused clamp drops the two velocity-limit rows of every driven DOF; the drive and
     # position-limit rows remain.
     test.assertGreaterEqual(fused_rows, num_links)
@@ -2252,8 +2228,8 @@ class TestSteelMatrixFreePairCache(unittest.TestCase):
 
 for _name, _options in (
     ("resident_metadata", {}),
-    ("streamed_metadata", {"articulation_constraint_max": 192}),
-    ("contact_torsion", {"articulation_constraint_max": 192, "torsion_radius": 0.02}),
+    ("streamed_metadata", {"articulation_constraint_max": 288}),
+    ("contact_torsion", {"articulation_constraint_max": 288, "torsion_radius": 0.02}),
 ):
     add_function_test(
         TestSteelMatrixFreePairCache,
@@ -2720,8 +2696,9 @@ def test_block_trisolve_matches_loop(test, device):
     from newton._src.solvers.steel import dense_trisolve  # noqa: PLC0415
 
     rng = np.random.default_rng(3)
-    for n, arts in ((200, 3), (643, 1)):
-        L = np.tril(rng.uniform(-0.1, 0.1, size=(arts, n, n))).astype(np.float32)
+    for n, arts in ((16, 2), (17, 2), (168, 2), (200, 3), (256, 1), (257, 1), (643, 1)):
+        off_scale = 0.1 if n <= 300 else 0.03
+        L = np.tril(rng.uniform(-off_scale, off_scale, size=(arts, n, n))).astype(np.float32)
         for a in range(arts):
             L[a][np.diag_indices(n)] = rng.uniform(0.5, 2.0, size=n)
         tau = rng.normal(size=arts * n).astype(np.float32)
@@ -2735,13 +2712,14 @@ def test_block_trisolve_matches_loop(test, device):
         ]
         loop = wp.zeros(arts * n, dtype=float, device=device)
         block = wp.zeros(arts * n, dtype=float, device=device)
+        maxn, _, block_dim = dense_trisolve.launch_config(n)
         wp.launch(steel_kernels.trisolve_loop, dim=arts, inputs=inputs, outputs=[loop], device=device)
         wp.launch_tiled(
-            dense_trisolve.trisolve_block_kernel(),
+            dense_trisolve.trisolve_block_kernel(maxn, block_dim),
             dim=[arts],
             inputs=inputs,
             outputs=[block],
-            block_dim=dense_trisolve.BLOCK_DIM,
+            block_dim=block_dim,
             device=device,
         )
         expected = np.concatenate([np.linalg.solve(L[a] @ L[a].T, tau[a * n : (a + 1) * n]) for a in range(arts)])
@@ -2758,56 +2736,96 @@ add_function_test(
 
 
 def test_block_hinv_jt_matches_par_row(test, device):
-    """The block-parallel Y = H^-1 J^T of large articulations agrees with the per-row loop, world rows included."""
+    """The batched block-parallel Y = H^-1 J^T agrees with the per-row loop and matches R=1 bit-for-bit."""
     from newton._src.solvers.steel import dense_trisolve  # noqa: PLC0415
 
     rng = np.random.default_rng(5)
-    n, arts, rows = 300, 2, 4
-    L = np.tril(rng.uniform(-0.1, 0.1, size=(arts, n, n))).astype(np.float32)
-    for a in range(arts):
-        L[a][np.diag_indices(n)] = rng.uniform(0.5, 2.0, size=n)
-    J = rng.normal(size=(arts, rows, n)).astype(np.float32)
-    counts = np.array([3, 4], dtype=np.int32)  # the first world uses 3 of its 4 rows
-    results = []
-    for block in (False, True):
-        Y = wp.zeros((arts, rows, n), dtype=float, device=device)
-        J_world = wp.zeros((arts, rows, n), dtype=float, device=device)
-        Y_world = wp.zeros((arts, rows, n), dtype=float, device=device)
-        inputs = [
-            wp.array(L, dtype=float, device=device),
-            wp.array(J, dtype=float, device=device),
-            wp.array(np.arange(arts, dtype=np.int32), dtype=int, device=device),
-            wp.array(np.arange(arts, dtype=np.int32), dtype=int, device=device),
-            wp.zeros(arts, dtype=int, device=device),
-            wp.array(counts, dtype=int, device=device),
-            n,
-            rows,
-            arts,
-            1,
-        ]
-        if block:
-            wp.launch_tiled(
-                dense_trisolve.hinv_jt_block_kernel(),
-                dim=[arts * rows],
-                inputs=inputs,
-                outputs=[Y, J_world, Y_world],
-                block_dim=dense_trisolve.BLOCK_DIM,
-                device=device,
-            )
-        else:
-            wp.launch(
-                steel_kernels.hinv_jt_par_row,
-                dim=arts * rows,
-                inputs=inputs,
-                outputs=[Y, J_world, Y_world],
-                device=device,
-            )
-        results.append((Y.numpy(), J_world.numpy(), Y_world.numpy()))
-    for loop, block in zip(results[0], results[1], strict=True):
-        np.testing.assert_allclose(block, loop, rtol=1e-4, atol=1e-5)
-    expected = np.linalg.solve(L[1] @ L[1].T, J[1, 2])
-    np.testing.assert_allclose(results[1][0][1, 2], expected, rtol=1e-3, atol=1e-4)
-    test.assertTrue(np.all(results[1][0][0, 3] == 0.0), "rows past the world's count stay untouched")
+    for n, arts, rows, counts_list in (
+        (168, 4, 21, [0, 8, 9, 15]),  # straddles R=8 boundaries: 0, R, R+1, 2R-1
+        (257, 2, 13, [7, 13]),  # bucket edge n=257 -> MAXN=512, R=4, BD=32
+        (300, 2, 4, [3, 4]),  # rows <= R
+        (643, 2, 11, [5, 9]),  # >512 DOFs (BD=64, MAXN=768, R=2)
+    ):
+        off_scale = 0.1 if n <= 300 else 0.03
+        L = np.tril(rng.uniform(-off_scale, off_scale, size=(arts, n, n))).astype(np.float32)
+        for a in range(arts):
+            L[a][np.diag_indices(n)] = rng.uniform(0.5, 2.0, size=n)
+        J = rng.normal(size=(arts, rows, n)).astype(np.float32)
+        counts = np.array(counts_list, dtype=np.int32)
+        maxn, rhs_batch, block_dim = dense_trisolve.launch_config(n, rows)
+        chunks = dense_trisolve.chunk_count(rows, rhs_batch)
+        world_dofs = arts * n
+        world_dof_offsets = np.arange(arts, dtype=np.int32) * n
+        results = {}
+        for mode in ("loop", "block_r1", "block_batched"):
+            Y = wp.zeros((arts, rows, n), dtype=float, device=device)
+            J_world = wp.zeros((arts, rows, world_dofs), dtype=float, device=device)
+            Y_world = wp.zeros((arts, rows, world_dofs), dtype=float, device=device)
+            inputs = [
+                wp.array(L, dtype=float, device=device),
+                wp.array(J, dtype=float, device=device),
+                wp.array(np.arange(arts, dtype=np.int32), dtype=int, device=device),
+                wp.array(np.arange(arts, dtype=np.int32), dtype=int, device=device),
+                wp.array(world_dof_offsets, dtype=int, device=device),
+                wp.array(counts, dtype=int, device=device),
+                n,
+                rows,
+                arts,
+                1,
+            ]
+            if mode == "loop":
+                wp.launch(
+                    steel_kernels.hinv_jt_par_row,
+                    dim=arts * rows,
+                    inputs=[*inputs, 0],
+                    outputs=[Y, J_world, Y_world],
+                    device=device,
+                )
+            elif mode == "block_r1":
+                wp.launch_tiled(
+                    dense_trisolve.hinv_jt_block_kernel(maxn, 1, block_dim),
+                    dim=[arts * rows],
+                    inputs=inputs,
+                    outputs=[Y, J_world, Y_world],
+                    block_dim=block_dim,
+                    device=device,
+                )
+            else:
+                wp.launch_tiled(
+                    dense_trisolve.hinv_jt_block_kernel(maxn, rhs_batch, block_dim),
+                    dim=[arts * chunks],
+                    inputs=inputs,
+                    outputs=[Y, J_world, Y_world],
+                    block_dim=block_dim,
+                    device=device,
+                )
+            results[mode] = (Y.numpy(), J_world.numpy(), Y_world.numpy())
+
+        for loop_arr, r1_arr, bat_arr in zip(
+            results["loop"], results["block_r1"], results["block_batched"], strict=True
+        ):
+            np.testing.assert_allclose(bat_arr, loop_arr, rtol=1e-4, atol=1e-5)
+            # Batched (R>1) must match unbatched (R=1) bit-for-bit (including sign bits).
+            np.testing.assert_array_equal(bat_arr.view(np.uint32), r1_arr.view(np.uint32))
+
+        for a, cnt in enumerate(counts_list):
+            if cnt > 0:
+                check_row = cnt - 1
+                expected = np.linalg.solve(L[a] @ L[a].T, J[a, check_row])
+                np.testing.assert_allclose(results["block_batched"][0][a, check_row], expected, rtol=1e-3, atol=1e-4)
+            if cnt < rows:
+                test.assertTrue(
+                    np.all(results["block_batched"][0][a, cnt:] == 0.0),
+                    f"n={n}, art={a}: Y rows past the world's count stay untouched",
+                )
+                test.assertTrue(
+                    np.all(results["block_batched"][1][a, cnt:] == 0.0),
+                    f"n={n}, art={a}: J_world rows past the world's count stay untouched",
+                )
+                test.assertTrue(
+                    np.all(results["block_batched"][2][a, cnt:] == 0.0),
+                    f"n={n}, art={a}: Y_world rows past the world's count stay untouched",
+                )
 
 
 add_function_test(
@@ -2815,6 +2833,51 @@ add_function_test(
     "test_block_hinv_jt_matches_par_row",
     test_block_hinv_jt_matches_par_row,
     devices=get_cuda_test_devices(),
+)
+
+
+def test_dense_trisolve_launch_config_contracts(test, device):
+    """Verify dense_trisolve bucketing, batch-size clamps, and static shared-memory ceilings."""
+    from newton._src.solvers.steel import dense_trisolve  # noqa: PLC0415
+
+    for bad_n in (0, -1, dense_trisolve.MAX_DOFS + 1):
+        with test.assertRaises(ValueError):
+            dense_trisolve.launch_config(bad_n)
+
+    for n in (1, 16, 129, 168, 256, 257, 512, 513, 643, 1024, 1280, 2048, dense_trisolve.MAX_DOFS):
+        # Single-RHS stage-3 config
+        maxn, r1, bd1 = dense_trisolve.launch_config(n)
+        test.assertEqual(r1, 1)
+        test.assertGreaterEqual(maxn, n)
+        test.assertEqual(maxn % 256, 0)
+        test.assertEqual(bd1 % 32, 0)
+        shared_stage3 = r1 * maxn * 4 + (bd1 // 32) * 32 * 17 * 4
+        test.assertLessEqual(shared_stage3, 48 * 1024)
+
+        # Multi-RHS stage-4 configs across row capacities and articulation counts
+        for max_rows in (1, 3, 16, 1448):
+            for n_arts in (None, 1, 2, 4, 8, 64):
+                maxn_h, rb, bd_h = dense_trisolve.launch_config(n, max_rows, n_arts=n_arts)
+                test.assertEqual(maxn_h, maxn)
+                test.assertEqual(bd_h % 32, 0)
+                test.assertGreaterEqual(rb, 1)
+                test.assertLessEqual(rb, max_rows)
+                if n_arts is not None:
+                    test.assertLessEqual(rb, n_arts)
+                if rb > 1:
+                    test.assertLessEqual(rb * maxn_h * 4, 8192)
+                shared_stage4 = rb * maxn_h * 4 + (bd_h // 32) * 32 * 17 * 4
+                test.assertLessEqual(shared_stage4, 48 * 1024)
+                chunks = dense_trisolve.chunk_count(max_rows, rb)
+                test.assertGreaterEqual(chunks * rb, max_rows)
+                test.assertLess((chunks - 1) * rb, max_rows)
+
+
+add_function_test(
+    TestSteelLaunchConfig,
+    "test_dense_trisolve_launch_config_contracts",
+    test_dense_trisolve_launch_config_contracts,
+    devices=["cpu"],
 )
 
 

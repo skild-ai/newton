@@ -23,6 +23,7 @@ import warp as wp
 from ...exceptions import NewtonWarning
 from ...geometry import GeoType
 from ...sim.enums import FRICTION_TORSIONAL_BIT
+from .closure_direct_sweep import rows_assign, rows_numpy
 from .kernels import (
     _CONTACT_END_GAP_SLOP,
     PGS_CONSTRAINT_TYPE_CONTACT,
@@ -397,7 +398,8 @@ def prepare_torsion_rows(solver, state, augmented_state, contacts):
         key: getattr(solver, f"_{key}").numpy()
         for key in ("row_type", "row_parent", "row_mu", "phi", "target_velocity", "row_rebound_velocity")
     }
-    jacobians = {size: array.numpy() for size, array in solver._J_by_size.items()}
+    # Through the row helpers: the direct solve's row offset stores J as views that skip aliased leading rows.
+    jacobians = {size: rows_numpy(array) for size, array in solver._J_by_size.items()}
     body_joint = solver._body_to_joint.numpy()
     body_art = solver._body_to_articulation.numpy()
     ancestor = solver.model.joint_ancestor.numpy()
@@ -475,7 +477,7 @@ def prepare_torsion_rows(solver, state, augmented_state, contacts):
         getattr(solver, f"_{name}").assign(values)
     solver._torsion_row_radius.assign(row_radius)
     for size, values in jacobians.items():
-        solver._J_by_size[size].assign(values)
+        rows_assign(solver._J_by_size[size], values)
     solver._constraint_count.assign(count)
     solver._contact_torsion_group.assign(membership)
 
@@ -556,12 +558,18 @@ def torque_links_source(max_constraints, *, global_lists=False):
 """
 
 
-def torque_sweep_source(dofs, *, linked=False):
+def torque_sweep_source(dofs, *, linked=False, worlds_per_warp=1):
     """Return the coupled residual-budget angular solve inside each PGS sweep.
 
     ``linked`` walks the lists of :func:`torque_links_source`; otherwise every dense row is scanned
     for torsion rows and their members, in the same ascending order.
+
+    ``worlds_per_warp`` ``G > 1`` writes the pass for one world on ``32 / G`` lanes of the packed general sweep: lane
+    element ``k`` adds to partial ``k % G`` of the spin row's ``J v``, and ``fold`` (from the packed sweep's prologue)
+    combines the partials in the one-world butterfly's order, so the sum is bitwise that of 32 lanes.
     """
+    G = int(worlds_per_warp)
+    L = 32 // G
     if linked:
         torsion_rows = "for (int spin = torsion_head; spin >= 0; spin = torsion_next[spin]) {"
         members = "for (int n = torsion_first[spin]; n >= 0; n = torsion_next[n]) {"
@@ -574,7 +582,7 @@ def torque_sweep_source(dofs, *, linked=False):
                         world_torsion_group.data[off_dense + n] != spin"""
     first_skip = f"if ({non_member}) continue;" if non_member else ""
     rescale_skip = f"{non_member} ||" if non_member else ""
-    lanes = [f"lane + {k * 32}" if k else "lane" for k in range((dofs + 31) // 32)]
+    lanes = [f"lane + {k * L}" if k else "lane" for k in range((dofs + L - 1) // L)]
     # The spin row's own loads do not depend on the member walk, so they are issued before it.
     row_loads = "\n".join(
         f"""                float spin_J_{k} = {d} < {dofs} ? J_world.data[jy_world_base + spin * {dofs} + {d}] : 0.0f;
@@ -582,8 +590,12 @@ def torque_sweep_source(dofs, *, linked=False):
         for k, d in enumerate(lanes)
     )
     spin_dot = "\n".join(
-        f"                if ({d} < {dofs}) dot += spin_J_{k} * s_v[{d}];" for k, d in enumerate(lanes)
+        f"                if ({d} < {dofs}) dot{f'_{k % G}' if k % G else ''} += spin_J_{k} * s_v[{d}];"
+        for k, d in enumerate(lanes)
     )
+    dot_partials = ["dot"] + [f"dot_{j}" for j in range(1, G)]
+    dot_declaration = ", ".join(f"{name} = 0.0f" for name in dot_partials)
+    dot_sum = f"fold({', '.join(dot_partials)})" if G > 1 else "dot"
     spin_update = "\n".join(
         f"                    if ({d} < {dofs}) s_v[{d}] += spin_Y_{k} * delta;" for k, d in enumerate(lanes)
     )
@@ -643,7 +655,7 @@ def torque_sweep_source(dofs, *, linked=False):
                                 s_lam_dense[n + 1] = t1;
                                 s_lam_dense[n + 2] = t2;
                             }}
-                            for (int d = lane; d < {dofs}; d += 32) {{
+                            for (int d = lane; d < {dofs}; d += {L}) {{
                                 s_v[d] += Y_world.data[jy_world_base + (n + 1) * {dofs} + d] * delta1
                                     + Y_world.data[jy_world_base + (n + 2) * {dofs} + d] * delta2;
                             }}
@@ -654,9 +666,9 @@ def torque_sweep_source(dofs, *, linked=False):
                 }}
                 float bound = radius * fmaxf(normal_budget - sliding_used, 0.0f);
                 if (spin_group == {_TORSION_SPIN_RETIRED}) bound = 0.0f;
-                float dot = 0.0f;
+                float {dot_declaration};
 {spin_dot}
-                float residual = warp_sum(dot) + spin_rhs;
+                float residual = warp_sum({dot_sum}) + spin_rhs;
                 float old = s_lam_dense[spin];
                 float diagonal = spin_diag;
                 float trial = diagonal > 0.0f ? old - omega * residual / diagonal : 0.0f;

@@ -17,7 +17,8 @@ factor has 460 of the triangle's 1,540 entries).
 The kernel writes exactly what the sparse solve writes, so the rest of the step is unchanged: the closure rows scaled
 by ``sqrt(w)`` in place (``Jw``), ``qrow``, ``swrow``, ``kdiag``, the velocity, the closure impulses, the status
 counters (pivot-shift refactors, pivots still at the floor, rows of other types in the contact range) and, with
-``closure_direct_contacts="elim"``, each contact row's response ``cY`` and diagonal term. The factor uses the same
+``closure_direct_contacts="elim"``, each contact row's response ``cY`` and diagonal term (and, with
+``closure_direct_contact_refinements``, the refined response and the sum ``cZ`` of its refinements). The factor uses the same
 elimination order (``plan.perm``) and the same pivot floor and shift, so the two paths differ only by float32
 summation order.
 
@@ -35,6 +36,7 @@ import warp as wp
 
 from .friction_patches import WARP_DETERMINISM_OFF
 from .kernels import (
+    PGS_CONSTRAINT_TYPE_CONNECT,
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_FRICTION,
     PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
@@ -180,13 +182,36 @@ def factor_pattern(key: tuple) -> list[list[int]]:
 
 
 @cache
-def get_dd_solve_kernel(key: tuple, CF: int, G: int = 1, pattern: bool = True) -> wp.Kernel:
+def get_dd_solve_kernel(
+    key: tuple,
+    CF: int,
+    G: int = 1,
+    pattern: bool = True,
+    refine: int = 0,
+    DW: int = 0,
+    MFAC: bool = False,
+    WROWS: int = 0,
+    VPASS: bool = False,
+) -> wp.Kernel:
     """Dense solve kernel for the group described by ``key`` (see :func:`plan_key`), ``G`` threads per world.
 
     The ``G`` threads of a world (consecutive lanes of one warp) all build and factor ``K`` (identical arithmetic,
     so identical factors) and split its contact rows; the first of them writes everything else. With ``pattern``
     (the default) the factor holds only the entries of :func:`factor_pattern`; without it, the whole packed lower
-    triangle, which gives the same outputs bit for bit and serves as the reference in tests.
+    triangle, which gives the same outputs bit for bit and serves as the reference in tests. ``refine`` adds that
+    many proximal refinements to each contact response (``closure_direct_contact_refinements``) and writes the sum of
+    the response's iterates to ``cZ``, from which the sweep takes the closure rows' share of the contact push.
+
+    With ``CMODE`` 2 (``closure_direct_contacts="sweep"``) the world's regular dense rows get their mechanism responses
+    ``Y = K^-1 J^T`` in the world buffers ``Jg`` / ``Yg`` (``[world, row, DW]``, mechanism DOFs at ``cbase[world]``)
+    and ``cdiag += J Y``; the factored rows (closures, and mimic rows with ``MFAC``) get a zero diagonal. ``refine``
+    refines these responses too and writes their iterate sums to ``Zg`` by world row (``[world, row - R0, D]``, ``R0``
+    the row offset's unstored leading rows when ``WROWS`` is set), for the closure reaction after the sweep.
+
+    ``VPASS`` (with ``CMODE`` 0 in ``key``): the closure solve of the velocity-only iterations, as
+    :func:`~newton._src.solvers.steel.closure_direct_sparse.velocity_pass_snippet` describes: the rows keep the
+    position solve's ``sqrt(w)`` scaling (so ``K`` and its factor are that solve's), ``b`` comes from ``rhs``, and the
+    impulses are added to the position solve's.
     """
     D, NA, KL, KJ, MAXR, M_D, rows_local, supports, paths, perm, CMODE, C, KS, KZ, SIDES = key
     iperm = [0] * D
@@ -196,6 +221,7 @@ def get_dd_solve_kernel(key: tuple, CF: int, G: int = 1, pattern: bool = True) -
     FRICTION = int(PGS_CONSTRAINT_TYPE_FRICTION)
     LIMIT = int(PGS_CONSTRAINT_TYPE_JOINT_LIMIT)
     MIMIC = int(PGS_CONSTRAINT_TYPE_MIMIC)
+    CONNECT = int(PGS_CONSTRAINT_TYPE_CONNECT)
     support_dofs = sorted({d for s in supports for d in s})
     L = []  # output lines
     # Storage of the factor: the packed lower triangle, or only the entries of its fill pattern (column by column).
@@ -273,21 +299,27 @@ def get_dd_solve_kernel(key: tuple, CF: int, G: int = 1, pattern: bool = True) -
             emit("        float sw = 0.0f, q = 0.0f;")
             if r < rows_local[kl]:
                 emit(f"        if (valid{kl}) {{")
-                emit(f"            float b = rhs.data[wrow + slot{kl} + {r}];")
-                emit("            float e = eps;")
-                emit("            if (bias_mode == 1) {")
-                emit("                const float f = 1.0f + h_dt * spring_b + h_dt * h_dt * spring_k;")
-                emit(
-                    f"                b = -target_velocity.data[wrow + slot{kl} + {r}] + (h_dt * spring_k * phi.data[wrow + slot{kl} + {r}] - jz) / f;"
-                )
-                emit("                e = eps / f;")
-                emit("            }")
-                emit("            const float w = js > 0.0f ? 1.0f / (e * js) : 0.0f;")
-                emit("            sw = sqrtf(w);")
-                emit("            q = sw * (jv + b);")
-                emit("        }")
+                if VPASS:
+                    # The position solve's sqrt(w); the rows j are already scaled by it.
+                    emit(f"            sw = SWp[{kl * MAXR + r}];")
+                    emit(f"            q = jv + sw * rhs.data[wrow + slot{kl} + {r}];")
+                    emit("        }")
+                else:
+                    emit(f"            float b = rhs.data[wrow + slot{kl} + {r}];")
+                    emit("            float e = eps;")
+                    emit("            if (bias_mode == 1) {")
+                    emit("                const float f = 1.0f + h_dt * spring_b + h_dt * h_dt * spring_k;")
+                    emit(
+                        f"                b = -target_velocity.data[wrow + slot{kl} + {r}] + (h_dt * spring_k * phi.data[wrow + slot{kl} + {r}] - jz) / f;"
+                    )
+                    emit("                e = eps / f;")
+                    emit("            }")
+                    emit("            const float w = js > 0.0f ? 1.0f / (e * js) : 0.0f;")
+                    emit("            sw = sqrtf(w);")
+                    emit("            q = sw * (jv + b);")
+                    emit("        }")
             for a, d in enumerate(sup):
-                emit(f"        J{kl}_{r}_{a} = j{a} * sw;")
+                emit(f"        J{kl}_{r}_{a} = j{a}{'' if VPASS else ' * sw'};")
                 emit(f"        g[{iperm[d]}] -= J{kl}_{r}_{a} * q;")
             emit(f"        Q{kl}_{r} = q; S{kl}_{r} = sw;")
             emit("    }")
@@ -392,8 +424,42 @@ def get_dd_solve_kernel(key: tuple, CF: int, G: int = 1, pattern: bool = True) -
         emit(f"    if (writer && valid{kl}) {{")
         for r in range(rows_local[kl]):
             dot = " + ".join(f"J{kl}_{r}_{a} * sm[{iperm[d]}]" for a, d in enumerate(sup)) or "0.0f"
-            emit(f"        impulses.data[wrow + slot{kl} + {r}] = -S{kl}_{r} * ((float)nsolve * Q{kl}_{r} + ({dot}));")
+            lam = f"impulses.data[wrow + slot{kl} + {r}]"
+            emit(f"        {lam} = {lam + ' ' if VPASS else ''}-S{kl}_{r} * ((float)nsolve * Q{kl}_{r} + ({dot}));")
         emit("    }")
+
+    def emit_refine() -> None:
+        """Proximal refinements of the response ``y`` (``refine`` of them) and the sum ``zs`` of its iterates.
+
+        ``(K + S) y_k = (H + S) y_(k-1)``, as the closure solve refines its own rows: their fixed point has
+        ``J_c y = 0``, the response with the closures held exactly, where ``y_0`` alone lets a closure give like a
+        spring of compliance ~eps. ``H y_n = J_r^T - J_c^T W J_c sum_k y_k``, so the closure rows' share of a unit push
+        on the row is ``-W J_c sum_k y_k`` (``Zg`` holds ``sum_k y_k``).
+        """
+        if refine <= 0:
+            return
+        emit(f"        float zs[{D}];")
+        for i in range(D):
+            emit(f"        zs[{i}] = y[{i}];")
+        emit("        #pragma unroll 1")
+        emit(f"        for (int rit = 0; rit < {refine}; rit++) {{")
+        emit(f"            float tv[{D}];")
+        for i in range(D):
+            emit(f"            tv[{i}] = shifted ? pivot_shift * dk[{i}] * y[{i}] : 0.0f;")
+        for _, off, i, j in h_entries:
+            emit("            {")
+            emit(f"                const float h = Hw[{off}];")
+            emit(f"                tv[{i}] += h * y[{j}];")
+            if i != j:
+                emit(f"                tv[{j}] += h * y[{i}];")
+            emit("            }")
+        for i in range(D):
+            emit(f"            y[{i}] = tv[{i}];")
+        tri("y")
+        for i in range(D):
+            emit(f"            zs[{i}] += y[{i}];")
+        emit("        }")
+
     # Contact responses Y_r = K^-1 J_r^T, diag_r += J_r Y_r (compact layout).
     if CMODE == 1:
         emit("    // Contact responses through the closure factor: Y_r = K^-1 J_r^T, diag_r += J_r Y_r.")
@@ -427,10 +493,58 @@ def get_dd_solve_kernel(key: tuple, CF: int, G: int = 1, pattern: bool = True) -
         for i in range(D):
             emit(f"        y[{i}] = jd[{i}];")
         tri("y")
+        emit_refine()
         for d in range(D):
             emit(f"        Yc[(size_t)r * {D} + {d}] = y[{iperm[d]}];")
         dot = " + ".join(f"jd[{i}] * y[{i}]" for i in range(D))
         emit(f"        cdiag.data[wrow + cb + r] += {dot};")
+        if refine > 0:
+            emit(f"        float* Zc = &Zg.data[(size_t)world * {C * D}];")
+            for d in range(D):
+                emit(f"        Zc[(size_t)r * {D} + {d}] = zs[{iperm[d]}];")
+        emit("    }")
+    if CMODE == 2:
+        ZROWS, ZOFF = (WROWS, M_D - WROWS) if WROWS else (M_D, 0)
+        emit(
+            "    // Mechanism responses of the regular rows through the closure factor: Y_r = K^-1 J_r^T, diag += J_r Y_r."
+        )
+        for kl in range(KL):
+            for r in range(rows_local[kl]):
+                emit(f"    if (writer && slot{kl} >= 0) cdiag.data[wrow + slot{kl} + {r}] = 0.0f;")
+        emit(f"    const int ccnt = min(constraint_count.data[world], {M_D});")
+        emit(f"    const size_t jbase = (size_t)world * {(WROWS or M_D) * DW} + (size_t)cbase.data[world];")
+        factored = f"t == {CONNECT}" + (f" || t == {MIMIC}" if MFAC else "")
+        emit("    #pragma unroll 1")
+        emit(f"    for (int r = (world == tid / {G} ? sub : ccnt); r < ccnt; r += {G}) {{")
+        emit("        const int t = row_type.data[wrow + r];")
+        emit(f"        if ({factored}) continue;")
+        emit(f"        const float* Jr = &Jg.data[jbase + (size_t)r * {DW}];")
+        emit(f"        float y[{D}], jd[{D}];")
+        emit("        bool nonzero = false;")
+        for d in range(D):
+            emit(f"        jd[{iperm[d]}] = Jr[{d}]; nonzero |= jd[{iperm[d]}] != 0.0f;")
+        if refine > 0:
+            # The iterate sums, [world, row - ZOFF, DOF] (the row offset's unstored leading rows are factored).
+            emit(f"        float* Zr = &Zg.data[((size_t)world * {ZROWS} + (r - {ZOFF})) * {D}];")
+            emit("        if (!nonzero) {")
+            for d in range(D):
+                emit(f"            Zr[{d}] = 0.0f;")
+            emit("            continue;  // no mechanism side: its zero response stays")
+            emit("        }")
+        else:
+            emit("        if (!nonzero) continue;  // no mechanism side: its zero response stays")
+        for i in range(D):
+            emit(f"        y[{i}] = jd[{i}];")
+        tri("y")
+        emit_refine()
+        emit(f"        float* Yr = &Yg.data[jbase + (size_t)r * {DW}];")
+        for d in range(D):
+            emit(f"        Yr[{d}] = y[{iperm[d]}];")
+        dot = " + ".join(f"jd[{i}] * y[{i}]" for i in range(D))
+        emit(f"        cdiag.data[wrow + r] += {dot};")
+        if refine > 0:
+            for d in range(D):
+                emit(f"        Zr[{d}] = zs[{iperm[d]}];")
         emit("    }")
     emit("#endif")
     snippet = "\n".join(L) + "\n"
@@ -467,6 +581,7 @@ def get_dd_solve_kernel(key: tuple, CF: int, G: int = 1, pattern: bool = True) -
         cbase: wp.array[int],
         chead: wp.array2d[int],
         cdiag: wp.array2d[float],
+        Zg: wp.array3d[float],
         v_out: wp.array[float],
         impulses: wp.array2d[float],
     ): ...
@@ -501,6 +616,7 @@ def get_dd_solve_kernel(key: tuple, CF: int, G: int = 1, pattern: bool = True) -
         cbase: wp.array[int],
         chead: wp.array2d[int],
         cdiag: wp.array2d[float],
+        Zg: wp.array3d[float],
         v_out: wp.array[float],
         impulses: wp.array2d[float],
     ):
@@ -536,31 +652,66 @@ def get_dd_solve_kernel(key: tuple, CF: int, G: int = 1, pattern: bool = True) -
             cbase,
             chead,
             cdiag,
+            Zg,
             v_out,
             impulses,
         )
 
     digest = abs(hash(key)) % (1 << 40)
-    name = f"closure_dd_solve_{D}_{KL}_{MAXR}_c{CMODE}_g{G}{'' if pattern else '_full'}_{digest:x}"
+    tag = ("" if pattern else "_full") + (f"_r{refine}" if refine else "")
+    name = f"closure_dd_solve_{D}_{KL}_{MAXR}_c{CMODE}_g{G}{tag}_{digest:x}"
+    if CMODE == 2:
+        name += f"_dw{DW}{'_mf' if MFAC else ''}{f'_wr{WROWS}' if WROWS else ''}"
+    if VPASS:
+        name += "_vp"
     dd_solve.__name__ = name
     dd_solve.__qualname__ = name
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(dd_solve)
 
 
-def launch_solve(solver, rhs: wp.array, iterations: int, dt: float, spring_k: float, spring_b: float, qd0) -> None:
-    """Rows, assembly, factor, solves, velocity, impulses and contact responses: ``buf.dense_lanes`` threads per world."""
+def launch_solve(
+    solver,
+    rhs: wp.array,
+    iterations: int,
+    dt: float,
+    spring_k: float,
+    spring_b: float,
+    qd0,
+    velocity_pass: bool = False,
+) -> None:
+    """Rows, assembly, factor, solves, velocity, impulses and contact responses: ``buf.dense_lanes`` threads per world.
+
+    ``velocity_pass``: the closure solve of the velocity-only iterations (``VPASS`` of :func:`get_dd_solve_kernel`),
+    no responses.
+    """
     from .closure_direct_sparse import CLOSURE_FLOATS  # noqa: PLC0415
 
     buf = solver._closure_direct_sparse
     if buf.dense_key is None:
         buf.dense_key = plan_key(buf)
-    kernel = get_dd_solve_kernel(buf.dense_key, CLOSURE_FLOATS, buf.dense_lanes, buf.dense_pattern)
+    sweep = buf.cmode == 2 and not velocity_pass
+    if velocity_pass:
+        key = (*buf.dense_key[:10], 0, *buf.dense_key[11:])
+        kernel = get_dd_solve_kernel(key, CLOSURE_FLOATS, buf.dense_lanes, buf.dense_pattern, VPASS=True)
+    elif sweep:
+        kernel = get_dd_solve_kernel(
+            buf.dense_key,
+            CLOSURE_FLOATS,
+            buf.dense_lanes,
+            buf.dense_pattern,
+            buf.refine,
+            buf.DW,
+            bool(buf.mimic_factor),
+            (buf.M_D - buf.row_offset) if buf.row_offset else 0,
+        )
+    else:
+        kernel = get_dd_solve_kernel(buf.dense_key, CLOSURE_FLOATS, buf.dense_lanes, buf.dense_pattern, buf.refine)
     wp.launch(
         kernel,
         dim=buf.W * buf.dense_lanes,
         inputs=[
             *buf.closure_tables(solver),
-            solver._world_dof_indices,
+            buf.dofi,
             buf.Ha,
             rhs,
             solver._phi,
@@ -581,11 +732,12 @@ def launch_solve(solver, rhs: wp.array, iterations: int, dt: float, spring_k: fl
             buf.status,
             solver._constraint_count,
             solver._row_type,
-            buf.cJ,
-            buf.cY,
-            buf.cbase,
+            solver._J_world if sweep else buf.cJ,
+            solver._Y_world if sweep else buf.cY,
+            buf.art_off if sweep else buf.cbase,
             buf.chead,
             solver._diag,
+            buf.cZ,
         ],
         outputs=[solver._v_out, solver._impulses],
         block_dim=buf.dense_threads,
