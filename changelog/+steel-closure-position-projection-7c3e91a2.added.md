@@ -1,0 +1,1 @@
+Add the `closure_position_projection` option to `SolverSteel`: with the sparse direct closure solve, it projects the joint coordinates back onto the loop closures after every step, through the step's closure factor, so loop closures stay tight after impacts at fewer substeps. Off by default.

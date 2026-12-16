@@ -5925,6 +5925,100 @@ def test_sparse_direct_closure_solve_matches_the_serial_sweep(test, device):
     np.testing.assert_array_equal(again.joint_qd.numpy(), sparse.joint_qd.numpy())
 
 
+def _build_crank_rocker(device):
+    """Two planar crank-rockers (crank 0.1 m, coupler 0.447 m, rocker 0.3 m, ground 0.4 m) closed by a BALL joint.
+
+    No gravity. Unlike the parallelogram four-bar, the closure is nonlinear in the joint angles, so a step that
+    turns the crank by ``omega * dt`` drifts off the closure by about ``(omega * dt)^2`` times the crank length.
+    """
+    template = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, 0.0))
+    O, A, B, C = (np.array(p) for p in ((0.0, 0.0, 1.0), (0.0, 0.0, 0.9), (0.4, 0.0, 0.7), (0.4, 0.0, 1.0)))
+    y = wp.vec3(0.0, 1.0, 0.0)
+
+    def xf(p):
+        return wp.transform(wp.vec3(*p), wp.quat_identity())
+
+    def link(p, q):
+        c = 0.5 * (p + q)
+        body = template.add_link(xform=xf(c))
+        template.add_shape_sphere(body, radius=0.03)
+        return body, c
+
+    crank, cc = link(O, A)
+    coupler, cu = link(A, B)
+    rocker, cr = link(C, B)
+    joints = [
+        template.add_joint_revolute(parent=-1, child=crank, axis=y, parent_xform=xf(O), child_xform=xf(O - cc)),
+        template.add_joint_revolute(
+            parent=crank, child=coupler, axis=y, parent_xform=xf(A - cc), child_xform=xf(A - cu)
+        ),
+        template.add_joint_revolute(parent=-1, child=rocker, axis=y, parent_xform=xf(C), child_xform=xf(C - cr)),
+    ]
+    template.add_articulation(joints)
+    template.add_joint_ball(parent=coupler, child=rocker, parent_xform=xf(B - cu), child_xform=xf(B - cr))
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, 0.0))
+    builder.replicate(template, 2, spacing=(1.0, 0.0, 0.0))
+    return builder.finalize(device=device)
+
+
+def _crank_rocker_run(device, omega, steps, **solver_kwargs):
+    """Spin the crank-rockers' cranks to ``omega`` [rad/s] and step at 60 Hz.
+
+    Returns the largest float64 closure gap [m] and the kinetic energy [J] after every step, and the final state.
+    """
+    model = _build_crank_rocker(device)
+    with kernel_overrides(_SPARSE_DIRECT):
+        solver = SolverSteel(model, iterations=2, update_mass_matrix_interval=1, **solver_kwargs)
+    state_0, state_1 = model.state(), model.state()
+    qd = np.zeros(model.joint_dof_count, dtype=np.float32)
+    qd[0::3] = omega
+    state_0.joint_qd.assign(qd)
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    control = model.control()
+    mass, inertia = model.body_mass.numpy(), model.body_inertia.numpy()
+    gaps, energy = [], []
+    for _ in range(steps):
+        solver.step(state_0, state_1, control, None, 1.0 / 60.0)
+        state_0, state_1 = state_1, state_0
+        gaps.append(_float64_closure_gaps(model, state_0.joint_q.numpy()).max())
+        q, v = state_0.body_q.numpy(), state_0.body_qd.numpy()
+        e = 0.0
+        for i in range(model.body_count):
+            r = np.asarray(wp.quat_to_matrix(wp.quat(*q[i, 3:])), dtype=np.float64).reshape(3, 3)
+            e += 0.5 * mass[i] * v[i, :3] @ v[i, :3] + 0.5 * v[i, 3:] @ (r @ inertia[i] @ r.T) @ v[i, 3:]
+        energy.append(e)
+    return np.array(gaps), np.array(energy), state_0
+
+
+def test_sparse_direct_closure_position_projection_is_opt_in(test, device):
+    """The closure position projection is off by default and needs the sparse direct closure solve."""
+    model = _build_closure_ladder(device, offsets=[(0.0, 0.0, 0.0)])
+    test.assertFalse(SolverSteel(model).closure_position_projection)
+    with test.assertRaisesRegex(ValueError, "closure_position_projection"):
+        SolverSteel(model, closure_position_projection=True)
+    with kernel_overrides(_SPARSE_DIRECT):
+        solver = SolverSteel(model)
+    test.assertIsNone(solver._closure_projection)
+
+
+def test_sparse_direct_closure_position_projection_closes_the_gap_a_kick_opens(test, device):
+    """After a kick, the post-step projection removes the closure drift a step adds within itself.
+
+    A crank kicked to 6 rad/s turns 0.1 rad per 60 Hz step. Baumgarte stabilization corrects the gap that opens along
+    the arc only on the next step, so the plain solve keeps several millimetres of gap. The projection evaluates the
+    gap at the integrated pose and removes it through the step's closure factor; it leaves joint velocities alone, so
+    it adds no kinetic energy.
+    """
+    plain, plain_energy, _ = _crank_rocker_run(device, omega=6.0, steps=60)
+    projected, energy, state = _crank_rocker_run(device, omega=6.0, steps=60, closure_position_projection=True)
+    test.assertTrue(np.all(np.isfinite(state.joint_q.numpy())))
+    test.assertTrue(np.all(np.isfinite(state.joint_qd.numpy())))
+    test.assertGreater(plain.max(), 1.0e-3)
+    test.assertLess(projected.max(), 0.1 * plain.max())
+    test.assertLess(projected.mean(), 0.05 * plain.mean())
+    test.assertLessEqual(energy.max(), 1.02 * plain_energy.max())
+
+
 def test_sparse_direct_closure_solve_matches_with_the_articulated_body_solve(test, device):
     """The sparse direct solve steps alike on the Cholesky and the articulated-body mass solves.
 
@@ -9223,6 +9317,8 @@ for _name in (
     "test_packed_general_sweep_sizes_shared_memory_and_refuses_unpacked_variants",
     "test_packed_contact_sweep_handles_partial_warps_and_uneven_contacts",
     "test_packed_contact_sweep_sizes_shared_memory_from_the_device",
+    "test_sparse_direct_closure_position_projection_is_opt_in",
+    "test_sparse_direct_closure_position_projection_closes_the_gap_a_kick_opens",
 ):
     add_function_test(TestSteelSparseDirectClosureSolve, _name, globals()[_name], devices=get_cuda_test_devices())
 
@@ -9250,6 +9346,7 @@ for _name in (
     "test_sparse_direct_sweep_row_offset_matches_the_full_layout",
     "test_sparse_direct_sweep_row_offset_keeps_disabled_factored_rows_in_place",
     "test_sparse_direct_default_pivot_floor_follows_eps",
+    "test_sparse_direct_closure_position_projection_closes_the_gap_a_kick_opens",
 ):
     add_function_test(
         TestSteelSparseDirectClosureSolve,

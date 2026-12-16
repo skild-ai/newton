@@ -678,11 +678,13 @@ def launch_solve(
     spring_b: float,
     qd0,
     velocity_pass: bool = False,
+    v_out: wp.array | None = None,
+    impulses: wp.array | None = None,
 ) -> None:
     """Rows, assembly, factor, solves, velocity, impulses and contact responses: ``buf.dense_lanes`` threads per world.
 
     ``velocity_pass``: the closure solve of the velocity-only iterations (``VPASS`` of :func:`get_dd_solve_kernel`),
-    no responses.
+    no responses. ``v_out`` and ``impulses`` default to the solver's.
     """
     from .closure_direct_sparse import CLOSURE_FLOATS  # noqa: PLC0415
 
@@ -739,7 +741,7 @@ def launch_solve(
             solver._diag,
             buf.cZ,
         ],
-        outputs=[solver._v_out, solver._impulses],
+        outputs=[solver._v_out if v_out is None else v_out, solver._impulses if impulses is None else impulses],
         block_dim=buf.dense_threads,
         device=solver.model.device,
     )

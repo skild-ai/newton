@@ -56,8 +56,11 @@ from .kernels import (
     PGS_CONSTRAINT_TYPE_MIMIC,
     SYM3_EIG_SWEEPS,
     _closure_anchor_parts,
+    _connect_hinge_frame,
     _connect_rotation_rows,
+    _connect_weld_rotation,
     _walk_has_free_dof,
+    jcalc_integrate,
 )
 
 # Steel orders its own data paths; Warp's deterministic lowering would only add cost (see kernels.py).
@@ -2885,12 +2888,23 @@ def solve_smem_bytes(buf) -> int:
     return buf.smem_bytes
 
 
-def launch_solve(solver, rhs: wp.array, iterations: int, dt: float, velocity_pass: bool = False) -> None:
+def launch_solve(
+    solver,
+    rhs: wp.array,
+    iterations: int,
+    dt: float,
+    velocity_pass: bool = False,
+    v_out: wp.array | None = None,
+    impulses: wp.array | None = None,
+) -> None:
     """Rows, assembly, factor, solves, velocity and impulses: one block per world.
 
-    ``velocity_pass`` (``closure_direct_contacts="sweep"`` with ``velocity_iterations``): the closure solve of the
-    velocity-only iterations (:func:`velocity_pass_snippet`), no responses.
+    ``velocity_pass`` (``closure_direct_contacts="sweep"`` with ``velocity_iterations``, and the closure position
+    projection): the closure solve of the velocity-only iterations (:func:`velocity_pass_snippet`), no responses.
+    ``v_out`` and ``impulses`` default to the solver's.
     """
+    v_out = solver._v_out if v_out is None else v_out
+    impulses = solver._impulses if impulses is None else impulses
     buf = solver._closure_direct_sparse
     device = solver.model.device
     tau = solver._closure_direct_timeconst
@@ -2901,7 +2915,9 @@ def launch_solve(solver, rhs: wp.array, iterations: int, dt: float, velocity_pas
     if buf.dense:
         from . import closure_direct_dense  # noqa: PLC0415
 
-        closure_direct_dense.launch_solve(solver, rhs, iterations, dt, spring_k, spring_b, qd0, velocity_pass)
+        closure_direct_dense.launch_solve(
+            solver, rhs, iterations, dt, spring_k, spring_b, qd0, velocity_pass, v_out=v_out, impulses=impulses
+        )
         return
     cmode = 0 if velocity_pass else buf.cmode
     kernel = _set_dynamic_smem(
@@ -3009,7 +3025,220 @@ def launch_solve(solver, rhs: wp.array, iterations: int, dt: float, velocity_pas
             buf.na,
             buf.cZ,
         ],
-        outputs=[solver._v_out, solver._impulses],
+        outputs=[v_out, impulses],
         block_dim=buf.threads,
         device=device,
+    )
+
+
+@wp.kernel
+def ds_closure_position_error(
+    art_to_world: wp.array[int],
+    connect_slot: wp.array[int],
+    connect_art: wp.array[int],
+    connect_joint: wp.array[int],
+    connect_body_p: wp.array[int],
+    connect_body_c: wp.array[int],
+    connect_rows: wp.array[int],
+    connect_parent_prescribed: wp.array[int],
+    joint_axis: wp.array[wp.vec3],
+    joint_qd_start: wp.array[int],
+    joint_X_p: wp.array[wp.transform],
+    joint_X_c: wp.array[wp.transform],
+    body_q: wp.array[wp.transform],
+    body_rel_t: wp.array[wp.vec3],
+    articulation_ref_t: wp.array[wp.vec3],
+    geom_closure: wp.array2d[float],
+    connect_row_dir: wp.array2d[wp.vec3],
+    connect_row_inv_norm: wp.array2d[float],
+    # outputs
+    rhs: wp.array2d[float],
+):
+    """Position error of every closure row at ``body_q``, along the row directions and normalization of the step.
+
+    Same gap and rotation errors as :func:`ds_connect_geometry`, projected onto the rows the step factored, so the
+    position projection reuses their ``K`` and weights; the normalized error is clamped as the rows clamp ``phi``.
+    """
+    tid = wp.tid()
+    k = tid // CONNECT_MAX_ROWS
+    r = tid - k * CONNECT_MAX_ROWS
+    if r >= connect_rows[k]:
+        return
+    slot = connect_slot[k]
+    if slot < 0 or geom_closure[k, 7] == 0.0:
+        return
+    world = art_to_world[connect_art[k]]
+    inv = connect_row_inv_norm[k, r]
+    if inv == 0.0:
+        rhs[world, slot + r] = 0.0
+        return
+    body_p = connect_body_p[k]
+    body_c = connect_body_c[k]
+    joint = connect_joint[k]
+    err = wp.vec3(0.0, 0.0, 0.0)
+    if r < 3:
+        art = connect_art[k]
+        big_a, small_a = _closure_anchor_parts(
+            art,
+            body_p,
+            connect_parent_prescribed[k] == 0,
+            wp.transform_get_translation(joint_X_p[joint]),
+            body_q,
+            body_rel_t,
+            articulation_ref_t,
+        )
+        big_b, small_b = _closure_anchor_parts(
+            art, body_c, True, wp.transform_get_translation(joint_X_c[joint]), body_q, body_rel_t, articulation_ref_t
+        )
+        err = (big_a - big_b) + (small_a - small_b)
+    elif connect_rows[k] == 5:
+        a_p, a_c, _e1, _e2 = _connect_hinge_frame(
+            body_p, body_c, joint, joint_axis[joint_qd_start[joint]], joint_X_p, joint_X_c, body_q
+        )
+        err = wp.cross(a_c, a_p)
+        if wp.dot(a_c, a_p) < 0.0:
+            err = -err
+    else:
+        err = _connect_weld_rotation(body_p, body_c, joint, joint_X_p, joint_X_c, body_q)
+    phi = inv * wp.dot(connect_row_dir[k, r], err)
+    rhs[world, slot + r] = wp.clamp(phi, -CONNECT_PHI_MAX, CONNECT_PHI_MAX)
+
+
+@wp.kernel
+def apply_closure_position_correction(
+    joint_type: wp.array[int],
+    joint_parent: wp.array[int],
+    joint_child: wp.array[int],
+    joint_q_start: wp.array[int],
+    joint_qd_start: wp.array[int],
+    kinematic_joint_mask: wp.array[int],
+    joint_dof_dim: wp.array2d[int],
+    body_com: wp.array[wp.vec3],
+    joint_X_c: wp.array[wp.transform],
+    joint_active: wp.array[int],
+    joint_q_prev: wp.array[float],
+    zero_qd: wp.array[float],
+    dq: wp.array[float],
+    # outputs
+    joint_q: wp.array[float],
+    qd_scratch: wp.array[float],
+):
+    """Move each joint by the generalized displacement ``dq`` as one unit-time step of the integrator.
+
+    A joint with no displacement keeps its coordinates bit for bit.
+    """
+    j = wp.tid()
+    if joint_active[j] == 0 or kinematic_joint_mask[j] != 0:
+        return
+    d0 = joint_qd_start[j]
+    d1 = joint_qd_start[j + 1]
+    moved = int(0)
+    for d in range(d0, d1):
+        if dq[d] != 0.0:
+            moved = 1
+    if moved == 0:
+        return
+    jcalc_integrate(
+        joint_type[j],
+        joint_child[j],
+        body_com,
+        joint_X_c[j],
+        joint_q_prev,
+        zero_qd,
+        dq,
+        joint_q_start[j],
+        d0,
+        joint_dof_dim[j, 0],
+        joint_dof_dim[j, 1],
+        1.0,
+        0.0,
+        0.0,
+        joint_parent[j],
+        joint_q,
+        qd_scratch,
+    )
+
+
+class ClosurePositionProjection:
+    """Scratch of the post-step closure position projection (``SolverSteel(closure_position_projection=True)``)."""
+
+    def __init__(self, solver):
+        model = solver.model
+        self.rhs = wp.zeros_like(solver._phi)
+        self.dq = wp.zeros_like(model.joint_qd)
+        self.impulses = wp.zeros_like(solver._impulses)
+        self.joint_q_prev = wp.zeros_like(model.joint_q)
+        self.zero_qd = wp.zeros_like(model.joint_qd)
+        self.qd_scratch = wp.zeros_like(model.joint_qd)
+
+
+def launch_position_projection(solver, state_out) -> None:
+    """Project ``state_out.joint_q`` onto the loop closures through the step's closure factor.
+
+    Evaluates every closure row's position error ``phi`` at the integrated pose (forward kinematics of
+    ``state_out``), solves ``K dq = -J^T W phi`` with the step's rows, weights and ``K = H + J^T W J`` (the solve of the
+    velocity-only iterations, :func:`velocity_pass_snippet`), and moves the joints by ``dq``. ``dq`` approximates the
+    mass-weighted projection ``-H^-1 J^T (J H^-1 J^T)^-1 phi``; joint velocities are left unchanged.
+    """
+    model = solver.model
+    proj = solver._closure_projection
+    solver._stage7_update_kinematics(state_out)
+    solver._launch_body_relative_poses(state_out)
+    wp.launch(
+        ds_closure_position_error,
+        dim=solver._connect_count * CONNECT_MAX_ROWS,
+        inputs=[
+            solver._art_to_world,
+            solver._connect_slot,
+            solver._connect_art,
+            solver._connect_joint,
+            solver._connect_body_p,
+            solver._connect_body_c,
+            solver._connect_rows,
+            solver._connect_parent_prescribed,
+            model.joint_axis,
+            model.joint_qd_start,
+            model.joint_X_p,
+            model.joint_X_c,
+            state_out.body_q,
+            solver._body_rel_t,
+            solver._articulation_ref_t,
+            solver._closure_direct_sparse.geom_closure,
+            solver._connect_row_dir,
+            solver._connect_row_inv_norm,
+        ],
+        outputs=[proj.rhs],
+        device=model.device,
+    )
+    proj.dq.zero_()
+    launch_solve(
+        solver,
+        proj.rhs,
+        max(1, solver._iterations),
+        solver._closure_direct_dt,
+        velocity_pass=True,
+        v_out=proj.dq,
+        impulses=proj.impulses,
+    )
+    wp.copy(proj.joint_q_prev, state_out.joint_q)
+    wp.launch(
+        apply_closure_position_correction,
+        dim=model.joint_count,
+        inputs=[
+            model.joint_type,
+            model.joint_parent,
+            model.joint_child,
+            model.joint_q_start,
+            model.joint_qd_start,
+            solver._kinematic_joint_mask,
+            model.joint_dof_dim,
+            model.body_com,
+            model.joint_X_c,
+            solver._dynamics_joint_active,
+            proj.joint_q_prev,
+            proj.zero_qd,
+            proj.dq,
+        ],
+        outputs=[state_out.joint_q, proj.qd_scratch],
+        device=model.device,
     )

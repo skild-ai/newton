@@ -2465,6 +2465,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     drive_stiffness_theta = _ConstructionOption()
     velocity_terms_theta = _ConstructionOption()
     closure_row_basis = _ConstructionOption()
+    closure_position_projection = _ConstructionOption()
 
     @classmethod
     def register_custom_attributes(cls, builder: ModelBuilder) -> None:
@@ -2762,6 +2763,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         drive_stiffness_theta: float = 1.0,
         velocity_terms_theta: float = 0.0,
         closure_row_basis: Literal["eig", "world"] = "eig",
+        closure_position_projection: bool = False,
     ):
         """Create a Steel solver for a finalized model.
 
@@ -3586,6 +3588,18 @@ class SolverSteel(SolverBase, CouplingInterface):
                 closure rows, and the closure forces in
                 :attr:`~newton.solvers.SolverBase.Observables.body_parent_f` use each row's direction. Other values
                 raise :class:`ValueError`. Construction-only.
+            closure_position_projection: After every step, project the joint coordinates back onto the loop
+                closures: evaluate each closure row's position error at the integrated pose and move the joints by
+                ``dq = -K^-1 J^T W phi``, solved through the step's sparse direct closure factor (``K = H + J^T W
+                J`` with the step's rows and weights, refactored once more). ``dq`` approximates the mass-weighted
+                projection ``-H^-1 J^T (J H^-1 J^T)^-1 phi`` (post-stabilization), so internal closure corrections
+                do not move a floating articulation's center of mass. Joint velocities are not changed, so the
+                projection adds no kinetic energy. It removes the closure drift a step adds within itself, about
+                ``(omega * dt)^2`` times a link length after an impact spins a link to ``omega`` [rad/s], which
+                Baumgarte stabilization only corrects on the next step. Costs one forward kinematics pass, one
+                closure solve and one more forward kinematics pass per step. Requires the kernel override
+                ``closure_direct_factor="sparse"``. ``False`` (the default) leaves the step unchanged.
+                Construction-only.
 
         Raises:
             ValueError: If the world count and the row capacities would pass the ``2**31 - 1`` elements of a
@@ -3766,6 +3780,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if closure_row_basis not in ("eig", "world"):
             raise ValueError(f"closure_row_basis must be 'eig' or 'world', got {closure_row_basis!r}")
         self._closure_row_basis = closure_row_basis
+        self._closure_position_projection = bool(closure_position_projection)
         self._connect_basis = CONNECT_BASIS_EIG if closure_row_basis == "eig" else CONNECT_BASIS_WORLD
         self._has_drive_rows = drive_mode == "rows" and model.joint_dof_count > 0
         # The fused clamp replaces the velocity-limit rows of driven DOFs, so it only
@@ -4070,6 +4085,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._closure_direct_factor not in (None, "sparse"):
             raise ValueError("closure_direct_factor must be None or 'sparse'")
         self._closure_ds_active = self._closure_direct_factor == "sparse"
+        if self._closure_position_projection and not self._closure_ds_active:
+            raise ValueError("closure_position_projection requires the kernel override closure_direct_factor='sparse'")
         self._closure_direct_eps = float(self._kernel_overrides.get("closure_direct_eps", 1.0e-3))
         if not (math.isfinite(self._closure_direct_eps) and self._closure_direct_eps > 0.0):
             raise ValueError(f"closure_direct_eps must be positive and finite, got {self._closure_direct_eps!r}")
@@ -4571,6 +4588,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._ds_joint_rows = bool(
                 (self._enable_joint_limits and self._joint_limit_sizes) or (buf.n_mimic and not buf.mimic_factor)
             )
+        self._closure_projection = (
+            closure_direct_sparse.ClosurePositionProjection(self) if self._closure_position_projection else None
+        )
         self._allocate_mf_buffers(model)
         self._allocate_sparse_diagonal_buffers(model)
         if self._ivt_buffers is not None:
@@ -11800,6 +11820,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
         if self._distance_limit_count:
             self._project_distance_limits(distance_limit_joint_q_prev, state_out)
+        if self._closure_projection is not None:
+            self._profile_stage("closure_projection")
+            closure_direct_sparse.launch_position_projection(self, state_out)
         self._stage7_update_kinematics(state_out)
         if self._sleeping is not None:
             self._sleeping.finish(state_in, state_out, state_aug, dt)
