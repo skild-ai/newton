@@ -335,6 +335,12 @@ from .kernels import (
     warp_momentum,
     zero_unattached_parent_wrenches,
 )
+from .pinch import GCAP as PINCH_GCAP
+from .pinch import INNER_IMMEDIATE as PINCH_INNER_IMMEDIATE
+from .pinch import KMAX as PINCH_KMAX
+from .pinch import MF_ROW as PINCH_MF_ROW
+from .pinch import NB as PINCH_NB
+from .pinch import solve_snippet as pinch_solve_snippet
 from .propagation_block import PropagationBlock
 from .rod import RodMaterial, build_propagation_rod_loop_rows
 from .sleeping import _publish_body_awake, _SleepState
@@ -10825,6 +10831,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 symmetric_momentum=self._symmetric_momentum,
                 patch_ellipsoid=self._friction_patch_ellipsoid,
                 stateless_velocity_limits=self._stateless_velocity_limits,
+                skip_sleeping_dofs=bool(self._enable_sleeping and not self._propagation_active),
             )
             self._mf_gs_row_phases = row_phases
             self._mfgs_worlds_per_warp = self._resolve_mfgs_worlds_per_warp(
@@ -10879,6 +10886,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
         # Pinch blocks of the immediate response (see immediate_block), on its dense rows, wherever those rows are the
         # sweep's J and Y and their contacts are three-row fixed-normal contacts the block's contact model covers.
+        self._pgs_solve_mf_gs_pinch_kernel = None
         if (
             self._pinch_blocks
             and self._articulated_contact_response == "immediate"
@@ -10899,6 +10907,35 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._articulated_rolling
         ):
             self._immediate_block = ImmediateBlock(self)
+            # Fuse the pinch block solve into the serial MF-GS sweep when static shared memory allows, keeping
+            # velocities, impulses, and pair cache resident across all iterations in a single kernel launch.
+            if (
+                self._immediate_colors is None
+                and self._contact_unit_sweep is None
+                and self._row_schedule == "interleaved"
+                and not self._nesterov_momentum
+                and self._mfgs_worlds_per_warp == 1
+                and not self._mfgs_stream_mf_lambda
+            ):
+                base_shared = _mfgs_block_shared_bytes(
+                    *mfgs_dims,
+                    shared_metadata=shared_metadata,
+                    **mfgs_rows,
+                    pair_cache=self._mfgs_pair_cache,
+                    torsion_links=self._mfgs_torsion_links,
+                    stream_mf_lambda=self._mfgs_stream_mf_lambda,
+                )
+                pinch_scratch_bytes = 6 * PINCH_NB * 4 + 256
+                if base_shared + pinch_scratch_bytes < _STATIC_SHARED_MEMORY_BYTES:
+                    pinch_shg = min(
+                        (_STATIC_SHARED_MEMORY_BYTES - base_shared - pinch_scratch_bytes) // 4,
+                        PINCH_NB * (PINCH_NB + 1),
+                    )
+                    self._pgs_solve_mf_gs_pinch_kernel = self._pgs_solve_mf_gs_kernel_for_phase(
+                        pinch_blocks=True,
+                        pinch_free_members=bool(self._immediate_block.attach_free),
+                        pinch_shg=pinch_shg,
+                    )
         if self._friction_patch_ellipsoid:
             self._check_patch_ellipsoid_routes()
 
@@ -11318,6 +11355,36 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._launch_local_solves(rhs, iterations, regularize=regularize,
                                           friction_start_iteration=friction_start_iteration,
                                           iteration_offset=iteration_offset)  # fmt: skip
+            if self._pgs_solve_mf_gs_pinch_kernel is not None:
+                # Single fused launch: worlds with blk_ng == 0 run the plain sweep, worlds with blk_ng > 0 solve their
+                # pinch blocks against shared s_v and s_lam at every iteration boundary.
+                sr = block.search
+                wp.launch_tiled(
+                    self._pgs_solve_mf_gs_pinch_kernel,
+                    dim=[self._world_count],
+                    inputs=[
+                        self._local_solve_owner,
+                        self._mfgs_torsion_link_rows,
+                        self._dynamics_dof_active,
+                        *self._mf_gs_inputs(rhs),
+                        *sr.table(),
+                        sr.blk_L,
+                        block.blk_art_off,
+                        block.blk_art_size,
+                        self._block_mf_rhs,
+                        int(iterations),
+                        self._relaxation,
+                        int(regularize),
+                        int(freeze_drive_rows),
+                        0,
+                        int(friction_start_iteration),
+                        int(iteration_offset),
+                    ],
+                    outputs=[self._v_out],
+                    block_dim=32,
+                    device=self.model.device,
+                )
+                return
             if self._immediate_colors is None and self._contact_unit_sweep is None:
                 # Only the general sweep kernel reads the owner mask; the colored and unit sweeps split every world.
                 self._mf_gs_owner = block.plain_owner
@@ -11504,11 +11571,13 @@ class SolverSteel(SolverBase, CouplingInterface):
                 world_rows=(buf.M_D - buf.row_offset) if buf.row_offset else None,
                 worlds_per_warp=self._mfgs_worlds_per_warp,
             )
+        sleep_arg = [self._dynamics_dof_active] if getattr(self._ds_sweep_kernel, "uses_sleep_chunks", False) else []
         wp.launch_tiled(
             self._ds_sweep_kernel,
             dim=[-(-self._world_count // self._mfgs_worlds_per_warp)],
             inputs=[
                 self._mfgs_torsion_link_rows,
+                *sleep_arg,
                 *self._mf_gs_inputs(rhs),
                 int(sweeps),
                 self._relaxation,
@@ -19422,12 +19491,14 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._allocate_mf_gs_momentum_scratch()
                 kernel = self._pgs_solve_mf_gs_kernel_for_phase(row_phase=row_phase)
                 self._pgs_solve_mf_gs_kernels[row_phase] = kernel
+        sleep_arg = [self._dynamics_dof_active] if getattr(kernel, "uses_sleep_chunks", False) else []
         wp.launch_tiled(
             kernel,
             dim=[-(-self._world_count // kernel.worlds_per_warp)],
             inputs=[
                 *owner,
                 self._mfgs_torsion_link_rows,
+                *sleep_arg,
                 *self._mf_gs_inputs(self._rhs if rhs is None else rhs),
                 int(iterations),
                 self._relaxation,
@@ -23527,6 +23598,10 @@ def _get_pgs_solve_mf_gs_kernel(
     skip_factored_rows: bool = False,
     world_rows: int | None = None,
     worlds_per_warp: int = 1,
+    skip_sleeping_dofs: bool = False,
+    pinch_blocks: bool = False,
+    pinch_free_members: bool = False,
+    pinch_shg: int = 0,
 ) -> "wp.Kernel":
     """Build the fused matrix-free projected Gauss-Seidel kernel for one solver shape.
 
@@ -23682,53 +23757,87 @@ def _get_pgs_solve_mf_gs_kernel(
     M_MF = free_body_constraint_max
     D = max_world_dofs
     ELEMS_PER_LANE = (D + L - 1) // L
+    use_sleep_chunks = bool(skip_sleeping_dofs) and G == 1 and ELEMS_PER_LANE <= 64 and not factor_coordinates
     # A rolling row's type (articulated rolling pairs on dense rows) needs the fourth type bit too.
     type_bits = _dense_meta_type_bits(joint_friction or articulated_rolling)
     type_mask = (1 << type_bits) - 1
 
-    def lanes(template: str) -> str:
+    def lanes(template: str, *, guard_sleep: bool = False) -> str:
         """Repeat a per-lane snippet for each strided DOF element of the lane.
 
         ``{acc}`` names the partial sum of the element's lane in a one-world warp: element ``k`` of a packed world's
         lane is element ``k // G`` of lane ``lane + (k % G) * L`` there (:func:`_pack_mf_gs_worlds`).
         """
-        return "\n".join(
-            template.replace("{k}", str(k))
-            .replace("{d}", f"lane + {k * L}" if k else "lane")
-            .replace("{acc}", f"_{k % G}" if k % G else "")
-            for k in range(ELEMS_PER_LANE)
-        )
+        lines = []
+        for k in range(ELEMS_PER_LANE):
+            line = (
+                template.replace("{k}", str(k))
+                .replace("{d}", f"lane + {k * L}" if k else "lane")
+                .replace("{acc}", f"_{k % G}" if k % G else "")
+            )
+            if guard_sleep and use_sleep_chunks:
+                line = f"            if (active_chunks & (1ull << {k})) {{ {line.strip()} }}"
+            lines.append(line)
+        return "\n".join(lines)
 
     dense_pipe_decl = lanes("        float pre_dJ_{k} = 0.0f, pre_dY_{k} = 0.0f;")
     first_jy_expr = "first_jy_base" if symmetric_momentum else "jy_world_base"
     dense_prefetch_init = lanes(
         f"            if ({{d}} < {D}) {{ pre_dJ_{{k}} = J_world.data[{first_jy_expr} + {{d}}]; "
-        f"pre_dY_{{k}} = Y_world.data[{first_jy_expr} + {{d}}]; }}"
+        f"pre_dY_{{k}} = Y_world.data[{first_jy_expr} + {{d}}]; }}",
+        guard_sleep=True,
     )
     dense_consume = lanes("            float cur_dJ_{k} = pre_dJ_{k}, cur_dY_{k} = pre_dY_{k};")
     dense_prefetch_next = lanes(
         "                if ({d} < " + str(D) + ") { pre_dJ_{k} = J_world.data[next_jy_base + {d}]; "
-        "pre_dY_{k} = Y_world.data[next_jy_base + {d}]; }"
+        "pre_dY_{k} = Y_world.data[next_jy_base + {d}]; }",
+        guard_sleep=True,
     )
-    dense_dot = lanes("            if ({d} < " + str(D) + ") my_sum{acc} += cur_dJ_{k} * s_v[{d}];")
+    dense_dot = lanes("            if ({d} < " + str(D) + ") my_sum{acc} += cur_dJ_{k} * s_v[{d}];", guard_sleep=True)
     # A friction pair's sibling J v and cross term J_i Y_sib, with row i's J from the prefetch registers.
     dense_sib_dot = lanes(
         "                        if ({d} < "
         + str(D)
-        + ") sibling_residual{acc} += J_world.data[sib_row_base + {d}] * s_v[{d}];"
+        + ") sibling_residual{acc} += J_world.data[sib_row_base + {d}] * s_v[{d}];",
+        guard_sleep=True,
     )
     prologue_cross = lanes(
         "            if ({d} < "
         + str(D)
-        + ") cross{acc} += J_world.data[row_base + {d}] * Y_world.data[sib_row_base + {d}];"
+        + ") cross{acc} += J_world.data[row_base + {d}] * Y_world.data[sib_row_base + {d}];",
+        guard_sleep=True,
     )
     dense_pair_dot = lanes(
         "                    if ({d} < "
         + str(D)
         + ") { sibling_residual{acc} += J_world.data[sib_row_base + {d}] * s_v[{d}]; "
-        "cross{acc} += cur_dJ_{k} * Y_world.data[sib_row_base + {d}]; }"
+        "cross{acc} += cur_dJ_{k} * Y_world.data[sib_row_base + {d}]; }",
+        guard_sleep=True,
     )
-    dense_v_update = lanes("                if ({d} < " + str(D) + ") s_v[{d}] += cur_dY_{k} * delta_impulse;")
+    dense_v_update = lanes(
+        "                if ({d} < " + str(D) + ") s_v[{d}] += cur_dY_{k} * delta_impulse;",
+        guard_sleep=True,
+    )
+    sleep_chunks_prologue = (
+        f"""    unsigned long long active_chunks = 0ull;
+    for (int c = 0; c < {ELEMS_PER_LANE}; ++c) {{
+        const int d = lane + c * 32;
+        int is_act = 0;
+        if (d < {D}) {{
+            const int gd = world_dof_indices.data[dof_map_base + d];
+            is_act = (gd >= 0 && dynamics_dof_active.data[gd] != 0) ? 1 : 0;
+        }}
+        if (__any_sync(MASK, is_act)) active_chunks |= (1ull << c);
+    }}
+"""
+        if use_sleep_chunks
+        else ""
+    )
+    sib_v_update = (
+        f"                        for (int c = 0; c < {ELEMS_PER_LANE}; ++c) if (active_chunks & (1ull << c)) {{ const int d = lane + c * 32; if (d < {D}) s_v[d] += Y_world.data[sib_row_base + d] * sib_delta; }}"
+        if use_sleep_chunks
+        else f"                        for (int d = lane; d < {D}; d += 32) s_v[d] += Y_world.data[sib_row_base + d] * sib_delta;"
+    )
 
     U = _mfgs_velocity_limit_unit_capacity(D)
     vlim_type = int(PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT)
@@ -24150,7 +24259,7 @@ def _get_pgs_solve_mf_gs_kernel(
                     if (lane == 0) s_lam_dense[sib] = pair.y * scale;
                     if (sib_delta != 0.0f) {{
                         iteration_changed = 1;
-                        for (int d = lane; d < {D}; d += 32) s_v[d] += Y_world.data[sib_row_base + d] * sib_delta;
+{sib_v_update}
                     }}
                 }}"""
     # A dense rolling pair (an articulated contact's rows parent + 3 and parent + 4) is solved on a disk of
@@ -24990,6 +25099,203 @@ def _get_pgs_solve_mf_gs_kernel(
             __syncwarp();
             if (lane == 0) s_lam_mf[i] = new_impulse;"""
         mf_velocity_limit_marker = ""
+    pinch_shared_decls = ""
+    pinch_iter_solve = ""
+    if pinch_blocks:
+        p_shg = max(int(pinch_shg), 1)
+        pinch_shared_decls = f"""    __shared__ float s_pinch_u[{PINCH_NB}];
+    __shared__ float s_pinch_l0[{PINCH_NB}];
+    __shared__ float s_pinch_x[{PINCH_NB}];
+    __shared__ float s_pinch_y[{PINCH_NB}];
+    __shared__ float s_pinch_g[{PINCH_NB}];
+    __shared__ float s_pinch_dy[{PINCH_NB}];
+    __shared__ float s_pinch_G[{p_shg}];
+    bool pinch_g_cached = false;"""
+        lam_ref_body = (
+            f"return row >= {PINCH_MF_ROW} ? s_lam_mf[row - {PINCH_MF_ROW}] : s_lam_dense[row];"
+            if pinch_free_members
+            else "return s_lam_dense[row];"
+        )
+        free_res_branch = (
+            f"""                    }} else {{
+                        if (lane < 3) {{
+                            const int m = ra - {PINCH_MF_ROW} + lane;
+                            float u = block_mf_rhs.data[(size_t)world * block_mf_rhs.shape[1] + m];
+                            const int meta_x = mf_meta.data[off_meta + m * 4];
+                            const int da = meta_x >> 16;
+                            const int db = (meta_x << 16) >> 16;
+                            const int m6 = mf6_base + m * 6;
+                            for (int k = 0; k < 6; ++k) {{
+                                if (da >= 0) u += mf_J_a.data[m6 + k] * s_v[da + k];
+                                if (db >= 0) u += mf_J_b.data[m6 + k] * s_v[db + k];
+                            }}
+                            s_u[a + lane] = u;
+                            s_l0[a + lane] = lam_ref(ra + lane);
+                            s_x[a + lane] = s_l0[a + lane];
+                        }}
+                    }}"""
+            if pinch_free_members
+            else ""
+        )
+        free_apply_branch = (
+            f"""                    }} else if (lane < 6) {{
+                        const int m = ra - {PINCH_MF_ROW};
+                        const int meta_x = mf_meta.data[off_meta + m * 4];
+                        const int fa = meta_x >> 16;
+                        const int fb = (meta_x << 16) >> 16;
+                        const int m6 = mf6_base + m * 6;
+                        if (fa >= 0)
+                            s_v[fa + lane] += mf_MiJt_a.data[m6 + lane] * d0 + mf_MiJt_a.data[m6 + 6 + lane] * d1 + mf_MiJt_a.data[m6 + 12 + lane] * d2;
+                        if (fb >= 0)
+                            s_v[fb + lane] += mf_MiJt_b.data[m6 + lane] * d0 + mf_MiJt_b.data[m6 + 6 + lane] * d1 + mf_MiJt_b.data[m6 + 12 + lane] * d2;
+                    }}"""
+            if pinch_free_members
+            else ""
+        )
+        dense_if_open = f"if (ra < {PINCH_MF_ROW}) {{" if pinch_free_members else ""
+        pinch_iter_solve = f"""
+        const int pinch_ng = blk_ng.data[world];
+        if (pinch_ng > 0) {{
+            const int* gs = blk_gs.data + world * ({PINCH_KMAX} + 1);
+            const int* rowid = blk_rowid.data + world * {3 * PINCH_KMAX};
+            const int* next = blk_next.data + world * {3 * PINCH_KMAX};
+            const float* creg = blk_creg.data + world * {3 * PINCH_KMAX};
+            const float* mus = blk_mu.data + world * {3 * PINCH_KMAX};
+            const int* art_off = blk_art_off.data + world * {2 * PINCH_KMAX};
+            const int* art_size = blk_art_size.data + world * {2 * PINCH_KMAX};
+            const int* p_parent = world_row_parent.data + off_dense;
+            const float creg_scale = regularize != 0 ? 1.0f : 0.0f;
+            const int friction = global_iter >= friction_start_iteration ? 1 : 0;
+            float* s_u = s_pinch_u;
+            float* s_l0 = s_pinch_l0;
+            float* s_x = s_pinch_x;
+            float* s_y = s_pinch_y;
+            float* s_g = s_pinch_g;
+            float* s_dy = s_pinch_dy;
+            auto lam_ref = [&](int row) -> float& {{ {lam_ref_body} }};
+            for (int g = 0; g < pinch_ng; ++g) {{
+                const int c0 = gs[g];
+                const int base = 3 * c0;
+                const int nc = gs[g + 1] - c0;
+                const int n = 3 * nc;
+                const float* Gg = pinch_G.data + (size_t)world * {PINCH_GCAP} + blk_goff.data[world * ({PINCH_KMAX} + 1) + g];
+                const int g_stride = n | 1;
+                const bool g_is_transposed = (n * g_stride <= {p_shg});
+                float* g_shared = s_pinch_G;
+                if (g_is_transposed) {{
+                    if (!pinch_g_cached) {{
+                        for (int e = lane; e < n * n; e += 32) {{
+                            const int ga = e / n;
+                            const int gb = e - ga * n;
+                            g_shared[gb * g_stride + ga] = Gg[e];
+                        }}
+                        if (pinch_ng == 1) pinch_g_cached = true;
+                    }}
+                }}
+                auto creg_of = [&](int a) -> float {{ return creg_scale * creg[base + a]; }};
+                auto mu_of = [&](int a) -> float {{ return mus[base + a]; }};
+                auto patch_init = [&](int a, float& ext_ld, unsigned& mask) {{
+                    ext_ld = 0.0f;
+                    mask = 0u;
+                    const int self_row = rowid[base + a];
+                    int nx = next[base + a];
+                    const int row_capacity = world_row_parent.shape[1];
+                    for (int guard = 0; nx != -1 && guard < row_capacity; ++guard) {{
+                        int row;
+                        if (nx >= 0) {{
+                            row = rowid[nx];
+                            if (row == self_row) break;
+                            const int local = nx - base;
+                            if (local >= 0 && local < n) mask |= (1u << (local / 3));
+                            else ext_ld += lam_ref(row);
+                            nx = next[nx];
+                        }} else {{
+                            row = -2 - nx;
+                            if (row == self_row) break;
+                            ext_ld += lam_ref(row);
+                            const int p2 = p_parent[row];
+                            nx = -1;
+                            if (p2 >= 0 && p2 != row) {{
+                                nx = -2 - p2;
+                                for (int c = 0; 3 * c < n; ++c)
+                                    if (rowid[base + 3 * c] == p2) {{ nx = base + 3 * c; break; }}
+                            }}
+                        }}
+                    }}
+                }};
+                for (int c = 0; c < nc; ++c) {{
+                    const int a = 3 * c;
+                    const int ra = rowid[base + a];
+                    {dense_if_open}
+                        const int c_world = c0 + c;
+                        const int oa0 = art_off[2 * c_world], na0 = art_size[2 * c_world];
+                        const int oa1 = art_off[2 * c_world + 1], na1 = art_size[2 * c_world + 1];
+                        const float* J0 = J_world.data + jy_world_base + (size_t)ra * {D};
+                        const float* J1 = J0 + {D};
+                        const float* J2 = J1 + {D};
+                        float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f;
+                        for (int k = lane; k < na0; k += 32) {{
+                            const int d = oa0 + k;
+                            const float vd = s_v[d];
+                            u0 += J0[d] * vd;
+                            u1 += J1[d] * vd;
+                            u2 += J2[d] * vd;
+                        }}
+                        for (int k = lane; k < na1; k += 32) {{
+                            const int d = oa1 + k;
+                            const float vd = s_v[d];
+                            u0 += J0[d] * vd;
+                            u1 += J1[d] * vd;
+                            u2 += J2[d] * vd;
+                        }}
+                        for (int o = 16; o > 0; o >>= 1) {{
+                            u0 += __shfl_xor_sync(MASK, u0, o);
+                            u1 += __shfl_xor_sync(MASK, u1, o);
+                            u2 += __shfl_xor_sync(MASK, u2, o);
+                        }}
+                        if (lane == 0) {{
+                            s_u[a] = rhs_bias.data[off_dense + ra] + u0;
+                            s_u[a + 1] = rhs_bias.data[off_dense + ra + 1] + u1;
+                            s_u[a + 2] = rhs_bias.data[off_dense + ra + 2] + u2;
+                            s_l0[a] = lam_ref(ra); s_x[a] = s_l0[a];
+                            s_l0[a + 1] = lam_ref(ra + 1); s_x[a + 1] = s_l0[a + 1];
+                            s_l0[a + 2] = lam_ref(ra + 2); s_x[a + 2] = s_l0[a + 2];
+                        }}
+                    {free_res_branch}
+                }}
+                __syncwarp();
+                const float pinch_L = blk_L.data[world * {PINCH_KMAX} + g];
+{pinch_solve_snippet(PINCH_INNER_IMMEDIATE, g_transposed=True)}
+                for (int a = lane; a < n; a += 32) lam_ref(rowid[base + a]) = s_x[a];
+                __syncwarp();
+                for (int c = 0; c < nc; ++c) {{
+                    const int a = 3 * c;
+                    const float d0 = s_x[a] - s_l0[a];
+                    const float d1 = s_x[a + 1] - s_l0[a + 1];
+                    const float d2 = s_x[a + 2] - s_l0[a + 2];
+                    if (d0 == 0.0f && d1 == 0.0f && d2 == 0.0f) continue;
+                    iteration_changed = 1;
+                    const int ra = rowid[base + a];
+                    {dense_if_open}
+                        const int c_world = c0 + c;
+                        const int oa0 = art_off[2 * c_world], na0 = art_size[2 * c_world];
+                        const int oa1 = art_off[2 * c_world + 1], na1 = art_size[2 * c_world + 1];
+                        const float* Y0 = Y_world.data + jy_world_base + (size_t)ra * {D};
+                        const float* Y1 = Y0 + {D};
+                        const float* Y2 = Y1 + {D};
+                        for (int k = lane; k < na0; k += 32) {{
+                            const int d = oa0 + k;
+                            s_v[d] += Y0[d] * d0 + Y1[d] * d1 + Y2[d] * d2;
+                        }}
+                        for (int k = lane; k < na1; k += 32) {{
+                            const int d = oa1 + k;
+                            s_v[d] += Y0[d] * d0 + Y1[d] * d1 + Y2[d] * d2;
+                        }}
+                    {free_apply_branch}
+                }}
+                __syncwarp();
+            }}
+        }}"""
     snippet = f"""
 #if defined(__CUDA_ARCH__)
     const unsigned MASK = 0xFFFFFFFF;
@@ -25028,6 +25334,7 @@ def _get_pgs_solve_mf_gs_kernel(
     __shared__ float s_mu_dense[{M_D}];
 {drive_shared_declarations}
     __shared__ float s_lam_mf[{M_MF}];
+{pinch_shared_decls}
 
     for (int i = lane; i < m_dense; i += 32) {{
         s_lam_dense[i] = world_impulses.data[off_dense + i];
@@ -25045,7 +25352,7 @@ def _get_pgs_solve_mf_gs_kernel(
         s_v[d] = global_dof >= 0 ? v_out.data[global_dof] : 0.0f;
     }}
     __syncwarp();
-{pair_cache_build}{symmetric_prologue}
+{sleep_chunks_prologue}{pair_cache_build}{symmetric_prologue}
 {velocity_limit_range}
 {torsion_link_build}
 {momentum_init}
@@ -25200,7 +25507,7 @@ def _get_pgs_solve_mf_gs_kernel(
         }}
 {clamp_adjustment}
         }}
-
+{pinch_iter_solve}
         // An exactly stationary sweep is a fixed point once friction rows are active; later
         // sweeps are redundant.
         if (global_iter >= friction_start_iteration && __ballot_sync(MASK, iteration_changed != 0) == 0u) {{{momentum_exit}
@@ -25374,6 +25681,12 @@ def _get_pgs_solve_mf_gs_kernel(
         name += f"_wr{world_rows}"
     if G > 1:
         name += f"_g{G}"
+    if use_sleep_chunks:
+        name += "_sleep"
+    if pinch_blocks:
+        return _mf_gs_pinch_kernel(snippet, name + f"_pinch{'f' if pinch_free_members else ''}_{int(pinch_shg)}")
+    if use_sleep_chunks:
+        return _mf_gs_sleep_kernel(snippet, name, skip_local_internal_worlds=skip_local_internal_worlds)
     if skip_local_internal_worlds:
         return _mf_gs_skip_local_kernel(snippet, name + "_local")
 
@@ -26169,6 +26482,449 @@ def _mf_gs_skip_local_kernel(snippet: str, name: str) -> "wp.Kernel":
         module_options=WARP_DETERMINISM_OFF,
         **_patch_ellipsoid_register_cap(name),
     )(pgs_solve_mf_gs_local)
+    kernel.worlds_per_warp = 1
+    return kernel
+
+
+def _mf_gs_sleep_kernel(snippet: str, name: str, *, skip_local_internal_worlds: bool) -> "wp.Kernel":
+    """Wrap a matrix-free Gauss-Seidel snippet that skips sleeping articulation DOF chunks."""
+    if skip_local_internal_worlds:
+        name += "_local"
+
+        @wp.func_native(snippet)
+        def pgs_solve_mf_gs_sleep_local_native(
+            world: int,
+            local_solve_owner: wp.array[int],
+            torsion_link_rows: wp.array2d[int],
+            dynamics_dof_active: wp.array[int],
+            world_constraint_count: wp.array[int],
+            world_dof_indices: wp.array2d[int],
+            rhs_bias: wp.array2d[float],
+            world_diag: wp.array2d[float],
+            world_impulses: wp.array2d[float],
+            J_world: wp.array3d[float],
+            Y_world: wp.array3d[float],
+            world_row_type: wp.array2d[int],
+            world_row_parent: wp.array2d[int],
+            world_row_mu: wp.array2d[float],
+            world_drive_target_vel_bias: wp.array2d[float],
+            world_drive_vel_multiplier: wp.array2d[float],
+            world_drive_impulse_multiplier: wp.array2d[float],
+            world_drive_max_impulse: wp.array2d[float],
+            world_drive_vel_limit: wp.array2d[float],
+            velocity_limit_slot: wp.array[int],
+            velocity_limit_sign: wp.array[float],
+            mf_constraint_count: wp.array[int],
+            mf_contact_rows_end: wp.array[int],
+            mf_meta: wp.array2d[int],
+            mf_impulses: wp.array2d[float],
+            mf_J_a: wp.array3d[float],
+            mf_J_b: wp.array3d[float],
+            mf_MiJt_a: wp.array3d[float],
+            mf_MiJt_b: wp.array3d[float],
+            mf_row_mu: wp.array2d[float],
+            world_row_w: wp.array2d[float],
+            mf_row_w: wp.array2d[float],
+            world_torsion_group: wp.array2d[int],
+            torsion_row_radius: wp.array2d[float],
+            compliance_dense_gamma: wp.array2d[float],
+            compliance_mf_gamma: wp.array2d[float],
+            momentum_scratch: wp.array2d[float],
+            split_previous_velocity: wp.array[float],
+            world_symmetric_momentum: wp.array[int],
+            iterations: int,
+            omega: float,
+            regularize: int,
+            freeze_drive_rows: int,
+            row_phase: int,
+            friction_start_iteration: int,
+            iteration_offset: int,
+            v_out: wp.array[float],
+        ): ...
+
+        def pgs_solve_mf_gs_sleep_local(  # pragma: no cover - compiled by wp.kernel
+            local_solve_owner: wp.array[int],
+            torsion_link_rows: wp.array2d[int],
+            dynamics_dof_active: wp.array[int],
+            world_constraint_count: wp.array[int],
+            world_dof_indices: wp.array2d[int],
+            rhs_bias: wp.array2d[float],
+            world_diag: wp.array2d[float],
+            world_impulses: wp.array2d[float],
+            J_world: wp.array3d[float],
+            Y_world: wp.array3d[float],
+            world_row_type: wp.array2d[int],
+            world_row_parent: wp.array2d[int],
+            world_row_mu: wp.array2d[float],
+            world_drive_target_vel_bias: wp.array2d[float],
+            world_drive_vel_multiplier: wp.array2d[float],
+            world_drive_impulse_multiplier: wp.array2d[float],
+            world_drive_max_impulse: wp.array2d[float],
+            world_drive_vel_limit: wp.array2d[float],
+            velocity_limit_slot: wp.array[int],
+            velocity_limit_sign: wp.array[float],
+            mf_constraint_count: wp.array[int],
+            mf_contact_rows_end: wp.array[int],
+            mf_meta: wp.array2d[int],
+            mf_impulses: wp.array2d[float],
+            mf_J_a: wp.array3d[float],
+            mf_J_b: wp.array3d[float],
+            mf_MiJt_a: wp.array3d[float],
+            mf_MiJt_b: wp.array3d[float],
+            mf_row_mu: wp.array2d[float],
+            world_row_w: wp.array2d[float],
+            mf_row_w: wp.array2d[float],
+            world_torsion_group: wp.array2d[int],
+            torsion_row_radius: wp.array2d[float],
+            compliance_dense_gamma: wp.array2d[float],
+            compliance_mf_gamma: wp.array2d[float],
+            momentum_scratch: wp.array2d[float],
+            split_previous_velocity: wp.array[float],
+            world_symmetric_momentum: wp.array[int],
+            iterations: int,
+            omega: float,
+            regularize: int,
+            freeze_drive_rows: int,
+            row_phase: int,
+            friction_start_iteration: int,
+            iteration_offset: int,
+            v_out: wp.array[float],
+        ):
+            world, _lane = wp.tid()
+            pgs_solve_mf_gs_sleep_local_native(
+                world, local_solve_owner, torsion_link_rows, dynamics_dof_active, world_constraint_count,
+                world_dof_indices, rhs_bias, world_diag, world_impulses, J_world, Y_world, world_row_type,
+                world_row_parent, world_row_mu, world_drive_target_vel_bias, world_drive_vel_multiplier,
+                world_drive_impulse_multiplier, world_drive_max_impulse, world_drive_vel_limit,
+                velocity_limit_slot, velocity_limit_sign, mf_constraint_count, mf_contact_rows_end, mf_meta,
+                mf_impulses, mf_J_a, mf_J_b, mf_MiJt_a, mf_MiJt_b, mf_row_mu, world_row_w, mf_row_w,
+                world_torsion_group, torsion_row_radius, compliance_dense_gamma, compliance_mf_gamma,
+                momentum_scratch, split_previous_velocity, world_symmetric_momentum, iterations, omega,
+                regularize, freeze_drive_rows, row_phase, friction_start_iteration, iteration_offset, v_out,
+            )  # fmt: skip
+
+        pgs_solve_mf_gs_sleep_local.__name__ = name
+        pgs_solve_mf_gs_sleep_local.__qualname__ = name
+        kernel = wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(
+            pgs_solve_mf_gs_sleep_local
+        )
+        kernel.worlds_per_warp = 1
+        kernel.uses_sleep_chunks = True
+        return kernel
+
+    @wp.func_native(snippet)
+    def pgs_solve_mf_gs_sleep_native(
+        world: int,
+        torsion_link_rows: wp.array2d[int],
+        dynamics_dof_active: wp.array[int],
+        world_constraint_count: wp.array[int],
+        world_dof_indices: wp.array2d[int],
+        rhs_bias: wp.array2d[float],
+        world_diag: wp.array2d[float],
+        world_impulses: wp.array2d[float],
+        J_world: wp.array3d[float],
+        Y_world: wp.array3d[float],
+        world_row_type: wp.array2d[int],
+        world_row_parent: wp.array2d[int],
+        world_row_mu: wp.array2d[float],
+        world_drive_target_vel_bias: wp.array2d[float],
+        world_drive_vel_multiplier: wp.array2d[float],
+        world_drive_impulse_multiplier: wp.array2d[float],
+        world_drive_max_impulse: wp.array2d[float],
+        world_drive_vel_limit: wp.array2d[float],
+        velocity_limit_slot: wp.array[int],
+        velocity_limit_sign: wp.array[float],
+        mf_constraint_count: wp.array[int],
+        mf_contact_rows_end: wp.array[int],
+        mf_meta: wp.array2d[int],
+        mf_impulses: wp.array2d[float],
+        mf_J_a: wp.array3d[float],
+        mf_J_b: wp.array3d[float],
+        mf_MiJt_a: wp.array3d[float],
+        mf_MiJt_b: wp.array3d[float],
+        mf_row_mu: wp.array2d[float],
+        world_row_w: wp.array2d[float],
+        mf_row_w: wp.array2d[float],
+        world_torsion_group: wp.array2d[int],
+        torsion_row_radius: wp.array2d[float],
+        compliance_dense_gamma: wp.array2d[float],
+        compliance_mf_gamma: wp.array2d[float],
+        momentum_scratch: wp.array2d[float],
+        split_previous_velocity: wp.array[float],
+        world_symmetric_momentum: wp.array[int],
+        iterations: int,
+        omega: float,
+        regularize: int,
+        freeze_drive_rows: int,
+        row_phase: int,
+        friction_start_iteration: int,
+        iteration_offset: int,
+        v_out: wp.array[float],
+    ): ...
+
+    def pgs_solve_mf_gs_sleep(  # pragma: no cover - compiled by wp.kernel
+        torsion_link_rows: wp.array2d[int],
+        dynamics_dof_active: wp.array[int],
+        world_constraint_count: wp.array[int],
+        world_dof_indices: wp.array2d[int],
+        rhs_bias: wp.array2d[float],
+        world_diag: wp.array2d[float],
+        world_impulses: wp.array2d[float],
+        J_world: wp.array3d[float],
+        Y_world: wp.array3d[float],
+        world_row_type: wp.array2d[int],
+        world_row_parent: wp.array2d[int],
+        world_row_mu: wp.array2d[float],
+        world_drive_target_vel_bias: wp.array2d[float],
+        world_drive_vel_multiplier: wp.array2d[float],
+        world_drive_impulse_multiplier: wp.array2d[float],
+        world_drive_max_impulse: wp.array2d[float],
+        world_drive_vel_limit: wp.array2d[float],
+        velocity_limit_slot: wp.array[int],
+        velocity_limit_sign: wp.array[float],
+        mf_constraint_count: wp.array[int],
+        mf_contact_rows_end: wp.array[int],
+        mf_meta: wp.array2d[int],
+        mf_impulses: wp.array2d[float],
+        mf_J_a: wp.array3d[float],
+        mf_J_b: wp.array3d[float],
+        mf_MiJt_a: wp.array3d[float],
+        mf_MiJt_b: wp.array3d[float],
+        mf_row_mu: wp.array2d[float],
+        world_row_w: wp.array2d[float],
+        mf_row_w: wp.array2d[float],
+        world_torsion_group: wp.array2d[int],
+        torsion_row_radius: wp.array2d[float],
+        compliance_dense_gamma: wp.array2d[float],
+        compliance_mf_gamma: wp.array2d[float],
+        momentum_scratch: wp.array2d[float],
+        split_previous_velocity: wp.array[float],
+        world_symmetric_momentum: wp.array[int],
+        iterations: int,
+        omega: float,
+        regularize: int,
+        freeze_drive_rows: int,
+        row_phase: int,
+        friction_start_iteration: int,
+        iteration_offset: int,
+        v_out: wp.array[float],
+    ):
+        world, _lane = wp.tid()
+        pgs_solve_mf_gs_sleep_native(
+            world, torsion_link_rows, dynamics_dof_active, world_constraint_count, world_dof_indices, rhs_bias,
+            world_diag, world_impulses, J_world, Y_world, world_row_type, world_row_parent, world_row_mu,
+            world_drive_target_vel_bias, world_drive_vel_multiplier, world_drive_impulse_multiplier,
+            world_drive_max_impulse, world_drive_vel_limit, velocity_limit_slot, velocity_limit_sign,
+            mf_constraint_count, mf_contact_rows_end, mf_meta, mf_impulses, mf_J_a, mf_J_b, mf_MiJt_a, mf_MiJt_b,
+            mf_row_mu, world_row_w, mf_row_w, world_torsion_group, torsion_row_radius, compliance_dense_gamma,
+            compliance_mf_gamma, momentum_scratch, split_previous_velocity, world_symmetric_momentum, iterations,
+            omega, regularize, freeze_drive_rows, row_phase, friction_start_iteration, iteration_offset, v_out,
+        )  # fmt: skip
+
+    pgs_solve_mf_gs_sleep.__name__ = name
+    pgs_solve_mf_gs_sleep.__qualname__ = name
+    kernel = wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(
+        pgs_solve_mf_gs_sleep
+    )
+    kernel.worlds_per_warp = 1
+    kernel.uses_sleep_chunks = True
+    return kernel
+
+
+def _mf_gs_pinch_kernel(snippet: str, name: str) -> "wp.Kernel":
+    """Wrap a matrix-free Gauss-Seidel snippet with fused per-iteration pinch block solves."""
+
+    @wp.func_native(snippet)
+    def pgs_solve_mf_gs_pinch_native(
+        world: int,
+        local_solve_owner: wp.array[int],
+        torsion_link_rows: wp.array2d[int],
+        dynamics_dof_active: wp.array[int],
+        world_constraint_count: wp.array[int],
+        world_dof_indices: wp.array2d[int],
+        rhs_bias: wp.array2d[float],
+        world_diag: wp.array2d[float],
+        world_impulses: wp.array2d[float],
+        J_world: wp.array3d[float],
+        Y_world: wp.array3d[float],
+        world_row_type: wp.array2d[int],
+        world_row_parent: wp.array2d[int],
+        world_row_mu: wp.array2d[float],
+        world_drive_target_vel_bias: wp.array2d[float],
+        world_drive_vel_multiplier: wp.array2d[float],
+        world_drive_impulse_multiplier: wp.array2d[float],
+        world_drive_max_impulse: wp.array2d[float],
+        world_drive_vel_limit: wp.array2d[float],
+        velocity_limit_slot: wp.array[int],
+        velocity_limit_sign: wp.array[float],
+        mf_constraint_count: wp.array[int],
+        mf_contact_rows_end: wp.array[int],
+        mf_meta: wp.array2d[int],
+        mf_impulses: wp.array2d[float],
+        mf_J_a: wp.array3d[float],
+        mf_J_b: wp.array3d[float],
+        mf_MiJt_a: wp.array3d[float],
+        mf_MiJt_b: wp.array3d[float],
+        mf_row_mu: wp.array2d[float],
+        world_row_w: wp.array2d[float],
+        mf_row_w: wp.array2d[float],
+        world_torsion_group: wp.array2d[int],
+        torsion_row_radius: wp.array2d[float],
+        compliance_dense_gamma: wp.array2d[float],
+        compliance_mf_gamma: wp.array2d[float],
+        momentum_scratch: wp.array2d[float],
+        split_previous_velocity: wp.array[float],
+        world_symmetric_momentum: wp.array[int],
+        blk_gs: wp.array2d[int],
+        blk_goff: wp.array2d[int],
+        blk_ng: wp.array[int],
+        pinch_G: wp.array2d[float],
+        blk_rowid: wp.array2d[int],
+        blk_next: wp.array2d[int],
+        blk_creg: wp.array2d[float],
+        blk_mu: wp.array2d[float],
+        blk_L: wp.array2d[float],
+        blk_art_off: wp.array2d[int],
+        blk_art_size: wp.array2d[int],
+        block_mf_rhs: wp.array2d[float],
+        iterations: int,
+        omega: float,
+        regularize: int,
+        freeze_drive_rows: int,
+        row_phase: int,
+        friction_start_iteration: int,
+        iteration_offset: int,
+        v_out: wp.array[float],
+    ): ...
+
+    def pgs_solve_mf_gs_pinch(  # pragma: no cover - compiled by wp.kernel
+        local_solve_owner: wp.array[int],
+        torsion_link_rows: wp.array2d[int],
+        dynamics_dof_active: wp.array[int],
+        world_constraint_count: wp.array[int],
+        world_dof_indices: wp.array2d[int],
+        rhs_bias: wp.array2d[float],
+        world_diag: wp.array2d[float],
+        world_impulses: wp.array2d[float],
+        J_world: wp.array3d[float],
+        Y_world: wp.array3d[float],
+        world_row_type: wp.array2d[int],
+        world_row_parent: wp.array2d[int],
+        world_row_mu: wp.array2d[float],
+        world_drive_target_vel_bias: wp.array2d[float],
+        world_drive_vel_multiplier: wp.array2d[float],
+        world_drive_impulse_multiplier: wp.array2d[float],
+        world_drive_max_impulse: wp.array2d[float],
+        world_drive_vel_limit: wp.array2d[float],
+        velocity_limit_slot: wp.array[int],
+        velocity_limit_sign: wp.array[float],
+        mf_constraint_count: wp.array[int],
+        mf_contact_rows_end: wp.array[int],
+        mf_meta: wp.array2d[int],
+        mf_impulses: wp.array2d[float],
+        mf_J_a: wp.array3d[float],
+        mf_J_b: wp.array3d[float],
+        mf_MiJt_a: wp.array3d[float],
+        mf_MiJt_b: wp.array3d[float],
+        mf_row_mu: wp.array2d[float],
+        world_row_w: wp.array2d[float],
+        mf_row_w: wp.array2d[float],
+        world_torsion_group: wp.array2d[int],
+        torsion_row_radius: wp.array2d[float],
+        compliance_dense_gamma: wp.array2d[float],
+        compliance_mf_gamma: wp.array2d[float],
+        momentum_scratch: wp.array2d[float],
+        split_previous_velocity: wp.array[float],
+        world_symmetric_momentum: wp.array[int],
+        blk_gs: wp.array2d[int],
+        blk_goff: wp.array2d[int],
+        blk_ng: wp.array[int],
+        pinch_G: wp.array2d[float],
+        blk_rowid: wp.array2d[int],
+        blk_next: wp.array2d[int],
+        blk_creg: wp.array2d[float],
+        blk_mu: wp.array2d[float],
+        blk_L: wp.array2d[float],
+        blk_art_off: wp.array2d[int],
+        blk_art_size: wp.array2d[int],
+        block_mf_rhs: wp.array2d[float],
+        iterations: int,
+        omega: float,
+        regularize: int,
+        freeze_drive_rows: int,
+        row_phase: int,
+        friction_start_iteration: int,
+        iteration_offset: int,
+        v_out: wp.array[float],
+    ):
+        world, _lane = wp.tid()
+        pgs_solve_mf_gs_pinch_native(
+            world,
+            local_solve_owner,
+            torsion_link_rows,
+            dynamics_dof_active,
+            world_constraint_count,
+            world_dof_indices,
+            rhs_bias,
+            world_diag,
+            world_impulses,
+            J_world,
+            Y_world,
+            world_row_type,
+            world_row_parent,
+            world_row_mu,
+            world_drive_target_vel_bias,
+            world_drive_vel_multiplier,
+            world_drive_impulse_multiplier,
+            world_drive_max_impulse,
+            world_drive_vel_limit,
+            velocity_limit_slot,
+            velocity_limit_sign,
+            mf_constraint_count,
+            mf_contact_rows_end,
+            mf_meta,
+            mf_impulses,
+            mf_J_a,
+            mf_J_b,
+            mf_MiJt_a,
+            mf_MiJt_b,
+            mf_row_mu,
+            world_row_w,
+            mf_row_w,
+            world_torsion_group,
+            torsion_row_radius,
+            compliance_dense_gamma,
+            compliance_mf_gamma,
+            momentum_scratch,
+            split_previous_velocity,
+            world_symmetric_momentum,
+            blk_gs,
+            blk_goff,
+            blk_ng,
+            pinch_G,
+            blk_rowid,
+            blk_next,
+            blk_creg,
+            blk_mu,
+            blk_L,
+            blk_art_off,
+            blk_art_size,
+            block_mf_rhs,
+            iterations,
+            omega,
+            regularize,
+            freeze_drive_rows,
+            row_phase,
+            friction_start_iteration,
+            iteration_offset,
+            v_out,
+        )
+
+    pgs_solve_mf_gs_pinch.__name__ = name
+    pgs_solve_mf_gs_pinch.__qualname__ = name
+    kernel = wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(
+        pgs_solve_mf_gs_pinch
+    )
     kernel.worlds_per_warp = 1
     return kernel
 

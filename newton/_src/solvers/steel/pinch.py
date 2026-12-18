@@ -547,7 +547,7 @@ def lipschitz_snippet() -> str:
 """
 
 
-def solve_snippet(inner_max: int) -> str:
+def solve_snippet(inner_max: int, *, g_transposed: bool = False) -> str:
     """CUDA, one warp: the accelerated projected gradient of one block (Nesterov with gradient restart).
 
     Expects ``lane``, ``n`` (rows, a normal and its two tangents per contact), ``Gg``, ``pinch_L``
@@ -555,43 +555,124 @@ def solve_snippet(inner_max: int) -> str:
     (the starting impulses), ``s_x`` (in: the starting impulses; out: the solution), ``s_y`` and ``s_g`` (scratch),
     ``friction`` (whether sliding pairs carry load), ``creg_of(a)``, ``mu_of(a)`` (the friction coefficient of the
     contact whose normal row is a) and ``patch_load(a, x)`` (the normal load of a's patch partners, with x the current
-    normal impulses of the block's own rows). A non-finite result, which no valid step gives, restores the starting
-    impulses. ``inner_max`` caps the iterations (INNER_PROPAGATION, INNER_IMMEDIATE)."""
+    normal impulses of the block's own rows). When ``g_transposed`` is true, also expects ``s_dy`` (n-float scratch),
+    ``g_is_transposed`` (bool), ``g_shared`` (shared-memory pointer for transposed ``Gg``), ``g_stride`` (odd column
+    stride of transposed ``Gg``), and ``patch_init(a, ext_ld, mask)`` (precomputes external patch load and in-block
+    partner mask once per block). A non-finite result, which no valid step gives, restores the starting impulses.
+    ``inner_max`` caps the iterations (INNER_PROPAGATION, INNER_IMMEDIATE)."""
+    if g_transposed:
+        pre_loop = """            const int a0 = lane, a1 = lane + 32, a2 = lane + 64;
+            const float c0_reg = a0 < n ? creg_of(a0) : 0.0f;
+            const float c1_reg = a1 < n ? creg_of(a1) : 0.0f;
+            const float c2_reg = a2 < n ? creg_of(a2) : 0.0f;
+            const int ca = 3 * lane;
+            const float my_mu = ca < n ? mu_of(ca) : 0.0f;
+            float my_ext_load = 0.0f;
+            unsigned my_patch_mask = 0u;
+            if (friction && ca < n) patch_init(ca, my_ext_load, my_patch_mask);"""
+        grad_step = """                if (a0 < n) s_dy[a0] = s_y[a0] - s_l0[a0];
+                if (a1 < n) s_dy[a1] = s_y[a1] - s_l0[a1];
+                if (a2 < n) s_dy[a2] = s_y[a2] - s_l0[a2];
+                __syncwarp();
+                if (g_is_transposed) {
+                    float acc0 = a0 < n ? (s_u[a0] + c0_reg * s_y[a0]) : 0.0f;
+                    float acc1 = a1 < n ? (s_u[a1] + c1_reg * s_y[a1]) : 0.0f;
+                    float acc2 = a2 < n ? (s_u[a2] + c2_reg * s_y[a2]) : 0.0f;
+                    for (int b = 0; b < n; ++b) {
+                        const float dyb = s_dy[b];
+                        const float* col = g_shared + b * g_stride;
+                        if (a0 < n) acc0 += col[a0] * dyb;
+                        if (a1 < n) acc1 += col[a1] * dyb;
+                        if (a2 < n) acc2 += col[a2] * dyb;
+                    }
+                    if (a0 < n) s_g[a0] = acc0;
+                    if (a1 < n) s_g[a1] = acc1;
+                    if (a2 < n) s_g[a2] = acc2;
+                } else {
+                    if (a0 < n) {
+                        float acc = s_u[a0] + c0_reg * s_y[a0];
+                        for (int b = 0; b < n; ++b) acc += Gg[a0 * n + b] * s_dy[b];
+                        s_g[a0] = acc;
+                    }
+                    if (a1 < n) {
+                        float acc = s_u[a1] + c1_reg * s_y[a1];
+                        for (int b = 0; b < n; ++b) acc += Gg[a1 * n + b] * s_dy[b];
+                        s_g[a1] = acc;
+                    }
+                    if (a2 < n) {
+                        float acc = s_u[a2] + c2_reg * s_y[a2];
+                        for (int b = 0; b < n; ++b) acc += Gg[a2 * n + b] * s_dy[b];
+                        s_g[a2] = acc;
+                    }
+                }"""
+        proj_step = """                float rdot = 0.0f;
+                // normals first (the disks read the patch loads), then the disks
+                if (ca < n) {
+                    const float xn = fmaxf(s_y[ca] - pinch_step * s_g[ca], 0.0f);
+                    rdot += s_g[ca] * (xn - s_x[ca]);
+                    s_g[ca] = xn;
+                }
+                __syncwarp();
+                if (ca < n) {
+                    float t1 = 0.0f, t2 = 0.0f;
+                    if (friction) {
+                        float ld = my_ext_load;
+                        unsigned pm = my_patch_mask;
+                        while (pm) {
+                            const int c2 = __ffs(pm) - 1;
+                            ld += s_g[3 * c2];
+                            pm &= pm - 1;
+                        }
+                        const float radius = fmaxf(my_mu * (s_g[ca] + ld), 0.0f);
+                        t1 = s_y[ca + 1] - pinch_step * s_g[ca + 1];
+                        t2 = s_y[ca + 2] - pinch_step * s_g[ca + 2];
+                        const float m = sqrtf(t1 * t1 + t2 * t2);
+                        if (m > radius) { const float sc = m > 0.0f ? radius / m : 0.0f; t1 *= sc; t2 *= sc; }
+                    }
+                    rdot += s_g[ca + 1] * (t1 - s_x[ca + 1]) + s_g[ca + 2] * (t2 - s_x[ca + 2]);
+                    s_g[ca + 1] = t1;
+                    s_g[ca + 2] = t2;
+                }"""
+    else:
+        pre_loop = ""
+        grad_step = """                for (int a = lane; a < n; a += 32) {
+                    float acc = s_u[a] + creg_of(a) * s_y[a];
+                    for (int b = 0; b < n; ++b) acc += Gg[a * n + b] * (s_y[b] - s_l0[b]);
+                    s_g[a] = acc;
+                }"""
+        proj_step = """                float rdot = 0.0f;
+                // normals first (the disks read the patch loads), then the disks
+                for (int a = 3 * lane; a < n; a += 96) {
+                    const float xn = fmaxf(s_y[a] - pinch_step * s_g[a], 0.0f);
+                    rdot += s_g[a] * (xn - s_x[a]);
+                    s_g[a] = xn;
+                }
+                __syncwarp();
+                for (int a = 3 * lane; a < n; a += 96) {
+                    float t1 = 0.0f, t2 = 0.0f;
+                    if (friction) {
+                        const float radius = fmaxf(mu_of(a) * (s_g[a] + patch_load(a, s_g)), 0.0f);
+                        t1 = s_y[a + 1] - pinch_step * s_g[a + 1];
+                        t2 = s_y[a + 2] - pinch_step * s_g[a + 2];
+                        const float m = sqrtf(t1 * t1 + t2 * t2);
+                        if (m > radius) { const float sc = m > 0.0f ? radius / m : 0.0f; t1 *= sc; t2 *= sc; }
+                    }
+                    rdot += s_g[a + 1] * (t1 - s_x[a + 1]) + s_g[a + 2] * (t2 - s_x[a + 2]);
+                    s_g[a + 1] = t1;
+                    s_g[a + 2] = t2;
+                }"""
     return f"""
         {{
             const float pinch_step = 1.0f / pinch_L;
             for (int a = lane; a < n; a += 32) s_y[a] = s_x[a];
             __syncwarp();
+{pre_loop}
             float pinch_theta = 1.0f;
             for (int pinch_it = 0; pinch_it < {int(inner_max)}; ++pinch_it) {{
                 // the gradient at y, u0 + G (y - lambda0) + creg y; then the step, in place in s_g
-                for (int a = lane; a < n; a += 32) {{
-                    float acc = s_u[a] + creg_of(a) * s_y[a];
-                    for (int b = 0; b < n; ++b) acc += Gg[a * n + b] * (s_y[b] - s_l0[b]);
-                    s_g[a] = acc;
-                }}
+{grad_step}
                 __syncwarp();
-                float rdot = 0.0f;
-                // normals first (the disks read the patch loads), then the disks
-                for (int a = 3 * lane; a < n; a += 96) {{
-                    const float xn = fmaxf(s_y[a] - pinch_step * s_g[a], 0.0f);
-                    rdot += s_g[a] * (xn - s_x[a]);
-                    s_g[a] = xn;
-                }}
-                __syncwarp();
-                for (int a = 3 * lane; a < n; a += 96) {{
-                    float t1 = 0.0f, t2 = 0.0f;
-                    if (friction) {{
-                        const float radius = fmaxf(mu_of(a) * (s_g[a] + patch_load(a, s_g)), 0.0f);
-                        t1 = s_y[a + 1] - pinch_step * s_g[a + 1];
-                        t2 = s_y[a + 2] - pinch_step * s_g[a + 2];
-                        const float m = sqrtf(t1 * t1 + t2 * t2);
-                        if (m > radius) {{ const float sc = m > 0.0f ? radius / m : 0.0f; t1 *= sc; t2 *= sc; }}
-                    }}
-                    rdot += s_g[a + 1] * (t1 - s_x[a + 1]) + s_g[a + 2] * (t2 - s_x[a + 2]);
-                    s_g[a + 1] = t1;
-                    s_g[a + 2] = t2;
-                }}
+{proj_step}
                 for (int o = 16; o > 0; o >>= 1) rdot += __shfl_xor_sync(0xFFFFFFFFu, rdot, o);
                 __syncwarp();
                 // s_g holds the new iterate; momentum, restarted when the step points uphill
@@ -732,6 +813,35 @@ _BLOCK_LOOP = """
             }}
             return ld;
         }};
+        auto patch_init = [&](int a, float& ext_ld, unsigned& mask) {{
+            ext_ld = 0.0f;
+            mask = 0u;
+            const int self_row = rowid[base + a];
+            int nx = next[base + a];
+            const int row_capacity = row_parent.shape[1];
+            for (int guard = 0; nx != -1 && guard < row_capacity; ++guard) {{
+                int row;
+                if (nx >= 0) {{
+                    row = rowid[nx];
+                    if (row == self_row) break;
+                    const int local = nx - base;
+                    if (local >= 0 && local < n) mask |= (1u << (local / 3));
+                    else ext_ld += lam_ref(row);
+                    nx = next[nx];
+                }} else {{
+                    row = -2 - nx;
+                    if (row == self_row) break;
+                    ext_ld += lam_ref(row);
+                    const int p2 = parent[row];
+                    nx = -1;
+                    if (p2 >= 0 && p2 != row) {{
+                        nx = -2 - p2;
+                        for (int c = 0; 3 * c < n; ++c)
+                            if (rowid[base + 3 * c] == p2) {{ nx = base + 3 * c; break; }}
+                    }}
+                }}
+            }}
+        }};
 {body}
         __syncwarp();
     }}
@@ -739,54 +849,77 @@ _BLOCK_LOOP = """
 """
 
 
-def block_loop_snippet(body: str, setup: str = "", lam_ref: str = "return lam[row];") -> str:
+def block_loop_snippet(
+    body: str, setup: str = "", lam_ref: str = "return lam[row];", *, warp_worlds: int = WARP_WORLDS
+) -> str:
     """The warp-per-world loop over a world's blocks around ``body`` (CUDA). The kernel's parameters include
     ``tile``, ``world_count``, ``blk_gs``, ``blk_goff``, ``blk_ng``, ``G``, the row table (``blk_rowid``, ``blk_next``,
     ``blk_creg``, ``blk_mu``), ``row_parent`` and ``impulses``. ``lam_ref`` is the body of ``lam_ref(row)``, a block
     row id's impulse (by reference)."""
     return _BLOCK_LOOP.format(
-        WW=WARP_WORLDS, NB=NB, KMAX=KMAX, SLOTS=3 * KMAX, GCAP=GCAP, setup=setup, body=body, lam_ref=lam_ref
+        WW=int(warp_worlds), NB=NB, KMAX=KMAX, SLOTS=3 * KMAX, GCAP=GCAP, setup=setup, body=body, lam_ref=lam_ref
     )
 
 
 def block_solve_snippet(
-    inner_max: int, residual: str, apply: str, setup: str = "", lam_ref: str = "return lam[row];"
+    inner_max: int,
+    residual: str,
+    apply: str,
+    setup: str = "",
+    lam_ref: str = "return lam[row];",
+    *,
+    warp_worlds: int = WARP_WORLDS,
+    shg: int = SHG,
+    custom_residual: bool = False,
 ) -> str:
     """CUDA: every block of a world solved against the current velocities. ``residual`` sets ``u``, row ``ra``'s velocity
     error (block row ``a``); ``apply`` moves the velocities by the impulse change ``s_x - s_l0`` of the block's rows
     ``rowid[base + a]``. Besides ``block_loop_snippet``'s parameters the kernel takes ``blk_L`` and ``friction``.
-    A block's G that fits stays in shared memory: every iteration reads all of it."""
-    body = f"""
-        if (n * n <= {SHG}) {{
-            float* sg = s_G_all + wid * {SHG};
-            for (int e = lane; e < n * n; e += 32) sg[e] = Gg[e];
-            Gg = sg;
-        }}
-        for (int a = lane; a < n; a += 32) {{
+    A block's G that fits stays transposed in shared memory with an odd stride (zero bank conflicts)."""
+    ww = int(warp_worlds)
+    shg_i = int(shg)
+    if custom_residual:
+        residual_block = residual
+    else:
+        residual_block = f"""        for (int a = lane; a < n; a += 32) {{
             const int ra = rowid[base + a];
             float u = 0.0f;
 {residual}
             s_u[a] = u;
             s_l0[a] = lam_ref(ra);
             s_x[a] = s_l0[a];
+        }}"""
+    body = f"""
+        const int g_stride = n | 1;
+        const bool g_is_transposed = (n * g_stride <= {shg_i});
+        float* g_shared = s_G_all + wid * {shg_i};
+        if (g_is_transposed) {{
+            for (int e = lane; e < n * n; e += 32) {{
+                const int ga = e / n;
+                const int gb = e - ga * n;
+                g_shared[gb * g_stride + ga] = Gg[e];
+            }}
         }}
+{residual_block}
         __syncwarp();
         const float pinch_L = blk_L.data[world * {KMAX} + g];
-{solve_snippet(inner_max)}
+{solve_snippet(inner_max, g_transposed=True)}
         for (int a = lane; a < n; a += 32) lam_ref(rowid[base + a]) = s_x[a];
         __syncwarp();
 {apply}
 """
     decl = f"""
-    __shared__ float s_u_all[{WARP_WORLDS} * {NB}];
-    __shared__ float s_l0_all[{WARP_WORLDS} * {NB}];
-    __shared__ float s_x_all[{WARP_WORLDS} * {NB}];
-    __shared__ float s_G_all[{WARP_WORLDS} * {SHG}];
+    __shared__ float s_u_all[{ww} * {NB}];
+    __shared__ float s_l0_all[{ww} * {NB}];
+    __shared__ float s_x_all[{ww} * {NB}];
+    __shared__ float s_dy_all[{ww} * {NB}];
+    __shared__ float s_G_all[{ww} * {shg_i}];
     float* s_u = s_u_all + wid * {NB};
     float* s_l0 = s_l0_all + wid * {NB};
     float* s_x = s_x_all + wid * {NB};
+    float* s_dy = s_dy_all + wid * {NB};
 {setup}"""
-    return block_loop_snippet(body, decl, lam_ref)
+    return block_loop_snippet(body, decl, lam_ref, warp_worlds=ww)
 
 
 @cache
