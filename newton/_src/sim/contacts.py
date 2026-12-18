@@ -175,6 +175,8 @@ class Contacts:
         self.per_contact_shape_properties = per_contact_shape_properties
         self.clear_buffers = clear_buffers
         self._contact_matching_mode: Literal["disabled", "latest", "sticky"] = "disabled"
+        # Hydroelastic speculative stiffness mode of the producing pipeline; None without one.
+        self._hydroelastic_speculative_stiffness = None
         self._mesh_recovery_contacts = None
         with wp.ScopedDevice(device):
             # Two contact counts, [0] rigid and [1] soft, plus flags: overflow in [2] global

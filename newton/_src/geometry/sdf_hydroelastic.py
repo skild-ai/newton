@@ -170,7 +170,12 @@ class _SpeculativeStiffness(enum.Enum):
     so under a compliant contact law (for example ``SolverSteel(contact_compliance=True)``)
     the speculative contacts form a stiff layer at first touch and a light or slowly
     loaded body can rest on it: the solver's normal force then far exceeds the pressure
-    integral of the contact surface."""
+    integral of the contact surface. A held body that moves along the surface, for
+    example a part lifted in a soft grasp, can also come to rest on this layer
+    instead of the pressure field.
+    ``SolverSteel(contact_compliance=True)`` warns once when it gets such contacts;
+    use ``PATCH`` with that option (see ``contact_compliance`` in
+    :class:`~newton.solvers.SolverSteel`)."""
 
     PATCH = "patch"
     """Make the contact layer no stiffer than the pressure field once the body is on it.
@@ -756,6 +761,8 @@ class HydroelasticSDF:
         self.config = config
         # Validate again here: a field changed after construction skips ``__post_init__``.
         speculative_stiffness = _check_speculative_stiffness(config)
+        # The mode the kernels compile with; solvers read it on the host from the contacts buffer.
+        self._speculative_stiffness = speculative_stiffness
         if device is None:
             device = wp.get_device()
         self.device = device

@@ -3568,8 +3568,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 deferred: :meth:`check_constraint_capacity` raises after the replays, until
                 :meth:`reset`, and their results are invalid; eager steps do not report it. Contacts the allocator excludes on
                 purpose are counted in ``compliance_skipped_contact_count`` and compliant contacts
-                in ``compliance_contact_count``. This option may change without the normal
-                deprecation period.
+                in ``compliance_contact_count``. Create the pipeline of hydroelastic contacts with
+                the ``PATCH`` mode of :class:`~newton.geometry.HydroelasticSDF.SpeculativeStiffness`:
+                with the default ``CONSTANT`` mode the speculative contacts can carry the load
+                instead of the pressure field, and :meth:`step` warns once per solver. This option
+                may change without the normal deprecation period.
             enable_sleeping: Experimental passive-island sleeping. Articulations in contact
                 are joined into islands every step. Static geometry and articulations with no
                 responding degrees of freedom (such as a body welded to the world) support an
@@ -4144,6 +4147,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 "set friction_anchor_beta=0 for point friction"
             )
         self._contact_compliance = bool(contact_compliance)
+        self._warned_constant_speculative = False
         self._compliance = None
         super().__init__(model)
         self._solve_mode = solve_mode
@@ -11917,6 +11921,28 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=model.device,
             )
 
+    def _warn_constant_speculative(self, contacts: Contacts) -> None:
+        """Warn once per solver when compliant rows get contacts with constant speculative stiffness.
+
+        Reads the mode that :class:`~newton.CollisionPipeline` stored on the contacts on the host,
+        so the check adds no device read and is safe in a captured step.
+        """
+        from ...geometry.sdf_hydroelastic import _SpeculativeStiffness  # noqa: PLC0415
+
+        if getattr(contacts, "_hydroelastic_speculative_stiffness", None) is not _SpeculativeStiffness.CONSTANT:
+            return
+        self._warned_constant_speculative = True
+        warnings.warn(
+            "SolverSteel(contact_compliance=True) got hydroelastic contacts with "
+            "HydroelasticSDF.SpeculativeStiffness.CONSTANT. Each speculative contact then has the stiffness "
+            "of a 0.01 m^2 patch, so a body can rest on the speculative contacts instead of the pressure "
+            "field, and the solver force can exceed the field. Create the CollisionPipeline with "
+            "HydroelasticSDF.Config(speculative_stiffness=HydroelasticSDF.SpeculativeStiffness.PATCH) "
+            "to let the pressure field carry the load.",
+            NewtonWarning,
+            stacklevel=3,
+        )
+
     @override
     def step(
         self,
@@ -11954,6 +11980,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._contact_compliance:
             # Reject unsupported state before any stage can launch work.
             _contact_compliance.validate_step(self)
+            if contacts is not None and not self._warned_constant_speculative:
+                self._warn_constant_speculative(contacts)
         self.validate_observables(observables, contacts)
         if contacts is not None and contacts.rigid_contact_max > self._max_contacts_alloc:
             raise ValueError(

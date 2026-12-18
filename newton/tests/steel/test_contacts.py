@@ -1849,7 +1849,11 @@ def test_contact_f_of_compliant_hydroelastic_rows(test, device):
             rigid_contact_max=512,
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
             sdf_hydroelastic_config=HydroelasticSDF.Config(
-                reduce_contacts=True, moment_matching=True, anchor_contact=True, buffer_fraction=1.0
+                reduce_contacts=True,
+                moment_matching=True,
+                anchor_contact=True,
+                buffer_fraction=1.0,
+                speculative_stiffness=HydroelasticSDF.SpeculativeStiffness.PATCH,
             ),
         )
         solver = SolverSteel(
