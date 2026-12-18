@@ -341,13 +341,30 @@ class TestConvexSupportAcceleration(unittest.TestCase):
         """Skip support acceleration for small convex hulls."""
         mesh = newton.Mesh.create_sphere(
             0.5,
-            num_latitudes=8,
-            num_longitudes=16,
+            num_latitudes=4,
+            num_longitudes=8,
             compute_normals=False,
             compute_uvs=False,
             compute_inertia=False,
         )
         self.assertIsNone(_build_convex_support_acceleration(mesh))
+
+    def test_medium_hulls_use_compact_lut_acceleration(self):
+        """Accelerate medium convex hulls (64..255 vertices) with a compact 16x16 LUT."""
+        mesh = _deduplicate_convex_collision_mesh(
+            newton.Mesh.create_sphere(
+                0.5,
+                num_latitudes=8,
+                num_longitudes=16,
+                compute_normals=False,
+                compute_uvs=False,
+                compute_inertia=False,
+            )
+        )
+        acceleration = _build_convex_support_acceleration(mesh)
+        self.assertIsNotNone(acceleration)
+        lut, _offsets, _neighbors = acceleration
+        self.assertEqual(len(lut), 16 * 16)
 
     def test_finalize_reuses_support_data_until_geometry_changes(self):
         """Reuse packed support tables across builders and rebuild them after edits."""
@@ -422,7 +439,7 @@ class TestConvexSupportAcceleration(unittest.TestCase):
             model = builder.finalize(device="cpu")
             return newton.CollisionPipeline(model, broad_phase="explicit")
 
-        small_pipeline = create_pipeline(8, 16)
+        small_pipeline = create_pipeline(4, 8)
         accelerated_pipeline = create_pipeline(24, 48)
 
         self.assertFalse(small_pipeline.narrow_phase.convex_support_acceleration)

@@ -81,7 +81,7 @@ from ..geometry.heightfield_recovery import (
     create_heightfield_recovery,
     create_heightfield_recovery_prepare,
 )
-from ..geometry.mpr import create_solve_mpr, create_support_map_function
+from ..geometry.mpr import _enclosing_box_depth, create_solve_mpr, create_support_map_function
 from ..geometry.sdf_contact import (
     MESH_SDF_BLOCK_DIM,
     MESH_SDF_CUDA_BLOCK_DIM,
@@ -1799,6 +1799,47 @@ def create_narrow_phase_kernels_gjk_mpr_split(
             refine_item = pair_index
             needs_manifold = False
             if valid:
+                # Pre-reject finite shape pairs whose enclosing bounding spheres or OBBs
+                # are separated beyond the contact gap and margin plus rounding tolerance.
+                if query.type_a != GeoType.PLANE and query.type_b != GeoType.PLANE:
+                    half_a = _penetration_bounds_half(
+                        query.shape_a,
+                        query.type_a,
+                        shape_data,
+                        shape_collision_aabb_lower,
+                        shape_collision_aabb_upper,
+                    )
+                    half_b = _penetration_bounds_half(
+                        query.shape_b,
+                        query.type_b,
+                        shape_data,
+                        shape_collision_aabb_lower,
+                        shape_collision_aabb_upper,
+                    )
+                    query.geom_a.bounds_half = half_a
+                    query.geom_b.bounds_half = half_b
+                    if wp.max(half_a) > 0.0 and wp.max(half_b) > 0.0:
+                        offset = (
+                            query.relative_position_b
+                            + wp.quat_rotate(query.relative_orientation_b, query.geom_b.center)
+                            - query.geom_a.center
+                        )
+                        world_scale = coordinate_scale(query.position_a) + coordinate_scale(query.position_b)
+                        local_scale = coordinate_scale(half_a) + coordinate_scale(half_b) + coordinate_scale(offset)
+                        pair_threshold = wp.max(query.rigid_gap + query.margin_a + query.margin_b, 0.0)
+                        bound_cutoff = (
+                            pair_threshold
+                            + GJK_CUTOFF_TOLERANCE * (world_scale + local_scale + pair_threshold)
+                            + 1.0e-5 * local_scale
+                        )
+                        r_sum = wp.length(half_a) + wp.length(half_b) + bound_cutoff
+                        if wp.length_sq(offset) > r_sum * r_sum:
+                            valid = False
+                        else:
+                            _n, bound_depth = _enclosing_box_depth(half_a, half_b, query.relative_orientation_b, offset)
+                            if -bound_depth > bound_cutoff:
+                                valid = False
+            if valid:
                 provider = provider_type()
                 provider.shape_support_data = shape_support_data
                 provider.support_neighbors = support_neighbors
@@ -1818,21 +1859,6 @@ def create_narrow_phase_kernels_gjk_mpr_split(
                 )
                 refine_portal = False
                 if collision:
-                    if query.type_a != GeoType.PLANE and query.type_b != GeoType.PLANE:
-                        query.geom_a.bounds_half = _penetration_bounds_half(
-                            query.shape_a,
-                            query.type_a,
-                            shape_data,
-                            shape_collision_aabb_lower,
-                            shape_collision_aabb_upper,
-                        )
-                        query.geom_b.bounds_half = _penetration_bounds_half(
-                            query.shape_b,
-                            query.type_b,
-                            shape_data,
-                            shape_collision_aabb_lower,
-                            shape_collision_aabb_upper,
-                        )
                     refine_portal = wp.static(solve_mpr.needs_refine)(
                         query.geom_a,
                         query.geom_b,
@@ -1872,7 +1898,15 @@ def create_narrow_phase_kernels_gjk_mpr_split(
                         query_results[pair_index] = result
                         needs_manifold = True
                 else:
-                    needs_gjk = True
+                    if witnesses_valid:
+                        # MPR certified a separating support plane; penetration holds the lower bound on separation.
+                        support_scale = coordinate_scale(point_b) + coordinate_scale(point_a - point_b)
+                        world_scale = coordinate_scale(query.position_a) + coordinate_scale(query.position_b)
+                        threshold = wp.max(query.contact_threshold, 0.0)
+                        sep_cutoff = threshold + GJK_CUTOFF_TOLERANCE * (world_scale + support_scale + threshold)
+                        needs_gjk = penetration <= sep_cutoff
+                    else:
+                        needs_gjk = True
 
             _append_work_index_compacted(needs_gjk, pair_index, gjk_work_items, gjk_work_count)
             _append_work_index_compacted(needs_refine, refine_item, gjk_work_items, gjk_work_count, True)

@@ -372,8 +372,13 @@ def create_solve_mpr(support_func: Any, _support_funcs: Any = None, depth_certif
         point_a = vert_a(v1)
         point_b = v1.B
 
-        if wp.dot(v1.BtoA, normal) <= 0.0:
-            return False, point_a, point_b, normal, penetration, next_seed, valid
+        v1_dot = wp.dot(v1.BtoA, normal)
+        if v1_dot <= 0.0:
+            n_sq = wp.length_sq(normal)
+            if n_sq > NUMERIC_EPSILON * NUMERIC_EPSILON:
+                sep_lb = extend - v1_dot / wp.sqrt(n_sq)
+                return False, point_a, point_b, normal, sep_lb, next_seed, True
+            return False, point_a, point_b, normal, 0.0, next_seed, False
 
         normal = wp.cross(v1.BtoA, v0.BtoA)
 
@@ -389,8 +394,13 @@ def create_solve_mpr(support_func: Any, _support_funcs: Any = None, depth_certif
         # Second support point
         v2 = mpr_support(geom_a, geom_b, normal, orientation_b, position_b, extend, data_provider)
 
-        if wp.dot(v2.BtoA, normal) <= 0.0:
-            return False, point_a, point_b, normal, penetration, next_seed, valid
+        v2_dot = wp.dot(v2.BtoA, normal)
+        if v2_dot <= 0.0:
+            n_sq = wp.length_sq(normal)
+            if n_sq > NUMERIC_EPSILON * NUMERIC_EPSILON:
+                sep_lb = extend - v2_dot / wp.sqrt(n_sq)
+                return False, vert_a(v2), v2.B, normal, sep_lb, next_seed, True
+            return False, point_a, point_b, normal, 0.0, next_seed, False
 
         # Determine whether origin is on + or - side of plane
         temp1 = v1.BtoA - v0.BtoA
@@ -418,14 +428,19 @@ def create_solve_mpr(support_func: Any, _support_funcs: Any = None, depth_certif
         v3 = Vert()
         while True:
             if phase1 > MAX_ITER:
-                return False, point_a, point_b, normal, penetration, next_seed, valid
+                return False, point_a, point_b, normal, 0.0, next_seed, False
 
             phase1 += 1
 
             v3 = mpr_support(geom_a, geom_b, normal, orientation_b, position_b, extend, data_provider)
 
-            if wp.dot(v3.BtoA, normal) <= 0.0:
-                return False, point_a, point_b, normal, penetration, next_seed, valid
+            v3_dot = wp.dot(v3.BtoA, normal)
+            if v3_dot <= 0.0:
+                n_sq = wp.length_sq(normal)
+                if n_sq > NUMERIC_EPSILON * NUMERIC_EPSILON:
+                    sep_lb = extend - v3_dot / wp.sqrt(n_sq)
+                    return False, vert_a(v3), v3.B, normal, sep_lb, next_seed, True
+                return False, point_a, point_b, normal, 0.0, next_seed, False
 
             # If origin is outside (v1.V(),v0.V(),v3.V()), then eliminate v2.V() and loop
             temp1 = wp.cross(v1.BtoA, v3.BtoA)
@@ -521,6 +536,12 @@ def create_solve_mpr(support_func: Any, _support_funcs: Any = None, depth_certif
                         # the caller's bound. Reuse its interior ball to retry
                         # along the bounded direction without losing witnesses.
                         next_seed = portal_retry_seed(v0, v1, v2, v3, normal, seed)
+
+                else:
+                    if penetration <= 0.0:
+                        sep_lb = extend - penetration / wp.sqrt(normal_sq)
+                        return False, vert_a(v4), v4.B, normal, sep_lb, next_seed, True
+                    return False, point_a, point_b, normal, 0.0, next_seed, False
 
                 return hit, point_a, point_b, normal, penetration, next_seed, valid
 

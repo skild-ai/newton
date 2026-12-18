@@ -376,8 +376,10 @@ def _deduplicate_convex_collision_mesh(source: Mesh) -> Mesh:
     return collision_mesh
 
 
-_CONVEX_SUPPORT_MIN_VERTICES = 256
+_CONVEX_SUPPORT_MIN_VERTICES = 64
 _CONVEX_SUPPORT_LUT_RESOLUTION = 32
+_CONVEX_SUPPORT_LUT_RESOLUTION_MEDIUM = 16
+_CONVEX_SUPPORT_LARGE_VERTICES = 256
 
 
 def _convex_hull_adjacency(source: Mesh, *, certify: bool = True) -> tuple[list[set[int]], np.ndarray] | None:
@@ -530,7 +532,11 @@ def _build_convex_support_acceleration(
     if adjacent is None or any(not neighbors for neighbors in adjacent):
         return None
 
-    resolution = _CONVEX_SUPPORT_LUT_RESOLUTION
+    resolution = (
+        _CONVEX_SUPPORT_LUT_RESOLUTION
+        if vertex_count >= _CONVEX_SUPPORT_LARGE_VERTICES
+        else _CONVEX_SUPPORT_LUT_RESOLUTION_MEDIUM
+    )
     coordinates = np.linspace(-1.0, 1.0, resolution, dtype=np.float32)
     xx, yy = np.meshgrid(coordinates, coordinates, indexing="xy")
     zz = 1.0 - np.abs(xx) - np.abs(yy)
@@ -579,7 +585,8 @@ def _build_convex_support_data(source: Mesh) -> _ConvexSupportData | None:
     if topology is not None:
         offsets += len(edge_block)
         neighbors = np.concatenate((edge_block, neighbors))
-    return _ConvexSupportData(flags | _CONVEX_SUPPORT_LUT_RESOLUTION, lut, offsets, neighbors)
+    resolution = int(round(len(lut) ** 0.5))
+    return _ConvexSupportData(flags | resolution, lut, offsets, neighbors)
 
 
 def _build_joint_ancestor(
