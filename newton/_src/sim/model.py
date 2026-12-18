@@ -1141,8 +1141,10 @@ class Model:
         :attr:`shape_material_mu` at finalize. The two arrays are independent afterwards: code that edits
         ``shape_material_mu`` at runtime and wants a single coefficient updates this array as well. Set via
         :attr:`ModelBuilder.ShapeConfig.mu_static` or a USD ``physics:staticFriction`` above
-        ``physics:dynamicFriction``. Built-in solvers use :attr:`shape_material_mu` for per-shape friction.
-        XPBD supports a separate static coefficient through :ref:`Material pair friction`."""
+        ``physics:dynamicFriction``. With ``stick_slip_friction=True``, :class:`~newton.solvers.SolverSteel`
+        bounds sticking friction-patch anchors by this coefficient and sliding ones by :attr:`shape_material_mu`.
+        By default it uses :attr:`shape_material_mu` for both. XPBD supports a separate static coefficient
+        through :ref:`Material pair friction`."""
         self.shape_material_restitution: wp.array[wp.float32] | None = None
         """Shape coefficient of restitution [dimensionless], shape [shape_count], float."""
         self.shape_material_mu_torsional: wp.array[wp.float32] | None = None
