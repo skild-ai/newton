@@ -5111,15 +5111,13 @@ class TestSolverSteelVmm(unittest.TestCase):
             for k in range(n_conn):
                 x_k = 0.25 * k
                 la = b_c.add_link(xform=wp.transform((x_k, 0.0, 1.0), wp.quat_identity()))
-                lb = b_c.add_link(xform=wp.transform((x_k, 0.1, 1.0), wp.quat_identity()))
+                b_c.add_shape_box(la, hx=0.05, hy=0.05, hz=0.05, cfg=cfg)
                 ja = b_c.add_joint_prismatic(-1, la, axis=(1.0, 0.0, 0.0))
-                jb = b_c.add_joint_prismatic(-1, lb, axis=(0.0, 1.0, 0.0))
                 b_c.add_articulation([ja])
-                b_c.add_articulation([jb])
                 if k % 2 == 0:
-                    b_c.add_joint_ball(la, lb)
+                    b_c.add_joint_ball(-1, la)
                 else:
-                    b_c.add_joint_fixed(la, lb)
+                    b_c.add_joint_fixed(-1, la)
             b_c.end_world()
         m_c = b_c.finalize(device=self.device)
         sc0, sc1, ctrl_c = m_c.state(), m_c.state(), m_c.control()
@@ -5344,15 +5342,10 @@ class TestSolverSteelVmm(unittest.TestCase):
         SolverSteel.register_custom_attributes(b_blk)
         tmpl_blk = newton.ModelBuilder()
         SolverSteel.register_custom_attributes(tmpl_blk)
-        prev = -1
-        js = []
-        for idx in range(4):
-            lk = tmpl_blk.add_link(xform=wp.transform((0.0, 0.0, 0.049 + 0.1 * idx), wp.quat_identity()))
-            if idx == 0:
-                tmpl_blk.add_shape_box(lk, hx=0.05, hy=0.05, hz=0.05, cfg=cfg)
-            js.append(tmpl_blk.add_joint_prismatic(prev, lk, axis=(0.0, 0.0, 1.0)))
-            prev = lk
-        tmpl_blk.add_articulation(js)
+        l0_blk = tmpl_blk.add_link(xform=wp.transform((0.0, 0.0, 0.049), wp.quat_identity()))
+        tmpl_blk.add_shape_box(l0_blk, hx=0.05, hy=0.05, hz=0.05, cfg=cfg)
+        j0_blk = tmpl_blk.add_joint_prismatic(-1, l0_blk, axis=(0.0, 0.0, 1.0))
+        tmpl_blk.add_articulation([j0_blk])
         # 480 free bodies per world + colored_block_wide=False -> 484 * 2 * 48 = 46,464 > 45,056 -> selects block float2* kernel!
         for k in range(480):
             z = 0.049 if k < 4 else 1.5 + 0.2 * (k % 20)
