@@ -4692,14 +4692,13 @@ class TestSolverSteelVmm(unittest.TestCase):
                 ref = SolverSteel(model, **common, virtual_memory_buffers=False)
             with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
                 with kernel_overrides(ov):
-                    with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
-                        vmm = _make_vmm_solver(
-                            model,
-                            **common,
-                            virtual_memory_buffers=True,
-                            virtual_memory_initial_rows=32,
-                            virtual_memory_min_worlds=0,
-                        )
+                    vmm = _make_vmm_solver(
+                        model,
+                        **common,
+                        virtual_memory_buffers=True,
+                        virtual_memory_initial_rows=32,
+                        virtual_memory_min_worlds=0,
+                    )
             try:
                 self.assertEqual(bool(vmm._latency_fused), want_fused, f"Expected _latency_fused={want_fused}")
                 self.assertEqual(bool(ref._latency_fused), want_fused)
