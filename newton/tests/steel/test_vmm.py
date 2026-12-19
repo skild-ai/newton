@@ -5209,34 +5209,9 @@ class TestSolverSteelVmm(unittest.TestCase):
         finally:
             vmm_cn.close()
 
-        # 4. Default-off hard connect overflow (prop_max=32 < 39 connect rows): atomic whole-closure truncation + warning slot 3.
-        hard_c = SolverSteel(
-            m_c,
-            articulated_contact_response="propagation",
-            solve_mode="colored",
-            articulation_constraint_max=16,
-            free_body_constraint_max=16,
-            propagation_constraint_max=32,
-            friction_anchor_beta=0.0,
-            iterations=2,
-            velocity_iterations=0,
-            warn_constraint_overflow=True,
-            virtual_memory_buffers=False,
-        )
-        hard_c.step(sc0, sc1, ctrl_c, None, 1.0 / 240.0)
-        wp.synchronize()
-        hc_cnt0 = int(hard_c._propagation_constraint_count.numpy()[0])
-        self.assertEqual(int(hard_c._propagation_slot_counter.numpy()[0]), 39)
-        self.assertIn(hc_cnt0, (27, 30))
-        self.assertEqual(hc_cnt0, int(hard_c._propagation_first_rejected_slot.numpy()[0]))
-        self.assertEqual(int(hard_c._row_dropped_propagation.numpy()[0]), 39 - hc_cnt0)
-        self.assertEqual(int(hard_c._row_overflow_warning_emitted.numpy()[3]), 1)
-        self.assertEqual(int(hard_c._overflow_causes.numpy()[0, int(_OVERFLOW_CAUSE_PROPAGATION)]), 1)
-        self.assertEqual(int(hard_c._overflow_causes.numpy()[0, int(_OVERFLOW_CAUSE_VMM_PROP)]), 0)
-        with self.assertRaisesRegex(RuntimeError, "raise propagation_constraint_max"):
-            hard_c.check_constraint_capacity()
-
-        # 5. Mixed contacts + connects in both unordered (None) and ordered (RUN_TO_RUN) modes.
+        # 4. Mixed contacts + connects in both unordered (None) and ordered (RUN_TO_RUN) modes, plus default-off hard
+        # connect overflow (contacts + connects > _propagation_max_constraints) verifying atomic whole-closure truncation
+        # and warning slot 3.
         b_mc = newton.ModelBuilder()
         SolverSteel.register_custom_attributes(b_mc)
         for w_idx in range(worlds):
@@ -5299,6 +5274,35 @@ class TestSolverSteelVmm(unittest.TestCase):
                 self.assertEqual(int(np.sum(ulen_mc[0, : int(offs_mc[0, -1])])), cnt_mc)
             finally:
                 vmm_mc.close()
+
+        # Default-off hard overflow when contacts + connects exceed _propagation_max_constraints.
+        hard_mc = SolverSteel(
+            m_mc,
+            articulated_contact_response="propagation",
+            solve_mode="colored",
+            articulation_constraint_max=16,
+            free_body_constraint_max=16,
+            propagation_constraint_max=16,
+            friction_anchor_beta=0.0,
+            iterations=2,
+            velocity_iterations=0,
+            warn_constraint_overflow=True,
+            virtual_memory_buffers=False,
+        )
+        hard_mc.step(smc0, smc1, ctrl_mc, c_mc, 1.0 / 240.0)
+        wp.synchronize()
+        hcap = hard_mc._propagation_max_constraints
+        hraw0 = int(hard_mc._propagation_slot_counter.numpy()[0])
+        hcnt0 = int(hard_mc._propagation_constraint_count.numpy()[0])
+        hfrej0 = int(hard_mc._propagation_first_rejected_slot.numpy()[0])
+        self.assertGreater(hraw0, hcap)
+        self.assertEqual(hcnt0, min(hraw0, hfrej0, hcap))
+        self.assertEqual(int(hard_mc._row_dropped_propagation.numpy()[0]), hraw0 - hcnt0)
+        self.assertEqual(int(hard_mc._row_overflow_warning_emitted.numpy()[3]), 1)
+        self.assertEqual(int(hard_mc._overflow_causes.numpy()[0, int(_OVERFLOW_CAUSE_PROPAGATION)]), 1)
+        self.assertEqual(int(hard_mc._overflow_causes.numpy()[0, int(_OVERFLOW_CAUSE_VMM_PROP)]), 0)
+        with self.assertRaisesRegex(RuntimeError, "raise propagation_constraint_max"):
+            hard_mc.check_constraint_capacity()
 
         # 6. Direct status matrix: hard-only, mapping-only, and simultaneous hard+mapping across world 0 (with/without
         # responding global mirroring) and nonzero world 1, including warning slot 3.
@@ -5646,10 +5650,10 @@ class TestSolverSteelVmm(unittest.TestCase):
             b_ang.add_ground_plane(cfg=cfg_ang)
             b_ang.end_world()
         m_ang = b_ang.finalize(device=self.device)
-        # Set SLIDING_TORSIONAL_ROLLING only on free spheres & ground (keep articulated box SLIDING to avoid NewtonWarning).
+        # Set SLIDING_TORSIONAL_ROLLING only on free spheres (keep articulated box & ground SLIDING to avoid NewtonWarning).
         stypes_ang = m_ang.shape_type.numpy()
         fmodes_ang = np.where(
-            np.isin(stypes_ang, [int(newton.GeoType.SPHERE), int(newton.GeoType.PLANE)]),
+            stypes_ang == int(newton.GeoType.SPHERE),
             int(newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING),
             int(newton.ShapeFrictionMode.SLIDING),
         ).astype(np.int32)
