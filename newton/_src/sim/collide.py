@@ -2115,6 +2115,7 @@ class CollisionPipeline:
         include_static_kinematic_pairs: bool | None = None,
         soft_contact_max: int | None = None,
         soft_contact_gap: float | None = None,
+        soft_contact_shapes_fixed: bool = False,
         enable_rigid_soft_full_surface_contact: bool = False,
         rigid_soft_full_surface_mesh_backend: Literal["bvh", "sdf"] = "bvh",
         requires_grad: bool | None = None,
@@ -2199,6 +2200,10 @@ class CollisionPipeline:
             soft_contact_gap: Detection-only distance [m] added to the
                 per-particle radius for particle-shape (soft) contact queries.
                 Defaults to 0.01.
+            soft_contact_shapes_fixed: Pair particles only with the shapes that have
+                :attr:`~newton.ShapeFlags.COLLIDE_PARTICLES` at construction. Setting the flag on
+                another shape later has no effect. Saves the candidate pairs of shapes that never
+                touch particles, such as robot collision hulls in a cloth scene.
             enable_rigid_soft_full_surface_contact: Generate soft contacts over the full soft-mesh
                 surface -- the edges and triangle interiors -- against rigid surfaces, in addition to
                 the per-vertex (particle) contacts. Catches rigid features that pass between soft
@@ -3119,6 +3124,10 @@ class CollisionPipeline:
         # Built here (not in finalize) so models/tasks that never collide don't pay for it.
         # Host-side, so not graph-capture-safe -- construct the pipeline before any capture.
         is_mesh = np.zeros(model.shape_count, dtype=bool)
+        if soft_contact_shapes_fixed:
+            soft_shapes = (model.shape_flags.numpy() & int(ShapeFlags.COLLIDE_PARTICLES)) != 0
+        else:
+            soft_shapes = np.ones(model.shape_count, dtype=bool)
         # Meshes whose vertex, edge, and face contacts use the mesh BVH.
         mesh_mask = is_mesh
         # Meshes whose vertex, edge, and face contacts sample their volume SDF.
@@ -3137,9 +3146,10 @@ class CollisionPipeline:
                 sdf_mesh_mask = is_mesh & _shape_volume_sdf_mask(model)
                 mesh_mask = mesh_mask & ~sdf_mesh_mask
                 _warn_mesh_sdf_backend_fallbacks(model, mesh_mask)
+        sdf_mesh_mask = sdf_mesh_mask & soft_shapes
         self._soft_sdf_mesh_shapes = np.flatnonzero(sdf_mesh_mask)
         self.soft_rigid_contact_pairs = _build_soft_particle_rigid_contact_pairs(
-            model, shape_ok=~(mesh_mask | sdf_mesh_mask)
+            model, shape_ok=~(mesh_mask | sdf_mesh_mask) & soft_shapes
         )
         self._soft_contact_pair_count = len(self.soft_rigid_contact_pairs)
         self.enable_rigid_soft_full_surface_contact = enable_rigid_soft_full_surface_contact
@@ -3148,8 +3158,8 @@ class CollisionPipeline:
 
         if enable_rigid_soft_full_surface_contact and model.shape_count:
             shape_types = model.shape_type.numpy()
-            common_capable = (_full_surface_capable_shape_mask(model) & ~is_mesh) | sdf_mesh_mask
-            heightfield_capable = shape_types == int(GeoType.HFIELD)
+            common_capable = (_full_surface_capable_shape_mask(model) & ~is_mesh & soft_shapes) | sdf_mesh_mask
+            heightfield_capable = (shape_types == int(GeoType.HFIELD)) & soft_shapes
             _warn_full_surface_fallbacks(model, common_capable | mesh_mask | heightfield_capable)
             self._soft_face_sdf_geo_types = tuple(
                 int(geo) for geo in _SDF_SPECIALIZED_GEO_TYPES if np.any(common_capable & (shape_types == int(geo)))

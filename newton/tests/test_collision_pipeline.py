@@ -2652,6 +2652,32 @@ class TestParticleShapeContacts(unittest.TestCase):
         # Only (active particle, particle-colliding ground) survives the dynamic flag checks.
         self.assertEqual(contacts.soft_contact_count.numpy()[0], 1)
 
+    def test_soft_contact_shapes_fixed_prunes_pairs(self):
+        # With the shapes fixed at construction, only the particle-colliding shapes are paired, and the
+        # contacts match the default pipeline's.
+        builder = newton.ModelBuilder()
+        builder.add_ground_plane()
+        no_particles = newton.ModelBuilder.ShapeConfig(has_particle_collision=False)
+        for x in (0.5, 1.0, 1.5):
+            builder.add_shape_box(
+                body=-1, xform=wp.transform((x, 0.0, 0.5), wp.quat_identity()), hx=0.1, hy=0.1, hz=0.1, cfg=no_particles
+            )
+        builder.add_particle(pos=wp.vec3(0.0, 0.0, 0.05), vel=wp.vec3(0.0, 0.0, 0.0), mass=1.0)
+        builder.add_particle(pos=wp.vec3(0.2, 0.0, 0.05), vel=wp.vec3(0.0, 0.0, 0.0), mass=1.0)
+        model = builder.finalize(device="cpu")
+        default = newton.CollisionPipeline(model, broad_phase="nxn")
+        fixed = newton.CollisionPipeline(model, broad_phase="nxn", soft_contact_shapes_fixed=True)
+
+        self.assertEqual(default.soft_contact_pair_count, 8)
+        self.assertEqual(fixed.soft_contact_pair_count, 2)
+        self._assert_pairs_valid(model, fixed)
+        counts = []
+        for pipeline in (default, fixed):
+            contacts = pipeline.contacts()
+            pipeline.collide(model.state(), contacts)
+            counts.append(int(contacts.soft_contact_count.numpy()[0]))
+        self.assertEqual(counts, [2, 2])
+
     def test_soft_contacts_track_runtime_flag_changes(self):
         # Regression: pairs are precomputed once, so a particle activated *after* the pipeline is built
         # must still produce a contact (flags are filtered dynamically, not baked into the pair list).
