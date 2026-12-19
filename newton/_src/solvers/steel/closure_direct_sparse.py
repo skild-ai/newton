@@ -113,6 +113,46 @@ def default_solve_threads(n_dofs: int) -> int:
     return threads
 
 
+# Automatic narrow layout of the compact solve block (closure_direct_contacts="elim"): from AUTO_NARROW_WORLDS_PER_SM
+# worlds per SM, a mechanism whose default block is 256 threads takes AUTO_NARROW_THREADS threads with the most contact
+# rows per warp of AUTO_ROWS_PER_WARP that every warp keeps in shared memory, provided two such blocks share an SM.
+# The block size and the rows per warp change no result bit (every row is solved by one warp in the same order).
+AUTO_NARROW_THREADS = 128
+AUTO_NARROW_WORLDS_PER_SM = 2
+AUTO_ROWS_PER_WARP = (4, 3, 2)
+# Shared memory the driver reserves per resident block [bytes].
+SM_RESERVED_SMEM = 1024
+
+
+def auto_solve_layout(D: int, W: int, sm_count: int, base_smem: int, block_smem: int, sm_smem: int) -> tuple[int, int]:
+    """Threads and contact rows per warp of the compact solve block, or ``(0, 0)`` to keep the default layout.
+
+    At 256 threads the block's registers (about 155 per thread on sm_120) let one block, so one world, reside per SM.
+    Once the device holds at least ``AUTO_NARROW_WORLDS_PER_SM`` worlds per SM, a 128-thread block with four rows per
+    warp keeps two to three worlds per SM and serves each pass over the factor to more rows: on an RTX PRO 6000 a frame
+    of the 175-DOF heavy-block Strandbeest takes 9 % less time at 376 worlds, 23 % at 1,024 and 33 % at 16,384, one of
+    the 155-DOF Hoberman sphere 4 % at 376 to 12 % at 65,536. With one world per SM or fewer the default block's wider
+    levels win (by up to 28 % at one world). In sweep mode (``closure_direct_contacts="sweep"``) the narrow block is
+    slower at every measured count, so only the compact layout narrows.
+
+    Args:
+        D: DOFs of the articulation.
+        W: Number of worlds.
+        sm_count: Streaming multiprocessors of the device (0 if unknown: default layout).
+        base_smem: Dynamic shared memory [bytes] of the block without the response vectors.
+        block_smem: Dynamic shared memory [bytes] one block may use.
+        sm_smem: Shared memory [bytes] of one SM.
+    """
+    if sm_count <= 0 or default_solve_threads(D) != 2 * AUTO_NARROW_THREADS or W < AUTO_NARROW_WORLDS_PER_SM * sm_count:
+        return 0, 0
+    warps = AUTO_NARROW_THREADS // 32
+    for rows in AUTO_ROWS_PER_WARP:
+        smem = base_smem + 4 * warps * rows * D
+        if smem <= block_smem and 2 * (smem + WARP_STATIC_SMEM + SM_RESERVED_SMEM) <= sm_smem:
+            return AUTO_NARROW_THREADS, rows
+    return 0, 0
+
+
 def _set_dynamic_smem(kernel: wp.Kernel, nbytes: int) -> wp.Kernel:
     """Make Warp reserve ``nbytes`` of dynamic shared memory for a native-snippet kernel."""
     kernel.adj.get_total_required_shared = lambda: int(nbytes)
@@ -416,7 +456,14 @@ class DirectSparseBuffers:
         self.TILES = max(
             [sum((int(p.sn_q[x]) + 3) // 4 - ct for ct in range((int(p.sn_w[x]) + 3) // 4)) for x in whole], default=1
         )
-        self.threads = int(solver._kernel_overrides.get("closure_ds_threads", default_solve_threads(D)))
+        # Block layout: closure_ds_threads, closure_ds_contact_warps and closure_ds_contact_rows_per_warp, or else the
+        # default, narrowed at large world counts for the compact responses (auto_solve_layout).
+        overrides = solver._kernel_overrides
+        self.auto_layout = not any(
+            key in overrides
+            for key in ("closure_ds_threads", "closure_ds_contact_warps", "closure_ds_contact_rows_per_warp")
+        )
+        self.threads = int(overrides.get("closure_ds_threads", default_solve_threads(D)))
         if self.threads < 32 or self.threads > 1024 or self.threads % 32:
             raise ValueError("closure_ds_threads must be a multiple of 32 between 32 and 1024")
         # Shared memory: 4 vectors (g0, x, rhs scratch, sum), the 32 x 33 diagonal block and pivots, L's column
@@ -509,6 +556,18 @@ class DirectSparseBuffers:
         # solves one row at a time.
         self.yoff = self.smem_bytes // 4
         self.yw = 0
+        narrow_rows = 0
+        if self.auto_layout and self.compact and device.is_cuda:
+            narrow_threads, narrow_rows = auto_solve_layout(
+                D,
+                W,
+                int(getattr(device, "sm_count", 0) or 0),
+                self.smem_bytes,
+                self.smem_limit,
+                int(getattr(device, "max_shared_memory_per_block", 0)) + SM_RESERVED_SMEM,
+            )
+            if narrow_threads:
+                self.threads = narrow_threads
         if self.cmode:
             nw = self.threads // 32
             yw = min(nw, (self.smem_limit - self.smem_bytes) // (4 * D))
@@ -524,7 +583,7 @@ class DirectSparseBuffers:
         if self.compact and self.yw:
             nw = self.threads // 32
             avail = (self.smem_limit - self.yoff * 4) // (4 * D)
-            want = solver._kernel_overrides.get("closure_ds_contact_rows_per_warp")
+            want = narrow_rows or solver._kernel_overrides.get("closure_ds_contact_rows_per_warp")
             choices = [int(want)] if want is not None else [2 if self.smem_L else 3, 2]
             for r in choices:
                 yw = min(nw, avail // r)
@@ -583,6 +642,7 @@ class DirectSparseBuffers:
             "mimic_mode": self.mimic_mode if self.n_mimic else "none",
             "y_warps": self.yw,
             "y_rows_per_warp": self.yr,
+            "solve_threads": self.threads,
             "compact_worlds_per_warp": self.compact_g,
             "dense": self.dense,
             "sweep": self.sweep,

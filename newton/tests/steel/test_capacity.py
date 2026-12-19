@@ -8,6 +8,7 @@ import gc
 import hashlib
 import inspect
 import itertools
+import math
 import re
 import unittest
 import unittest.mock
@@ -384,6 +385,104 @@ def test_auto_capacity_counts_joint_rows(test, device):
     )
 
 
+def test_bounded_capacity_keeps_every_row(test, device):
+    """``"auto"`` sizes the rows from the pipeline's per-world contact capacity and keeps every row, bit for bit.
+
+    Two pad sliders (72 sphere pads each, 216 contact rows per world) with 80 contact slots per world: three rows per
+    slot, 240 rows (the default estimates 256), and the steps match an explicit 512-row capacity.
+    """
+    run_to_run = wp.DeterministicMode.RUN_TO_RUN
+    results = {}
+    for capacity in ("auto", 512):
+        builder = newton.ModelBuilder()
+        builder.replicate(_pad_template(), 2, spacing=(1.0, 0.0, 0.0))
+        builder.add_ground_plane()
+        model = builder.finalize(device=device)
+        model.rigid_contact_max = 80 * 2
+        pipeline = newton.CollisionPipeline(model, deterministic=True)
+        contacts = pipeline.contacts()
+        solver = SolverSteel(model, articulation_constraint_max=capacity, row_watermark=True, deterministic=run_to_run)
+        test.assertEqual(solver.articulation_constraint_max, 240 if capacity == "auto" else 512)
+        states = (model.state(), model.state())
+        _step(solver, model, pipeline, contacts, states, steps=3)
+        solver.check_constraint_capacity()
+        marks = solver.constraint_row_watermarks()
+        test.assertEqual(marks["articulation_raw_high_water"], 216)
+        test.assertEqual(marks["articulation_dropped_contact_rows_high_water"], 0)
+        np.testing.assert_array_equal(solver._constraint_count.numpy(), [216, 216])
+        results[capacity] = states[1].joint_qd.numpy()
+    np.testing.assert_array_equal(results["auto"], results[512])
+    with test.assertRaisesRegex(ValueError, "must be a positive integer, 'auto' or None"):
+        SolverSteel(model, articulation_constraint_max="large")
+
+
+def test_bounded_capacity_keeps_contacts_beside_many_joint_rows(test, device):
+    """Where joint rows fill the default capacity, warn that contacts have no rows; ``"auto"`` adds rows for them.
+
+    A 130-link chain limited on both sides takes 260 limit rows in every step, beside a pad slider's 216 contact
+    rows. The default capacity stops at the joint rows (262, with the slider's two-row allowance), warns at
+    construction and drops the contact rows; ``"auto"`` counts the 260 limit rows and three rows for each of the 80
+    contact slots, and keeps all 476 rows.
+    """
+    template = _pad_template()
+    parent, joints = -1, []
+    for _ in range(130):
+        link = template.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01))
+        joints.append(template.add_joint_revolute(parent, link, axis=newton.Axis.Y, limit_lower=-1.0, limit_upper=1.0))
+        parent = link
+    template.add_articulation(joints)
+    builder = newton.ModelBuilder()
+    builder.add_world(template)
+    builder.add_ground_plane()
+    model = builder.finalize(device=device)
+    model.rigid_contact_max = 80
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    # Limit rows in every step, whatever the joint positions.
+    limits = {"enable_joint_limits": True, "joint_limit_activation_gap": math.inf}
+    with kernel_overrides({"mass_solve": "articulated_body"}):
+        with test.assertWarnsRegex(UserWarning, r"holds only the 262 joint rows"):
+            default = SolverSteel(model, warn_constraint_overflow=False, **limits)
+        bounded = SolverSteel(model, articulation_constraint_max="auto", **limits)
+    test.assertEqual(default.articulation_constraint_max, 262)
+    test.assertEqual(bounded.articulation_constraint_max, 260 + 3 * 80)
+    _step(default, model, pipeline, contacts, (model.state(), model.state()))
+    test.assertTrue(default.constraint_overflow.numpy()[0])
+    _step(bounded, model, pipeline, contacts, (model.state(), model.state()))
+    bounded.check_constraint_capacity()
+    np.testing.assert_array_equal(bounded._constraint_count.numpy(), [476])
+
+
+def test_bounded_capacity_counts_the_rows_joints_can_take(test, device):
+    """``"auto"`` counts a limit row per finite bound and none for unlimited DOFs; an explicit capacity is kept."""
+
+    def chain(links, upper=1.0):
+        builder = newton.ModelBuilder()
+        parent, joints = -1, []
+        for _ in range(links):
+            link = builder.add_link()
+            joints.append(
+                builder.add_joint_revolute(parent, link, axis=newton.Axis.Y, limit_lower=-1.0, limit_upper=upper)
+            )
+            parent = link
+        builder.add_articulation(joints)
+        return builder.finalize(device=device)
+
+    def capacity(model, value="auto", **kwargs):
+        return SolverSteel(model, articulation_constraint_max=value, **kwargs).articulation_constraint_max
+
+    test.assertEqual(capacity(chain(40), enable_joint_limits=True), 80)
+    test.assertEqual(capacity(chain(40), enable_joint_limits=True, joint_limit_activation_gap=0.05), 80)
+    # One finite bound per DOF: one row, where the default allows two.
+    test.assertEqual(capacity(chain(40, upper=math.inf), enable_joint_limits=True), 40)
+    test.assertEqual(capacity(chain(40, upper=math.inf), None, enable_joint_limits=True), 80)
+    # Without rows to take, a single row; the default keeps its 32-row floor.
+    test.assertEqual(capacity(chain(8), enable_joint_limits=False), 1)
+    test.assertEqual(capacity(chain(8), None, enable_joint_limits=False), 32)
+    test.assertEqual(capacity(chain(8), 7, enable_joint_limits=False), 7)
+    test.assertEqual(capacity(chain(40), enable_joint_limits=False, drive_mode="rows"), 40)
+
+
 def test_auto_capacity_counts_dense_self_contacts_under_propagation(test, device):
     """Size the dense rows for contacts between links of one articulation, which stay dense under propagation."""
     builder = newton.ModelBuilder()
@@ -696,6 +795,12 @@ for name, function in (
     ("test_default_capacity_keeps_every_pad_contact", test_default_capacity_keeps_every_pad_contact),
     ("test_explicit_capacity_drops_rows_and_names_it", test_explicit_capacity_drops_rows_and_names_it),
     ("test_auto_capacity_counts_joint_rows", test_auto_capacity_counts_joint_rows),
+    ("test_bounded_capacity_keeps_every_row", test_bounded_capacity_keeps_every_row),
+    (
+        "test_bounded_capacity_keeps_contacts_beside_many_joint_rows",
+        test_bounded_capacity_keeps_contacts_beside_many_joint_rows,
+    ),
+    ("test_bounded_capacity_counts_the_rows_joints_can_take", test_bounded_capacity_counts_the_rows_joints_can_take),
     ("test_auto_capacity_follows_the_contact_response", test_auto_capacity_follows_the_contact_response),
     (
         "test_auto_capacity_counts_global_articulation_contacts_in_world_zero",

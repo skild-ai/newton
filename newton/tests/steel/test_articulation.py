@@ -5974,6 +5974,76 @@ def test_sparse_direct_closure_solve_is_independent_of_block_size(test, device):
         np.testing.assert_allclose(results[threads], results[512], rtol=0.0, atol=1.0e-5)
 
 
+def test_sparse_direct_auto_layout_matches_the_default_layout(test, device):
+    """The compact solve block narrows to 128 threads with four rows per warp at scale, bit for bit.
+
+    A 135-DOF closure ladder on the ground (two worlds, elim contacts, the block solve) takes 256 threads by default.
+    With the world-count threshold of :func:`auto_solve_layout` lowered to zero (two worlds stand in for two per SM)
+    it takes the narrow layout; its steps match the default layout and the explicit default ``closure_ds_threads``
+    bit for bit. An explicit layout key keeps the explicit layout.
+    """
+    from newton._src.solvers.steel import closure_direct_sparse  # noqa: PLC0415
+
+    auto = closure_direct_sparse.auto_solve_layout
+    # 175 DOFs, 11.3 KB without response vectors, the sm_120 limits: narrow from 2 worlds per SM; four rows per warp.
+    test.assertEqual(auto(175, 375, 188, 11376, 99 * 1024, 100 * 1024), (0, 0))
+    test.assertEqual(auto(175, 376, 188, 11376, 99 * 1024, 100 * 1024), (128, 4))
+    test.assertEqual(auto(128, 4096, 188, 11376, 99 * 1024, 100 * 1024), (0, 0))  # default block already 128
+    test.assertEqual(auto(257, 4096, 188, 11376, 99 * 1024, 100 * 1024), (0, 0))  # default block 512
+    test.assertEqual(auto(175, 4096, 0, 11376, 99 * 1024, 100 * 1024), (0, 0))  # SM count unknown
+    # Fewer rows per warp when four do not leave room for two blocks per SM; none when even two do not.
+    test.assertEqual(auto(155, 4096, 188, 37392, 99 * 1024, 100 * 1024), (128, 4))
+    test.assertEqual(auto(155, 4096, 188, 40000, 99 * 1024, 100 * 1024), (128, 3))
+    test.assertEqual(auto(155, 4096, 188, 46000, 99 * 1024, 100 * 1024), (0, 0))
+
+    model = _build_closure_ladder(device, offsets=[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)], units=27, ground=True)
+    elim = {
+        **_SPARSE_DIRECT,
+        "closure_direct_contacts": "elim",
+        "closure_direct_contact_sweeps": 8,
+        "closure_direct_dense_max_dofs": 0,
+        "mass_solve": "articulated_body",
+    }
+    cases = (
+        ("default", {}, None, (256, 2)),
+        ("narrow", {}, 0, (128, 4)),
+        ("explicit default", {"closure_ds_threads": 256}, 0, (256, 2)),
+    )
+    results = {}
+    for name, extra, threshold, layout in cases:
+        patch = (
+            mock.patch.object(closure_direct_sparse, "AUTO_NARROW_WORLDS_PER_SM", threshold)
+            if threshold is not None
+            else contextlib.nullcontext()
+        )
+        with patch, kernel_overrides({**elim, **extra}):
+            solver = SolverSteel(
+                model,
+                iterations=2,
+                update_mass_matrix_interval=1,
+                articulation_constraint_max=640,
+                deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            )
+        buf = solver._closure_direct_sparse
+        test.assertEqual(buf.D, 135)
+        test.assertFalse(buf.dense)
+        test.assertEqual((buf.threads, buf.yr), layout, msg=name)
+        pipe = newton.CollisionPipeline(model, deterministic=True)
+        contacts = pipe.contacts()
+        state_0, state_1 = model.state(), model.state()
+        newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+        control = model.control()
+        for _ in range(8):
+            pipe.collide(state_0, contacts)
+            solver.step(state_0, state_1, control, contacts, 1.0 / 240.0)
+            state_0, state_1 = state_1, state_0
+        test.assertGreater(int(solver._constraint_count.numpy()[0]), buf.R0)  # contact rows were solved
+        results[name] = np.concatenate([state_0.joint_q.numpy(), state_0.joint_qd.numpy()])
+        test.assertTrue(np.all(np.isfinite(results[name])), msg=name)
+    np.testing.assert_array_equal(results["narrow"], results["default"])
+    np.testing.assert_array_equal(results["explicit default"], results["default"])
+
+
 def test_sparse_direct_closure_solve_sizes_shared_memory_from_the_device(test, device):
     """The solve block's shared memory follows the device's per-block limit, not a fixed 97 KiB.
 
@@ -9344,6 +9414,7 @@ for _name in (
     "test_sparse_direct_closure_solve_keeps_moving_scissors_finite",
     "test_sparse_direct_closure_solve_keeps_folded_scissors_unshifted",
     "test_sparse_direct_closure_solve_sizes_shared_memory_from_the_device",
+    "test_sparse_direct_auto_layout_matches_the_default_layout",
     "test_sparse_direct_closure_solve_rejects_mimic_rows",
     "test_sparse_direct_contact_elim_matches_the_serial_sweep",
     "test_sparse_direct_contact_elim_with_nesterov_converges_faster_per_step",

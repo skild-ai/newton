@@ -1,0 +1,1 @@
+Warn when constructing `SolverSteel` whose default `articulation_constraint_max` holds only the busiest world's joint rows (for example 91 loop closures and their 455 rows), which leaves no row for the contacts of its articulated bodies; pass `articulation_constraint_max="auto"` or an explicit capacity.

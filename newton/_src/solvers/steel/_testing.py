@@ -51,7 +51,8 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     (defaults ``1e-4 * min(1, closure_direct_eps / 1e-3)`` and ``1e-3``: a world whose factor meets a pivot at or
     below the floor times its diagonal entry of ``K``, which float32 cannot resolve, is factored again with the shift
     times ``diag(K)`` added, also in the refinements' proximal term; ``_closure_direct_sparse.status[0]``
-    counts those refactors), ``closure_ds_threads`` (threads per world block),
+    counts those refactors), ``closure_ds_threads`` (threads per world block; default the DOF count rounded up to
+    a power of two from 32 to 512),
     ``closure_ds_bc`` (update columns per pass) and ``closure_ds_timing`` (per-world phase times).
     The shift trades accuracy along the nearly singular direction for a finite factor: on a flat scissor's
     opening mode the shifted solve's velocities differ from the unshifted solution by tens of percent (the first
@@ -74,7 +75,11 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     from 16,384 worlds.
     ``closure_direct_contacts="elim"`` adds contact rows to it: their responses come from the
     closure factor and ``closure_direct_contact_sweeps`` (default 16) sweeps solve them
-    (``closure_ds_contact_warps`` and ``closure_ds_contact_rows_per_warp`` shape the response phase).
+    (``closure_ds_contact_warps`` and ``closure_ds_contact_rows_per_warp`` shape the response phase). Unless one
+    of ``closure_ds_threads``, ``closure_ds_contact_warps`` and ``closure_ds_contact_rows_per_warp`` is set, a
+    mechanism of 129 to 256 DOFs takes a 128-thread block with up to four rows per warp from two worlds per SM,
+    when two such blocks fit in an SM's shared memory (``closure_direct_sparse.auto_solve_layout``); the layout
+    changes no result bit.
     ``closure_direct_contact_refinements`` (a non-negative integer, default 1) refines each contact row's response
     ``y_0 = K^-1 J^T`` that many times, ``(K + S) y_k = (H + S) y_(k-1)`` (``S`` the pivot shift, when it fires), as
     the closure solve refines its own rows. The fixed point moves the closure rows not at all, ``J_c y = 0``; ``y_0``

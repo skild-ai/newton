@@ -2946,7 +2946,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         velocity_limit_activation_fraction: float = 0.0,
         velocity_limit_mode: Literal["releasable", "stateless"] = "releasable",
         enable_joint_friction: bool = False,
-        articulation_constraint_max: int | None = None,
+        articulation_constraint_max: int | Literal["auto"] | None = None,
         free_body_constraint_max: int | None = None,
         propagation_constraint_max: int | None = None,
         propagation_contact_max: int | None = None,
@@ -3214,7 +3214,19 @@ class SolverSteel(SolverBase, CouplingInterface):
                 world that solves it, its articulation's world (world 0 for a global articulation),
                 whatever the worlds of its shapes. The result is
                 at least 32 and at most 256 unless the joint rows alone need more; the attribute reads
-                the resolved capacity. An explicit value is used as given. On CUDA the matrix-free
+                the resolved capacity. ``"auto"`` sizes it at construction as an upper bound on the
+                busiest world's rows rather than an estimate within 32 to 256: the same joint rows plus,
+                per contact, three rows (one more with contact torsion, two more with
+                ``articulated_rolling_friction``) for that world's share of the collision pipeline's
+                contact capacity (:attr:`~newton.Model.rigid_contact_max`, or the pipeline's estimate
+                when it is ``None``), at most the per-world estimate above. A world's share is the
+                capacity in proportion to the contacts estimated for its dense shape pairs among those
+                of all shape pairs, so ``rigid_contact_max / world_count`` for replicated worlds. It
+                is not capped at 256, so it can exceed the default where joint rows or contacts are
+                many (loop-closing rows alone take five per closure) and sit far below it where they
+                are few; size :attr:`~newton.Model.rigid_contact_max` for the scene, since each
+                contact slot per world takes three rows of every world's capacity. An explicit value
+                is used as given. On CUDA the matrix-free
                 sweep keeps these rows and the world's response DOFs (six per free body) in 48 KiB
                 of shared memory, about 12,000 together; a larger shape raises :class:`ValueError`
                 unless ``iterations`` and ``velocity_iterations`` are both 0.
@@ -4268,7 +4280,11 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise ValueError("velocity_limit_activation_fraction must be in [0, 1] or inf")
         self._dense_max_constraints_limit = (2**31 - 1) >> _dense_meta_type_bits(self._enable_joint_friction)
         self._requested_dense_max_constraints = None
-        if articulation_constraint_max is not None:
+        self._articulation_constraint_auto = isinstance(articulation_constraint_max, str)
+        if self._articulation_constraint_auto:
+            if articulation_constraint_max != "auto":
+                raise ValueError("articulation_constraint_max must be a positive integer, 'auto' or None")
+        elif articulation_constraint_max is not None:
             self._requested_dense_max_constraints = int(articulation_constraint_max)
             if self._requested_dense_max_constraints < 1:
                 raise ValueError("articulation_constraint_max must be >= 1")
@@ -4923,7 +4939,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._build_distance_limit_plan(model)
         self._build_distance_limit_projection(model)
         if self._requested_dense_max_constraints is None:
-            self._requested_dense_max_constraints = self._auto_articulation_constraint_max(model)
+            self._requested_dense_max_constraints = self._auto_articulation_constraint_max(
+                model, bound=self._articulation_constraint_auto
+            )
         if self._free_body_constraint_max is None:
             self._free_body_constraint_max = self._auto_free_body_constraint_max(model)
         self._warn_persistent_row_capacity(model)
@@ -7030,8 +7048,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 stacklevel=3,
             )
 
-    def _persistent_dense_rows_per_world(self, model) -> tuple[np.ndarray, np.ndarray]:
+    def _persistent_dense_rows_per_world(self, model, every_gap: bool = False) -> tuple[np.ndarray, np.ndarray]:
         """Count the joint-limit and joint-friction dense rows every step allocates regardless of the state, per world.
+
+        ``every_gap`` counts the limit rows a step can allocate instead: each finite bound whatever its activation gap.
 
         With ``enable_joint_limits`` each finite position limit of a responding PRISMATIC, REVOLUTE or D6 DOF whose
         activation gap is ``inf`` is a row in every step, mirroring the joint-limit row builder; a bound at or beyond
@@ -7047,7 +7067,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             lower = model.joint_limit_lower.numpy()
             upper = model.joint_limit_upper.numpy()
             per_dof = np.where(
-                (limit_q_index >= 0) & np.isinf(self._joint_limit_gap.numpy()),
+                (limit_q_index >= 0) & (every_gap | np.isinf(self._joint_limit_gap.numpy())),
                 (np.abs(lower) < MAXVAL).astype(np.int64) + (np.abs(upper) < MAXVAL),
                 0,
             )
@@ -7059,7 +7079,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             upper = model.joint_limit_upper.numpy()[dofs]
             bounds = ((lower > 0.0) & np.isfinite(lower)).astype(np.int64) + ((upper >= 0.0) & np.isfinite(upper))
             # A zero maximum takes six rows in every step, whatever the activation gap.
-            per_joint = np.where(upper == 0.0, 6, bounds if np.isinf(self._joint_limit_gap_base) else 0)
+            per_joint = np.where(upper == 0.0, 6, bounds if every_gap or np.isinf(self._joint_limit_gap_base) else 0)
             per_joint[self._kinematic_dof_mask_host[dofs] != 0] = 0
             worlds = self._art_to_world.numpy()[model.joint_articulation.numpy()[joints]]
             np.add.at(limit_rows, worlds, per_joint)
@@ -7149,8 +7169,13 @@ class SolverSteel(SolverBase, CouplingInterface):
             stacklevel=3,
         )
 
-    def _auto_articulation_constraint_max(self, model) -> int:
-        """Size ``articulation_constraint_max`` for the busiest world's joint rows and estimated dense contacts."""
+    def _auto_articulation_constraint_max(self, model, bound: bool = False) -> int:
+        """Size ``articulation_constraint_max`` for the busiest world's joint rows and estimated dense contacts.
+
+        ``bound`` (``articulation_constraint_max="auto"``): bound each world's dense contacts by its share of the
+        pipeline's contact capacity as well as by its estimate, count every row a contact can take, and do not clamp
+        the result to ``_AUTO_ARTICULATION_CONSTRAINT_MIN`` .. ``_AUTO_ARTICULATION_CONSTRAINT_MAX``.
+        """
         plan = self._model_plan
         if plan is None or not model.articulation_count:
             return _AUTO_ARTICULATION_CONSTRAINT_MIN
@@ -7162,11 +7187,18 @@ class SolverSteel(SolverBase, CouplingInterface):
             + int(self._has_drive_rows)
         )
         world_count = max(self._world_count, 1)
+        if bound:
+            # The limit and friction rows a step can allocate (finite bounds, positive friction) replace the per-DOF
+            # allowance of two limit rows and a friction row.
+            rows_per_dof -= 2 * int(self._enable_joint_limits) + int(self._enable_joint_friction)
         joint_rows = np.bincount(
             plan.articulation_world[dense],
             weights=rows_per_dof * plan.response_dof_count[dense],
             minlength=world_count,
         ).astype(np.int64)
+        if bound:
+            limit_rows, friction_rows = self._persistent_dense_rows_per_world(model, every_gap=True)
+            joint_rows += (limit_rows + friction_rows)[:world_count]
         if self._mimic_count:
             joint_rows += np.bincount(self._mimic_world.numpy(), minlength=world_count)
         if self._connect_count:
@@ -7227,9 +7259,29 @@ class SolverSteel(SolverBase, CouplingInterface):
                         .astype(np.int64)
                     )
                 contacts = min(int(contact_max), int(np.max(world_contacts, initial=0)))
-            contact_rows = contacts * (_DENSE_ROWS_PER_CONTACT + int(self._contact_torsion_enabled))
+                if bound:
+                    # The capacity filled in proportion to the estimated contacts of every pair, global ones included.
+                    pair_contacts = int(np.sum(_estimate_rigid_contacts_per_pair_world(model)))
+                    share = -(-int(contact_max) * world_contacts // max(pair_contacts, 1))
+                    contacts = int(np.max(np.minimum(world_contacts, share), initial=0))
+            rows_per_contact = _DENSE_ROWS_PER_CONTACT + int(self._contact_torsion_enabled)
+            if bound and self._articulated_rolling:
+                rows_per_contact += 2
+            contact_rows = contacts * rows_per_contact
+        if bound:
+            return min(max(joint_rows_max + contact_rows, 1), self._dense_max_constraints_limit)
         rows = min(joint_rows_max + contact_rows, max(_AUTO_ARTICULATION_CONSTRAINT_MAX, joint_rows_max))
-        return min(max(rows, _AUTO_ARTICULATION_CONSTRAINT_MIN), self._dense_max_constraints_limit)
+        rows = min(max(rows, _AUTO_ARTICULATION_CONSTRAINT_MIN), self._dense_max_constraints_limit)
+        if contact_rows and rows - joint_rows_max < rows_per_contact:
+            warnings.warn(
+                f"SolverSteel: the default articulation_constraint_max={rows} holds only the {joint_rows_max} joint "
+                "rows of the busiest world, so every contact row of an articulated body beyond them is dropped and "
+                "flagged in constraint_overflow. Pass articulation_constraint_max='auto' to size it for the "
+                "contacts too, or an explicit capacity.",
+                NewtonWarning,
+                stacklevel=3,
+            )
+        return rows
 
     def _auto_free_body_constraint_max(self, model) -> int:
         """Size ``free_body_constraint_max`` for the busiest world's estimated free-body contacts and velocity limits."""
