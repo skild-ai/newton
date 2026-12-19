@@ -5111,13 +5111,16 @@ class TestSolverSteelVmm(unittest.TestCase):
             for k in range(n_conn):
                 x_k = 0.25 * k
                 la = b_c.add_link(xform=wp.transform((x_k, 0.0, 1.0), wp.quat_identity()))
+                lb = b_c.add_link(xform=wp.transform((x_k, 0.1, 1.0), wp.quat_identity()))
                 b_c.add_shape_box(la, hx=0.05, hy=0.05, hz=0.05, cfg=cfg)
+                b_c.add_shape_box(lb, hx=0.05, hy=0.05, hz=0.05, cfg=cfg)
                 ja = b_c.add_joint_prismatic(-1, la, axis=(1.0, 0.0, 0.0))
-                b_c.add_articulation([ja])
+                jb = b_c.add_joint_revolute(la, lb, axis=(0.0, 0.0, 1.0))
+                b_c.add_articulation([ja, jb])
                 if k % 2 == 0:
-                    b_c.add_joint_ball(-1, la)
+                    b_c.add_joint_ball(-1, lb)
                 else:
-                    b_c.add_joint_fixed(-1, la)
+                    b_c.add_joint_fixed(-1, lb)
             b_c.end_world()
         m_c = b_c.finalize(device=self.device)
         sc0, sc1, ctrl_c = m_c.state(), m_c.state(), m_c.control()
