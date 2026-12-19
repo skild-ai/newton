@@ -377,7 +377,9 @@ def launch_propagation_free_rigid_angular_friction_rows(solver, state_aug, conta
     )
 
 
-def accumulate_free_rigid_angular_wrenches(solver, contacts, rigid_contact_max: int, inv_dt: float, wrench) -> None:
+def accumulate_free_rigid_angular_wrenches(
+    solver, contacts, rigid_contact_max: int, inv_dt: float, record_base: int, wrench
+) -> None:
     """Add the solved rolling and spin torques of free-body contacts to the ``BODY_PARENT_F`` contact wrenches."""
     wp.launch(
         accumulate_free_rigid_angular_wrenches_from_impulses,
@@ -404,6 +406,7 @@ def accumulate_free_rigid_angular_wrenches(solver, contacts, rigid_contact_max: 
             solver._row_type,
             solver._impulses,
             inv_dt,
+            record_base,
         ],
         outputs=[wrench],
         device=solver.model.device,

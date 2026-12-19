@@ -774,6 +774,7 @@ def test_spin_couples_are_reported_about_the_row_axis(test, device):
                 wp.array([1], dtype=int),
                 wp.array([0, 1], dtype=int),
                 inv_dt,
+                -1,  # record_base
             ],
             outputs=[wrench],
         )

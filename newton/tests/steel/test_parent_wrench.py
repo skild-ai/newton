@@ -692,6 +692,7 @@ def test_closure_force_uses_the_row_builder_norm(test, device):
                     row_type,
                     impulses,
                     1.0,
+                    -1,  # record_base
                 ],
                 outputs=[wrench],
                 device=device,
@@ -795,6 +796,7 @@ def test_open_closure_force_acts_where_the_rows_do(test, device):
                     row_type,
                     wp.array([[1.0, 0.0, 0.0]], dtype=wp.float32, device=device),
                     1.0,
+                    -1,  # record_base
                 ],
                 outputs=[wrench],
                 device=device,

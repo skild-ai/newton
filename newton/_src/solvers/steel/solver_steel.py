@@ -333,6 +333,9 @@ from .kernels import (
     store_mimic_coupling_inputs,
     store_propagation_connect_impulses,
     subtract_arrays,
+    sum_body_wrench_records,
+    sum_shared_body_wrench_records,
+    sum_shared_body_wrenches,
     trisolve_loop,
     update_body_qd_from_featherstone,
     update_qdd_from_velocity,
@@ -3817,7 +3820,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 contact set. ``GPU_TO_GPU`` is not supported: passing it raises :class:`ValueError`, and an
                 inherited one emits a :class:`~newton.NewtonWarning` and runs ``RUN_TO_RUN``.
                 :attr:`deterministic` reports the mode that runs, after any fallback.
-                ``BODY_PARENT_F`` sums contact wrenches with atomics, so it is outside this guarantee.
+                ``BODY_PARENT_F`` is covered as well: each body sums its contact wrenches in the sorted contact
+                order, then its loop-closure wrenches in closure order. On articulated models this adds 48 bytes
+                per contact slot and per loop closure, and each body scans the contacts of its world, so the cost
+                grows with the contacts in one world.
                 Steel's kernel modules always opt out of Warp's ``deterministic`` module option, so a
                 process-wide ``wp.config.deterministic`` only selects this mode.
             nesterov_momentum: Accelerate the matrix-free Gauss-Seidel sweep with Nesterov momentum and
@@ -10967,6 +10973,23 @@ class SolverSteel(SolverBase, CouplingInterface):
                 if self._propagation_torsion_rows
                 else None,
             )
+        # Deterministic BODY_PARENT_F: one wrench record per contact or closure side, summed in a fixed order.
+        self._ordered_wrench_scratch = None
+        if model.articulation_count and self._deterministic == wp.DeterministicMode.RUN_TO_RUN:
+            # Global bodies can touch every world, so each world sums their records into its own partial.
+            body_world = model.body_world.numpy()
+            body_articulated = self._body_to_articulation.numpy() >= 0
+            shared_bodies = np.flatnonzero((body_world < 0) & body_articulated).astype(np.int32)
+            body_shared_slot = np.full(model.body_count, -1, dtype=np.int32)
+            body_shared_slot[shared_bodies] = np.arange(len(shared_bodies), dtype=np.int32)
+            self._ordered_wrench_scratch = (
+                wp.zeros(2 * (self._max_contacts_alloc + self._connect_count), dtype=wp.spatial_vector, device=device),
+                wp.array(body_shared_slot, dtype=wp.int32, device=device),
+                wp.array(shared_bodies, dtype=wp.int32, device=device),
+                wp.zeros(max(self._world_count * len(shared_bodies), 1), dtype=wp.spatial_vector, device=device),
+            )
+            # A global body that can respond solves in world 0, so world 0 can also hold other worlds' contacts.
+            self._ordered_wrench_foreign_world = 0 if len(shared_bodies) else -1
         # Drive-row parameters and their per-step force-drive coefficients; (1, 1)
         # placeholders keep the kernel signatures fixed when there are no drive rows.
         drive_shape = shape if self._has_drive_rows else (1, 1)
@@ -13645,9 +13668,23 @@ class SolverSteel(SolverBase, CouplingInterface):
             body_parent_f.zero_()
             return
         contact_wrench, body_a_s, body_ft_s, dense_slot_contact, propagation_slot_contact = self._parent_wrench_scratch
-        contact_wrench.zero_()
         inv_dt = 1.0 / dt
-        if contacts is not None and contacts.rigid_contact_max:
+        has_contacts = contacts is not None and contacts.rigid_contact_max > 0
+        has_closures = self._connect_count > 0 and not self._preelim_active
+        # Deterministic mode gives each contact and closure side its own record; otherwise atomics sum per body.
+        contact_record_base = -1
+        connect_record_base = -1
+        wrench_target = contact_wrench
+        if self._ordered_wrench_scratch is not None and (has_contacts or has_closures):
+            wrench_target = self._ordered_wrench_scratch[0]
+            contact_record_base = 0
+            connect_record_base = 2 * self._max_contacts_alloc
+            if has_closures:
+                # Contact records are cleared by the contact launch, for live contacts only.
+                wrench_target[connect_record_base:].zero_()
+        else:
+            wrench_target.zero_()
+        if has_contacts:
             rigid_contact_max = min(contacts.rigid_contact_max, self._max_contacts_alloc)
             wp.launch(
                 accumulate_contact_wrenches_from_impulses,
@@ -13670,12 +13707,15 @@ class SolverSteel(SolverBase, CouplingInterface):
                     *self._contact_anchor_args,
                     self._friction_patches.view,
                     inv_dt,
+                    contact_record_base,
                 ],
-                outputs=[contact_wrench, dense_slot_contact, propagation_slot_contact],
+                outputs=[wrench_target, dense_slot_contact, propagation_slot_contact],
                 device=model.device,
             )
             if self._free_rigid_angular_rows:
-                accumulate_free_rigid_angular_wrenches(self, contacts, rigid_contact_max, inv_dt, contact_wrench)
+                accumulate_free_rigid_angular_wrenches(
+                    self, contacts, rigid_contact_max, inv_dt, contact_record_base, wrench_target
+                )
             spin_families = []
             if self._contact_torsion_enabled:
                 spin_families.append(
@@ -13722,11 +13762,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                         contacts.rigid_contact_shape1,
                         model.shape_body,
                         inv_dt,
+                        contact_record_base,
                     ],
-                    outputs=[contact_wrench],
+                    outputs=[wrench_target],
                     device=model.device,
                 )
-        if self._connect_count and not self._preelim_active:
+        if has_closures:
             wp.launch(
                 accumulate_connect_wrenches_from_impulses,
                 dim=self._connect_count,
@@ -13750,10 +13791,13 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._row_type,
                     self._impulses,
                     inv_dt,
+                    connect_record_base,
                 ],
-                outputs=[contact_wrench],
+                outputs=[wrench_target],
                 device=model.device,
             )
+        if wrench_target is not contact_wrench:
+            self._sum_wrench_records(contacts if has_contacts else None, has_closures, contact_wrench)
         wp.launch(
             eval_post_solve_parent_wrenches,
             dim=model.articulation_count,
@@ -13792,6 +13836,55 @@ class SolverSteel(SolverBase, CouplingInterface):
             outputs=[body_parent_f],
             device=model.device,
         )
+
+    def _sum_wrench_records(self, contacts: Contacts | None, has_closures: bool, body_wrench: wp.array) -> None:
+        """Sum the deterministic wrench records into ``body_wrench`` per body, in contact then closure order."""
+        model = self.model
+        records, body_shared_slot, shared_bodies, shared_partials = self._ordered_wrench_scratch
+        connect_world_start, connect_world_elements = self._connect_world_index[:2] if has_closures else (None, None)
+        record_inputs = [
+            int(contacts is not None),
+            self._contact_segments[0],
+            self._contact_segments[1],
+            self._contact_sort_values,
+            contacts.rigid_contact_shape0 if contacts is not None else None,
+            contacts.rigid_contact_shape1 if contacts is not None else None,
+            model.shape_body,
+            connect_world_start,
+            connect_world_elements,
+            self._connect_body_p if has_closures else None,
+            self._connect_body_c if has_closures else None,
+            2 * self._max_contacts_alloc,
+            records,
+        ]
+        wp.launch(
+            sum_body_wrench_records,
+            dim=model.body_count,
+            inputs=[
+                *record_inputs,
+                self._body_to_articulation,
+                self._art_to_world,
+                body_shared_slot,
+                self._ordered_wrench_foreign_world,
+            ],
+            outputs=[body_wrench],
+            device=model.device,
+        )
+        if shared_bodies.shape[0]:
+            wp.launch(
+                sum_shared_body_wrench_records,
+                dim=(self._world_count, shared_bodies.shape[0]),
+                inputs=[*record_inputs, shared_bodies],
+                outputs=[shared_partials],
+                device=model.device,
+            )
+            wp.launch(
+                sum_shared_body_wrenches,
+                dim=shared_bodies.shape[0],
+                inputs=[self._world_count, shared_bodies, shared_partials],
+                outputs=[body_wrench],
+                device=model.device,
+            )
 
     def _compute_velocity_pass_rhs(self, dt: float) -> None:
         """Build the right-hand sides of the velocity-only iterations from the position solve."""

@@ -134,8 +134,8 @@ GPU models); Newton only tests ``RUN_TO_RUN``.
      - Reserves constraint rows in a fixed per-world order instead of with
        atomic counters, so it costs about as much as the default.
        ``RUN_TO_RUN`` only; ``GPU_TO_GPU`` raises. The ``BODY_PARENT_F``
-       observable sums contact wrenches with atomics and is outside the
-       guarantee. See ``python -m newton.examples steel_determinism_arms``.
+       observable sums each body's contact wrenches in contact order.
+       See ``python -m newton.examples steel_determinism_arms``.
    * - :class:`~solvers.SolverMuJoCo`
      - CPU; partial GPU
      - The CPU backend (``use_mujoco_cpu=True``) is deterministic. Native

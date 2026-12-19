@@ -3038,6 +3038,7 @@ def test_parent_wrench_reads_only_the_contact_row_family(test, device):
                 counts,
                 *dense,
                 2.0,
+                -1,  # record_base
             ],
             outputs=[wrench],
             device=device,
