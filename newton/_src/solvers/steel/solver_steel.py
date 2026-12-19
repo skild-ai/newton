@@ -4341,6 +4341,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._vmm_dense_peak_demand = 0
         self._vmm_j_group_bufs: dict[int, _vmm.CudaVmmBuffer] = {}
         self._vmm_j_group_views: dict[int, wp.array] = {}
+        self._vmm_y_group_bufs: dict[int, _vmm.CudaVmmBuffer] = {}
+        self._vmm_y_group_views: dict[int, wp.array] = {}
         self._vmm_dense_sticky_demand: wp.array | None = None
         self._vmm_dense_sticky_overflow: wp.array | None = None
         self._vmm_mf_demand: wp.array | None = None
@@ -10524,7 +10526,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._closure_ds_active
             and not self._ds_row_offset
             and not self._paired_factor_coordinates
-            and not self._contact_torsion_enabled
+            and not (self._contact_torsion_enabled and not self._contact_torsion_device)
             and self._rod_material is None
             and not any(128 < s <= _dense_trisolve.MAX_DOFS for s in self._size_groups)
             and not (
@@ -10582,6 +10584,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         world_row_bytes = worlds * d_dofs * 4
         d_bufs: list[_vmm.CudaVmmBuffer] = []
         j_bufs: dict[int, _vmm.CudaVmmBuffer] = {}
+        y_bufs: dict[int, _vmm.CudaVmmBuffer] = {}
+        vmm_y_groups = self._contact_torsion_enabled and self._contact_torsion_device
         try:
             for _ in range(2):
                 d_bufs.append(_vmm.CudaVmmBuffer(dense_vec_bytes, device, init_byte=0))
@@ -10592,11 +10596,15 @@ class SolverSteel(SolverBase, CouplingInterface):
                 j_buf = _vmm.CudaVmmBuffer(d_rows * j_row_bytes, device, init_byte=0)
                 j_bufs[size] = j_buf
                 entries.append((j_buf, j_row_bytes))
+                if vmm_y_groups and size not in self._elide_group_Y_sizes:
+                    y_buf = _vmm.CudaVmmBuffer(d_rows * j_row_bytes, device, init_byte=0)
+                    y_bufs[size] = y_buf
+                    entries.append((y_buf, j_row_bytes))
 
             dense_group = _vmm.CudaVmmBufferGroup(device, entries)
             dense_group.ensure_mapped_elements(init_d)
         except Exception:
-            for b in [*d_bufs, *j_bufs.values()]:
+            for b in [*d_bufs, *j_bufs.values(), *y_bufs.values()]:
                 b.close(best_effort=True)
             raise
 
@@ -10611,6 +10619,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             j_strides = (size * 4, n_arts * size * 4, 4)
             self._vmm_j_group_bufs[size] = j_buf
             self._vmm_j_group_views[size] = j_buf.view((n_arts, d_rows, size), wp.float32, strides=j_strides)
+            if size in y_bufs:
+                y_buf = y_bufs[size]
+                self._vmm_y_group_bufs[size] = y_buf
+                self._vmm_y_group_views[size] = y_buf.view((n_arts, d_rows, size), wp.float32, strides=j_strides)
         self._vmm_demand_pair = wp.zeros((2,), dtype=wp.int32, device=device)
         self._vmm_pinned_pair = _vmm.CudaPinnedInt32(2, device)
         self._vmm_dense_sticky_demand = wp.zeros((1,), dtype=wp.int32, device=device)
@@ -10723,11 +10735,14 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._J_by_size[size] = wp.zeros(
                         (row_groups, max_constraints, size), dtype=wp.float32, device=device
                     )
-                self._Y_by_size[size] = (
-                    wp.zeros((1, 1, 1), dtype=wp.float32, device=device)
-                    if size in self._elide_group_Y_sizes and size != self._packed_rod_size
-                    else wp.zeros((row_groups, max_constraints, size), dtype=wp.float32, device=device)
-                )
+                if size in self._elide_group_Y_sizes and size != self._packed_rod_size:
+                    self._Y_by_size[size] = wp.zeros((1, 1, 1), dtype=wp.float32, device=device)
+                elif size in self._vmm_y_group_views:
+                    self._Y_by_size[size] = self._vmm_y_group_views[size]
+                else:
+                    self._Y_by_size[size] = wp.zeros(
+                        (row_groups, max_constraints, size), dtype=wp.float32, device=device
+                    )
             self._diag_by_size[size] = (
                 wp.zeros((n_arts, max_constraints), dtype=wp.float32, device=device)
                 if size in self._hinv_jt_diag_sizes
@@ -11149,6 +11164,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             "mapped_dense_rows": int(self._vmm_mapped_dense_rows),
             "max_dense_rows": int(self._articulation_constraint_max),
             "dense_j_group_sizes": sorted(self._vmm_j_group_bufs.keys()),
+            "dense_y_group_sizes": sorted(self._vmm_y_group_bufs.keys()),
             "sticky_demand_mf": sticky_demand,
             "sticky_overflow_mf": sticky_overflow,
             **patch_stats,
@@ -11459,6 +11475,16 @@ class SolverSteel(SolverBase, CouplingInterface):
                 except Exception as exc:
                     if first_err is None:
                         first_err = exc
+        dev_torsion = getattr(self, "_device_torsion", None)
+        if dev_torsion is not None:
+            pinned = getattr(dev_torsion, "_vmm_pinned_step_max", None)
+            if pinned is not None:
+                try:
+                    pinned.close()
+                    dev_torsion._vmm_pinned_step_max = None
+                except Exception as exc:
+                    if first_err is None:
+                        first_err = exc
         for attr in ("_vmm_mf_group", "_vmm_dense_group"):
             grp = getattr(self, attr, None)
             if grp is not None:
@@ -11468,6 +11494,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 except Exception as exc:
                     if first_err is None:
                         first_err = exc
+        for attr in ("_vmm_j_group_bufs", "_vmm_j_group_views", "_vmm_y_group_bufs", "_vmm_y_group_views"):
+            mapping = getattr(self, attr, None)
+            if mapping is not None:
+                mapping.clear()
         fp = getattr(self, "_friction_patches", None)
         if fp is not None:
             try:
@@ -25055,7 +25085,11 @@ def _get_pgs_solve_mf_gs_kernel(
         else ""
     )
     torsion_skip = f"if (row_type == {int(PGS_CONSTRAINT_TYPE_TORSION)}) continue;" if contact_torsion else ""
-    torsion_sweep = torque_sweep_source(D, linked=torsion_links, worlds_per_warp=G) if contact_torsion else ""
+    torsion_sweep = (
+        torque_sweep_source(D, linked=torsion_links, worlds_per_warp=G, jy_world_row_major=jy_world_row_major)
+        if contact_torsion
+        else ""
+    )
     torsion_link_build = torque_links_source(M_D, global_lists=global_torsion_links) if torsion_links else ""
     # The velocity-limit pass of every sweep visits only the span of this world's velocity-limit rows.
     # Row phases without that pass skip the scan; velocity_limit_pass is uniform across the warp.
