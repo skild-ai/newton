@@ -5105,7 +5105,9 @@ class TestSolverSteelVmm(unittest.TestCase):
         SolverSteel.register_custom_attributes(b_c)
         for w_idx in range(worlds):
             b_c.begin_world()
-            n_conn = 12 if w_idx == 0 else 1  # 12 * 3 = 36 > 32 rows in world 0
+            n_conn = (
+                9 if w_idx == 0 else 1
+            )  # mix of BALL (3 rows) & FIXED (6 rows): 5*3 + 4*6 = 39 > 32 rows in world 0
             for k in range(n_conn):
                 x_k = 0.25 * k
                 la = b_c.add_link(xform=wp.transform((x_k, 0.0, 1.0), wp.quat_identity()))
@@ -5114,7 +5116,10 @@ class TestSolverSteelVmm(unittest.TestCase):
                 jb = b_c.add_joint_prismatic(-1, lb, axis=(0.0, 1.0, 0.0))
                 b_c.add_articulation([ja])
                 b_c.add_articulation([jb])
-                b_c.add_joint_distance(la, lb, min_distance=0.0, max_distance=0.0)
+                if k % 2 == 0:
+                    b_c.add_joint_ball(la, lb)
+                else:
+                    b_c.add_joint_fixed(la, lb)
             b_c.end_world()
         m_c = b_c.finalize(device=self.device)
         sc0, sc1, ctrl_c = m_c.state(), m_c.state(), m_c.control()
@@ -5348,13 +5353,13 @@ class TestSolverSteelVmm(unittest.TestCase):
             js.append(tmpl_blk.add_joint_prismatic(prev, lk, axis=(0.0, 0.0, 1.0)))
             prev = lk
         tmpl_blk.add_articulation(js)
-        # 180 free bodies per world -> bodies * 2 * 48 = 17,280 > _COLORED_STAGING_BYTES -> selects block kernel!
-        for k in range(180):
-            z = 0.049 if k < 4 else 1.5 + 0.2 * (k % 10)
-            fb = tmpl_blk.add_body(xform=wp.transform((0.25 * (k % 18), 0.25 * (k // 18), z), wp.quat_identity()))
+        # 480 free bodies per world + colored_block_wide=False -> 484 * 2 * 48 = 46,464 > 45,056 -> selects block float2* kernel!
+        for k in range(480):
+            z = 0.049 if k < 4 else 1.5 + 0.2 * (k % 20)
+            fb = tmpl_blk.add_body(xform=wp.transform((0.25 * (k % 24), 0.25 * (k // 24), z), wp.quat_identity()))
             tmpl_blk.add_shape_box(fb, hx=0.05, hy=0.05, hz=0.05, cfg=cfg)
         tmpl_blk.add_ground_plane(cfg=cfg)
-        b_blk.replicate(tmpl_blk, copy_count=128, spacing=(8.0, 8.0, 0.0))
+        b_blk.replicate(tmpl_blk, copy_count=64, spacing=(12.0, 12.0, 0.0))
         m_blk = b_blk.finalize(device=self.device)
         p_blk = newton.CollisionPipeline(m_blk, include_static_kinematic_pairs=False)
         c_blk = p_blk.contacts()
@@ -5362,22 +5367,25 @@ class TestSolverSteelVmm(unittest.TestCase):
             "articulated_contact_response": "propagation",
             "solve_mode": "colored",
             "articulation_constraint_max": 256,
-            "free_body_constraint_max": 1280,
+            "free_body_constraint_max": 3072,
             "friction_anchor_beta": 0.0,
             "iterations": 3,
             "velocity_iterations": 0,
             "deterministic": wp.DeterministicMode.RUN_TO_RUN,
             "warn_constraint_overflow": False,
         }
-        ref_blk = SolverSteel(m_blk, **common_blk, virtual_memory_buffers=False)
-        with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
-            vmm_blk = _make_vmm_solver(
-                m_blk,
-                **common_blk,
-                virtual_memory_buffers=True,
-                virtual_memory_initial_rows=32,
-                virtual_memory_min_worlds=0,
-            )
+        ov_blk = {"colored_block_wide": False}
+        with kernel_overrides(ov_blk):
+            ref_blk = SolverSteel(m_blk, **common_blk, virtual_memory_buffers=False)
+        with kernel_overrides(ov_blk):
+            with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+                vmm_blk = _make_vmm_solver(
+                    m_blk,
+                    **common_blk,
+                    virtual_memory_buffers=True,
+                    virtual_memory_initial_rows=32,
+                    virtual_memory_min_worlds=0,
+                )
         try:
             self.assertTrue(vmm_blk.virtual_memory_stats()["prop_vmm_enabled"])
             self.assertIsNotNone(vmm_blk._pgs_solve_propagation_colored_block_kernel, "Expected block float2* kernel")
