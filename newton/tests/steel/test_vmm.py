@@ -4819,12 +4819,13 @@ class TestSolverSteelVmm(unittest.TestCase):
         pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
         contacts = pipe.contacts()
 
-        # 128 worlds * 1536 prop rows * 6 * 4 = 4.5 MiB >= 4 MiB per buffer.
+        # 128 worlds * 1536 prop rows * 6 * 4 = 4.5 MiB >= 4 MiB per buffer;
+        # articulation_constraint_max=32 keeps dense < 4 MiB so propagation is the SOLE active VMM pool.
         common = {
             "articulated_contact_response": "propagation",
             "solve_mode": "colored",
-            "articulation_constraint_max": 256,
-            "free_body_constraint_max": 1280,
+            "articulation_constraint_max": 32,
+            "free_body_constraint_max": 1504,
             "friction_anchor_beta": 0.0,
             "iterations": 4,
             "velocity_iterations": 0,
@@ -5035,7 +5036,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         pipe.collide(s0, contacts)
 
         # 1. Exact finalization min(raw, first_rejected, cap) across 0-row, 3-row, and overflowing worlds (unordered & ordered).
-        for det in (wp.DeterministicMode.OFF, wp.DeterministicMode.RUN_TO_RUN):
+        for det in (None, wp.DeterministicMode.RUN_TO_RUN):
             with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
                 vmm = _make_vmm_solver(
                     model,
@@ -5190,7 +5191,6 @@ class TestSolverSteelVmm(unittest.TestCase):
                 [
                     ("colored_ref", "colored", {"colored_prefetch": False, "colored_straight_line": False}),
                     ("colored_packed", "colored", {"colored_packed": True, "colored_prefetch": True}),
-                    ("colored_staged", "colored", {"colored_staged": True, "colored_prefetch": True}),
                     ("colored_default", "colored", {}),
                     ("serial_units", "serial", {"propagation_serial_units": True}),
                 ],
@@ -5272,6 +5272,66 @@ class TestSolverSteelVmm(unittest.TestCase):
                     _assert_finite_bitwise_equal(s_v1.body_qd.numpy(), s_r1.body_qd.numpy(), f"{name} body_qd")
                 finally:
                     vmm.close()
+
+        # Colored staged (world_count <= 16, cp.async shared-memory payload staging): 16 worlds * 12544 rows * 24B >= 4 MiB.
+        b_stg = newton.ModelBuilder()
+        SolverSteel.register_custom_attributes(b_stg)
+        for w_idx in range(16):
+            b_stg.begin_world()
+            l0 = b_stg.add_link(xform=wp.transform((0.0, 0.0, 0.049), wp.quat_identity()))
+            b_stg.add_shape_box(l0, hx=0.05, hy=0.05, hz=0.05, cfg=cfg)
+            j0 = b_stg.add_joint_prismatic(-1, l0, axis=(0.0, 0.0, 1.0))
+            b_stg.add_articulation([j0])
+            for k in range(2 + (w_idx % 2)):
+                fb = b_stg.add_body(xform=wp.transform((0.25 * (k + 1), 0.0, 0.049), wp.quat_identity()))
+                b_stg.add_shape_box(fb, hx=0.05, hy=0.05, hz=0.05, cfg=cfg)
+            b_stg.add_ground_plane(cfg=cfg)
+            b_stg.end_world()
+        m_stg = b_stg.finalize(device=self.device)
+        p_stg = newton.CollisionPipeline(m_stg, include_static_kinematic_pairs=False)
+        c_stg = p_stg.contacts()
+        common_stg = {
+            "articulated_contact_response": "propagation",
+            "solve_mode": "colored",
+            "articulation_constraint_max": 256,
+            "free_body_constraint_max": 12288,
+            "friction_anchor_beta": 0.0,
+            "iterations": 3,
+            "velocity_iterations": 0,
+            "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+            "warn_constraint_overflow": False,
+        }
+        ov_stg = {"colored_staged": True, "colored_prefetch": True}
+        with kernel_overrides(ov_stg):
+            ref_stg = SolverSteel(m_stg, **common_stg, virtual_memory_buffers=False)
+        with kernel_overrides(ov_stg):
+            with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+                vmm_stg = _make_vmm_solver(
+                    m_stg,
+                    **common_stg,
+                    virtual_memory_buffers=True,
+                    virtual_memory_initial_rows=32,
+                    virtual_memory_min_worlds=0,
+                )
+        try:
+            self.assertTrue(vmm_stg.virtual_memory_stats()["prop_vmm_enabled"])
+            self.assertTrue(vmm_stg._colored_staged, "Expected colored_staged=True at world_count=16")
+            self.assertIsNotNone(vmm_stg._color_unit_payload)
+            ss_r0, ss_r1, ctrl_s = m_stg.state(), m_stg.state(), m_stg.control()
+            ss_v0, ss_v1 = m_stg.state(), m_stg.state()
+            newton.eval_fk(m_stg, ss_r0.joint_q, ss_r0.joint_qd, ss_r0)
+            newton.eval_fk(m_stg, ss_v0.joint_q, ss_v0.joint_qd, ss_v0)
+            p_stg.collide(ss_r0, c_stg)
+            ref_stg.step(ss_r0, ss_r1, ctrl_s, c_stg, 1.0 / 240.0)
+            vmm_stg.step(ss_v0, ss_v1, ctrl_s, c_stg, 1.0 / 240.0)
+            wp.synchronize()
+            _assert_finite_bitwise_equal(
+                vmm_stg._propagation_impulses.numpy(), ref_stg._propagation_impulses.numpy(), "colored_staged pimp"
+            )
+            _assert_finite_bitwise_equal(ss_v1.body_q.numpy(), ss_r1.body_q.numpy(), "colored_staged body_q")
+            _assert_finite_bitwise_equal(ss_v1.body_qd.numpy(), ss_r1.body_qd.numpy(), "colored_staged body_qd")
+        finally:
+            vmm_stg.close()
 
         # Colored block (float2*) kernel: exceed warp staging shared-memory budget with many bodies per world.
         b_blk = newton.ModelBuilder()
