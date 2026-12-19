@@ -1339,7 +1339,7 @@ def _warn_constraint_row_overflow(
         if propagation_requested > propagation_capacity and wp.atomic_exch(warning_emitted, 3, 1) == 0:
             wp.printf(
                 "Warning: Steel propagation constraint-row overflow in world %d: requested %d rows, "
-                "limit %d; dropped %d contact, friction or torsion rows. Increase propagation_constraint_max or, "
+                "limit %d; dropped %d contact, friction, torsion or connect rows. Increase propagation_constraint_max or, "
                 "when it is unset, free_body_constraint_max or articulation_constraint_max.\n",
                 world,
                 propagation_requested,
@@ -19482,6 +19482,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
             resolved_unit_max = max(1, min(rows, self._propagation_contact_max + closures))
         resolved_color_order_stride = 1 << max(resolved_unit_max - 1, 0).bit_length()
+        self._resolved_prop_unit_max = resolved_unit_max
+        self._resolved_color_order_stride = resolved_color_order_stride
         if not self._plan_and_alloc_prop_vmm(
             model, worlds, rows, unit_rows_only, resolved_unit_max, resolved_color_order_stride
         ):
@@ -19705,14 +19707,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         """Allocate the unit lists, the coloring scratch and the unit records of the colored sweep."""
         device = model.device
         worlds = max(self._world_count, 1)
-        # A unit is a propagation contact (one row, three with its friction pair) or a loop closure, so a world
-        # holds at most its contact capacity plus its closures; without propagation_contact_max, one unit per row.
-        unit_max = rows
-        if self._propagation_contact_max is not None:
-            closures = 0
-            if self._connect_count:
-                closures = int(np.max(np.bincount(self._connect_world.numpy(), minlength=worlds)))
-            unit_max = max(1, min(rows, self._propagation_contact_max + closures))
+        # Reuse the unit_max and color_order_stride resolved in _allocate_propagation_buffers before VMM planning.
+        unit_max = self._resolved_prop_unit_max
         self._propagation_unit_max = unit_max
         units = worlds * unit_max
         if self._contact_units_on:
@@ -19747,8 +19743,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._color_body_used_mask = wp.zeros(
             (max(model.body_count, 1) * ((PROPAGATION_COLOR_TAIL + 31) // 32),), dtype=wp.int32, device=device
         )
-        # The coloring sorts each world's units over a power-of-two stride.
-        self._color_order_stride = 1 << max(unit_max - 1, 0).bit_length()
+        # The coloring sorts each world's units over a power-of-two stride (resolved with unit_max above).
+        self._color_order_stride = self._resolved_color_order_stride
         self._color_unit_order = wp.zeros((worlds * self._color_order_stride,), dtype=wp.int32, device=device)
         # Steps colored so far; with propagation_color_order="rotating" it sets each step's start and direction.
         self._color_step = wp.zeros(1, dtype=wp.int32, device=device)

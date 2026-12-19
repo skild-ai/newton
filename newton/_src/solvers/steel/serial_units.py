@@ -90,16 +90,9 @@ _SOURCE = (
         for (int e = lane; e < cnt * 12; e += 32) {
             const int r = e / 12, c = e - r * 12;
             const int off = world_base + start + r;
-#if SU_PROP_RM
-            const size_t p_off = ((size_t)(start + r) * (size_t)propagation_J_a.shape[0] + (size_t)world) * 6;
-            cpa(&sf[r * 29 + c], (c < 6 ? propagation_J_a.data : propagation_J_b.data) + p_off + (c < 6 ? c : c - 6));
-            cpa(&sf[r * 29 + 12 + c],
-                (c < 6 ? propagation_MiJt_a.data : propagation_MiJt_b.data) + p_off + (c < 6 ? c : c - 6));
-#else
             cpa(&sf[r * 29 + c], (c < 6 ? propagation_J_a.data : propagation_J_b.data) + off * 6 + (c < 6 ? c : c - 6));
             cpa(&sf[r * 29 + 12 + c],
                 (c < 6 ? propagation_MiJt_a.data : propagation_MiJt_b.data) + off * 6 + (c < 6 ? c : c - 6));
-#endif
         }
         for (int e = lane; e < cnt; e += 32) {
             const int off = world_base + start + e;
@@ -332,9 +325,24 @@ def sweep_kernel(max_rows: int, max_bodies: int, *, prop_row_major: bool = False
         f"#define SU_WPB {wpb}\n#define SU_MB {max(max_bodies, 1)}\n#define SU_M {max_rows}\n"
         f"#define SU_CONTACT {int(PGS_CONSTRAINT_TYPE_CONTACT)}\n#define SU_FRICTION {int(PGS_CONSTRAINT_TYPE_FRICTION)}\n"
         f"#define SU_CONNECT {int(PGS_CONSTRAINT_TYPE_CONNECT)}\n#define SU_CH {CHUNK_ROWS}\n"
-        f"#define SU_PROP_RM {int(bool(prop_row_major))}\n"
     )
-    source = _SOURCE.replace("#if defined(__CUDA_ARCH__)\n", "#if defined(__CUDA_ARCH__)\n" + defines, 1)
+    body = _SOURCE
+    if prop_row_major:
+        old_cpa = (
+            "            cpa(&sf[r * 29 + c], (c < 6 ? propagation_J_a.data : propagation_J_b.data) + off * 6 + (c < 6 ? c : c - 6));\n"
+            "            cpa(&sf[r * 29 + 12 + c],\n"
+            "                (c < 6 ? propagation_MiJt_a.data : propagation_MiJt_b.data) + off * 6 + (c < 6 ? c : c - 6));"
+        )
+        new_cpa = (
+            "            const size_t p_off = ((size_t)(start + r) * (size_t)propagation_J_a.shape[0] + (size_t)world) * 6;\n"
+            "            cpa(&sf[r * 29 + c], (c < 6 ? propagation_J_a.data : propagation_J_b.data) + p_off + (c < 6 ? c : c - 6));\n"
+            "            cpa(&sf[r * 29 + 12 + c],\n"
+            "                (c < 6 ? propagation_MiJt_a.data : propagation_MiJt_b.data) + p_off + (c < 6 ? c : c - 6));"
+        )
+        if old_cpa not in body:
+            raise RuntimeError("serial_units: expected cp.async pattern not found")
+        body = body.replace(old_cpa, new_cpa, 1)
+    source = body.replace("#if defined(__CUDA_ARCH__)\n", "#if defined(__CUDA_ARCH__)\n" + defines, 1)
 
     @wp.func_native(source)
     def serial_units_native(
