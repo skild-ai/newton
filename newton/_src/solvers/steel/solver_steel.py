@@ -312,6 +312,7 @@ from .kernels import (
     restore_body_velocities,
     rotate_mf_rows_to_free_root_anchor,
     rotate_propagation_rows_to_free_root_anchor,
+    saturate_augmented_drives,
     scale_propagation_split_response,
     scale_shape_friction,
     scatter_augmented_drive_dof_K,
@@ -4293,6 +4294,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         if drive_mode not in ("augmented", "rows"):
             raise ValueError(f"drive_mode must be 'augmented' or 'rows', got {drive_mode!r}")
         self._drive_mode = drive_mode
+        drive_effort_saturation = self._kernel_overrides.get("drive_effort_saturation", "explicit")
+        if drive_effort_saturation not in ("explicit", "total"):
+            raise ValueError(f"drive_effort_saturation must be 'explicit' or 'total', got {drive_effort_saturation!r}")
+        if drive_effort_saturation == "total" and drive_mode == "augmented" and self._update_mass_matrix_interval != 1:
+            raise ValueError("drive_effort_saturation='total' requires update_mass_matrix_interval=1")
+        self._drive_effort_saturation = drive_effort_saturation
+        self._drive_saturation_active = False
         drive_stiffness_theta = float(drive_stiffness_theta)
         if not 0.0 <= drive_stiffness_theta <= 1.0:
             raise ValueError(f"drive_stiffness_theta must be in [0, 1], got {drive_stiffness_theta}")
@@ -10409,6 +10417,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._aug_row_counts = wp.zeros((articulation_count,), dtype=wp.int32, device=device)
         self._aug_row_dof_index = wp.zeros((total_rows,), dtype=wp.int32, device=device)
         self._aug_row_K = wp.zeros((total_rows,), dtype=wp.float32, device=device)
+        self._drive_saturation_active = self._drive_effort_saturation == "total" and self._drive_mode == "augmented"
 
     def _release_generic_tree_buffers(self, meta4: np.ndarray) -> None:
         """Replace the generic tree kernels' per-body buffers with stand-ins when only the rod kernels run.
@@ -13105,6 +13114,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._rod_material is not None and self._rod_material.carried:
             self._rod_material.carried_bias(self, state_in, state_aug, dt)
         self._stage1_joint_tau(state_in, state_aug, state_out, control, dt)
+        if self._drive_saturation_active:
+            self._stage1_saturate_drives(state_in, state_aug, control, dt)
         if self._rod_material is not None:
             self._rod_material.linearize(model, state_in, state_aug, self._articulation_origin, dt)
         parent_wrench_prescale = None
@@ -14986,6 +14997,46 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=model.device,
             )
         return stage3_qd
+
+    def _stage1_saturate_drives(self, state_in: State, state_aug: State, control: Control, dt: float) -> None:
+        """Replace the implicit terms of saturated effort-limited drives (``drive_effort_saturation="total"`` override)."""
+        model = self.model
+        wp.launch(
+            saturate_augmented_drives,
+            dim=(model.articulation_count, self._articulation_max_dofs),
+            inputs=[
+                model.articulation_start,
+                self._articulation_joint_end,
+                model.joint_type,
+                model.joint_qd_start,
+                model.joint_q_start,
+                model.joint_dof_dim,
+                model.joint_ancestor,
+                model.joint_child,
+                state_aug._body_I_s,
+                state_aug._joint_S_s,
+                self._joint_armature_device,
+                state_in.joint_q,
+                state_in.joint_qd,
+                self._passive_joint_damping,
+                model.joint_target_ke,
+                model.joint_target_kd,
+                control.joint_target_q,
+                model.joint_target_q_start,
+                control.joint_target_qd,
+                model.joint_effort_limit,
+                int(model._fk_joint_order is None),
+                self._articulation_max_dofs,
+                dt,
+                self._drive_stiffness_theta,
+                self._dynamics_art_active,
+                self._aug_row_counts,
+                self._aug_row_dof_index,
+                state_aug._joint_tau,
+            ],
+            outputs=[self._aug_row_K],
+            device=model.device,
+        )
 
     def _stage1_joint_tau(
         self,

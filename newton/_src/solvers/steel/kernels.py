@@ -5767,6 +5767,139 @@ def eval_rigid_tau_and_augmented_drives(
     )
 
 
+_DRIVE_SATURATION_KERNEL_MODULE = _steel_module(f"{__name__}.drive_saturation")
+
+
+@wp.kernel(module=_DRIVE_SATURATION_KERNEL_MODULE, enable_backward=False)
+def saturate_augmented_drives(
+    articulation_start: wp.array[int],
+    articulation_joint_end: wp.array[int],
+    joint_type: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_q_start: wp.array[int],
+    joint_dof_dim: wp.array2d[int],
+    joint_ancestor: wp.array[int],
+    joint_child: wp.array[int],
+    body_I_s: wp.array[wp.spatial_matrix],
+    joint_S_s: wp.array[wp.spatial_vector],
+    joint_armature: wp.array[float],
+    joint_q: wp.array[float],
+    joint_qd: wp.array[float],
+    joint_damping: wp.array[float],
+    joint_target_ke: wp.array[float],
+    joint_target_kd: wp.array[float],
+    joint_target_pos: wp.array[float],
+    joint_target_q_start: wp.array[int],
+    joint_target_vel: wp.array[float],
+    joint_effort_limit: wp.array[float],
+    ordered: int,
+    max_dofs: int,
+    dt: float,
+    stiffness_theta: float,
+    articulation_active: wp.array[int],
+    row_counts: wp.array[int],
+    row_dof_index: wp.array[int],
+    tau: wp.array[float],
+    # outputs
+    row_K: wp.array[float],
+):
+    """Remove the implicit drive terms that a saturated effort limit cancels, one thread per drive row.
+
+    The augmented drive force is ``f(dv) = u - c dv`` with ``c = theta * dt * ke + kd`` and the explicit
+    force ``u``. With an effort limit ``L`` the true force is ``clamp(u - c dv, -L, L)``. Each limited drive
+    solves this clamped implicit step for its DOF alone: mass ``m`` (the joint-space diagonal with armature
+    and passive damping) and the other generalized forces ``F`` already in ``tau`` give the end force
+    ``f* = clamp((m u - c dt F) / (m + dt c), -L, L)`` and the velocity change ``dv* = dt (F + f*) / m``.
+    The drive keeps its clamped force ``f0 = clamp(u, -L, L)`` at ``dv = 0`` and its implicit slope
+    becomes the secant ``(f0 - f*) / dv*`` in ``[0, c]``. A drive that stays saturated gets a zero slope
+    and acts as a constant force ``L``. A drive that the test finds unsaturated keeps its terms unchanged.
+    A contact or limit can stop the DOF, ``dv = -qd``, which lies past ``dv*`` when the drive brakes toward
+    its target; the slope is capped at ``(L - sign(qd) f0) / |qd|`` so the force there stays within ``L``.
+    """
+    articulation, slot = wp.tid()
+    if articulation_active[articulation] == 0 or slot >= row_counts[articulation]:
+        return
+    row = articulation * max_dofs + slot
+    dof = row_dof_index[row]
+    limit = joint_effort_limit[dof]
+    ke = joint_target_ke[dof]
+    kd = joint_target_kd[dof]
+    if limit <= 0.0 or (ke <= 0.0 and kd <= 0.0) or ke * dt * dt + kd * dt <= 0.0:
+        return
+    start = articulation_start[articulation]
+    end = articulation_joint_end[articulation]
+    joint = int(-1)
+    for joint_index in range(start, end):
+        qd_start = joint_qd_start[joint_index]
+        if dof >= qd_start and dof < qd_start + joint_dof_dim[joint_index, 0] + joint_dof_dim[joint_index, 1]:
+            joint = joint_index
+    if joint < 0:
+        return
+    type = joint_type[joint]
+    if type != JointType.PRISMATIC and type != JointType.REVOLUTE and type != JointType.D6:
+        return
+    axis = dof - joint_qd_start[joint]
+    qd = joint_qd[dof]
+    target_pos = joint_target_pos[joint_target_q_start[joint] + axis]
+    u = -(
+        ke * (joint_q[joint_q_start[joint] + axis] - target_pos + stiffness_theta * dt * qd)
+        + kd * (qd - joint_target_vel[dof])
+    )
+    f0 = wp.clamp(u, -limit, limit)
+    # The other generalized forces: tau holds them plus the clamped drive force.
+    other = tau[dof] - f0
+    # |f*| <= max(|u|, |F|): no mass is needed to see that such a drive stays unsaturated.
+    if wp.abs(u) <= limit and wp.abs(other) <= limit:
+        return
+    # Joint-space diagonal S^T (sum of the subtree's spatial inertias) S, as the mass matrix has it.
+    motion = joint_S_s[dof]
+    damping_K = wp.max(joint_damping[dof], 0.0) * dt
+    mass = joint_armature[dof] + damping_K + wp.dot(motion, body_I_s[joint_child[joint]] * motion)
+    # With parent-first joint order a joint's subtree follows it; bit k marks joint + k in the subtree.
+    subtree = wp.uint64(1)
+    first = start
+    if ordered != 0:
+        first = joint + 1
+    for joint_index in range(first, end):
+        if joint_index == joint:
+            continue
+        ancestor = joint_ancestor[joint_index]
+        offset = ancestor - joint
+        inside = False
+        if ordered != 0 and joint_index - joint < 64:
+            # Parent-first: the ancestor precedes the joint, so its bit is already final.
+            if offset >= 0:
+                inside = (subtree >> wp.uint64(offset)) & wp.uint64(1) != wp.uint64(0)
+                if inside:
+                    subtree = subtree | (wp.uint64(1) << wp.uint64(joint_index - joint))
+        else:
+            for _depth in range(end - start):
+                if ancestor == joint or ancestor < start:
+                    break
+                ancestor = joint_ancestor[ancestor]
+            inside = ancestor == joint
+        if inside:
+            mass += wp.dot(motion, body_I_s[joint_child[joint_index]] * motion)
+    if mass <= 0.0:
+        return
+    c = stiffness_theta * ke * dt + kd
+    f_free = (mass * u - c * dt * other) / (mass + dt * c)
+    if wp.abs(u) <= limit and wp.abs(f_free) <= limit:
+        return
+    f_end = wp.clamp(f_free, -limit, limit)
+    dv_end = dt * (other + f_end) / mass
+    slope = float(0.0)
+    gap = f0 - f_end
+    if gap != 0.0:
+        slope = c
+        if dv_end != 0.0:
+            slope = wp.clamp(gap / dv_end, 0.0, c)
+        # A contact or limit can stop the DOF (dv = -qd), past dv*: keep the force there within the limit.
+        if qd != 0.0:
+            slope = wp.min(slope, (limit - wp.sign(qd) * f0) / wp.abs(qd))
+    row_K[row] = slope * dt + damping_K
+
+
 @wp.kernel
 def build_mass_update_mask(
     interval: int,
