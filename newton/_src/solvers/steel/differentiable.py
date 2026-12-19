@@ -5741,6 +5741,8 @@ class _GradientPool:
                 capacity=array.capacity,
                 device=self.device,
             )
+            # A tape can hold an array past its buffer set; its gradient view then keeps the pool's storage alive.
+            array.grad._ref = self.buffer
 
     def zero(self) -> None:
         self.buffer.zero_()
