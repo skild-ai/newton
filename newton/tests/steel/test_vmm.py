@@ -24,11 +24,14 @@ from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_FRICTION,
     PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT,
     PGS_LOCAL_SOLVE_OWNER_PAIR_RESIDUAL,
+    PROPAGATION_COLOR_TAIL,
 )
 from newton._src.solvers.steel.solver_steel import (
     _OVERFLOW_CAUSE_DENSE,
+    _OVERFLOW_CAUSE_PROPAGATION,
     _OVERFLOW_CAUSE_VMM_DENSE,
     _OVERFLOW_CAUSE_VMM_PATCH,
+    _OVERFLOW_CAUSE_VMM_PROP,
 )
 from newton.solvers import SolverBase, SolverSteel
 from newton.tests.steel._fixtures import _build_mixed_response_model, kernel_overrides
@@ -4783,6 +4786,543 @@ class TestSolverSteelVmm(unittest.TestCase):
             self.assertEqual(vmm_fl._vmm_mapped_dense_rows, static_aligned)
         finally:
             vmm_fl.close()
+
+    def test_vmm_prop_only_lifecycle_capture_and_rollback(self):
+        """4B-P2: prop-only VMM (dense aliased/off, MF/patches off) eager, next_step, capture, sync refusal, rollback, and dual dense+prop growth."""
+
+        def _assert_finite_bitwise_equal(a: np.ndarray, b: np.ndarray, label: str = "") -> None:
+            self.assertEqual(a.dtype, b.dtype, label)
+            self.assertEqual(a.shape, b.shape, label)
+            self.assertTrue(np.all(np.isfinite(a)), f"non-finite a ({label})")
+            self.assertTrue(np.all(np.isfinite(b)), f"non-finite b ({label})")
+            np.testing.assert_array_equal(a.view(np.uint8), b.view(np.uint8), err_msg=label)
+
+        # Single articulation + 16 free boxes on ground -> _J_world is aliased (dense VMM off), patches off,
+        # MF off (propagation active), leaving propagation as the SOLE active VMM pool.
+        worlds = 128
+        cfg = newton.ModelBuilder.ShapeConfig(mu=0.5)
+        tmpl = newton.ModelBuilder()
+        SolverSteel.register_custom_attributes(tmpl)
+        l0 = tmpl.add_link(xform=wp.transform((0.0, 0.0, 0.05), wp.quat_identity()))
+        tmpl.add_shape_box(l0, hx=0.05, hy=0.05, hz=0.05, cfg=cfg)
+        j0 = tmpl.add_joint_prismatic(-1, l0, axis=(0.0, 0.0, 1.0))
+        tmpl.add_articulation([j0])
+        for i in range(6):
+            fb = tmpl.add_body(xform=wp.transform((0.25 * (i + 1), 0.0, 0.049), wp.quat_identity()))
+            tmpl.add_shape_box(fb, hx=0.05, hy=0.05, hz=0.05, cfg=cfg)
+        tmpl.add_ground_plane(cfg=cfg)
+        b = newton.ModelBuilder()
+        SolverSteel.register_custom_attributes(b)
+        b.replicate(tmpl, copy_count=worlds, spacing=(3.0, 3.0, 0.0))
+        model = b.finalize(device=self.device)
+        pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
+        contacts = pipe.contacts()
+
+        # 128 worlds * 1536 prop rows * 6 * 4 = 4.5 MiB >= 4 MiB per buffer.
+        common = {
+            "articulated_contact_response": "propagation",
+            "solve_mode": "colored",
+            "articulation_constraint_max": 256,
+            "free_body_constraint_max": 1280,
+            "friction_anchor_beta": 0.0,
+            "iterations": 4,
+            "velocity_iterations": 0,
+            "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+            "warn_constraint_overflow": False,
+        }
+        ref = SolverSteel(model, **common, virtual_memory_buffers=False)
+        s_r0, s_r1, ctrl = model.state(), model.state(), model.control()
+        newton.eval_fk(model, s_r0.joint_q, s_r0.joint_qd, s_r0)
+        pipe.collide(s_r0, contacts)
+        ref.step(s_r0, s_r1, ctrl, contacts, 1.0 / 240.0)
+        wp.synchronize()
+        ref_p_cnt = int(np.max(ref._propagation_constraint_count.numpy()))
+        self.assertGreater(ref_p_cnt, 32, f"Expected >32 prop rows to force growth, got {ref_p_cnt}")
+
+        # 1. Prop-only eager auto growth.
+        vmm_auto = _make_vmm_solver(
+            model,
+            **common,
+            virtual_memory_buffers=True,
+            virtual_memory_growth="auto",
+            virtual_memory_initial_rows=32,
+            virtual_memory_min_worlds=0,
+        )
+        try:
+            st = vmm_auto.virtual_memory_stats()
+            self.assertFalse(st["dense_vmm_enabled"])
+            self.assertFalse(st["patch_vmm_enabled"])
+            self.assertTrue(st["prop_vmm_enabled"])
+            self.assertEqual(st["mapped_prop_rows"], 32)
+            self.assertGreater(st["prop_vmm_resident_bytes"], 0)
+            self.assertEqual(st["resident_bytes"], st["prop_vmm_resident_bytes"])
+            s_v0, s_v1 = model.state(), model.state()
+            newton.eval_fk(model, s_v0.joint_q, s_v0.joint_qd, s_v0)
+            vmm_auto.step(s_v0, s_v1, ctrl, contacts, 1.0 / 240.0)
+            wp.synchronize()
+            self.assertGreater(vmm_auto._vmm_mapped_prop_rows, 32)
+            self.assertFalse(bool(np.any(vmm_auto.constraint_overflow.numpy())))
+            _assert_finite_bitwise_equal(
+                vmm_auto._propagation_impulses.numpy(), ref._propagation_impulses.numpy(), "prop-only eager pimp"
+            )
+            _assert_finite_bitwise_equal(s_v1.body_q.numpy(), s_r1.body_q.numpy(), "prop-only eager body_q")
+            _assert_finite_bitwise_equal(s_v1.body_qd.numpy(), s_r1.body_qd.numpy(), "prop-only eager body_qd")
+        finally:
+            vmm_auto.close()
+
+        # 2. Prop-only next_step: clamped step -> overflow/VMM_PROP cause -> reset preserves demand -> grow -> ack -> parity.
+        vmm_ns = _make_vmm_solver(
+            model,
+            **common,
+            virtual_memory_buffers=True,
+            virtual_memory_growth="next_step",
+            virtual_memory_initial_rows=32,
+            virtual_memory_min_worlds=0,
+        )
+        try:
+            self.assertTrue(vmm_ns.virtual_memory_stats()["prop_vmm_enabled"])
+            s_v0, s_v1 = model.state(), model.state()
+            newton.eval_fk(model, s_v0.joint_q, s_v0.joint_qd, s_v0)
+            vmm_ns.step(s_v0, s_v1, ctrl, contacts, 1.0 / 240.0)
+            wp.synchronize()
+            self.assertEqual(vmm_ns._vmm_mapped_prop_rows, 32)
+            self.assertTrue(bool(np.any(vmm_ns.constraint_overflow.numpy())))
+            causes = vmm_ns._overflow_causes.numpy()
+            self.assertTrue(bool(np.any(causes[:, int(_OVERFLOW_CAUSE_VMM_PROP)])))
+            self.assertFalse(bool(np.any(causes[:, int(_OVERFLOW_CAUSE_PROPAGATION)])))
+            with self.assertRaisesRegex(RuntimeError, "grow propagation virtual memory"):
+                vmm_ns.check_constraint_capacity()
+            st_ns = vmm_ns.virtual_memory_stats()
+            self.assertGreaterEqual(st_ns["sticky_demand_prop"], ref_p_cnt)
+            self.assertTrue(st_ns["sticky_overflow_prop"])
+            # reset() must preserve unacknowledged prop demand & overflow.
+            vmm_ns.reset(s_v0)
+            st_after_reset = vmm_ns.virtual_memory_stats()
+            self.assertGreaterEqual(st_after_reset["sticky_demand_prop"], ref_p_cnt)
+            self.assertTrue(st_after_reset["sticky_overflow_prop"])
+            gen_before = vmm_ns.vmm_mapping_generation
+            self.assertTrue(vmm_ns.grow_virtual_memory())
+            self.assertGreater(vmm_ns.vmm_mapping_generation, gen_before)
+            self.assertGreaterEqual(vmm_ns._vmm_mapped_prop_rows, ref_p_cnt)
+            self.assertTrue(vmm_ns.acknowledge_virtual_memory_overflow())
+            self.assertFalse(vmm_ns.virtual_memory_stats()["sticky_overflow_prop"])
+            newton.eval_fk(model, s_v0.joint_q, s_v0.joint_qd, s_v0)
+            vmm_ns.step(s_v0, s_v1, ctrl, contacts, 1.0 / 240.0)
+            wp.synchronize()
+            self.assertFalse(bool(np.any(vmm_ns.constraint_overflow.numpy())))
+            _assert_finite_bitwise_equal(s_v1.body_q.numpy(), s_r1.body_q.numpy(), "next_step post-grow body_q")
+        finally:
+            vmm_ns.close()
+
+        # 3. Prop-only partial auto capture -> replay overflow -> grow -> ack -> recapture -> parity.
+        vmm_cap = _make_vmm_solver(
+            model,
+            **common,
+            virtual_memory_buffers=True,
+            virtual_memory_growth="auto",
+            virtual_memory_initial_rows=32,
+            virtual_memory_min_worlds=0,
+        )
+        try:
+            s_v0, s_v1 = model.state(), model.state()
+            newton.eval_fk(model, s_v0.joint_q, s_v0.joint_qd, s_v0)
+            with wp.ScopedCapture() as cap:
+                vmm_cap.step(s_v0, s_v1, ctrl, contacts, 1.0 / 240.0)
+            wp.capture_launch(cap.graph)
+            wp.synchronize()
+            self.assertTrue(vmm_cap.virtual_memory_stats()["sticky_overflow_prop"])
+            del cap
+            prep = vmm_cap.prepare_for_capture(margin_factor=1.5)
+            self.assertGreaterEqual(prep["prop"]["mapped"], ref_p_cnt)
+            self.assertTrue(vmm_cap.acknowledge_virtual_memory_overflow())
+            vmm_cap.reset(s_v0)
+            newton.eval_fk(model, s_v0.joint_q, s_v0.joint_qd, s_v0)
+            with wp.ScopedCapture() as cap2:
+                vmm_cap.step(s_v0, s_v1, ctrl, contacts, 1.0 / 240.0)
+            wp.capture_launch(cap2.graph)
+            wp.synchronize()
+            del cap2
+            self.assertFalse(bool(np.any(vmm_cap.constraint_overflow.numpy())))
+            _assert_finite_bitwise_equal(s_v1.body_q.numpy(), s_r1.body_q.numpy(), "recaptured prop-only body_q")
+        finally:
+            vmm_cap.close()
+
+        # 4. Prop-only sync capture refusal while partial, then full-mapping capture succeeds.
+        vmm_sync = _make_vmm_solver(
+            model,
+            **common,
+            virtual_memory_buffers=True,
+            virtual_memory_growth="sync",
+            virtual_memory_initial_rows=32,
+            virtual_memory_min_worlds=0,
+        )
+        try:
+            s_v0, s_v1 = model.state(), model.state()
+            newton.eval_fk(model, s_v0.joint_q, s_v0.joint_qd, s_v0)
+            with self.assertRaisesRegex(RuntimeError, "ensure_virtual_memory_rows"):
+                with wp.ScopedCapture():
+                    vmm_sync.step(s_v0, s_v1, ctrl, contacts, 1.0 / 240.0)
+            vmm_sync.ensure_virtual_memory_rows(full=True)
+            self.assertEqual(vmm_sync._vmm_mapped_prop_rows, vmm_sync._propagation_max_constraints)
+            with wp.ScopedCapture() as cap3:
+                vmm_sync.step(s_v0, s_v1, ctrl, contacts, 1.0 / 240.0)
+            wp.capture_launch(cap3.graph)
+            wp.synchronize()
+            del cap3
+            _assert_finite_bitwise_equal(s_v1.body_q.numpy(), s_r1.body_q.numpy(), "sync full-mapped body_q")
+        finally:
+            vmm_sync.close()
+
+        # 5. Fault-injected partial init rollback: 3rd CudaVmmBuffer fails -> first 2 closed cleanly.
+        orig_vmm_buf = _vmm.CudaVmmBuffer
+        created: list[_vmm.CudaVmmBuffer] = []
+
+        def _failing_buf(*args, **kwargs):
+            if len(created) == 2:
+                raise RuntimeError("injected prop init failure")
+            buf = orig_vmm_buf(*args, **kwargs)
+            created.append(buf)
+            return buf
+
+        with mock.patch.object(_vmm, "CudaVmmBuffer", side_effect=_failing_buf):
+            with self.assertRaisesRegex(RuntimeError, "injected prop init failure"):
+                _make_vmm_solver(
+                    model,
+                    **common,
+                    virtual_memory_buffers=True,
+                    virtual_memory_initial_rows=32,
+                    virtual_memory_min_worlds=0,
+                )
+        self.assertEqual(len(created), 2)
+        self.assertTrue(all(buf._closed for buf in created))
+
+    def test_vmm_prop_whole_group_rejection_connects_and_status(self):
+        """4B-P2: 0-row/3-row/overflowing worlds, connect-only eager & overflow, unit_max<rows exclusion, and hard vs mapping status."""
+        worlds = 128
+        cfg = newton.ModelBuilder.ShapeConfig(mu=0.5)
+        b = newton.ModelBuilder()
+        SolverSteel.register_custom_attributes(b)
+        for w_idx in range(worlds):
+            b.begin_world()
+            # 1-link articulation in the air (no contacts).
+            l0 = b.add_link(xform=wp.transform((0.0, 0.0, 2.0), wp.quat_identity()))
+            j0 = b.add_joint_prismatic(-1, l0, axis=(0.0, 0.0, 1.0))
+            b.add_articulation([j0])
+            if w_idx == 0:
+                pass  # 0-row empty world
+            elif w_idx == 1:
+                # 1 sphere on ground -> exactly 3 propagation rows (normal + 2 friction).
+                fb = b.add_body(xform=wp.transform((0.3, 0.0, 0.049), wp.quat_identity()))
+                b.add_shape_sphere(fb, radius=0.05, cfg=cfg)
+            elif w_idx == 2:
+                # 6 boxes on ground -> > 32 rows (overflows 32-row mapping).
+                for k in range(6):
+                    fb = b.add_body(xform=wp.transform((0.25 * (k + 1), 0.0, 0.049), wp.quat_identity()))
+                    b.add_shape_box(fb, hx=0.05, hy=0.05, hz=0.05, cfg=cfg)
+            b.add_ground_plane(cfg=cfg)
+            b.end_world()
+        model = b.finalize(device=self.device)
+        pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
+        contacts = pipe.contacts()
+        s0, s1, ctrl = model.state(), model.state(), model.control()
+        newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+        pipe.collide(s0, contacts)
+
+        # 1. Exact finalization min(raw, first_rejected, cap) across 0-row, 3-row, and overflowing worlds (unordered & ordered).
+        for det in (wp.DeterministicMode.NONE, wp.DeterministicMode.RUN_TO_RUN):
+            vmm = _make_vmm_solver(
+                model,
+                articulated_contact_response="propagation",
+                solve_mode="colored",
+                articulation_constraint_max=256,
+                free_body_constraint_max=1280,
+                friction_anchor_beta=0.0,
+                iterations=2,
+                velocity_iterations=0,
+                deterministic=det,
+                warn_constraint_overflow=False,
+                virtual_memory_buffers=True,
+                virtual_memory_growth="next_step",
+                virtual_memory_initial_rows=32,
+                virtual_memory_min_worlds=0,
+            )
+            try:
+                self.assertTrue(vmm.virtual_memory_stats()["prop_vmm_enabled"])
+                vmm.step(s0, s1, ctrl, contacts, 1.0 / 240.0)
+                wp.synchronize()
+                cnt = vmm._propagation_constraint_count.numpy()
+                self.assertEqual(int(cnt[0]), 0, f"Empty world must finalize to 0 ({det})")
+                self.assertEqual(int(cnt[1]), 3, f"3-row world must finalize to 3 ({det})")
+                self.assertGreater(int(cnt[2]), 0)
+                self.assertLessEqual(int(cnt[2]), 32)
+                # Verify sum(accepted unit widths) == finalized _propagation_constraint_count[w] after recoloring.
+                entries = PROPAGATION_COLOR_TAIL + 2
+                offs = vmm._color_world_offsets.numpy().reshape(worlds, entries)
+                u_len = vmm._color_unit_len.numpy().reshape(worlds, vmm._propagation_unit_max)
+                for w_chk in (0, 1, 2):
+                    n_units = int(offs[w_chk, -1])
+                    self.assertEqual(int(np.sum(u_len[w_chk, :n_units])), int(cnt[w_chk]))
+                # Verify mapping-only loss sets _OVERFLOW_CAUSE_VMM_PROP and NOT _OVERFLOW_CAUSE_PROPAGATION.
+                ovf = vmm.constraint_overflow.numpy()
+                self.assertFalse(bool(ovf[0]))
+                self.assertFalse(bool(ovf[1]))
+                self.assertTrue(bool(ovf[2]))
+                causes = vmm._overflow_causes.numpy()
+                self.assertEqual(int(causes[2, int(_OVERFLOW_CAUSE_VMM_PROP)]), 1)
+                self.assertEqual(int(causes[2, int(_OVERFLOW_CAUSE_PROPAGATION)]), 0)
+            finally:
+                vmm.close()
+
+        # 2. Colored tight unit_max < rows exclusion (propagation_contact_max=16 < 1536).
+        vmm_tight = _make_vmm_solver(
+            model,
+            articulated_contact_response="propagation",
+            solve_mode="colored",
+            articulation_constraint_max=256,
+            free_body_constraint_max=1280,
+            propagation_contact_max=16,
+            friction_anchor_beta=0.0,
+            virtual_memory_buffers=True,
+            virtual_memory_initial_rows=32,
+            virtual_memory_min_worlds=0,
+        )
+        try:
+            self.assertFalse(vmm_tight.virtual_memory_stats()["prop_vmm_enabled"])
+        finally:
+            vmm_tight.close()
+
+        # 3. Connect-only no-contact eager growth + connect overflow with atomic full-width dropped rows.
+        b_c = newton.ModelBuilder()
+        SolverSteel.register_custom_attributes(b_c)
+        for w_idx in range(worlds):
+            b_c.begin_world()
+            la = b_c.add_link(xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()))
+            lb = b_c.add_link(xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()))
+            ja = b_c.add_joint_prismatic(-1, la, axis=(1.0, 0.0, 0.0))
+            jb = b_c.add_joint_prismatic(-1, lb, axis=(0.0, 1.0, 0.0))
+            b_c.add_articulation([ja])
+            b_c.add_articulation([jb])
+            n_conn = 12 if w_idx == 0 else 1  # 12 * 3 = 36 > 32 rows in world 0
+            for _ in range(n_conn):
+                b_c.add_joint_distance(la, lb, min_distance=0.0, max_distance=0.0)
+            b_c.end_world()
+        m_c = b_c.finalize(device=self.device)
+        sc0, sc1, ctrl_c = m_c.state(), m_c.state(), m_c.control()
+        newton.eval_fk(m_c, sc0.joint_q, sc0.joint_qd, sc0)
+        # Eager auto with contacts=None must grow before connect rows are written.
+        vmm_ce = _make_vmm_solver(
+            m_c,
+            articulated_contact_response="propagation",
+            solve_mode="colored",
+            articulation_constraint_max=256,
+            free_body_constraint_max=1280,
+            friction_anchor_beta=0.0,
+            iterations=2,
+            velocity_iterations=0,
+            warn_constraint_overflow=False,
+            virtual_memory_buffers=True,
+            virtual_memory_growth="auto",
+            virtual_memory_initial_rows=32,
+            virtual_memory_min_worlds=0,
+        )
+        try:
+            self.assertTrue(vmm_ce.virtual_memory_stats()["prop_vmm_enabled"])
+            self.assertEqual(vmm_ce._vmm_mapped_prop_rows, 32)
+            vmm_ce.step(sc0, sc1, ctrl_c, None, 1.0 / 240.0)
+            wp.synchronize()
+            self.assertGreater(vmm_ce._vmm_mapped_prop_rows, 32)
+            self.assertFalse(bool(np.any(vmm_ce.constraint_overflow.numpy())))
+        finally:
+            vmm_ce.close()
+        # next_step with contacts=None must clamp at 32 and record full dropped connect width (> 1).
+        vmm_cn = _make_vmm_solver(
+            m_c,
+            articulated_contact_response="propagation",
+            solve_mode="colored",
+            articulation_constraint_max=256,
+            free_body_constraint_max=1280,
+            friction_anchor_beta=0.0,
+            iterations=2,
+            velocity_iterations=0,
+            warn_constraint_overflow=False,
+            virtual_memory_buffers=True,
+            virtual_memory_growth="next_step",
+            virtual_memory_initial_rows=32,
+            virtual_memory_min_worlds=0,
+        )
+        try:
+            vmm_cn.step(sc0, sc1, ctrl_c, None, 1.0 / 240.0)
+            wp.synchronize()
+            self.assertTrue(bool(vmm_cn.constraint_overflow.numpy()[0]))
+            self.assertGreater(int(vmm_cn._row_dropped_propagation.numpy()[0]), 0)
+            self.assertEqual(int(vmm_cn._overflow_causes.numpy()[0, int(_OVERFLOW_CAUSE_VMM_PROP)]), 1)
+            self.assertEqual(int(vmm_cn._overflow_causes.numpy()[0, int(_OVERFLOW_CAUSE_PROPAGATION)]), 0)
+        finally:
+            vmm_cn.close()
+
+    def test_vmm_prop_all_native_kernel_variants(self):
+        """4B-P2: all 7 native propagation kernel families (reference, packed, staged, prefetched+torsion, block float2, serial+torsion, serial_units) with both layouts in one process."""
+
+        def _assert_finite_bitwise_equal(a: np.ndarray, b: np.ndarray, label: str = "") -> None:
+            self.assertEqual(a.dtype, b.dtype, label)
+            self.assertEqual(a.shape, b.shape, label)
+            self.assertTrue(np.all(np.isfinite(a)), f"non-finite a ({label})")
+            self.assertTrue(np.all(np.isfinite(b)), f"non-finite b ({label})")
+            np.testing.assert_array_equal(a.view(np.uint8), b.view(np.uint8), err_msg=label)
+
+        # Distinguishable worlds (different box counts & initial heights) with 128 worlds * 1536 rows -> >= 4 MiB.
+        worlds = 128
+        cfg = newton.ModelBuilder.ShapeConfig(mu=0.5)
+        attrs = {"steel:min_torsional_patch_radius": 0.04}
+        for use_torsion, variants in (
+            (
+                False,
+                [
+                    ("colored_ref", "colored", {"colored_prefetch": False, "colored_straight_line": False}),
+                    ("colored_packed", "colored", {"colored_packed": True, "colored_prefetch": True}),
+                    ("colored_staged", "colored", {"colored_staged": True, "colored_prefetch": True}),
+                    ("colored_default", "colored", {}),
+                    ("serial_units", "serial", {"propagation_serial_units": True}),
+                ],
+            ),
+            (
+                True,
+                [
+                    ("colored_torsion", "colored", {}),
+                    ("serial_torsion", "serial", {}),
+                ],
+            ),
+        ):
+            b = newton.ModelBuilder()
+            SolverSteel.register_custom_attributes(b)
+            for w_idx in range(worlds):
+                b.begin_world()
+                l0 = b.add_link(xform=wp.transform((0.0, 0.0, 0.049), wp.quat_identity()))
+                b.add_shape_box(
+                    l0, hx=0.05, hy=0.05, hz=0.05, cfg=cfg, custom_attributes=attrs if use_torsion else None
+                )
+                j0 = b.add_joint_prismatic(-1, l0, axis=(0.0, 0.0, 1.0))
+                b.add_articulation([j0])
+                n_boxes = 2 + (w_idx % 3)
+                for k in range(n_boxes):
+                    fb = b.add_body(xform=wp.transform((0.25 * (k + 1), 0.0, 0.049), wp.quat_identity()))
+                    b.add_shape_box(
+                        fb, hx=0.05, hy=0.05, hz=0.05, cfg=cfg, custom_attributes=attrs if use_torsion else None
+                    )
+                b.add_ground_plane(cfg=cfg)
+                b.end_world()
+            model = b.finalize(device=self.device)
+            model.shape_material_friction_mode.fill_(
+                int(newton.ShapeFrictionMode.SLIDING_TORSIONAL if use_torsion else newton.ShapeFrictionMode.SLIDING)
+            )
+            pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
+            contacts = pipe.contacts()
+            for name, solve_mode, ov in variants:
+                common = {
+                    "articulated_contact_response": "propagation",
+                    "solve_mode": solve_mode,
+                    "articulation_constraint_max": 256,
+                    "free_body_constraint_max": 1280,
+                    "contact_torsion_device": use_torsion,
+                    "friction_anchor_beta": 0.0,
+                    "iterations": 4,
+                    "velocity_iterations": 0,
+                    "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+                    "warn_constraint_overflow": False,
+                }
+                with kernel_overrides(ov):
+                    ref = SolverSteel(model, **common, virtual_memory_buffers=False)
+                with kernel_overrides(ov):
+                    vmm = _make_vmm_solver(
+                        model,
+                        **common,
+                        virtual_memory_buffers=True,
+                        virtual_memory_initial_rows=32,
+                        virtual_memory_min_worlds=0,
+                    )
+                try:
+                    self.assertTrue(vmm.virtual_memory_stats()["prop_vmm_enabled"], f"{name}: prop VMM not enabled")
+                    if name == "serial_units":
+                        self.assertIsNotNone(vmm._pgs_solve_propagation_units_kernel, "serial_units kernel not built")
+                    if name in ("colored_packed", "colored_staged"):
+                        self.assertIsNotNone(vmm._color_unit_payload, f"{name}: payload pack not active")
+                    s_r0, s_r1, ctrl = model.state(), model.state(), model.control()
+                    s_v0, s_v1 = model.state(), model.state()
+                    newton.eval_fk(model, s_r0.joint_q, s_r0.joint_qd, s_r0)
+                    newton.eval_fk(model, s_v0.joint_q, s_v0.joint_qd, s_v0)
+                    pipe.collide(s_r0, contacts)
+                    ref.step(s_r0, s_r1, ctrl, contacts, 1.0 / 240.0)
+                    vmm.step(s_v0, s_v1, ctrl, contacts, 1.0 / 240.0)
+                    wp.synchronize()
+                    _assert_finite_bitwise_equal(
+                        vmm._propagation_impulses.numpy(), ref._propagation_impulses.numpy(), f"{name} pimp"
+                    )
+                    _assert_finite_bitwise_equal(s_v1.body_q.numpy(), s_r1.body_q.numpy(), f"{name} body_q")
+                    _assert_finite_bitwise_equal(s_v1.body_qd.numpy(), s_r1.body_qd.numpy(), f"{name} body_qd")
+                finally:
+                    vmm.close()
+
+        # Colored block (float2*) kernel: exceed warp staging shared-memory budget with many bodies per world.
+        b_blk = newton.ModelBuilder()
+        SolverSteel.register_custom_attributes(b_blk)
+        tmpl_blk = newton.ModelBuilder()
+        SolverSteel.register_custom_attributes(tmpl_blk)
+        prev = -1
+        js = []
+        for idx in range(4):
+            lk = tmpl_blk.add_link(xform=wp.transform((0.0, 0.0, 0.049 + 0.1 * idx), wp.quat_identity()))
+            if idx == 0:
+                tmpl_blk.add_shape_box(lk, hx=0.05, hy=0.05, hz=0.05, cfg=cfg)
+            js.append(tmpl_blk.add_joint_prismatic(prev, lk, axis=(0.0, 0.0, 1.0)))
+            prev = lk
+        tmpl_blk.add_articulation(js)
+        # 180 free bodies per world -> bodies * 2 * 48 = 17,280 > _COLORED_STAGING_BYTES -> selects block kernel!
+        for k in range(180):
+            z = 0.049 if k < 4 else 1.5 + 0.2 * (k % 10)
+            fb = tmpl_blk.add_body(xform=wp.transform((0.25 * (k % 18), 0.25 * (k // 18), z), wp.quat_identity()))
+            tmpl_blk.add_shape_box(fb, hx=0.05, hy=0.05, hz=0.05, cfg=cfg)
+        tmpl_blk.add_ground_plane(cfg=cfg)
+        b_blk.replicate(tmpl_blk, copy_count=128, spacing=(8.0, 8.0, 0.0))
+        m_blk = b_blk.finalize(device=self.device)
+        p_blk = newton.CollisionPipeline(m_blk, include_static_kinematic_pairs=False)
+        c_blk = p_blk.contacts()
+        common_blk = {
+            "articulated_contact_response": "propagation",
+            "solve_mode": "colored",
+            "articulation_constraint_max": 256,
+            "free_body_constraint_max": 1280,
+            "friction_anchor_beta": 0.0,
+            "iterations": 3,
+            "velocity_iterations": 0,
+            "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+            "warn_constraint_overflow": False,
+        }
+        ref_blk = SolverSteel(m_blk, **common_blk, virtual_memory_buffers=False)
+        vmm_blk = _make_vmm_solver(
+            m_blk,
+            **common_blk,
+            virtual_memory_buffers=True,
+            virtual_memory_initial_rows=32,
+            virtual_memory_min_worlds=0,
+        )
+        try:
+            self.assertTrue(vmm_blk.virtual_memory_stats()["prop_vmm_enabled"])
+            self.assertIsNotNone(vmm_blk._pgs_solve_propagation_colored_block_kernel, "Expected block float2* kernel")
+            sb_r0, sb_r1, ctrl_b = m_blk.state(), m_blk.state(), m_blk.control()
+            sb_v0, sb_v1 = m_blk.state(), m_blk.state()
+            newton.eval_fk(m_blk, sb_r0.joint_q, sb_r0.joint_qd, sb_r0)
+            newton.eval_fk(m_blk, sb_v0.joint_q, sb_v0.joint_qd, sb_v0)
+            p_blk.collide(sb_r0, c_blk)
+            ref_blk.step(sb_r0, sb_r1, ctrl_b, c_blk, 1.0 / 240.0)
+            vmm_blk.step(sb_v0, sb_v1, ctrl_b, c_blk, 1.0 / 240.0)
+            wp.synchronize()
+            _assert_finite_bitwise_equal(
+                vmm_blk._propagation_impulses.numpy(), ref_blk._propagation_impulses.numpy(), "colored_block pimp"
+            )
+            _assert_finite_bitwise_equal(sb_v1.body_q.numpy(), sb_r1.body_q.numpy(), "colored_block body_q")
+            _assert_finite_bitwise_equal(sb_v1.body_qd.numpy(), sb_r1.body_qd.numpy(), "colored_block body_qd")
+        finally:
+            vmm_blk.close()
 
 
 if __name__ == "__main__":

@@ -345,7 +345,8 @@ _OVERFLOW_CAUSE_VMM_PATCH = wp.constant(6)
 _OVERFLOW_CAUSE_VMM_MF = wp.constant(7)
 _OVERFLOW_CAUSE_VMM_DENSE = wp.constant(8)
 _OVERFLOW_CAUSE_CONTACT_VIEW = wp.constant(9)
-_OVERFLOW_CAUSE_COUNT = 10
+_OVERFLOW_CAUSE_VMM_PROP = wp.constant(10)
+_OVERFLOW_CAUSE_COUNT = 11
 
 
 # How a contact pair combines its two shapes' friction or restitution coefficients; PhysX's combine modes.
@@ -13664,12 +13665,17 @@ def reserve_propagation_connect_rows(
     propagation_slot_counter: wp.array[int],
     # outputs
     contact_slot: wp.array[int],
+    first_rejected_slot: wp.array[int],
+    row_dropped: wp.array[int],
 ):
     """Reserve each closure's rows on its world's propagation slot counter."""
     k = wp.tid()
+    world = connect_world[k]
     rows = connect_rows[k]
-    slot = wp.atomic_add(propagation_slot_counter, connect_world[k], rows)
+    slot = wp.atomic_add(propagation_slot_counter, world, rows)
     if slot + rows > propagation_max_constraints:
+        wp.atomic_min(first_rejected_slot, world, slot)
+        wp.atomic_add(row_dropped, world, rows)
         slot = -1
     contact_slot[virtual_base + k] = slot
 
@@ -13734,6 +13740,8 @@ def reserve_propagation_connect_rows_ordered(
     propagation_slot_counter: wp.array[int],
     # outputs
     contact_slot: wp.array[int],
+    first_rejected_slot: wp.array[int],
+    row_dropped: wp.array[int],
 ):
     """Reserve each closure's rows at a fixed offset after its world's earlier closures, in closure order.
 
@@ -13741,9 +13749,12 @@ def reserve_propagation_connect_rows_ordered(
     world's counter first. :func:`advance_propagation_connect_counter` then moves the counters past the closures.
     """
     k = wp.tid()
+    world = connect_world[k]
     rows = connect_rows[k]
-    slot = propagation_slot_counter[connect_world[k]] + connect_row_offset[k]
+    slot = propagation_slot_counter[world] + connect_row_offset[k]
     if slot + rows > propagation_max_constraints:
+        wp.atomic_min(first_rejected_slot, world, slot)
+        wp.atomic_add(row_dropped, world, rows)
         slot = -1
     contact_slot[virtual_base + k] = slot
 
