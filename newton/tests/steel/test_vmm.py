@@ -5639,7 +5639,14 @@ class TestSolverSteelVmm(unittest.TestCase):
         for w_idx in range(worlds):
             b_ang.begin_world()
             l0 = b_ang.add_link(xform=wp.transform((0.0, 0.0, 2.0), wp.quat_identity()))
-            b_ang.add_shape_box(l0, hx=0.05, hy=0.05, hz=0.05, cfg=cfg_ang)
+            b_ang.add_shape_box(
+                l0,
+                hx=0.05,
+                hy=0.05,
+                hz=0.05,
+                cfg=cfg_ang,
+                custom_attributes={"steel:min_torsional_patch_radius": 0.04},
+            )
             j0 = b_ang.add_joint_prismatic(-1, l0, axis=(0.0, 0.0, 1.0))
             b_ang.add_articulation([j0])
             # 3 spheres on ground -> 3 * 6 = 18 rows, or 6 spheres -> 36 > 32 rows (forces growth from 32).
@@ -5650,10 +5657,10 @@ class TestSolverSteelVmm(unittest.TestCase):
             b_ang.add_ground_plane(cfg=cfg_ang)
             b_ang.end_world()
         m_ang = b_ang.finalize(device=self.device)
-        # Set SLIDING_TORSIONAL_ROLLING only on free spheres (keep articulated box & ground SLIDING to avoid NewtonWarning).
+        # Set SLIDING_TORSIONAL_ROLLING on spheres and articulated box (with min_torsional_patch_radius & articulated_rolling_friction=True).
         stypes_ang = m_ang.shape_type.numpy()
         fmodes_ang = np.where(
-            stypes_ang == int(newton.GeoType.SPHERE),
+            np.isin(stypes_ang, [int(newton.GeoType.SPHERE), int(newton.GeoType.BOX)]),
             int(newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING),
             int(newton.ShapeFrictionMode.SLIDING),
         ).astype(np.int32)
@@ -5664,6 +5671,8 @@ class TestSolverSteelVmm(unittest.TestCase):
             common_ang = {
                 "articulated_contact_response": "propagation",
                 "solve_mode": solve_mode,
+                "articulated_rolling_friction": True,
+                "contact_torsion_device": True,
                 "articulation_constraint_max": 32,
                 "free_body_constraint_max": 1504,
                 "friction_anchor_beta": 0.0,
