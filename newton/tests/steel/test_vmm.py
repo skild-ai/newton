@@ -5216,6 +5216,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             solve_mode="colored",
             articulation_constraint_max=16,
             free_body_constraint_max=16,
+            propagation_constraint_max=32,
             friction_anchor_beta=0.0,
             iterations=2,
             velocity_iterations=0,
@@ -5645,7 +5646,14 @@ class TestSolverSteelVmm(unittest.TestCase):
             b_ang.add_ground_plane(cfg=cfg_ang)
             b_ang.end_world()
         m_ang = b_ang.finalize(device=self.device)
-        m_ang.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING))
+        # Set SLIDING_TORSIONAL_ROLLING only on free spheres & ground (keep articulated box SLIDING to avoid NewtonWarning).
+        stypes_ang = m_ang.shape_type.numpy()
+        fmodes_ang = np.where(
+            np.isin(stypes_ang, [int(newton.GeoType.SPHERE), int(newton.GeoType.PLANE)]),
+            int(newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING),
+            int(newton.ShapeFrictionMode.SLIDING),
+        ).astype(np.int32)
+        wp.copy(m_ang.shape_material_friction_mode, wp.array(fmodes_ang, dtype=wp.int32, device=self.device))
         p_ang = newton.CollisionPipeline(m_ang, include_static_kinematic_pairs=False)
         c_ang = p_ang.contacts()
         for solve_mode in ("serial", "colored"):
