@@ -2200,10 +2200,15 @@ class CollisionPipeline:
             soft_contact_gap: Detection-only distance [m] added to the
                 per-particle radius for particle-shape (soft) contact queries.
                 Defaults to 0.01.
-            soft_contact_shapes_fixed: Pair particles only with the shapes that have
-                :attr:`~newton.ShapeFlags.COLLIDE_PARTICLES` at construction. Setting the flag on
-                another shape later has no effect. Saves the candidate pairs of shapes that never
-                touch particles, such as robot collision hulls in a cloth scene.
+            soft_contact_shapes_fixed: Fix the set of shapes that particles are paired with to the
+                shapes that have :attr:`~newton.ShapeFlags.COLLIDE_PARTICLES` when this pipeline is
+                constructed. By default every shape is paired and the flag is checked at each
+                collision, so it can be set later. With this option, setting the flag on another
+                shape later has no effect; clearing it still disables that shape's contacts. Applies
+                to the particle pairs and to the full-surface edge and face pairs. Saves the
+                candidate pairs, launch threads and default contact capacity of shapes that never
+                touch particles, such as the collision shapes of a robot next to cloth. Defaults to
+                False.
             enable_rigid_soft_full_surface_contact: Generate soft contacts over the full soft-mesh
                 surface -- the edges and triangle interiors -- against rigid surfaces, in addition to
                 the per-vertex (particle) contacts. Catches rigid features that pass between soft
@@ -2239,8 +2244,9 @@ class CollisionPipeline:
                 :meth:`Mesh.build_sdf`, which requires a CUDA device. Every mesh with a volume
                 SDF is selected, and :attr:`~newton.ShapeFlags.COLLIDE_PARTICLES` is honored at
                 each collision, so such a mesh adds candidate pairs and default contact capacity
-                even while that flag is clear. A mesh without one that collides with particles at
-                construction keeps ``"bvh"`` contacts, and a warning lists such meshes. With a
+                even while that flag is clear, unless ``soft_contact_shapes_fixed`` is set. A mesh
+                without one that collides with particles at construction keeps ``"bvh"``
+                contacts, and a warning lists such meshes. With a
                 nonuniform shape scale, bake that same scale into the SDF
                 (``Mesh.build_sdf(scale=...)``) for correct depth and direction deep inside the
                 mesh; an SDF baked with another scale does not match the shape. The
@@ -3142,7 +3148,7 @@ class CollisionPipeline:
                 # SDF contacts need no BVH topology precompute, so every mesh with a volume SDF
                 # uses them and the kernels honor COLLIDE_PARTICLES at each collide, as for
                 # analytic shapes. Meshes that never collide with particles still cost candidate
-                # pairs, replay slots, and default contact capacity.
+                # pairs, replay slots, and default contact capacity unless soft_contact_shapes_fixed.
                 sdf_mesh_mask = is_mesh & _shape_volume_sdf_mask(model)
                 mesh_mask = mesh_mask & ~sdf_mesh_mask
                 _warn_mesh_sdf_backend_fallbacks(model, mesh_mask)
@@ -3452,7 +3458,8 @@ class CollisionPipeline:
         edge/face headroom when ``enable_rigid_soft_full_surface_contact`` is set. With that
         flag, mesh and convex-mesh shapes are excluded here: their particle contacts come from
         the full-surface mesh pass, or from the volume-SDF vertex pass for meshes selected by
-        ``rigid_soft_full_surface_mesh_backend="sdf"``.
+        ``rigid_soft_full_surface_mesh_backend="sdf"``. With ``soft_contact_shapes_fixed``, only
+        shapes that had :attr:`~newton.ShapeFlags.COLLIDE_PARTICLES` at construction are counted.
         """
         return self._soft_contact_pair_count
 

@@ -2653,30 +2653,47 @@ class TestParticleShapeContacts(unittest.TestCase):
         self.assertEqual(contacts.soft_contact_count.numpy()[0], 1)
 
     def test_soft_contact_shapes_fixed_prunes_pairs(self):
-        # With the shapes fixed at construction, only the particle-colliding shapes are paired, and the
-        # contacts match the default pipeline's.
+        # Fixed shapes pair particles only with the shapes that collide with particles at construction.
         builder = newton.ModelBuilder()
-        builder.add_ground_plane()
+        ground = builder.add_ground_plane()
         no_particles = newton.ModelBuilder.ShapeConfig(has_particle_collision=False)
-        for x in (0.5, 1.0, 1.5):
+        # The first box touches particle 1; the others are far from both particles.
+        boxes = [
             builder.add_shape_box(
-                body=-1, xform=wp.transform((x, 0.0, 0.5), wp.quat_identity()), hx=0.1, hy=0.1, hz=0.1, cfg=no_particles
+                body=-1, xform=wp.transform((x, 0.0, z), wp.quat_identity()), hx=0.1, hy=0.1, hz=0.1, cfg=no_particles
             )
+            for x, z in ((0.5, 0.15), (1.0, 0.5), (1.5, 0.5))
+        ]
         builder.add_particle(pos=wp.vec3(0.0, 0.0, 0.05), vel=wp.vec3(0.0, 0.0, 0.0), mass=1.0)
-        builder.add_particle(pos=wp.vec3(0.2, 0.0, 0.05), vel=wp.vec3(0.0, 0.0, 0.0), mass=1.0)
+        builder.add_particle(pos=wp.vec3(0.5, 0.0, 0.05), vel=wp.vec3(0.0, 0.0, 0.0), mass=1.0)
         model = builder.finalize(device="cpu")
         default = newton.CollisionPipeline(model, broad_phase="nxn")
         fixed = newton.CollisionPipeline(model, broad_phase="nxn", soft_contact_shapes_fixed=True)
 
         self.assertEqual(default.soft_contact_pair_count, 8)
         self.assertEqual(fixed.soft_contact_pair_count, 2)
+        self.assertEqual(fixed.soft_contact_max, 2)
+        self.assertEqual({int(s) for s in fixed.soft_rigid_contact_pairs.numpy()[:, 1]}, {ground})
         self._assert_pairs_valid(model, fixed)
-        counts = []
-        for pipeline in (default, fixed):
-            contacts = pipeline.contacts()
-            pipeline.collide(model.state(), contacts)
-            counts.append(int(contacts.soft_contact_count.numpy()[0]))
-        self.assertEqual(counts, [2, 2])
+
+        def contact_counts():
+            counts = []
+            for pipeline in (default, fixed):
+                contacts = pipeline.contacts()
+                pipeline.collide(model.state(), contacts)
+                counts.append(int(contacts.soft_contact_count.numpy()[0]))
+            return counts
+
+        self.assertEqual(contact_counts(), [2, 2])
+        # Enabling particle collision on the touching box later reaches only the default pipeline.
+        flags = model.shape_flags.numpy()
+        flags[boxes[0]] |= int(ShapeFlags.COLLIDE_PARTICLES)
+        model.shape_flags.assign(flags)
+        self.assertEqual(contact_counts(), [3, 2])
+        # Disabling it on the ground later reaches both.
+        flags[ground] &= ~int(ShapeFlags.COLLIDE_PARTICLES)
+        model.shape_flags.assign(flags)
+        self.assertEqual(contact_counts(), [1, 0])
 
     def test_soft_contacts_track_runtime_flag_changes(self):
         # Regression: pairs are precomputed once, so a particle activated *after* the pipeline is built
@@ -7326,6 +7343,44 @@ def test_full_surface_supports_finite_plane(test, device):
     test.assertIn(plane, face_shapes)
 
 
+def test_full_surface_soft_contact_shapes_fixed(test, device):
+    """Fixed soft-contact shapes also prune the full-surface edge and face pairs."""
+    builder = newton.ModelBuilder()
+    box = builder.add_shape_box(body=-1, hx=0.5, hy=0.5, hz=0.5)
+    far_box = builder.add_shape_box(
+        body=-1,
+        xform=wp.transform((3.0, 0.0, 0.0), wp.quat_identity()),
+        hx=0.5,
+        hy=0.5,
+        hz=0.5,
+        cfg=newton.ModelBuilder.ShapeConfig(has_particle_collision=False),
+    )
+    _add_soft_triangle_with_edges(builder, [(-0.2, -0.2, 0.505), (0.2, -0.2, 0.505), (0.0, 0.2, 0.505)])
+    model = builder.finalize(device=device)
+
+    counts = []
+    for fixed in (False, True):
+        pipeline = newton.CollisionPipeline(
+            model,
+            broad_phase="nxn",
+            soft_contact_gap=0.1,
+            enable_rigid_soft_full_surface_contact=True,
+            soft_contact_shapes_fixed=fixed,
+        )
+        want = {box} if fixed else {box, far_box}
+        for pairs in (
+            pipeline.soft_rigid_contact_pairs,
+            pipeline.soft_edge_rigid_pairs,
+            pipeline.soft_face_rigid_pairs,
+        ):
+            test.assertEqual({int(s) for s in pairs.numpy()[:, 1]}, want)
+        contacts = pipeline.contacts()
+        pipeline.collide(model.state(), contacts)
+        counts.append(int(contacts.soft_contact_count.numpy()[0]))
+    test.assertGreater(counts[0], 0)
+    test.assertEqual(counts[0], counts[1])
+
+
 def test_full_surface_supports_heightfield(test, device):
     """A heightfield participates in exact full-surface face contact generation."""
     builder = newton.ModelBuilder()
@@ -7551,6 +7606,7 @@ for _name, _fn in (
     ("test_collide_syncs_full_surface_marker", test_collide_syncs_full_surface_marker),
     ("test_full_surface_supports_finite_plane", test_full_surface_supports_finite_plane),
     ("test_full_surface_supports_heightfield", test_full_surface_supports_heightfield),
+    ("test_full_surface_soft_contact_shapes_fixed", test_full_surface_soft_contact_shapes_fixed),
     ("test_full_surface_allows_infinite_plane", test_full_surface_allows_infinite_plane),
     ("test_eval_shape_sdf_barrel_cylinder", test_eval_shape_sdf_barrel_cylinder),
 ):

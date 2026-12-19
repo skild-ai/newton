@@ -1,1 +1,1 @@
-Add `CollisionPipeline(soft_contact_shapes_fixed=True)`, which pairs particles only with the shapes that have `ShapeFlags.COLLIDE_PARTICLES` at construction, so shapes that never touch particles cost no soft-contact candidates.
+Add `CollisionPipeline(soft_contact_shapes_fixed=True)`, which pairs particles only with the shapes that have `ShapeFlags.COLLIDE_PARTICLES` when the pipeline is constructed, so shapes that never touch particles cost no soft-contact candidates.
