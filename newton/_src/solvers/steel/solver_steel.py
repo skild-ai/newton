@@ -85,6 +85,13 @@ from .contact_torsion import (
 )
 from .contact_unit_sweep import ContactUnitSweep
 from .cpu_fallback import pgs_solve_mf_gs_cpu, pgs_solve_propagation_contact_cpu, reject_cpu_unsupported_features
+from .differentiable import (
+    DifferentiableDiagnostics,
+    DifferentiableOptions,
+    DifferentiableStep,
+    validate_differentiable_model,
+    validate_differentiable_options,
+)
 from .friction import FRICTION_PAIR_CUDA, PATCH_ELLIPSOID_CUDA, coupled_contact_cuda
 from .friction_patches import _FrictionPatchState, finish_patch_impulses, link_patch_rows, seed_patch_impulses
 from .immediate_block import ImmediateBlock
@@ -360,7 +367,7 @@ from .sparse_mass_matrix import (
 )
 from .sparse_pgs import _get_pgs_solve_sparse_kernel
 
-# SolverSteel rejects models with ``requires_grad``, so no kernel needs an adjoint.
+# Only the differentiable step needs adjoints, and it rebuilds the kernels it records with them.
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 
 _SMALL_DOF_THRESHOLD_DEFAULT = 12
@@ -2199,6 +2206,20 @@ class _FrictionGapOption(_StepOption):
         super().__set__(instance, value)
 
 
+class SteelStepHistory:
+    """Buffers of :meth:`SolverSteel.save_step_history`: the carried patch anchors and warm-start impulses."""
+
+    def __init__(self, solver: "SolverSteel"):
+        self.solver = solver
+        self.warmstart = {
+            name: wp.empty_like(value)
+            for name, value in vars(solver).items()
+            if name.startswith("_ws_") and isinstance(value, wp.array)
+        }
+        patches = solver._friction_patches
+        self.patches = patches.history_buffers() if solver._friction_anchors_enabled and patches.view.enabled else None
+
+
 class SolverSteel(SolverBase, CouplingInterface):
     """Reduced-coordinate articulated dynamics with a projected Gauss-Seidel constraint solve.
 
@@ -2685,6 +2706,8 @@ class SolverSteel(SolverBase, CouplingInterface):
     pinch_blocks = _ConstructionOption()
     deterministic = _ConstructionOption()
     nesterov_momentum = _ConstructionOption()
+    differentiable = _ConstructionOption()
+    differentiable_options = _ConstructionOption()
     drive_stiffness_theta = _ConstructionOption()
     velocity_terms_theta = _ConstructionOption()
     closure_row_basis = _ConstructionOption()
@@ -3010,6 +3033,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         drive_stiffness_theta: float = 1.0,
         velocity_terms_theta: float = 0.0,
         closure_row_basis: Literal["eig", "world"] = "eig",
+        differentiable: bool = False,
+        differentiable_options: DifferentiableOptions | None = None,
         mass_solve: Literal["cholesky", "articulated_body"] = "cholesky",
         parallel_tree_ab_factor_max_articulations: int | None = None,
         closure_direct_factor: Literal["sparse"] | None = None,
@@ -3219,7 +3244,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 and the estimate counts every pair of two such articulated bodies as an upper bound
                 (none when ``propagation_same_articulation_rows`` is set). A pair counts toward the
                 world that solves it, its articulation's world (world 0 for a global articulation),
-                whatever the worlds of its shapes. The result is
+                whatever the worlds of its shapes. With ``differentiable=True`` the free-body contacts
+                also count (three rows each, six with free-body angular rows), since the differentiable
+                step solves them in the same rows. The result is
                 at least 32 and at most 256 unless the joint rows alone need more; the attribute reads
                 the resolved capacity. An explicit value is used as given. On CUDA the matrix-free
                 sweep keeps these rows and the world's response DOFs (six per free body) in 48 KiB
@@ -3848,6 +3875,84 @@ class SolverSteel(SolverBase, CouplingInterface):
                 sweeps on CUDA. With the experimental sparse direct closure solve's contact rows
                 (``closure_direct_factor="sparse"`` with ``closure_direct_contacts="elim"`` or ``"sweep"``)
                 it defaults to disabled; ``True`` applies it to their sweep. Construction-only.
+            differentiable: Experimental opt-in step for reverse-mode differentiation with :class:`warp.Tape`.
+                By default the forward is the default Steel step, so from the same inputs its output is the
+                default step's bitwise while no island sleeps, and the step records a linearization of it whose intermediates are kept in buffers owned by
+                ``state_out``, so record each step into a distinct output state, as in
+                ``solver.step(states[i], states[i + 1], ...)``. Every step rewrites the buffers it
+                reads, so optimizer loops may reuse one solver and one list of states without :meth:`reset`.
+                Gradients reach ``State.joint_q``, ``State.joint_qd``, ``State.body_f``, ``Control.joint_f``,
+                ``Control.joint_target_q``, ``Control.joint_target_qd``, ``Model.joint_target_ke``,
+                ``Model.joint_target_kd`` and ``Model.joint_X_p``; other model parameters are not validated
+                gradient inputs. Free-joint quaternion gradients are meaningful along tangent directions of
+                the unit quaternion. Unlike the default step, it does not refresh ``state_in.body_q`` in place.
+                Solver observables are computed from the taped impulses.
+
+                Contacts run with point or patch friction, shared friction anchors, restitution, contact
+                torsion, free-body rolling and torsional friction, contact regularization and worlds that mix
+                free bodies with articulations. The contact set, its row layout and friction-patch history are
+                held fixed for the derivative. Contact points and normals come from the given buffers and are
+                stop-gradient, while the gap and Jacobians are recomputed from the step's poses. By default the
+                implicit adjoint differentiates the complementarity conditions at the impulses the default step
+                returned; ``differentiable_options`` selects a barrier adjoint, or a mirrored forward with a fixed
+                generic kernel selection whose PGS sweeps are differentiated as executed (all or the last few).
+                In the mirrored forward each friction pair solve is differentiated in closed form
+                at its computed root, rather than through its root-finding iterates: the sticking
+                (pseudo-)inverse, or the implicit derivative of the sliding root. A rank-one tangent block, as
+                on low-DOF articulations, is differentiated along rank-preserving changes. Where the solve
+                keeps an already feasible sliding impulse, the forward value is unchanged and the derivative
+                of the pair solve it stands in for is substituted. Contact activation, limit activation,
+                restitution firing and stick/slip switches are nonsmooth. Every contact row, free-body rows
+                included, takes an ``articulation_constraint_max`` slot, so size that capacity for all of a
+                world's rows; overflow sets :attr:`constraint_overflow` for :meth:`check_constraint_capacity`,
+                and agreement with the default step excludes overflowing steps. Joint position and velocity
+                limits, rigid-body velocity limits, mimic joints, ``drive_mode="rows"`` and kinematic bodies are
+                supported.
+                Moving mesh surfaces (``Contacts.rigid_contact_surface_velocity``) set the friction-row targets
+                and are stop-gradient.
+                Both ``contact_torsion_device`` settings are accepted, but contact torsion groups contacts on
+                the host and requires eager stepping: capturing a contact step with torsion enabled in a CUDA
+                graph raises ``RuntimeError``.
+                Sleeping is accepted and the step keeps every body awake. With ``deterministic`` set to
+                ``RUN_TO_RUN`` the backward is bitwise repeatable too, unless
+                ``DifferentiableOptions.deterministic_adjoint`` is False. Contact buffers take about nine times
+                the default step's memory per environment and step.
+
+                Known issue: the implicit and barrier adjoints assume a converged forward. A forward that
+                stopped short of convergence, even under the guard's tolerance, can give gradients off by tens of
+                percent, some with the wrong sign, and sets no diagnostics flag. On a converged solve the default
+                ``DifferentiableOptions.implicit_regularization`` can still bias gradients on soft contact modes,
+                such as a cable lying on the ground; ``implicit_regularization=1e-4`` with
+                ``implicit_refinement=2`` removes that bias, but refinement can move an unconverged solve's
+                gradients further from the forward's. Check gradients on contact-rich scenes against finite
+                differences of the forward.
+
+                Construction raises ``ValueError`` unless the model has ``requires_grad=True`` and no
+                particles, rod joints, loop-closing joints or DISTANCE joint limits, and the solver uses
+                ``row_schedule="interleaved"``, ``friction_mode="fixed_normal"``,
+                ``friction_patch_limit_surface="anchors"``, ``velocity_terms_theta=0``,
+                ``virtual_memory_buffers=False``, no joint friction, compliance, adhesion, velocity iterations,
+                fused drive velocity limits, bilateral pre-elimination, articulated rolling friction or
+                hydroelastic shapes with contact torsion. With an articulation of four or more links, the
+                implicit and barrier adjoints also raise with free-body rolling friction, and the barrier adjoint
+                with friction anchors, contact torsion or free-body angular friction, which gave wrong gradients
+                there; an eager ``SHAPE_PROPERTIES`` notification repeats these checks, and a captured one
+                raises. A ``response_provider`` kernel override also raises, since the adjoints do not see its
+                changes to the velocity solve. Stepping raises ``NotImplementedError`` with virtual-memory or mesh
+                recovery contacts. The production forward also
+                requires ``reuse_kinematics=False``. The mirrored forward
+                (``DifferentiableOptions(forward="mirrored")``) requires ``solve_mode="serial"``, immediate
+                response, ``update_mass_matrix_interval=1``, no warm start, ``nesterov_momentum=True`` or
+                ``parallel_tree``, and ``velocity_limit_mode="stateless"`` with velocity limits, and with
+                ``nesterov_momentum=None`` runs plain sweeps on every device; see
+                :attr:`~newton.solvers.steel.DifferentiableOptions.forward`. Defaults to False.
+
+                .. experimental::
+
+                    ``differentiable=True`` and its supported combinations may change without prior notice.
+            differentiable_options: Backward settings for ``differentiable=True``: the PGS adjoint mode and
+                per-world backward diagnostics. See :class:`~newton.solvers.steel.DifferentiableOptions`.
+                Defaults to None, which uses ``DifferentiableOptions()``.
             drive_stiffness_theta: Weight ``theta`` in ``[0, 1]`` of the end-of-step position in the
                 spring force of ``drive_mode="augmented"`` drives,
                 ``-ke * (q + theta * dt * qd_next - target)``; damping stays implicit. For an
@@ -4139,6 +4244,31 @@ class SolverSteel(SolverBase, CouplingInterface):
         """
         solve_mode, articulated_contact_response = _normalize_solve_mode(solve_mode, articulated_contact_response)
         _validate_solve_mode(solve_mode, articulated_contact_response)
+        if differentiable_options is not None and not differentiable:
+            raise ValueError("differentiable_options requires differentiable=True")
+        production_forward = (differentiable_options or DifferentiableOptions()).forward == "production"
+        if differentiable:
+            validate_differentiable_options(
+                model,
+                production_forward,
+                {
+                    "solve_mode": solve_mode,
+                    "contact_warmstart": contact_warmstart,
+                    "contact_compliance": contact_compliance,
+                    "articulated_contact_response": articulated_contact_response,
+                    "update_mass_matrix_interval": update_mass_matrix_interval,
+                    "enable_joint_friction": enable_joint_friction,
+                    "row_schedule": row_schedule,
+                    "friction_mode": friction_mode,
+                    "friction_patch_limit_surface": friction_patch_limit_surface,
+                    "velocity_iterations": velocity_iterations,
+                    "parallel_tree": parallel_tree,
+                    "nesterov_momentum": nesterov_momentum,
+                    "reuse_kinematics": reuse_kinematics,
+                    "velocity_terms_theta": velocity_terms_theta,
+                    "virtual_memory_buffers": virtual_memory_buffers,
+                },
+            )
         self._color_immediate = solve_mode == "colored" and articulated_contact_response == "immediate"
         if self._color_immediate and not model.device.is_cuda:
             raise ValueError("Immediate contact coloring requires a CUDA device.")
@@ -4231,11 +4361,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._contact_torsion_device = bool(contact_torsion_device)
         self._compliance = None
         super().__init__(model)
+        self._differentiable = bool(differentiable)
+        self._differentiable_options = differentiable_options
         response_provider = self._kernel_overrides.get("response_provider")
         self._installed_response = response_provider
         self._solve_mode = solve_mode
-        if model.requires_grad:
-            raise NotImplementedError("SolverSteel does not support gradients (model.requires_grad=True).")
+        if model.requires_grad and not differentiable:
+            raise NotImplementedError("SolverSteel supports model.requires_grad=True only with differentiable=True.")
         _validate_supported_model(model)
 
         self._update_mass_matrix_interval = int(update_mass_matrix_interval)
@@ -4519,8 +4651,14 @@ class SolverSteel(SolverBase, CouplingInterface):
             # trees lowered no preset (1,024 jittered worlds of each arm task), cost 1-2.5%, and let the
             # cross-slide table's cable bounce out of its height bounds. The sparse direct solve's compact contact
             # rows and its sweep mode default to a plain sweep too; requesting momentum explicitly accelerates them.
+            # The mirrored differentiable forward runs plain sweeps; the production forward is the default step.
             elim = self._kernel_overrides.get("closure_direct_contacts", "off") in ("elim", "sweep")
-            self._nesterov_momentum = model.device.is_cuda and not elim and not getattr(model, "_has_rod_joints", False)
+            self._nesterov_momentum = (
+                model.device.is_cuda
+                and not elim
+                and not getattr(model, "_has_rod_joints", False)
+                and (not differentiable or production_forward)
+            )
         else:
             self._nesterov_momentum = bool(nesterov_momentum)
         # The propagation rows of rod models take their own momentum step unless momentum is off (_setup_propagation).
@@ -5555,7 +5693,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 float(sleep_quiet_time),
                 bool(sleep_skip_constraints),
             )
-            if enable_sleeping
+            # The differentiable step keeps every island awake.
+            if enable_sleeping and not differentiable
             else None
         )
         # Carry the end-of-step kinematics and inverse-dynamics terms into the next step's first stage.
@@ -5629,6 +5768,11 @@ class SolverSteel(SolverBase, CouplingInterface):
             allocate_contact_adhesion(self)
         if self._closure_ds_compact:
             self._check_ds_compact_support()
+        self._differentiable_step = None
+        self._differentiable_rejection = None
+        if differentiable:
+            validate_differentiable_model(self)
+            self._differentiable_step = DifferentiableStep(self, differentiable_options)
 
     def _refresh_shape_materials(self) -> None:
         """Copy the model's current friction and restitution coefficients into the solver's fixed buffers."""
@@ -6103,8 +6247,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         solver constructed with free-body angular rows, an eager shape notification checks the friction modes and the
         torsional and rolling coefficients they enable on the device and raises :class:`ValueError` for a mode outside
         :class:`~newton.ShapeFrictionMode` or an invalid coefficient, as construction does; a captured one skips
-        this check. With loop-closing
-        REVOLUTE joints, an eager joint, joint DOF, DOF force or DOF inertial notification also reads their
+        this check. With ``differentiable=True``, an eager shape notification first repeats the differentiable step's
+        construction checks and raises :class:`ValueError` before applying anything, and :meth:`step` raises the same
+        error until a later eager shape notification passes them; a captured one raises, since a replay could not
+        repeat them. With
+        loop-closing REVOLUTE joints, an eager joint, joint DOF, DOF force or DOF inertial notification also reads their
         DOF inputs and axes on the host to warn about the ones a closure ignores. When any DOF carries no
         Steel spring, an eager joint DOF or DOF force notification also reads
         :attr:`~newton.Model.joint_stiffness` on the host, whatever its values, to warn about stiffness
@@ -6133,6 +6280,19 @@ class SolverSteel(SolverBase, CouplingInterface):
             | ModelFlags.CONSTRAINT_PROPERTIES
         )
         capturing = self.model.device.is_capturing
+        if self._differentiable_step is not None and flags & ModelFlags.SHAPE_PROPERTIES:
+            if capturing:
+                # The checks below read the model on the host, which a replay would skip.
+                raise ValueError(
+                    "differentiable=True requires SHAPE_PROPERTIES notifications outside CUDA graph capture"
+                )
+            # Friction modes can enable rows the differentiable step rejects; stepping raises until a notification passes.
+            self._differentiable_rejection = None
+            try:
+                validate_differentiable_model(self)
+            except ValueError as error:
+                self._differentiable_rejection = str(error)
+                raise
         recount_coupling = bool(self._symmetric_momentum and flags & coupling_inputs and not capturing)
         if recount_coupling:
             # Before anything reads a replaced array.
@@ -7264,8 +7424,27 @@ class SolverSteel(SolverBase, CouplingInterface):
                     )
                 contacts = min(int(contact_max), int(np.max(world_contacts, initial=0)))
             contact_rows = contacts * (_DENSE_ROWS_PER_CONTACT + int(self._contact_torsion_enabled))
+        if self._differentiable and model.shape_count and np.any(plan.is_free_rigid):
+            contact_rows += self._estimate_differentiable_free_body_rows(model, dense)
         rows = min(joint_rows_max + contact_rows, max(_AUTO_ARTICULATION_CONSTRAINT_MAX, joint_rows_max))
         return min(max(rows, _AUTO_ARTICULATION_CONSTRAINT_MIN), self._dense_max_constraints_limit)
+
+    def _estimate_differentiable_free_body_rows(self, model, dense: np.ndarray) -> int:
+        """Rows of the busiest world's free-body contacts, which the differentiable step appends to the dense rows."""
+        # Shared with the collision pipeline's capacity estimate.
+        from ...sim.collide import _estimate_rigid_contacts_per_pair_world  # noqa: PLC0415
+
+        body_articulation = self._body_to_articulation.numpy()
+        shape_body = model.shape_body.numpy()
+        shape_articulation = np.where(shape_body >= 0, body_articulation[np.maximum(shape_body, 0)], -1)
+        dense_shape = (shape_articulation >= 0) & dense[np.maximum(shape_articulation, 0)]
+        # Global bodies solve in world 0, so the global pairs (slot zero) count as one more world.
+        world_contacts = _estimate_rigid_contacts_per_pair_world(model, ~dense_shape)
+        contact_max = model.rigid_contact_max
+        contacts = int(np.max(world_contacts, initial=0))
+        if contact_max is not None:
+            contacts = min(contacts, int(contact_max))
+        return contacts * (_DENSE_ROWS_PER_CONTACT + 3 * int(self._free_rigid_angular_rows))
 
     def _auto_free_body_constraint_max(self, model) -> int:
         """Size ``free_body_constraint_max`` for the busiest world's estimated free-body contacts and velocity limits."""
@@ -12920,6 +13099,22 @@ class SolverSteel(SolverBase, CouplingInterface):
                 f"{contacts.rigid_contact_max} slots, but solver scratch was allocated for "
                 f"{self._max_contacts_alloc}. Set model.rigid_contact_max before constructing the solver."
             )
+        if self._differentiable_step is not None:
+            if self._differentiable_rejection is not None:
+                raise ValueError(self._differentiable_rejection)
+            return self._differentiable_step.step(state_in, state_out, control, contacts, dt, observables)
+        return self._default_step(state_in, state_out, control, contacts, dt, observables)
+
+    def _default_step(
+        self,
+        state_in: State,
+        state_out: State,
+        control: Control | None,
+        contacts: Contacts | None,
+        dt: float,
+        observables: SolverBase.Observables | None,
+    ) -> State:
+        """The non-differentiable step after :meth:`step`'s shared input checks."""
         if self._contact_warmstart and contacts is not None and contacts.rigid_contact_match_index is None:
             raise ValueError(
                 "contact_warmstart=True matches contacts across steps and requires a Contacts buffer created "
@@ -14433,6 +14628,62 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._status_snapshot_event = wp.Event(device)
             wp.get_stream(device).record_event(self._status_snapshot_event)
         self._status_snapshot_checked = False
+
+    def save_step_history(self, history: SteelStepHistory | None = None) -> SteelStepHistory:
+        """Copy the history a step carries into the next (friction-patch anchors, contact warm start).
+
+        Pass a previous result of this solver to reuse its buffers, as inside a captured graph. Restore it with
+        :meth:`restore_step_history` before replaying a step, e.g. a recomputed forward inside a backward pass.
+        Requires ``update_mass_matrix_interval=1``: the mass-matrix refresh cadence and cached factors are not saved.
+
+        .. experimental::
+
+            The carried state covered may change without prior notice.
+        """
+        self._check_step_history(history)
+        if history is None:
+            history = SteelStepHistory(self)
+        for name, copy in history.warmstart.items():
+            wp.copy(copy, getattr(self, name))
+        if history.patches is not None:
+            self._friction_patches.copy_history(history.patches)
+        return history
+
+    def restore_step_history(self, history: SteelStepHistory) -> None:
+        """Restore the history saved by :meth:`save_step_history` into this solver.
+
+        .. experimental::
+
+            The carried state covered may change without prior notice.
+        """
+        self._check_step_history(history)
+        for name, copy in history.warmstart.items():
+            wp.copy(getattr(self, name), copy)
+        if history.patches is not None:
+            self._friction_patches.copy_history(history.patches, restore=True)
+
+    def _check_step_history(self, history: SteelStepHistory | None) -> None:
+        if self._update_mass_matrix_interval != 1:
+            raise ValueError("step history requires update_mass_matrix_interval=1")
+        if history is not None and history.solver is not self:
+            raise ValueError("history belongs to another solver")
+
+    def differentiable_diagnostics(self, state_out: State) -> DifferentiableDiagnostics:
+        """Return the per-world backward diagnostics of the step that wrote ``state_out``.
+
+        Requires ``differentiable_options=DifferentiableOptions(world_diagnostics=True)``.
+
+        .. experimental::
+
+            The diagnostics may change without prior notice.
+        """
+        step = self._differentiable_step
+        if step is None or not step.world_diagnostics:
+            raise ValueError("differentiable_diagnostics requires DifferentiableOptions(world_diagnostics=True)")
+        buffers = getattr(state_out, "_steel_differentiable_buffers", None)
+        if buffers is None or buffers.owner is not step or not buffers.written:
+            raise ValueError("state_out was not written by this solver's differentiable step")
+        return buffers.diagnostics()
 
     def check_constraint_capacity(self, *, snapshot: bool = False) -> None:
         """Raise if any world or the global entry lost contacts or rows, or rejected input, since its last reset.
