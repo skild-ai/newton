@@ -5105,14 +5105,15 @@ class TestSolverSteelVmm(unittest.TestCase):
         SolverSteel.register_custom_attributes(b_c)
         for w_idx in range(worlds):
             b_c.begin_world()
-            la = b_c.add_link(xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()))
-            lb = b_c.add_link(xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()))
-            ja = b_c.add_joint_prismatic(-1, la, axis=(1.0, 0.0, 0.0))
-            jb = b_c.add_joint_prismatic(-1, lb, axis=(0.0, 1.0, 0.0))
-            b_c.add_articulation([ja])
-            b_c.add_articulation([jb])
             n_conn = 12 if w_idx == 0 else 1  # 12 * 3 = 36 > 32 rows in world 0
-            for _ in range(n_conn):
+            for k in range(n_conn):
+                x_k = 0.25 * k
+                la = b_c.add_link(xform=wp.transform((x_k, 0.0, 1.0), wp.quat_identity()))
+                lb = b_c.add_link(xform=wp.transform((x_k, 0.1, 1.0), wp.quat_identity()))
+                ja = b_c.add_joint_prismatic(-1, la, axis=(1.0, 0.0, 0.0))
+                jb = b_c.add_joint_prismatic(-1, lb, axis=(0.0, 1.0, 0.0))
+                b_c.add_articulation([ja])
+                b_c.add_articulation([jb])
                 b_c.add_joint_distance(la, lb, min_distance=0.0, max_distance=0.0)
             b_c.end_world()
         m_c = b_c.finalize(device=self.device)

@@ -11143,7 +11143,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             and worlds >= self._virtual_memory_min_worlds
             and self._virtual_memory_growth in ("auto", "sync", "next_step")
             and prop_vec_bytes >= (4 * 1024 * 1024)
-            and not self._free_rigid_angular_rows
             and self._rod_material is None
             and self._packed_rod_size is None
             and not self._contact_units_on
