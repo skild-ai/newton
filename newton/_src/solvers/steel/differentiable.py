@@ -311,7 +311,7 @@ class DifferentiableOptions:
     reach farther into positive gaps. The smoothing biases the gradient where ``e`` is not small against a witness's
     ``n^2 C_nn``, as on light contacts. Against differences of the forward, the default was off by up to 71% on a
     10-link cable lying on the ground and by up to 44% on a three-link arm holding a part, where ``1e-9`` was within
-    1.2% on both. Lower it where gradient accuracy matters."""
+    1.3% on both. Lower it where gradient accuracy matters."""
     barrier_iterations: int = 24
     """Maximum interior-point iterations of ``pgs_adjoint="barrier"`` per world and step."""
     barrier_damped_residual: float = 1.0e-4
