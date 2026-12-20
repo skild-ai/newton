@@ -5815,6 +5815,7 @@ class TestSolverSteelVmm(unittest.TestCase):
                 m_bnd,
                 **common_lf,
                 virtual_memory_buffers=True,
+                virtual_memory_growth="next_step",
                 virtual_memory_initial_rows=32,
                 virtual_memory_min_worlds=0,
             )
@@ -5850,7 +5851,10 @@ class TestSolverSteelVmm(unittest.TestCase):
             )
             _assert_finite_bitwise_equal(sl_v1.body_q.numpy(), sl_r1.body_q.numpy(), "exact32 prop body_q")
             _assert_finite_bitwise_equal(sl_v1.body_qd.numpy(), sl_r1.body_qd.numpy(), "exact32 prop body_qd")
-            # Step 2: lower the 2 normal-only spheres to z=0.045 -> 12 * 3 = 36 rows > 32, triggering eager growth.
+            # Step 2: grow mapping past 32 and lower the 2 normal-only spheres to z=0.045 -> 12 * 3 = 36 rows.
+            vmm_lf.ensure_virtual_memory_rows(prop_rows=64)
+            self.assertEqual(vmm_lf._vmm_mapped_prop_rows, 64)
+            self.assertLess(vmm_lf._vmm_mapped_prop_rows, prop_hard)
             sl_g0 = m_bnd.state()
             q_np = sl_r0.joint_q.numpy().copy()
             # Per world: 1 prismatic DOF + 12 free-body 7-DOF poses; lower the last 2 spheres' z from 0.049 to 0.045.
