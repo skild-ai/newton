@@ -5788,13 +5788,13 @@ class TestSolverSteelVmm(unittest.TestCase):
         )
         tmpl_bnd.add_articulation([j0])
         for k in range(10):
-            fb = tmpl_bnd.add_body(xform=wp.transform((0.3 * (k + 1), 0.0, 0.045), wp.quat_identity()))
+            fb = tmpl_bnd.add_body(xform=wp.transform((0.5 * (k + 1), 0.0, 0.045), wp.quat_identity()))
             tmpl_bnd.add_shape_sphere(fb, radius=0.05, cfg=cfg_b)
         for k in range(2):
-            fb = tmpl_bnd.add_body(xform=wp.transform((0.3 * (k + 1), 0.4, 0.080), wp.quat_identity()))
+            fb = tmpl_bnd.add_body(xform=wp.transform((0.5 * (k + 1), 0.6, 0.080), wp.quat_identity()))
             tmpl_bnd.add_shape_sphere(fb, radius=0.05, cfg=cfg_b)
         tmpl_bnd.add_ground_plane(cfg=cfg_b)
-        b_bnd.replicate(tmpl_bnd, copy_count=w_f, spacing=(5.0, 5.0, 0.0))
+        b_bnd.replicate(tmpl_bnd, copy_count=w_f, spacing=(8.0, 8.0, 0.0))
         m_bnd = b_bnd.finalize(device=self.device)
         p_bnd = newton.CollisionPipeline(m_bnd, include_static_kinematic_pairs=False)
         c_bnd = p_bnd.contacts()
