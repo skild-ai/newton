@@ -5818,6 +5818,7 @@ class TestSolverSteelVmm(unittest.TestCase):
                 virtual_memory_growth="next_step",
                 virtual_memory_initial_rows=32,
                 virtual_memory_min_worlds=0,
+                virtual_memory_patch_min_worlds=10**6,
             )
         try:
             self.assertTrue(vmm_lf.virtual_memory_stats()["prop_vmm_enabled"])
