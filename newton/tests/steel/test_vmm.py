@@ -5780,28 +5780,28 @@ class TestSolverSteelVmm(unittest.TestCase):
         tmpl_bnd = newton.ModelBuilder()
         SolverSteel.register_custom_attributes(tmpl_bnd)
         # Keep articulated link above ground so only the 12 spheres contribute contacts:
-        # 10 spheres at z=0.049 (gap -0.001 <= 0 -> 3 rows each = 30) + 2 at z=0.054 (gap +0.004 > 0 -> 1 row each = 2).
+        # 10 spheres at z=0.045 (gap -0.005 <= -0.002 -> 3 rows each = 30) + 2 at z=0.049 (gap -0.001 > -0.002 -> 1 row each = 2).
         l0 = tmpl_bnd.add_link(xform=wp.transform((0.0, 0.0, 2.0), wp.quat_identity()))
         tmpl_bnd.add_shape_box(l0, hx=0.05, hy=0.05, hz=0.05, cfg=cfg_b)
         j0 = tmpl_bnd.add_joint_prismatic(-1, l0, axis=(0.0, 0.0, 1.0))
         tmpl_bnd.add_articulation([j0])
         for k in range(10):
-            fb = tmpl_bnd.add_body(xform=wp.transform((0.3 * (k + 1), 0.0, 0.049), wp.quat_identity()))
+            fb = tmpl_bnd.add_body(xform=wp.transform((0.3 * (k + 1), 0.0, 0.045), wp.quat_identity()))
             tmpl_bnd.add_shape_sphere(fb, radius=0.05, cfg=cfg_b)
         for k in range(2):
-            fb = tmpl_bnd.add_body(xform=wp.transform((0.3 * (k + 1), 0.4, 0.054), wp.quat_identity()))
+            fb = tmpl_bnd.add_body(xform=wp.transform((0.3 * (k + 1), 0.4, 0.049), wp.quat_identity()))
             tmpl_bnd.add_shape_sphere(fb, radius=0.05, cfg=cfg_b)
         tmpl_bnd.add_ground_plane(cfg=cfg_b)
         b_bnd.replicate(tmpl_bnd, copy_count=w_f, spacing=(5.0, 5.0, 0.0))
         m_bnd = b_bnd.finalize(device=self.device)
-        p_bnd = newton.CollisionPipeline(m_bnd, include_static_kinematic_pairs=False, rigid_contact_margin=0.01)
+        p_bnd = newton.CollisionPipeline(m_bnd, include_static_kinematic_pairs=False)
         c_bnd = p_bnd.contacts()
         common_lf = {
             "articulated_contact_response": "propagation",
             "solve_mode": "colored",
             "articulation_constraint_max": 32,
             "free_body_constraint_max": prop_hard - 32,
-            "contact_friction_gap_max": 0.0,
+            "contact_friction_gap_max": -0.002,
             "nesterov_momentum": False,
             "friction_anchor_beta": 0.0,
             "iterations": 4,
@@ -5850,15 +5850,15 @@ class TestSolverSteelVmm(unittest.TestCase):
             )
             _assert_finite_bitwise_equal(sl_v1.body_q.numpy(), sl_r1.body_q.numpy(), "exact32 prop body_q")
             _assert_finite_bitwise_equal(sl_v1.body_qd.numpy(), sl_r1.body_qd.numpy(), "exact32 prop body_qd")
-            # Step 2: lower the 2 normal-only spheres to z=0.049 -> 12 * 3 = 36 rows > 32, triggering eager growth.
+            # Step 2: lower the 2 normal-only spheres to z=0.045 -> 12 * 3 = 36 rows > 32, triggering eager growth.
             sl_g0 = m_bnd.state()
             q_np = sl_r0.joint_q.numpy().copy()
-            # Per world: 1 prismatic DOF + 12 free-body 7-DOF poses; lower the last 2 spheres' z from 0.054 to 0.049.
+            # Per world: 1 prismatic DOF + 12 free-body 7-DOF poses; lower the last 2 spheres' z from 0.049 to 0.045.
             q_per_w = len(q_np) // w_f
             for w_i in range(w_f):
                 base_q = w_i * q_per_w
-                q_np[base_q + 1 + 10 * 7 + 2] = 0.049
-                q_np[base_q + 1 + 11 * 7 + 2] = 0.049
+                q_np[base_q + 1 + 10 * 7 + 2] = 0.045
+                q_np[base_q + 1 + 11 * 7 + 2] = 0.045
             sl_g0.joint_q = wp.array(q_np, dtype=wp.float32, device=self.device)
             sl_gv0 = m_bnd.state()
             sl_gv0.joint_q = wp.array(q_np, dtype=wp.float32, device=self.device)
