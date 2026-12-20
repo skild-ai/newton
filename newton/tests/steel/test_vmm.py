@@ -5783,7 +5783,9 @@ class TestSolverSteelVmm(unittest.TestCase):
         # 10 spheres at z=0.040 (gap -0.010 <= -0.005 -> 3 rows each = 30) + 2 at z=0.049 (gap -0.001 > -0.005 -> 1 row each = 2).
         l0 = tmpl_bnd.add_link(xform=wp.transform((0.0, 0.0, 2.0), wp.quat_identity()))
         tmpl_bnd.add_shape_box(l0, hx=0.05, hy=0.05, hz=0.05, cfg=cfg_b)
-        j0 = tmpl_bnd.add_joint_prismatic(-1, l0, axis=(0.0, 0.0, 1.0))
+        j0 = tmpl_bnd.add_joint_prismatic(
+            -1, l0, parent_xform=wp.transform((0.0, 0.0, 2.0), wp.quat_identity()), axis=(0.0, 0.0, 1.0)
+        )
         tmpl_bnd.add_articulation([j0])
         for k in range(10):
             fb = tmpl_bnd.add_body(xform=wp.transform((0.3 * (k + 1), 0.0, 0.040), wp.quat_identity()))
