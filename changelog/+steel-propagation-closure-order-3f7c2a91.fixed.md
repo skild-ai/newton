@@ -1,0 +1,1 @@
+Make ``SolverSteel(articulated_contact_response="propagation", deterministic=wp.DeterministicMode.RUN_TO_RUN)`` repeat bitwise on batches whose worlds hold more than one loop closure, by reserving the closure rows and coloring units in closure order instead of from an atomic counter.
