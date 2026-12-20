@@ -5842,10 +5842,10 @@ class TestSolverSteelVmm(unittest.TestCase):
             self.assertFalse(bool(np.any(vmm_lf.constraint_overflow.numpy())))
             entries_b = PROPAGATION_COLOR_TAIL + 2
             offs_b = vmm_lf._color_world_offsets.numpy().reshape(w_f, entries_b)
-            ustart_b = vmm_lf._color_unit_start.numpy().reshape(w_f, vmm_lf._propagation_unit_max)
+            ucontact_b = vmm_lf._color_unit_contact.numpy().reshape(w_f, vmm_lf._propagation_unit_max)
             ulen_b = vmm_lf._color_unit_len.numpy().reshape(w_f, vmm_lf._propagation_unit_max)
             n_u0 = int(offs_b[0, -1])
-            w0_starts = ustart_b[0, :n_u0]
+            w0_starts = vmm_lf._contact_slot.numpy()[ucontact_b[0, :n_u0]]
             w0_lens = ulen_b[0, :n_u0]
             self.assertEqual(set(w0_lens.tolist()), {1, 3})
             self.assertEqual(int(np.max(w0_starts + w0_lens)), 32)
