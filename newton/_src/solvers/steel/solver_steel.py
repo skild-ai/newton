@@ -41,6 +41,7 @@ from ...sim.articulation import (
 )
 from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT, ShapeFrictionMode
 from ...utils.deprecation import warn_deprecation
+from ..contact_gather import _find_body_ranges, gather_contact_side_wrenches
 from ..coupled.interface import CouplingInterface
 from ..coupled.model_view import ModelView
 from ..solver import SolverBase
@@ -194,6 +195,7 @@ from .kernels import (
     build_mass_update_mask,
     build_mf_body_map,
     build_mf_contact_rows,
+    build_parent_wrench_side_keys,
     build_propagation_body_map,
     build_propagation_body_map_ordered,
     build_propagation_body_map_partitioned,
@@ -322,6 +324,7 @@ from .kernels import (
     restore_body_velocities,
     rotate_mf_rows_to_free_root_anchor,
     rotate_propagation_rows_to_free_root_anchor,
+    saturate_augmented_drives,
     scale_propagation_split_response,
     scale_shape_friction,
     scatter_augmented_drive_dof_K,
@@ -3844,7 +3847,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 contact set. ``GPU_TO_GPU`` is not supported: passing it raises :class:`ValueError`, and an
                 inherited one emits a :class:`~newton.NewtonWarning` and runs ``RUN_TO_RUN``.
                 :attr:`deterministic` reports the mode that runs, after any fallback.
-                ``BODY_PARENT_F`` sums contact wrenches with atomics, so it is outside this guarantee.
+                ``BODY_PARENT_F`` is covered too: on articulated models it sums each body's contact and
+                loop-closure wrenches in contact and closure order, which takes a per-step sort of the contact
+                and closure sides by body and 80 more bytes per contact slot.
                 Steel's kernel modules always opt out of Warp's ``deterministic`` module option, so a
                 process-wide ``wp.config.deterministic`` only selects this mode.
             nesterov_momentum: Accelerate the matrix-free Gauss-Seidel sweep with Nesterov momentum and
@@ -4435,6 +4440,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         if drive_mode not in ("augmented", "rows"):
             raise ValueError(f"drive_mode must be 'augmented' or 'rows', got {drive_mode!r}")
         self._drive_mode = drive_mode
+        drive_effort_saturation = self._kernel_overrides.get("drive_effort_saturation", "explicit")
+        if drive_effort_saturation not in ("explicit", "total"):
+            raise ValueError(f"drive_effort_saturation must be 'explicit' or 'total', got {drive_effort_saturation!r}")
+        if drive_effort_saturation == "total" and drive_mode == "augmented" and self._update_mass_matrix_interval != 1:
+            raise ValueError("drive_effort_saturation='total' requires update_mass_matrix_interval=1")
+        self._drive_effort_saturation = drive_effort_saturation
+        self._drive_saturation_active = False
         drive_stiffness_theta = float(drive_stiffness_theta)
         if not 0.0 <= drive_stiffness_theta <= 1.0:
             raise ValueError(f"drive_stiffness_theta must be in [0, 1], got {drive_stiffness_theta}")
@@ -4486,6 +4498,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._vmm_dense_peak_demand = 0
         self._vmm_j_group_bufs: dict[int, _vmm.CudaVmmBuffer] = {}
         self._vmm_j_group_views: dict[int, wp.array] = {}
+        self._vmm_y_group_bufs: dict[int, _vmm.CudaVmmBuffer] = {}
+        self._vmm_y_group_views: dict[int, wp.array] = {}
         self._vmm_dense_sticky_demand: wp.array | None = None
         self._vmm_dense_sticky_overflow: wp.array | None = None
         self._vmm_mf_demand: wp.array | None = None
@@ -10652,6 +10666,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._aug_row_counts = wp.zeros((articulation_count,), dtype=wp.int32, device=device)
         self._aug_row_dof_index = wp.zeros((total_rows,), dtype=wp.int32, device=device)
         self._aug_row_K = wp.zeros((total_rows,), dtype=wp.float32, device=device)
+        self._drive_saturation_active = self._drive_effort_saturation == "total" and self._drive_mode == "augmented"
 
     def _release_generic_tree_buffers(self, meta4: np.ndarray) -> None:
         """Replace the generic tree kernels' per-body buffers with stand-ins when only the rod kernels run.
@@ -10770,7 +10785,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._closure_ds_active
             and not self._ds_row_offset
             and not self._paired_factor_coordinates
-            and not self._contact_torsion_enabled
+            and not (self._contact_torsion_enabled and not self._contact_torsion_device)
             and self._rod_material is None
             and not any(128 < s <= _dense_trisolve.MAX_DOFS for s in self._size_groups)
             and not (
@@ -10828,6 +10843,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         world_row_bytes = worlds * d_dofs * 4
         d_bufs: list[_vmm.CudaVmmBuffer] = []
         j_bufs: dict[int, _vmm.CudaVmmBuffer] = {}
+        y_bufs: dict[int, _vmm.CudaVmmBuffer] = {}
+        vmm_y_groups = self._contact_torsion_enabled and self._contact_torsion_device
         try:
             for _ in range(2):
                 d_bufs.append(_vmm.CudaVmmBuffer(dense_vec_bytes, device, init_byte=0))
@@ -10838,11 +10855,15 @@ class SolverSteel(SolverBase, CouplingInterface):
                 j_buf = _vmm.CudaVmmBuffer(d_rows * j_row_bytes, device, init_byte=0)
                 j_bufs[size] = j_buf
                 entries.append((j_buf, j_row_bytes))
+                if vmm_y_groups and size not in self._elide_group_Y_sizes:
+                    y_buf = _vmm.CudaVmmBuffer(d_rows * j_row_bytes, device, init_byte=0)
+                    y_bufs[size] = y_buf
+                    entries.append((y_buf, j_row_bytes))
 
             dense_group = _vmm.CudaVmmBufferGroup(device, entries)
             dense_group.ensure_mapped_elements(init_d)
         except Exception:
-            for b in [*d_bufs, *j_bufs.values()]:
+            for b in [*d_bufs, *j_bufs.values(), *y_bufs.values()]:
                 b.close(best_effort=True)
             raise
 
@@ -10857,6 +10878,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             j_strides = (size * 4, n_arts * size * 4, 4)
             self._vmm_j_group_bufs[size] = j_buf
             self._vmm_j_group_views[size] = j_buf.view((n_arts, d_rows, size), wp.float32, strides=j_strides)
+            if size in y_bufs:
+                y_buf = y_bufs[size]
+                self._vmm_y_group_bufs[size] = y_buf
+                self._vmm_y_group_views[size] = y_buf.view((n_arts, d_rows, size), wp.float32, strides=j_strides)
         self._vmm_demand_pair = wp.zeros((2,), dtype=wp.int32, device=device)
         self._vmm_pinned_pair = _vmm.CudaPinnedInt32(2, device)
         self._vmm_dense_sticky_demand = wp.zeros((1,), dtype=wp.int32, device=device)
@@ -10969,11 +10994,14 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._J_by_size[size] = wp.zeros(
                         (row_groups, max_constraints, size), dtype=wp.float32, device=device
                     )
-                self._Y_by_size[size] = (
-                    wp.zeros((1, 1, 1), dtype=wp.float32, device=device)
-                    if size in self._elide_group_Y_sizes and size != self._packed_rod_size
-                    else wp.zeros((row_groups, max_constraints, size), dtype=wp.float32, device=device)
-                )
+                if size in self._elide_group_Y_sizes and size != self._packed_rod_size:
+                    self._Y_by_size[size] = wp.zeros((1, 1, 1), dtype=wp.float32, device=device)
+                elif size in self._vmm_y_group_views:
+                    self._Y_by_size[size] = self._vmm_y_group_views[size]
+                else:
+                    self._Y_by_size[size] = wp.zeros(
+                        (row_groups, max_constraints, size), dtype=wp.float32, device=device
+                    )
             self._diag_by_size[size] = (
                 wp.zeros((n_arts, max_constraints), dtype=wp.float32, device=device)
                 if size in self._hinv_jt_diag_sizes
@@ -11148,6 +11176,18 @@ class SolverSteel(SolverBase, CouplingInterface):
                 wp.full((self._world_count, self._propagation_max_constraints), -1, dtype=int, device=device)
                 if self._propagation_torsion_rows
                 else None,
+            )
+        # RUN_TO_RUN sums each body's contact and loop-closure wrenches from per-side slots in side order.
+        self._parent_wrench_sides = None
+        if model.articulation_count and self._deterministic == wp.DeterministicMode.RUN_TO_RUN:
+            side_capacity = 2 * (self._max_contacts_alloc + self._connect_count)
+            self._parent_wrench_sides = (
+                wp.zeros(side_capacity, dtype=wp.spatial_vector, device=device),
+                # radix_sort_pairs uses the second half of the keys and sides as scratch.
+                wp.zeros(2 * side_capacity, dtype=wp.int32, device=device),
+                wp.zeros(2 * side_capacity, dtype=wp.int32, device=device),
+                wp.zeros(model.body_count, dtype=wp.int32, device=device),
+                wp.zeros(model.body_count, dtype=wp.int32, device=device),
             )
         # Drive-row parameters and their per-step force-drive coefficients; (1, 1)
         # placeholders keep the kernel signatures fixed when there are no drive rows.
@@ -11395,6 +11435,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             "mapped_dense_rows": int(self._vmm_mapped_dense_rows),
             "max_dense_rows": int(self._articulation_constraint_max),
             "dense_j_group_sizes": sorted(self._vmm_j_group_bufs.keys()),
+            "dense_y_group_sizes": sorted(self._vmm_y_group_bufs.keys()),
             "sticky_demand_mf": sticky_demand,
             "sticky_overflow_mf": sticky_overflow,
             **patch_stats,
@@ -11705,6 +11746,16 @@ class SolverSteel(SolverBase, CouplingInterface):
                 except Exception as exc:
                     if first_err is None:
                         first_err = exc
+        dev_torsion = getattr(self, "_device_torsion", None)
+        if dev_torsion is not None:
+            pinned = getattr(dev_torsion, "_vmm_pinned_step_max", None)
+            if pinned is not None:
+                try:
+                    pinned.close()
+                    dev_torsion._vmm_pinned_step_max = None
+                except Exception as exc:
+                    if first_err is None:
+                        first_err = exc
         for attr in ("_vmm_mf_group", "_vmm_dense_group"):
             grp = getattr(self, attr, None)
             if grp is not None:
@@ -11714,6 +11765,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 except Exception as exc:
                     if first_err is None:
                         first_err = exc
+        for attr in ("_vmm_j_group_bufs", "_vmm_j_group_views", "_vmm_y_group_bufs", "_vmm_y_group_views"):
+            mapping = getattr(self, attr, None)
+            if mapping is not None:
+                mapping.clear()
         fp = getattr(self, "_friction_patches", None)
         if fp is not None:
             try:
@@ -13364,6 +13419,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._rod_material is not None and self._rod_material.carried:
             self._rod_material.carried_bias(self, state_in, state_aug, dt)
         self._stage1_joint_tau(state_in, state_aug, state_out, control, dt)
+        if self._drive_saturation_active:
+            self._stage1_saturate_drives(state_in, state_aug, control, dt)
         if self._rod_material is not None:
             self._rod_material.linearize(model, state_in, state_aug, self._articulation_origin, dt)
         parent_wrench_prescale = None
@@ -13845,6 +13902,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         contact_wrench, body_a_s, body_ft_s, dense_slot_contact, propagation_slot_contact = self._parent_wrench_scratch
         contact_wrench.zero_()
         inv_dt = 1.0 / dt
+        side_wrench = self._parent_wrench_sides[0] if self._parent_wrench_sides is not None else None
+        rigid_contact_max = 0
         if contacts is not None and contacts.rigid_contact_max:
             rigid_contact_max = min(contacts.rigid_contact_max, self._max_contacts_alloc)
             wp.launch(
@@ -13869,11 +13928,13 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._friction_patches.view,
                     inv_dt,
                 ],
-                outputs=[contact_wrench, dense_slot_contact, propagation_slot_contact],
+                outputs=[contact_wrench, dense_slot_contact, propagation_slot_contact, side_wrench],
                 device=model.device,
             )
             if self._free_rigid_angular_rows:
-                accumulate_free_rigid_angular_wrenches(self, contacts, rigid_contact_max, inv_dt, contact_wrench)
+                accumulate_free_rigid_angular_wrenches(
+                    self, contacts, rigid_contact_max, inv_dt, contact_wrench, side_wrench
+                )
             spin_families = []
             if self._contact_torsion_enabled:
                 spin_families.append(
@@ -13921,10 +13982,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                         model.shape_body,
                         inv_dt,
                     ],
-                    outputs=[contact_wrench],
+                    outputs=[contact_wrench, side_wrench],
                     device=model.device,
                 )
-        if self._connect_count and not self._preelim_active:
+        connect_count = self._connect_count if not self._preelim_active else 0
+        if connect_count:
             wp.launch(
                 accumulate_connect_wrenches_from_impulses,
                 dim=self._connect_count,
@@ -13948,7 +14010,45 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._row_type,
                     self._impulses,
                     inv_dt,
+                    2 * rigid_contact_max,
                 ],
+                outputs=[contact_wrench, side_wrench],
+                device=model.device,
+            )
+        side_count = 2 * (rigid_contact_max + connect_count)
+        if side_wrench is not None and side_count:
+            _, keys, sides, body_start, body_end = self._parent_wrench_sides
+            wp.launch(
+                build_parent_wrench_side_keys,
+                dim=side_count,
+                inputs=[
+                    self._vmm_step_contact_count(contacts) if rigid_contact_max else None,
+                    2 * rigid_contact_max,
+                    contacts.rigid_contact_shape0 if rigid_contact_max else None,
+                    contacts.rigid_contact_shape1 if rigid_contact_max else None,
+                    model.shape_body,
+                    self._connect_body_p if connect_count else None,
+                    self._connect_body_c if connect_count else None,
+                    model.body_count,
+                ],
+                outputs=[keys, sides],
+                device=model.device,
+            )
+            # The sort is stable, so each body's sides stay in contact order, then closure order.
+            wp.utils.radix_sort_pairs(keys, sides, side_count, end_bit=model.body_count.bit_length())
+            body_start.zero_()
+            body_end.zero_()
+            wp.launch(
+                _find_body_ranges,
+                dim=side_count,
+                inputs=[side_count, keys, model.body_count],
+                outputs=[body_start, body_end],
+                device=model.device,
+            )
+            wp.launch(
+                gather_contact_side_wrenches,
+                dim=model.body_count,
+                inputs=[body_start, body_end, sides, side_wrench],
                 outputs=[contact_wrench],
                 device=model.device,
             )
@@ -15301,6 +15401,46 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=model.device,
             )
         return stage3_qd
+
+    def _stage1_saturate_drives(self, state_in: State, state_aug: State, control: Control, dt: float) -> None:
+        """Replace the implicit terms of saturated effort-limited drives (``drive_effort_saturation="total"`` override)."""
+        model = self.model
+        wp.launch(
+            saturate_augmented_drives,
+            dim=(model.articulation_count, self._articulation_max_dofs),
+            inputs=[
+                model.articulation_start,
+                self._articulation_joint_end,
+                model.joint_type,
+                model.joint_qd_start,
+                model.joint_q_start,
+                model.joint_dof_dim,
+                model.joint_ancestor,
+                model.joint_child,
+                state_aug._body_I_s,
+                state_aug._joint_S_s,
+                self._joint_armature_device,
+                state_in.joint_q,
+                state_in.joint_qd,
+                self._passive_joint_damping,
+                model.joint_target_ke,
+                model.joint_target_kd,
+                control.joint_target_q,
+                model.joint_target_q_start,
+                control.joint_target_qd,
+                model.joint_effort_limit,
+                int(model._fk_joint_order is None),
+                self._articulation_max_dofs,
+                dt,
+                self._drive_stiffness_theta,
+                self._dynamics_art_active,
+                self._aug_row_counts,
+                self._aug_row_dof_index,
+                state_aug._joint_tau,
+            ],
+            outputs=[self._aug_row_K],
+            device=model.device,
+        )
 
     def _stage1_joint_tau(
         self,
@@ -25423,7 +25563,11 @@ def _get_pgs_solve_mf_gs_kernel(
         else ""
     )
     torsion_skip = f"if (row_type == {int(PGS_CONSTRAINT_TYPE_TORSION)}) continue;" if contact_torsion else ""
-    torsion_sweep = torque_sweep_source(D, linked=torsion_links, worlds_per_warp=G) if contact_torsion else ""
+    torsion_sweep = (
+        torque_sweep_source(D, linked=torsion_links, worlds_per_warp=G, jy_world_row_major=jy_world_row_major)
+        if contact_torsion
+        else ""
+    )
     torsion_link_build = torque_links_source(M_D, global_lists=global_torsion_links) if torsion_links else ""
     # The velocity-limit pass of every sweep visits only the span of this world's velocity-limit rows.
     # Row phases without that pass skip the scan; velocity_limit_pass is uniform across the warp.

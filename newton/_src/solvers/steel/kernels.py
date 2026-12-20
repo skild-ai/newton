@@ -20,6 +20,7 @@ from ...sim.articulation import (
 )
 from ...sim.contacts import GENERATION_SENTINEL
 from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT
+from ..contact_gather import contact_side_body
 from ..featherstone.kernels import (
     dense_cholesky,
     dense_index,
@@ -5189,6 +5190,21 @@ def _add_point_force(
         wp.atomic_add(body_wrench, body, wp.spatial_vector(force, wp.cross(point - origin, force)))
 
 
+@wp.func
+def _point_wrench(
+    body: int,
+    force: wp.vec3,
+    point: wp.vec3,
+    body_to_articulation: wp.array[int],
+    articulation_origin: wp.array[wp.vec3],
+):
+    """Return ``force`` at world ``point`` as a wrench about ``body``'s articulation origin."""
+    origin = wp.vec3()
+    if body >= 0 and body_to_articulation[body] >= 0:
+        origin = articulation_origin[body_to_articulation[body]]
+    return wp.spatial_vector(force, wp.cross(point - origin, force))
+
+
 @wp.kernel
 def accumulate_contact_wrenches_from_impulses(
     contact_count: wp.array[wp.int32],
@@ -5222,15 +5238,20 @@ def accumulate_contact_wrenches_from_impulses(
     body_contact_wrench: wp.array[wp.spatial_vector],
     dense_slot_contact: wp.array2d[int],
     propagation_slot_contact: wp.array2d[int],
+    side_wrench: wp.array[wp.spatial_vector],
 ):
     """Add each contact's solved force on its two bodies at the points its rows act on.
 
     Wrenches are world-frame force and torque about the body's articulation origin. With slot maps,
-    dense and propagation contacts record their index at their normal slot for spin rows.
+    dense and propagation contacts record their index at their normal slot for spin rows. Given
+    ``side_wrench``, contact sides ``2 * c`` and ``2 * c + 1`` hold the wrenches instead of the bodies.
     """
     c = wp.tid()
     if c >= wp.min(contact_count[0], rigid_contact_max):
         return
+    if side_wrench:
+        side_wrench[2 * c] = wp.spatial_vector()
+        side_wrench[2 * c + 1] = wp.spatial_vector()
     lam = contact_row_impulses(
         c,
         contact_world,
@@ -5275,6 +5296,14 @@ def accumulate_contact_wrenches_from_impulses(
     normal_force = lam[0] * inv_dt * normal
     tangent0, tangent1 = contact_tangent_basis(normal)
     friction_force = (lam[1] * tangent0 + lam[2] * tangent1) * inv_dt
+    if side_wrench:
+        side_wrench[2 * c] = _point_wrench(
+            body_a, normal_force, normal_a, body_to_articulation, articulation_origin
+        ) + _point_wrench(body_a, friction_force, friction_a, body_to_articulation, articulation_origin)
+        side_wrench[2 * c + 1] = _point_wrench(
+            body_b, -normal_force, normal_b, body_to_articulation, articulation_origin
+        ) + _point_wrench(body_b, -friction_force, friction_b, body_to_articulation, articulation_origin)
+        return
     _add_point_force(body_a, normal_force, normal_a, body_to_articulation, articulation_origin, body_contact_wrench)
     _add_point_force(body_b, -normal_force, normal_b, body_to_articulation, articulation_origin, body_contact_wrench)
     _add_point_force(body_a, friction_force, friction_a, body_to_articulation, articulation_origin, body_contact_wrench)
@@ -5303,11 +5332,13 @@ def accumulate_torsion_wrenches_from_impulses(
     inv_dt: float,
     # outputs
     body_contact_wrench: wp.array[wp.spatial_vector],
+    side_wrench: wp.array[wp.spatial_vector],
 ):
     """Add each spin row of family ``path`` (0 dense, 2 propagation) to its lead contact's bodies as a torque.
 
     The torque is about the row's own axis ``world_row_axis``, which its Jacobian uses: on a hydroelastic group the
-    weighted mean normal, which differs from the lead contact's normal on a curved patch.
+    weighted mean normal, which differs from the lead contact's normal on a curved patch. Given ``side_wrench``, the
+    torque goes to the lead contact's sides; a lead contact has at most one spin row, so each side has one writer.
     """
     world, row = wp.tid()
     if row >= world_constraint_count[world] or world_row_type[world, row] != PGS_CONSTRAINT_TYPE_TORSION:
@@ -5322,6 +5353,10 @@ def accumulate_torsion_wrenches_from_impulses(
     if contact_path[c] != path or contact_world[c] != world or contact_slot[c] != lead:
         return
     torque = world_impulses[world, row] * inv_dt * world_row_axis[world, row]
+    if side_wrench:
+        side_wrench[2 * c] = side_wrench[2 * c] + wp.spatial_vector(wp.vec3(0.0), torque)
+        side_wrench[2 * c + 1] = side_wrench[2 * c + 1] + wp.spatial_vector(wp.vec3(0.0), -torque)
+        return
     if contact_shape0[c] >= 0 and shape_body[contact_shape0[c]] >= 0:
         wp.atomic_add(body_contact_wrench, shape_body[contact_shape0[c]], wp.spatial_vector(wp.vec3(0.0), torque))
     if contact_shape1[c] >= 0 and shape_body[contact_shape1[c]] >= 0:
@@ -5409,8 +5444,10 @@ def accumulate_connect_wrenches_from_impulses(
     world_row_type: wp.array2d[wp.int32],
     world_impulses: wp.array2d[wp.float32],
     inv_dt: float,
+    connect_side_start: int,
     # outputs
     body_contact_wrench: wp.array[wp.spatial_vector],
+    side_wrench: wp.array[wp.spatial_vector],
 ):
     """Add each loop closure's solved force along its row directions at the parent and child anchors.
 
@@ -5419,8 +5456,13 @@ def accumulate_connect_wrenches_from_impulses(
     the child, at the points the row's Jacobian uses (the anchors' midpoint where the row builder set
     ``connect_at_midpoint``, otherwise each body's own anchor). A REVOLUTE closure's two hinge rows
     and a FIXED closure's three rotation rows map back to the couple ``e_i * lambda * inv_norm / dt`` the same way.
+    Given ``side_wrench``, sides ``connect_side_start + 2 * k`` (parent) and ``+ 1`` (child) hold the wrenches instead.
     """
     k = wp.tid()
+    side_p = connect_side_start + 2 * k
+    if side_wrench:
+        side_wrench[side_p] = wp.spatial_vector()
+        side_wrench[side_p + 1] = wp.spatial_vector()
     base_slot = connect_slot[k]
     if base_slot < 0:
         return
@@ -5443,6 +5485,14 @@ def accumulate_connect_wrenches_from_impulses(
         if inv_norm == 0.0:
             continue
         force = connect_row_dir[k, axis] * (world_impulses[world, slot] * inv_dt * inv_norm)
+        if side_wrench:
+            side_wrench[side_p] = side_wrench[side_p] + _point_wrench(
+                body_p, force, p_a, body_to_articulation, articulation_origin
+            )
+            side_wrench[side_p + 1] = side_wrench[side_p + 1] + _point_wrench(
+                body_c, -force, p_b, body_to_articulation, articulation_origin
+            )
+            continue
         _add_point_force(body_p, force, p_a, body_to_articulation, articulation_origin, body_contact_wrench)
         _add_point_force(body_c, -force, p_b, body_to_articulation, articulation_origin, body_contact_wrench)
     rows = connect_rows[k]
@@ -5456,9 +5506,48 @@ def accumulate_connect_wrenches_from_impulses(
         if inv_norm == 0.0:
             continue
         torque = connect_row_dir[k, 3 + i] * (world_impulses[world, slot] * inv_dt * inv_norm)
+        if side_wrench:
+            side_wrench[side_p] = side_wrench[side_p] + wp.spatial_vector(wp.vec3(0.0), torque)
+            side_wrench[side_p + 1] = side_wrench[side_p + 1] + wp.spatial_vector(wp.vec3(0.0), -torque)
+            continue
         if body_p >= 0:
             wp.atomic_add(body_contact_wrench, body_p, wp.spatial_vector(wp.vec3(0.0), torque))
         wp.atomic_add(body_contact_wrench, body_c, wp.spatial_vector(wp.vec3(0.0), -torque))
+
+
+@wp.kernel
+def build_parent_wrench_side_keys(
+    contact_count: wp.array[wp.int32],
+    contact_side_count: int,
+    contact_shape0: wp.array[int],
+    contact_shape1: wp.array[int],
+    shape_body: wp.array[int],
+    connect_body_p: wp.array[int],
+    connect_body_c: wp.array[int],
+    body_count: int,
+    # outputs
+    keys: wp.array[wp.int32],
+    sides: wp.array[wp.int32],
+):
+    """Key each contact side, then each loop-closure side, by the body it acts on; other sides sort last."""
+    side = wp.tid()
+    body = -1
+    if side < contact_side_count:
+        contact = side // 2
+        if contact < contact_count[0]:
+            shape = contact_shape0[contact]
+            if side % 2 == 1:
+                shape = contact_shape1[contact]
+            body = contact_side_body(shape, shape_body)
+    else:
+        k = (side - contact_side_count) // 2
+        body = connect_body_p[k]
+        if side % 2 == 1:
+            body = connect_body_c[k]
+    if body < 0:
+        body = body_count
+    keys[side] = body
+    sides[side] = side
 
 
 @wp.kernel
@@ -5765,6 +5854,139 @@ def eval_rigid_tau_and_augmented_drives(
         row_K,
         tau,
     )
+
+
+_DRIVE_SATURATION_KERNEL_MODULE = _steel_module(f"{__name__}.drive_saturation")
+
+
+@wp.kernel(module=_DRIVE_SATURATION_KERNEL_MODULE, enable_backward=False)
+def saturate_augmented_drives(
+    articulation_start: wp.array[int],
+    articulation_joint_end: wp.array[int],
+    joint_type: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_q_start: wp.array[int],
+    joint_dof_dim: wp.array2d[int],
+    joint_ancestor: wp.array[int],
+    joint_child: wp.array[int],
+    body_I_s: wp.array[wp.spatial_matrix],
+    joint_S_s: wp.array[wp.spatial_vector],
+    joint_armature: wp.array[float],
+    joint_q: wp.array[float],
+    joint_qd: wp.array[float],
+    joint_damping: wp.array[float],
+    joint_target_ke: wp.array[float],
+    joint_target_kd: wp.array[float],
+    joint_target_pos: wp.array[float],
+    joint_target_q_start: wp.array[int],
+    joint_target_vel: wp.array[float],
+    joint_effort_limit: wp.array[float],
+    ordered: int,
+    max_dofs: int,
+    dt: float,
+    stiffness_theta: float,
+    articulation_active: wp.array[int],
+    row_counts: wp.array[int],
+    row_dof_index: wp.array[int],
+    tau: wp.array[float],
+    # outputs
+    row_K: wp.array[float],
+):
+    """Remove the implicit drive terms that a saturated effort limit cancels, one thread per drive row.
+
+    The augmented drive force is ``f(dv) = u - c dv`` with ``c = theta * dt * ke + kd`` and the explicit
+    force ``u``. With an effort limit ``L`` the true force is ``clamp(u - c dv, -L, L)``. Each limited drive
+    solves this clamped implicit step for its DOF alone: mass ``m`` (the joint-space diagonal with armature
+    and passive damping) and the other generalized forces ``F`` already in ``tau`` give the end force
+    ``f* = clamp((m u - c dt F) / (m + dt c), -L, L)`` and the velocity change ``dv* = dt (F + f*) / m``.
+    The drive keeps its clamped force ``f0 = clamp(u, -L, L)`` at ``dv = 0`` and its implicit slope
+    becomes the secant ``(f0 - f*) / dv*`` in ``[0, c]``. A drive that stays saturated gets a zero slope
+    and acts as a constant force ``L``. A drive that the test finds unsaturated keeps its terms unchanged.
+    A contact or limit can stop the DOF, ``dv = -qd``, which lies past ``dv*`` when the drive brakes toward
+    its target; the slope is capped at ``(L - sign(qd) f0) / |qd|`` so the force there stays within ``L``.
+    """
+    articulation, slot = wp.tid()
+    if articulation_active[articulation] == 0 or slot >= row_counts[articulation]:
+        return
+    row = articulation * max_dofs + slot
+    dof = row_dof_index[row]
+    limit = joint_effort_limit[dof]
+    ke = joint_target_ke[dof]
+    kd = joint_target_kd[dof]
+    if limit <= 0.0 or (ke <= 0.0 and kd <= 0.0) or ke * dt * dt + kd * dt <= 0.0:
+        return
+    start = articulation_start[articulation]
+    end = articulation_joint_end[articulation]
+    joint = int(-1)
+    for joint_index in range(start, end):
+        qd_start = joint_qd_start[joint_index]
+        if dof >= qd_start and dof < qd_start + joint_dof_dim[joint_index, 0] + joint_dof_dim[joint_index, 1]:
+            joint = joint_index
+    if joint < 0:
+        return
+    type = joint_type[joint]
+    if type != JointType.PRISMATIC and type != JointType.REVOLUTE and type != JointType.D6:
+        return
+    axis = dof - joint_qd_start[joint]
+    qd = joint_qd[dof]
+    target_pos = joint_target_pos[joint_target_q_start[joint] + axis]
+    u = -(
+        ke * (joint_q[joint_q_start[joint] + axis] - target_pos + stiffness_theta * dt * qd)
+        + kd * (qd - joint_target_vel[dof])
+    )
+    f0 = wp.clamp(u, -limit, limit)
+    # The other generalized forces: tau holds them plus the clamped drive force.
+    other = tau[dof] - f0
+    # |f*| <= max(|u|, |F|): no mass is needed to see that such a drive stays unsaturated.
+    if wp.abs(u) <= limit and wp.abs(other) <= limit:
+        return
+    # Joint-space diagonal S^T (sum of the subtree's spatial inertias) S, as the mass matrix has it.
+    motion = joint_S_s[dof]
+    damping_K = wp.max(joint_damping[dof], 0.0) * dt
+    mass = joint_armature[dof] + damping_K + wp.dot(motion, body_I_s[joint_child[joint]] * motion)
+    # With parent-first joint order a joint's subtree follows it; bit k marks joint + k in the subtree.
+    subtree = wp.uint64(1)
+    first = start
+    if ordered != 0:
+        first = joint + 1
+    for joint_index in range(first, end):
+        if joint_index == joint:
+            continue
+        ancestor = joint_ancestor[joint_index]
+        offset = ancestor - joint
+        inside = False
+        if ordered != 0 and joint_index - joint < 64:
+            # Parent-first: the ancestor precedes the joint, so its bit is already final.
+            if offset >= 0:
+                inside = (subtree >> wp.uint64(offset)) & wp.uint64(1) != wp.uint64(0)
+                if inside:
+                    subtree = subtree | (wp.uint64(1) << wp.uint64(joint_index - joint))
+        else:
+            for _depth in range(end - start):
+                if ancestor == joint or ancestor < start:
+                    break
+                ancestor = joint_ancestor[ancestor]
+            inside = ancestor == joint
+        if inside:
+            mass += wp.dot(motion, body_I_s[joint_child[joint_index]] * motion)
+    if mass <= 0.0:
+        return
+    c = stiffness_theta * ke * dt + kd
+    f_free = (mass * u - c * dt * other) / (mass + dt * c)
+    if wp.abs(u) <= limit and wp.abs(f_free) <= limit:
+        return
+    f_end = wp.clamp(f_free, -limit, limit)
+    dv_end = dt * (other + f_end) / mass
+    slope = float(0.0)
+    gap = f0 - f_end
+    if gap != 0.0:
+        slope = c
+        if dv_end != 0.0:
+            slope = wp.clamp(gap / dv_end, 0.0, c)
+        # A contact or limit can stop the DOF (dv = -qd), past dv*: keep the force there within the limit.
+        if qd != 0.0:
+            slope = wp.min(slope, (limit - wp.sign(qd) * f0) / wp.abs(qd))
+    row_K[row] = slope * dt + damping_K
 
 
 @wp.kernel
@@ -10771,9 +10993,10 @@ def accumulate_free_rigid_angular_wrenches_from_impulses(
     inv_dt: float,
     # outputs
     body_contact_wrench: wp.array[wp.spatial_vector],
+    side_wrench: wp.array[wp.spatial_vector],
 ):
     """Add the rolling and spin rows of each contact (a free body's, or an articulated contact's rolling pair on
-    dense or propagation rows) to its two bodies as world-frame torques."""
+    dense or propagation rows) to its two bodies as world-frame torques, or to its two sides given ``side_wrench``."""
     c = wp.tid()
     if c >= wp.min(contact_count[0], rigid_contact_max):
         return
@@ -10800,6 +11023,10 @@ def accumulate_free_rigid_angular_wrenches_from_impulses(
         dense_impulses,
         inv_dt,
     )
+    if side_wrench:
+        side_wrench[2 * c] = side_wrench[2 * c] + wp.spatial_vector(wp.vec3(0.0), torque)
+        side_wrench[2 * c + 1] = side_wrench[2 * c + 1] + wp.spatial_vector(wp.vec3(0.0), -torque)
+        return
     if contact_shape0[c] >= 0 and shape_body[contact_shape0[c]] >= 0:
         wp.atomic_add(body_contact_wrench, shape_body[contact_shape0[c]], wp.spatial_vector(wp.vec3(0.0), torque))
     if contact_shape1[c] >= 0 and shape_body[contact_shape1[c]] >= 0:

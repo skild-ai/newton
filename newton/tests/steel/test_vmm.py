@@ -961,7 +961,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             vmm.close()
 
     def test_vmm_dense_excludes_torsion_and_large_articulation(self) -> None:
-        """Contact torsion (host and device) and >128-DOF dense_trisolve articulations disable dense VMM safely."""
+        """Host contact torsion and >128-DOF dense_trisolve disable dense VMM; device torsion enables dense VMM safely."""
         for device_torsion in (False, True):
             tmpl = newton.ModelBuilder()
             tmpl.add_custom_attribute(
@@ -1031,7 +1031,7 @@ class TestSolverSteelVmm(unittest.TestCase):
                 )
             try:
                 self.assertTrue(vmm._contact_torsion_enabled)
-                self.assertFalse(vmm._vmm_dense_enabled)
+                self.assertEqual(vmm._vmm_dense_enabled, device_torsion)
                 s_d, s_v, ctrl = model.state(), model.state(), model.control()
                 newton.eval_fk(model, s_d.joint_q, s_d.joint_qd, s_d)
                 newton.eval_fk(model, s_v.joint_q, s_v.joint_qd, s_v)
@@ -3439,6 +3439,773 @@ class TestSolverSteelVmm(unittest.TestCase):
                     finally:
                         vmm_clean.close()
                         vmm_dirty.close()
+
+    def test_vmm_device_torsion_dense_and_grouped_jy(self):
+        """Device contact torsion enables dense+grouped J/Y VMM on serial routes (shared & global links, spin & sliding rescale)."""
+        from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_TORSION  # noqa: PLC0415
+
+        def _add_articulated_foot(builder, x0: float, y0: float, cfg, *, radius: float = 0.05):
+            # 4-DOF articulated foot (px, py, pz, rz) routes contacts to the dense family (not MF) with active spin + sliding.
+            l0 = builder.add_link(xform=wp.transform((x0, y0, 0.049), wp.quat_identity()))
+            l1 = builder.add_link(xform=wp.transform((x0, y0, 0.049), wp.quat_identity()))
+            l2 = builder.add_link(xform=wp.transform((x0, y0, 0.049), wp.quat_identity()))
+            l3 = builder.add_link(xform=wp.transform((x0, y0, 0.049), wp.quat_identity()))
+            builder.add_shape_box(
+                l3,
+                hx=0.06,
+                hy=0.06,
+                hz=0.05,
+                cfg=cfg,
+                custom_attributes={"steel:min_torsional_patch_radius": radius},
+            )
+            j0 = builder.add_joint_prismatic(
+                -1, l0, parent_xform=wp.transform((x0, y0, 0.049), wp.quat_identity()), axis=(1.0, 0.0, 0.0)
+            )
+            j1 = builder.add_joint_prismatic(l0, l1, axis=(0.0, 1.0, 0.0))
+            j2 = builder.add_joint_prismatic(l1, l2, axis=(0.0, 0.0, 1.0))
+            j3 = builder.add_joint_revolute(l2, l3, axis=(0.0, 0.0, 1.0))
+            builder.add_articulation([j0, j1, j2, j3])
+
+        def _build_torsion_model(worlds: int, *, radius: float = 0.05):
+            tmpl = newton.ModelBuilder()
+            SolverSteel.register_custom_attributes(tmpl)
+            cfg = newton.ModelBuilder.ShapeConfig(mu=0.6)
+            for dx in (0.0, 0.35, 0.70):
+                _add_articulated_foot(tmpl, dx, 0.0, cfg, radius=radius)
+            tmpl.add_ground_plane(cfg=cfg)
+            b = newton.ModelBuilder()
+            SolverSteel.register_custom_attributes(b)
+            b.replicate(tmpl, copy_count=worlds, spacing=(2.0, 2.0, 0.0))
+            m = b.finalize(device=self.device)
+            m.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING_TORSIONAL))
+            return m
+
+        def _set_distinguishable_qd(state, worlds: int) -> None:
+            # 3 articulated feet * 4 DOFs = 12 DOFs/world; vary signs & magnitudes across worlds.
+            qd = state.joint_qd.numpy().reshape(worlds, 3, 4)
+            w_idx = np.arange(worlds, dtype=np.float32)[:, None]
+            sign_x = np.where((np.arange(worlds) % 2) == 0, 1.0, -1.0).astype(np.float32)[:, None]
+            sign_y = np.where((np.arange(worlds) % 3) == 0, 1.0, -1.0).astype(np.float32)[:, None]
+            scale = 1.0 + 0.05 * (w_idx % 5)
+            qd[:, :, 0] = 3.0 * sign_x * scale
+            qd[:, :, 1] = 2.0 * sign_y * scale
+            qd[:, :, 2] = -0.5
+            qd[:, :, 3] = 8.0 * sign_x * scale
+            state.joint_qd.assign(qd.reshape(-1))
+
+        # Exercise BOTH shared torsion links (max_rows=512) and global torsion links (max_rows=6144).
+        seen_link_modes: set[bool] = set()
+        for max_rows, worlds, anchor_beta in ((512, 256, 0.2), (6144, 64, 0.2)):
+            model = _build_torsion_model(worlds)
+            pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
+            contacts = pipe.contacts()
+            common = {
+                "articulation_constraint_max": max_rows,
+                "free_body_constraint_max": 128,
+                "contact_torsion_device": True,
+                "friction_anchor_beta": anchor_beta,
+                "iterations": 8,
+                "velocity_iterations": 0,
+                "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+                "warn_constraint_overflow": False,
+            }
+            ref = SolverSteel(model, **common, virtual_memory_buffers=False)
+            with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+                vmm = _make_vmm_solver(
+                    model,
+                    **common,
+                    virtual_memory_buffers=True,
+                    virtual_memory_initial_rows=32,
+                    virtual_memory_min_worlds=0,
+                )
+            try:
+                seen_link_modes.add(bool(vmm._mfgs_torsion_links))
+                self.assertEqual(vmm._mfgs_torsion_link_rows is None, bool(vmm._mfgs_torsion_links))
+                st = vmm.virtual_memory_stats()
+                self.assertTrue(st["dense_vmm_enabled"])
+                self.assertLess(st["mapped_dense_rows"], max_rows)
+                self.assertGreater(len(st["dense_j_group_sizes"]), 0)
+                self.assertEqual(st["dense_y_group_sizes"], st["dense_j_group_sizes"])
+
+                s_r0, s_r1, ctrl = model.state(), model.state(), model.control()
+                s_v0, s_v1 = model.state(), model.state()
+                _set_distinguishable_qd(s_r0, worlds)
+                _set_distinguishable_qd(s_v0, worlds)
+                newton.eval_fk(model, s_r0.joint_q, s_r0.joint_qd, s_r0)
+                newton.eval_fk(model, s_v0.joint_q, s_v0.joint_qd, s_v0)
+
+                for _ in range(3):
+                    pipe.collide(s_r0, contacts)
+                    ref.step(s_r0, s_r1, ctrl, contacts, 1.0 / 240.0)
+                    vmm.step(s_v0, s_v1, ctrl, contacts, 1.0 / 240.0)
+                    s_r0, s_r1 = s_r1, s_r0
+                    s_v0, s_v1 = s_v1, s_v0
+                wp.synchronize()
+                self.assertLess(vmm._vmm_mapped_dense_rows, max_rows)
+
+                # Mask spin checks by live per-world counts and confirm finite state + bit-for-bit parity.
+                cnt = vmm._constraint_count.numpy()
+                rt = vmm._row_type.numpy()
+                imp = vmm._impulses.numpy()
+                live_spin_max = 0.0
+                live_spin_count = 0
+                for w in range(worlds):
+                    n_w = int(cnt[w])
+                    sm = rt[w, :n_w] == int(PGS_CONSTRAINT_TYPE_TORSION)
+                    if np.any(sm):
+                        live_spin_count += int(np.sum(sm))
+                        live_spin_max = max(live_spin_max, float(np.max(np.abs(imp[w, :n_w][sm]))))
+                self.assertGreater(live_spin_count, 0, "Expected live active torsion spin rows")
+                self.assertGreater(live_spin_max, 0.0, "Expected nonzero live torsion spin impulses")
+                self.assertTrue(np.all(np.isfinite(s_v0.body_q.numpy())))
+                self.assertTrue(np.all(np.isfinite(s_v0.body_qd.numpy())))
+                np.testing.assert_array_equal(cnt, ref._constraint_count.numpy())
+                np.testing.assert_array_equal(imp, ref._impulses.numpy())
+                np.testing.assert_array_equal(s_v0.body_q.numpy(), s_r0.body_q.numpy())
+                np.testing.assert_array_equal(s_v0.body_qd.numpy(), s_r0.body_qd.numpy())
+
+                # Controlled tangent-rescale sweep: lower spin-row mu to 0.05 right after DeviceTorsion.prepare
+                # so sliding_used (~0.6 * normal_load) strictly exceeds normal_budget (0.05 * normal_load),
+                # forcing nonzero delta1/delta2 and Y_world[(n+1)/(n+2) * jy_row_stride] velocity updates.
+                s_init = model.state()
+                _set_distinguishable_qd(s_init, worlds)
+                newton.eval_fk(model, s_init.joint_q, s_init.joint_qd, s_init)
+                pipe.collide(s_init, contacts)
+
+                s_unclamped = model.state()
+                vmm.reset(s_init)
+                vmm.step(s_init, s_unclamped, ctrl, contacts, 1.0 / 240.0)
+                wp.synchronize()
+                unclamped_qd = s_unclamped.body_qd.numpy().copy()
+
+                def _run_clamped_spin_mu(
+                    solver_obj, out_state, *, n_w=worlds, st0=s_init, c_ctrl=ctrl, c_contacts=contacts
+                ):
+                    orig_prepare = solver_obj._device_torsion.prepare
+
+                    def _wrapped_prepare(st_in, aug_in, c_in):
+                        orig_prepare(st_in, aug_in, c_in)
+                        wp.synchronize()
+                        c_np = solver_obj._constraint_count.numpy()
+                        rt_np = solver_obj._row_type.numpy()
+                        mu_np = solver_obj._row_mu.numpy()
+                        for w_i in range(n_w):
+                            n_i = int(c_np[w_i])
+                            sm_i = rt_np[w_i, :n_i] == int(PGS_CONSTRAINT_TYPE_TORSION)
+                            mu_np[w_i, :n_i][sm_i] = 0.05
+                        solver_obj._row_mu.assign(mu_np)
+
+                    solver_obj._device_torsion.prepare = _wrapped_prepare
+                    try:
+                        solver_obj.reset(st0)
+                        solver_obj.step(st0, out_state, c_ctrl, c_contacts, 1.0 / 240.0)
+                        wp.synchronize()
+                    finally:
+                        solver_obj._device_torsion.prepare = orig_prepare
+
+                s_r_clamped, s_v_clamped = model.state(), model.state()
+                _run_clamped_spin_mu(ref, s_r_clamped)
+                _run_clamped_spin_mu(vmm, s_v_clamped)
+
+                # Confirm tangent impulses were actually rescaled down to <= 0.05 * normal_load and changed body_qd.
+                c_cl = vmm._constraint_count.numpy()
+                rt_cl = vmm._row_type.numpy()
+                par_cl = vmm._row_parent.numpy()
+                imp_cl = vmm._impulses.numpy()
+                n0 = int(c_cl[0])
+                normal_sum = 0.0
+                sliding_sum = 0.0
+                for r_i in range(n0):
+                    if rt_cl[0, r_i] == PGS_CONSTRAINT_TYPE_CONTACT:
+                        normal_sum += max(float(imp_cl[0, r_i]), 0.0)
+                        if (
+                            r_i + 2 < n0
+                            and rt_cl[0, r_i + 1] == PGS_CONSTRAINT_TYPE_FRICTION
+                            and par_cl[0, r_i + 1] == r_i
+                            and rt_cl[0, r_i + 2] == PGS_CONSTRAINT_TYPE_FRICTION
+                            and par_cl[0, r_i + 2] == r_i
+                        ):
+                            sliding_sum += float(np.hypot(imp_cl[0, r_i + 1], imp_cl[0, r_i + 2]))
+                self.assertGreater(normal_sum, 0.0)
+                self.assertGreater(sliding_sum, 0.0)
+                self.assertLessEqual(sliding_sum, 0.05 * normal_sum + 1e-4)
+                qd_diff = float(np.max(np.abs(s_v_clamped.body_qd.numpy() - unclamped_qd)))
+                self.assertGreater(qd_diff, 1e-3, "Expected nonzero velocity response from tangent rescale")
+                np.testing.assert_array_equal(imp_cl, ref._impulses.numpy())
+                np.testing.assert_array_equal(s_v_clamped.body_q.numpy(), s_r_clamped.body_q.numpy())
+                np.testing.assert_array_equal(s_v_clamped.body_qd.numpy(), s_r_clamped.body_qd.numpy())
+
+                # contacts=None early return stays clean without stale workspace reads.
+                vmm.step(s_v0, s_v1, ctrl, None, 1.0 / 240.0)
+                ref.step(s_r0, s_r1, ctrl, None, 1.0 / 240.0)
+                wp.synchronize()
+                np.testing.assert_array_equal(s_v1.body_q.numpy(), s_r1.body_q.numpy())
+            finally:
+                vmm.close()
+
+        self.assertEqual(
+            seen_link_modes, {True, False}, f"Expected both shared & global torsion links, got {seen_link_modes}"
+        )
+
+        # Host torsion (contact_torsion_device=False) stays excluded from dense VMM.
+        m_host = _build_torsion_model(256)
+        with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+            s_host = _make_vmm_solver(
+                m_host,
+                articulation_constraint_max=512,
+                free_body_constraint_max=128,
+                contact_torsion_device=False,
+                virtual_memory_buffers=True,
+                virtual_memory_initial_rows=32,
+                virtual_memory_min_worlds=0,
+            )
+        try:
+            self.assertFalse(s_host.virtual_memory_stats()["dense_vmm_enabled"])
+        finally:
+            s_host.close()
+
+    def test_vmm_device_torsion_eager_retry_acyclic_and_global_overflow(self):
+        """Torsion-only eager retry runs 1 group + 2 emit passes with acyclic chains, and responding-global hard overflow sets slots 0 & world_count only."""
+        from newton._src.solvers.steel import contact_torsion_device as ctd  # noqa: PLC0415
+
+        def _add_foot(builder, x0: float, y0: float, cfg, *, sphere: bool = False, z0: float = 0.049):
+            l0 = builder.add_link(xform=wp.transform((x0, y0, z0), wp.quat_identity()))
+            l1 = builder.add_link(xform=wp.transform((x0, y0, z0), wp.quat_identity()))
+            l2 = builder.add_link(xform=wp.transform((x0, y0, z0), wp.quat_identity()))
+            l3 = builder.add_link(xform=wp.transform((x0, y0, z0), wp.quat_identity()))
+            if sphere:
+                builder.add_shape_sphere(
+                    l3,
+                    radius=0.05,
+                    cfg=cfg,
+                    custom_attributes={"steel:min_torsional_patch_radius": 0.04},
+                )
+            else:
+                builder.add_shape_box(
+                    l3,
+                    hx=0.05,
+                    hy=0.05,
+                    hz=0.05,
+                    cfg=cfg,
+                    custom_attributes={"steel:min_torsional_patch_radius": 0.04},
+                )
+            j0 = builder.add_joint_prismatic(
+                -1, l0, parent_xform=wp.transform((x0, y0, z0), wp.quat_identity()), axis=(1.0, 0.0, 0.0)
+            )
+            j1 = builder.add_joint_prismatic(l0, l1, axis=(0.0, 1.0, 0.0))
+            j2 = builder.add_joint_prismatic(l1, l2, axis=(0.0, 0.0, 1.0))
+            j3 = builder.add_joint_revolute(l2, l3, axis=(0.0, 0.0, 1.0))
+            builder.add_articulation([j0, j1, j2, j3])
+
+        # Part A: Torsion-only eager retry (base <= 32 < base + spin) for both non-patch (0.0) and segmented patch (0.2).
+        for anchor_beta in (0.0, 0.2):
+            b = newton.ModelBuilder()
+            SolverSteel.register_custom_attributes(b)
+            cfg = newton.ModelBuilder.ShapeConfig(mu=0.5)
+            # 256 worlds (>= 4 MiB dense VMM threshold).
+            # World 0: anchor_beta=0.0 -> 1 box + 3 spheres (30 base <= 32, + 4 spin = 34 > 32);
+            #          anchor_beta=0.2 -> 1 box + 4 spheres (32 base <= 32, + 5 spin = 37 > 32).
+            # Worlds 1..255: 1 box foot -> multi-member chain that must match ref exactly after retry.
+            for w_idx in range(256):
+                b.begin_world()
+                if w_idx == 0:
+                    _add_foot(b, 0.0, 0.0, cfg, sphere=False)
+                    n_spheres = 4 if anchor_beta > 0.0 else 3
+                    for k in range(n_spheres):
+                        _add_foot(b, 0.25 * (k + 1), 0.0, cfg, sphere=True)
+                else:
+                    _add_foot(b, 0.0, 0.0, cfg, sphere=False)
+                b.add_ground_plane(cfg=cfg)
+                b.end_world()
+            model = b.finalize(device=self.device)
+            model.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING_TORSIONAL))
+            pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
+            contacts = pipe.contacts()
+            common = {
+                "articulation_constraint_max": 512,
+                "free_body_constraint_max": 64,
+                "contact_torsion_device": True,
+                "friction_anchor_beta": anchor_beta,
+                "iterations": 4,
+                "velocity_iterations": 0,
+                "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+                "warn_constraint_overflow": True,
+            }
+            ref = SolverSteel(model, **common, virtual_memory_buffers=False)
+            with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+                vmm = _make_vmm_solver(
+                    model,
+                    **common,
+                    virtual_memory_buffers=True,
+                    virtual_memory_initial_rows=32,
+                    virtual_memory_min_worlds=0,
+                )
+            try:
+                self.assertTrue(vmm.virtual_memory_stats()["dense_vmm_enabled"])
+                self.assertEqual(vmm._vmm_mapped_dense_rows, 32)
+                s_r0, s_r1, ctrl = model.state(), model.state(), model.control()
+                s_v0, s_v1 = model.state(), model.state()
+                newton.eval_fk(model, s_r0.joint_q, s_r0.joint_qd, s_r0)
+                newton.eval_fk(model, s_v0.joint_q, s_v0.joint_qd, s_v0)
+                pipe.collide(s_r0, contacts)
+                ref.step(s_r0, s_r1, ctrl, contacts, 1.0 / 240.0)
+
+                # Observe exact entry state & launch counts inside DeviceTorsion.prepare().
+                obs: dict[str, int] = {"group_launches": 0, "emit_grouped": 0, "emit_patches": 0}
+                orig_prepare = vmm._device_torsion.prepare
+                orig_launch = ctd.wp.launch
+
+                def _counting_launch(kernel, *args, _obs=obs, _orig=orig_launch, **kwargs):
+                    if kernel is ctd._group_world:
+                        _obs["group_launches"] += 1
+                    elif kernel is ctd._emit_grouped_world:
+                        _obs["emit_grouped"] += 1
+                    elif kernel is ctd._emit_patches:
+                        _obs["emit_patches"] += 1
+                    return _orig(kernel, *args, **kwargs)
+
+                def _wrapped_prepare(
+                    st_in, aug_in, c_in, _obs=obs, _vmm=vmm, _orig_p=orig_prepare, _orig_l=orig_launch
+                ):
+                    wp.synchronize()
+                    _obs["mapped_at_entry"] = int(_vmm._vmm_mapped_dense_rows)
+                    _obs["base_w0"] = int(_vmm._constraint_count.numpy()[0])
+                    ctd.wp.launch = _counting_launch
+                    try:
+                        return _orig_p(st_in, aug_in, c_in)
+                    finally:
+                        ctd.wp.launch = _orig_l
+
+                vmm._device_torsion.prepare = _wrapped_prepare
+                try:
+                    vmm.step(s_v0, s_v1, ctrl, contacts, 1.0 / 240.0)
+                finally:
+                    vmm._device_torsion.prepare = orig_prepare
+                wp.synchronize()
+
+                ref_w0 = int(ref._constraint_count.numpy()[0])
+                self.assertEqual(obs["mapped_at_entry"], 32, "Base rows must not trigger growth before torsion")
+                self.assertLessEqual(obs["base_w0"], 32, "Base row count must fit within initial mapped rows")
+                self.assertGreater(ref_w0, 32, "Requested torsion spin rows must cross initial mapped rows")
+                if anchor_beta > 0.0:
+                    self.assertEqual(obs["emit_patches"], 2, "Expected two _emit_patches launches (initial + retry)")
+                    self.assertEqual(obs["emit_grouped"], 0)
+                else:
+                    self.assertEqual(obs["emit_grouped"], 2, "Expected two _emit_grouped_world launches")
+                    self.assertEqual(obs["emit_patches"], 0)
+                    self.assertEqual(obs["group_launches"], 1, "Expected exactly one _group_world pass across retry")
+                self.assertGreater(vmm._vmm_mapped_dense_rows, 32)
+                self.assertFalse(bool(np.any(vmm.constraint_overflow.numpy())))
+                self.assertFalse(vmm.virtual_memory_stats()["sticky_overflow_dense"])
+                self.assertFalse(bool(np.any(vmm._row_overflow_warning_emitted.numpy())))
+
+                # Verify real multi-member chain (length >= 2) in World 1 matches ref exactly (lead, group, next_member, normal).
+                w_vmm = vmm._device_torsion.work
+                w_ref = ref._device_torsion.work
+                n_c = int(contacts.rigid_contact_count.numpy()[0])
+                w1_idx = np.flatnonzero(w_ref.world.numpy()[:n_c] == 1)
+                self.assertGreaterEqual(len(w1_idx), 4, "Expected multi-member 4-corner chain in World 1")
+                np.testing.assert_array_equal(w_vmm.lead.numpy()[w1_idx], w_ref.lead.numpy()[w1_idx])
+                np.testing.assert_array_equal(w_vmm.group.numpy()[w1_idx], w_ref.group.numpy()[w1_idx])
+                np.testing.assert_array_equal(w_vmm.next_member.numpy()[w1_idx], w_ref.next_member.numpy()[w1_idx])
+                np.testing.assert_array_equal(w_vmm.normal.numpy()[w1_idx], w_ref.normal.numpy()[w1_idx])
+                nm = w_vmm.next_member.numpy()
+                grp = w_vmm.group.numpy()
+                max_chain_len = 0
+                for c_idx in w1_idx:
+                    rep = int(c_idx)
+                    if grp[rep] == rep:
+                        cur = rep
+                        visited = set()
+                        while cur >= 0:
+                            self.assertNotIn(cur, visited, f"Cyclic next_member chain at contact {rep}")
+                            self.assertEqual(int(grp[cur]), rep, "Chain member must point to group representative")
+                            visited.add(cur)
+                            cur = int(nm[cur])
+                        max_chain_len = max(max_chain_len, len(visited))
+                self.assertGreaterEqual(max_chain_len, 2, "Expected at least one multi-member chain in World 1")
+
+                np.testing.assert_array_equal(vmm._constraint_count.numpy(), ref._constraint_count.numpy())
+                np.testing.assert_array_equal(vmm._impulses.numpy(), ref._impulses.numpy())
+                np.testing.assert_array_equal(s_v1.body_q.numpy(), s_r1.body_q.numpy())
+                np.testing.assert_array_equal(s_v1.body_qd.numpy(), s_r1.body_qd.numpy())
+            finally:
+                vmm.close()
+
+        # Part B: Real DeviceTorsion.prepare() with responding global body (shares_global=True) and
+        # base (32) <= mapped (32) < hard_max (33) < requested (37), exercising scratch emission + full-length
+        # _or_overflow (dim = world_count + 1) with and without an independent World 1 base flag.
+        b_glob = newton.ModelBuilder()
+        SolverSteel.register_custom_attributes(b_glob)
+        cfg = newton.ModelBuilder.ShapeConfig(mu=0.5)
+        _add_foot(b_glob, 0.0, 0.0, cfg, sphere=False)
+        b_glob.add_ground_plane(cfg=cfg)
+        for w_idx in range(2048):
+            b_glob.begin_world()
+            if w_idx == 0:
+                for k in range(4):
+                    _add_foot(b_glob, 0.25 * (k + 1), 0.0, cfg, sphere=True)
+            b_glob.end_world()
+        m_glob = b_glob.finalize(device=self.device)
+        m_glob.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING_TORSIONAL))
+        pipe_g = newton.CollisionPipeline(m_glob, include_static_kinematic_pairs=False)
+        contacts_g = pipe_g.contacts()
+        s_g0 = m_glob.state()
+        newton.eval_fk(m_glob, s_g0.joint_q, s_g0.joint_qd, s_g0)
+        pipe_g.collide(s_g0, contacts_g)
+        ctrl_g = m_glob.control()
+
+        for inject_w1 in (False, True):
+            with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+                s_glob = _make_vmm_solver(
+                    m_glob,
+                    articulation_constraint_max=33,
+                    free_body_constraint_max=64,
+                    contact_torsion_device=True,
+                    friction_anchor_beta=0.2,
+                    iterations=2,
+                    velocity_iterations=0,
+                    virtual_memory_buffers=True,
+                    virtual_memory_initial_rows=32,
+                    virtual_memory_min_worlds=0,
+                    warn_constraint_overflow=False,
+                )
+            try:
+                self.assertTrue(s_glob.virtual_memory_stats()["dense_vmm_enabled"])
+                self.assertTrue(s_glob._has_responding_global, "Model must have a responding global body")
+                self.assertEqual(s_glob._vmm_mapped_dense_rows, 32)
+                self.assertEqual(s_glob.constraint_overflow.shape[0], m_glob.world_count + 1)
+                self.assertEqual(s_glob._device_torsion._vmm_torsion_overflow.shape[0], m_glob.world_count + 1)
+
+                obs_g: dict[str, object] = {
+                    "emit_launches": 0,
+                    "or_launches": 0,
+                    "or_dim": 0,
+                    "scratch_before_or": None,
+                }
+                orig_prep = s_glob._device_torsion.prepare
+                orig_l = ctd.wp.launch
+
+                def _g_launch(kernel, *args, _o=obs_g, _ol=orig_l, _sg=s_glob, **kwargs):
+                    if kernel in (ctd._emit_patches, ctd._emit_grouped_world):
+                        _o["emit_launches"] = int(_o["emit_launches"]) + 1
+                    elif kernel is ctd._or_overflow:
+                        wp.synchronize()
+                        _o["or_launches"] = int(_o["or_launches"]) + 1
+                        _o["or_dim"] = int(kwargs.get("dim", args[0] if args else 0))
+                        _o["scratch_before_or"] = _sg._device_torsion._vmm_torsion_overflow.numpy().copy()
+                    return _ol(kernel, *args, **kwargs)
+
+                def _g_prep(st_in, aug_in, c_in, _o=obs_g, _sg=s_glob, _op=orig_prep, _ol=orig_l, _inj=inject_w1):
+                    wp.synchronize()
+                    _o["mapped_at_entry"] = int(_sg._vmm_mapped_dense_rows)
+                    _o["base_w0"] = int(_sg._constraint_count.numpy()[0])
+                    _o["base_ovf_clean"] = not bool(np.any(_sg.constraint_overflow.numpy()))
+                    if _inj:
+                        ov = _sg.constraint_overflow.numpy()
+                        ov[1] = True
+                        _sg.constraint_overflow.assign(ov)
+                    ctd.wp.launch = _g_launch
+                    try:
+                        return _op(st_in, aug_in, c_in)
+                    finally:
+                        ctd.wp.launch = _ol
+
+                s_g1 = m_glob.state()
+                s_glob._device_torsion.prepare = _g_prep
+                try:
+                    s_glob.step(s_g0, s_g1, ctrl_g, contacts_g, 1.0 / 240.0)
+                finally:
+                    s_glob._device_torsion.prepare = orig_prep
+                wp.synchronize()
+
+                self.assertEqual(obs_g["mapped_at_entry"], 32)
+                self.assertLessEqual(int(obs_g["base_w0"]), 32)
+                self.assertTrue(bool(obs_g["base_ovf_clean"]))
+                self.assertEqual(obs_g["emit_launches"], 2)
+                self.assertEqual(obs_g["or_launches"], 1)
+                self.assertEqual(obs_g["or_dim"], m_glob.world_count + 1)
+                self.assertEqual(s_glob._vmm_mapped_dense_rows, 33)
+                self.assertFalse(s_glob.virtual_memory_stats()["sticky_overflow_dense"])
+
+                scratch_nz = np.flatnonzero(obs_g["scratch_before_or"]).tolist()
+                self.assertEqual(scratch_nz, [0, m_glob.world_count])
+
+                ovf = s_glob.constraint_overflow.numpy()
+                expected_nz = [0, 1, m_glob.world_count] if inject_w1 else [0, m_glob.world_count]
+                self.assertEqual(np.flatnonzero(ovf).tolist(), expected_nz)
+                self.assertFalse(bool(ovf[m_glob.world_count - 1]))
+            finally:
+                s_glob.close()
+
+    def test_vmm_device_torsion_captured_overflow_latch_and_recovery(self):
+        """Captured auto partial-mapping torsion overflow latches, unlinks rejected groups, recovers via grow+ack+recapture to dense parity, and interacts cleanly with VMM Contacts."""
+        from newton._src.solvers.steel.contact_torsion_device import _record_vmm_torsion_demand  # noqa: PLC0415
+        from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_TORSION  # noqa: PLC0415
+
+        def _add_foot(builder, x0: float, y0: float, cfg, *, sphere: bool = False):
+            l0 = builder.add_link(xform=wp.transform((x0, y0, 0.049), wp.quat_identity()))
+            l1 = builder.add_link(xform=wp.transform((x0, y0, 0.049), wp.quat_identity()))
+            l2 = builder.add_link(xform=wp.transform((x0, y0, 0.049), wp.quat_identity()))
+            l3 = builder.add_link(xform=wp.transform((x0, y0, 0.049), wp.quat_identity()))
+            if sphere:
+                builder.add_shape_sphere(
+                    l3,
+                    radius=0.05,
+                    cfg=cfg,
+                    custom_attributes={"steel:min_torsional_patch_radius": 0.04},
+                )
+            else:
+                builder.add_shape_box(
+                    l3,
+                    hx=0.05,
+                    hy=0.05,
+                    hz=0.05,
+                    cfg=cfg,
+                    custom_attributes={"steel:min_torsional_patch_radius": 0.04},
+                )
+            j0 = builder.add_joint_prismatic(
+                -1, l0, parent_xform=wp.transform((x0, y0, 0.049), wp.quat_identity()), axis=(1.0, 0.0, 0.0)
+            )
+            j1 = builder.add_joint_prismatic(l0, l1, axis=(0.0, 1.0, 0.0))
+            j2 = builder.add_joint_prismatic(l1, l2, axis=(0.0, 0.0, 1.0))
+            j3 = builder.add_joint_revolute(l2, l3, axis=(0.0, 0.0, 1.0))
+            builder.add_articulation([j0, j1, j2, j3])
+
+        # 2048 worlds: World 0 has 2 boxes (28 base) + 1 sphere (3 base) = 31 base <= 32 mapped, + 3 spin = 34 > 32 (< 128 hard cap).
+        # Worlds 1..2047 have 1 box foot (14 base + 1 spin = 15 <= 32).
+        b = newton.ModelBuilder()
+        SolverSteel.register_custom_attributes(b)
+        cfg = newton.ModelBuilder.ShapeConfig(mu=0.5)
+        for w_idx in range(2048):
+            b.begin_world()
+            if w_idx == 0:
+                _add_foot(b, 0.0, 0.0, cfg, sphere=False)
+                _add_foot(b, 0.25, 0.0, cfg, sphere=False)
+                _add_foot(b, 0.50, 0.0, cfg, sphere=True)
+            else:
+                _add_foot(b, 0.0, 0.0, cfg, sphere=False)
+            b.add_ground_plane(cfg=cfg)
+            b.end_world()
+        model = b.finalize(device=self.device)
+        model.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING_TORSIONAL))
+
+        pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
+        contacts = pipe.contacts()
+        s_init = model.state()
+        newton.eval_fk(model, s_init.joint_q, s_init.joint_qd, s_init)
+        pipe.collide(s_init, contacts)
+        ctrl = model.control()
+
+        # Part 1: Real partially-mapped auto capture -> replay overflow -> grow -> acknowledge -> recapture -> dense parity.
+        common = {
+            "articulation_constraint_max": 128,
+            "free_body_constraint_max": 64,
+            "contact_torsion_device": True,
+            "friction_anchor_beta": 0.2,
+            "iterations": 4,
+            "velocity_iterations": 0,
+            "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+            "warn_constraint_overflow": False,
+        }
+        ref = SolverSteel(model, **common, virtual_memory_buffers=False)
+        s_ref_out = model.state()
+        ref.step(s_init, s_ref_out, ctrl, contacts, 1.0 / 240.0)
+        wp.synchronize()
+        ref_cnt0 = int(ref._constraint_count.numpy()[0])
+        self.assertGreater(ref_cnt0, 32, "World 0 must exceed initial mapped 32 rows due to spin rows")
+
+        with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+            vmm = _make_vmm_solver(
+                model,
+                **common,
+                virtual_memory_buffers=True,
+                virtual_memory_growth="auto",
+                virtual_memory_initial_rows=32,
+                virtual_memory_min_worlds=0,
+            )
+        try:
+            self.assertTrue(vmm.virtual_memory_stats()["dense_vmm_enabled"])
+            self.assertEqual(vmm._vmm_mapped_dense_rows, 32)
+            gen0 = vmm.vmm_mapping_generation
+
+            s_v_in, s_v_out = model.state(), model.state()
+            s_v_in.assign(s_init)
+            with wp.ScopedCapture(device=self.device) as cap1:
+                vmm.step(s_v_in, s_v_out, ctrl, contacts, 1.0 / 240.0)
+            wp.capture_launch(cap1.graph)
+            wp.synchronize()
+
+            # Partially-mapped captured replay latches sticky demand + overflow, sets World 0 overflow only, and unlinks rejected spin rows.
+            st_ovf = vmm.virtual_memory_stats()
+            self.assertTrue(st_ovf["sticky_overflow_dense"])
+            self.assertGreaterEqual(st_ovf["sticky_demand_dense"], ref_cnt0)
+            ovf_arr = vmm.constraint_overflow.numpy()
+            self.assertTrue(bool(ovf_arr[0]))
+            self.assertFalse(bool(ovf_arr[1]))
+            cnt_ovf0 = int(vmm._constraint_count.numpy()[0])
+            self.assertLessEqual(cnt_ovf0, 32)
+            rt_ovf0 = vmm._row_type.numpy()[0, :cnt_ovf0]
+            ref_rt0 = ref._row_type.numpy()[0, :ref_cnt0]
+            ovf_spin = int(np.sum(rt_ovf0 == int(PGS_CONSTRAINT_TYPE_TORSION)))
+            ref_spin = int(np.sum(ref_rt0 == int(PGS_CONSTRAINT_TYPE_TORSION)))
+            self.assertLess(ovf_spin, ref_spin, "Overflowing spin group must be rejected and unlinked")
+            # Confirm rejected World-0 representative has spin_row == -1 and no published link points to a rejected row.
+            w_ovf = vmm._device_torsion.work
+            n_c_ovf = int(contacts.rigid_contact_count.numpy()[0])
+            w0_c = np.flatnonzero(w_ovf.world.numpy()[:n_c_ovf] == 0)
+            grp_ovf = w_ovf.group.numpy()
+            spin_ovf = w_ovf.spin_row.numpy()
+            w0_reps = [int(i) for i in w0_c if int(grp_ovf[i]) == int(i)]
+            rejected_reps = [r for r in w0_reps if int(spin_ovf[r]) == -1]
+            self.assertGreater(
+                len(rejected_reps), 0, "Expected at least one rejected World-0 representative with spin_row=-1"
+            )
+            tg_ovf = vmm._contact_torsion_group.numpy()[0, :cnt_ovf0]
+            self.assertTrue(np.all(tg_ovf < cnt_ovf0), "No live row may link to a rejected spin row")
+            slot_ovf = w_ovf.slot.numpy()
+            nm_ovf = w_ovf.next_member.numpy()
+            for r_rep in rejected_reps:
+                cur_m = int(r_rep)
+                while cur_m >= 0:
+                    m_slot = int(slot_ovf[cur_m])
+                    if 0 <= m_slot < cnt_ovf0:
+                        self.assertEqual(int(tg_ovf[m_slot]), -1, "Rejected member must carry unlinked sentinel -1")
+                    cur_m = int(nm_ovf[cur_m])
+
+            # Survives reset() and reset_virtual_memory_peaks().
+            vmm.reset(s_init)
+            vmm.reset_virtual_memory_peaks()
+            self.assertTrue(vmm.virtual_memory_stats()["sticky_overflow_dense"])
+            self.assertGreaterEqual(vmm.virtual_memory_stats()["sticky_demand_dense"], ref_cnt0)
+
+            # Grow maps >= ref_cnt0 (still < 128, keeping unmapped tail pages), bumps generation, retains sticky_overflow until ack.
+            self.assertTrue(vmm.grow_virtual_memory())
+            self.assertGreaterEqual(vmm._vmm_mapped_dense_rows, ref_cnt0)
+            self.assertLess(vmm._vmm_mapped_dense_rows, 128)
+            self.assertGreater(vmm.vmm_mapping_generation, gen0)
+            self.assertTrue(vmm.virtual_memory_stats()["sticky_overflow_dense"])
+            self.assertTrue(vmm.acknowledge_virtual_memory_overflow())
+            self.assertFalse(vmm.virtual_memory_stats()["sticky_overflow_dense"])
+
+            # Recapture and replay from fresh state -> in-cap peak recorded without overflow, bit-for-bit parity with dense.
+            vmm.reset(s_init)
+            vmm.reset_virtual_memory_peaks()
+            s_v_in.assign(s_init)
+            with wp.ScopedCapture(device=self.device) as cap2:
+                vmm.step(s_v_in, s_v_out, ctrl, contacts, 1.0 / 240.0)
+            wp.capture_launch(cap2.graph)
+            wp.synchronize()
+
+            st_ok = vmm.virtual_memory_stats()
+            self.assertFalse(st_ok["sticky_overflow_dense"])
+            self.assertGreaterEqual(st_ok["sticky_demand_dense"], ref_cnt0)
+            self.assertFalse(bool(np.any(vmm.constraint_overflow.numpy())))
+            np.testing.assert_array_equal(vmm._constraint_count.numpy(), ref._constraint_count.numpy())
+            np.testing.assert_array_equal(vmm._impulses.numpy(), ref._impulses.numpy())
+            np.testing.assert_array_equal(s_v_out.body_q.numpy(), s_ref_out.body_q.numpy())
+            np.testing.assert_array_equal(s_v_out.body_qd.numpy(), s_ref_out.body_qd.numpy())
+
+            # Part 2: Arithmetic unit test for _record_vmm_torsion_demand (capped demand at hard_max, no sticky overflow at full mapping).
+            req = wp.zeros(model.world_count, dtype=wp.int32, device=self.device)
+            req_np = np.zeros(model.world_count, dtype=np.int32)
+            req_np[0] = 200
+            req.assign(req_np)
+            vmm._device_torsion._vmm_step_max.zero_()
+            wp.launch(
+                _record_vmm_torsion_demand,
+                dim=model.world_count,
+                inputs=[
+                    req,
+                    32,
+                    128,
+                    1,
+                    vmm._device_torsion._vmm_step_max,
+                    vmm._vmm_dense_sticky_demand,
+                    vmm._vmm_dense_sticky_overflow,
+                ],
+                device=self.device,
+            )
+            wp.synchronize()
+            self.assertEqual(vmm.virtual_memory_stats()["sticky_demand_dense"], 128)
+            self.assertTrue(vmm.virtual_memory_stats()["sticky_overflow_dense"])
+            self.assertTrue(vmm.acknowledge_virtual_memory_overflow())
+            vmm._device_torsion._vmm_step_max.zero_()
+            wp.launch(
+                _record_vmm_torsion_demand,
+                dim=model.world_count,
+                inputs=[
+                    req,
+                    128,
+                    128,
+                    0,
+                    vmm._device_torsion._vmm_step_max,
+                    vmm._vmm_dense_sticky_demand,
+                    vmm._vmm_dense_sticky_overflow,
+                ],
+                device=self.device,
+            )
+            wp.synchronize()
+            self.assertFalse(vmm.virtual_memory_stats()["sticky_overflow_dense"])
+        finally:
+            vmm.close()
+
+        # Part 3: sync mode refuses capture while partially mapped with specific error message.
+        with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+            s_sync = _make_vmm_solver(
+                model,
+                articulation_constraint_max=128,
+                free_body_constraint_max=64,
+                contact_torsion_device=True,
+                virtual_memory_buffers=True,
+                virtual_memory_growth="sync",
+                virtual_memory_initial_rows=32,
+                virtual_memory_min_worlds=0,
+                warn_constraint_overflow=False,
+            )
+        try:
+            s0, s1 = model.state(), model.state()
+            s0.assign(s_init)
+            with self.assertRaisesRegex(RuntimeError, r"ensure_virtual_memory_rows\(full=True\)"):
+                with wp.ScopedCapture(device=self.device):
+                    s_sync.step(s0, s1, ctrl, contacts, 1.0 / 240.0)
+        finally:
+            s_sync.close()
+
+        # Part 4: Effective-count truncation interaction with VMM Contacts + patches + device torsion under capture.
+        from newton._src.core import vmm as core_vmm  # noqa: PLC0415
+
+        with core_vmm._override_vmm_initial_contacts(64):
+            pipe_vmm = newton.CollisionPipeline(
+                model,
+                include_static_kinematic_pairs=False,
+                virtual_memory_contacts=True,
+            )
+            contacts_vmm = pipe_vmm.contacts()
+        with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+            s_cv = _make_vmm_solver(
+                model,
+                **common,
+                virtual_memory_buffers=True,
+                virtual_memory_growth="auto",
+                virtual_memory_initial_rows=32,
+                virtual_memory_min_worlds=0,
+            )
+        try:
+            s_c0, s_c1 = model.state(), model.state()
+            s_c0.assign(s_init)
+            with wp.ScopedCapture(device=self.device) as cap_c:
+                pipe_vmm.collide(s_c0, contacts_vmm)
+                s_cv.step(s_c0, s_c1, ctrl, contacts_vmm, 1.0 / 240.0)
+            wp.capture_launch(cap_c.graph)
+            wp.synchronize()
+            self.assertTrue(contacts_vmm.virtual_memory_saturated())
+            self.assertTrue(np.all(np.isfinite(s_c1.body_q.numpy())))
+            self.assertTrue(np.all(np.isfinite(s_c1.body_qd.numpy())))
+        finally:
+            s_cv.close()
+            contacts_vmm.close()
+            pipe_vmm.close()
 
 
 if __name__ == "__main__":
