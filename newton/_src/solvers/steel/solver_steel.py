@@ -3947,7 +3947,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 body that the articulation presses, such as a slender part in a grasp, can leave the held contact
                 system nearly singular, and the default damping then gives gradients of the wrong sign. Under the
                 barrier adjoint it raises with an articulation of four or more links, where the barrier energy gave
-                wrong signs; on shorter ones that energy can still bias such gradients by tens of percent. An eager
+                wrong signs; on shorter ones the default energy biased a three-link grasp's gradients by up to 46%,
+                against 1% with ``barrier_energy=1e-9`` or the implicit adjoint. An eager
                 ``SHAPE_PROPERTIES`` notification repeats these checks, and a captured one raises. A ``response_provider`` kernel override also raises, since the adjoints do not see its
                 changes to the velocity solve. Stepping raises ``NotImplementedError`` with virtual-memory or mesh
                 recovery contacts. The production forward also
