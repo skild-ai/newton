@@ -280,11 +280,14 @@ def _actuate(model, control):
     control.joint_f.assign(torques)
 
 
-def _sample(state):
-    """Hash of the state and whether every value in it is finite."""
+def _sample(state, observables=None):
+    """Hash of the state, and of ``BODY_PARENT_F`` when observed, and whether every value in them is finite."""
     digest = hashlib.sha256()
     finite = True
-    for array in (state.body_q, state.body_qd, state.joint_q, state.joint_qd):
+    arrays = [state.body_q, state.body_qd, state.joint_q, state.joint_qd]
+    if observables is not None:
+        arrays.append(observables.body_parent_f)
+    for array in arrays:
         values = np.ascontiguousarray(array.numpy())
         digest.update(values.tobytes())
         finite = finite and bool(np.isfinite(values).all())
@@ -299,11 +302,15 @@ def _make_pipeline(model, options):
     )
 
 
-def _run_hashes(model, options, steps, graph=False):
-    """Simulate with deterministic collision and solver; return (hash, finite) per step or per graph replay."""
+def _run_hashes(model, options, steps, graph=False, parent_f=False):
+    """Simulate with deterministic collision and solver; return (hash, finite) per step or per graph replay.
+
+    With ``parent_f`` the hash covers the ``BODY_PARENT_F`` observable as well.
+    """
     solver = SolverSteel(model, deterministic=RUN_TO_RUN, **options)
     pipeline = _make_pipeline(model, options)
     contacts = pipeline.contacts()
+    observables = solver.observables({SolverSteel.ObservableKind.BODY_PARENT_F}) if parent_f else None
     state_0, state_1, control = model.state(), model.state(), model.control()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
     _actuate(model, control)
@@ -311,7 +318,7 @@ def _run_hashes(model, options, steps, graph=False):
     def step(state_in, state_out):
         state_in.clear_forces()
         pipeline.collide(state_in, contacts)
-        solver.step(state_in, state_out, control, contacts, 0.005)
+        solver.step(state_in, state_out, control, contacts, 0.005, observables=observables)
 
     hashes = []
     if graph:
@@ -320,17 +327,20 @@ def _run_hashes(model, options, steps, graph=False):
             step(state_1, state_0)
         for _ in range(steps // 2):
             wp.capture_launch(capture.graph)
-            hashes.append(_sample(state_0))
+            hashes.append(_sample(state_0, observables))
         return hashes
     for _ in range(steps):
         step(state_0, state_1)
         state_0, state_1 = state_1, state_0
-        hashes.append(_sample(state_0))
+        hashes.append(_sample(state_0, observables))
     return hashes
 
 
 def test_deterministic_runs_are_bitwise_identical(test, device):
-    """Produce identical finite states in two runs at every eager step and every two-step CUDA graph boundary."""
+    """Produce identical finite states in two runs at every eager step and every two-step CUDA graph boundary.
+
+    Graph runs also compare ``BODY_PARENT_F``; the eager runs keep the step without observables covered.
+    """
     model = _build_contact_scene(device)
     torsion_model = _build_contact_scene(device, torsion_radius=0.02)
     friction_model = _build_contact_scene(device, joint_friction=0.4)
@@ -345,14 +355,17 @@ def test_deterministic_runs_are_bitwise_identical(test, device):
     ]
     for name, scene, options, graph in configurations:
         with test.subTest(name):
-            first = _run_hashes(scene, options, 60, graph=graph)
-            second = _run_hashes(scene, options, 60, graph=graph)
+            first = _run_hashes(scene, options, 60, graph=graph, parent_f=graph)
+            second = _run_hashes(scene, options, 60, graph=graph, parent_f=graph)
             test.assertEqual(first, second)
             test.assertTrue(all(finite for _, finite in first))
 
 
 def test_deterministic_propagation_runs_are_bitwise_identical(test, device):
-    """Repeat warm-started rollouts of both propagation responses bitwise over a moving kinematic tray."""
+    """Repeat warm-started rollouts of both propagation responses bitwise over a moving kinematic tray.
+
+    The tray loads every ant through many contacts, so the runs also compare ``BODY_PARENT_F``.
+    """
     model = _build_contact_scene(device, kinematic_tray=True)
     for response, response_options in PROPAGATION_RESPONSES.items():
         for cached, graph in ((True, False), (False, False), (True, True)):
@@ -364,8 +377,8 @@ def test_deterministic_propagation_runs_are_bitwise_identical(test, device):
             with test.subTest(response=response, cached=cached, graph=graph):
                 if not graph:
                     _check_propagation_coverage(test, model, options)
-                first = _run_hashes(model, options, 40, graph=graph)
-                second = _run_hashes(model, options, 40, graph=graph)
+                first = _run_hashes(model, options, 40, graph=graph, parent_f=True)
+                second = _run_hashes(model, options, 40, graph=graph, parent_f=True)
                 test.assertEqual(first, second)
                 test.assertTrue(all(finite for _, finite in first))
 
