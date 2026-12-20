@@ -5192,7 +5192,11 @@ class TestSolverSteelVmm(unittest.TestCase):
             w0_mask = c_worlds == 0
             w0_slots = c_slots[w0_mask]
             w0_rows = c_rows[w0_mask]
-            self.assertTrue(np.any(w0_slots == -1), "Expected rejected closures to carry -1 virtual slot")
+            neg_slots = w0_slots[w0_slots < 0]
+            self.assertGreater(len(neg_slots), 0, "Expected rejected closures to carry negative virtual slots")
+            self.assertTrue(
+                np.all(neg_slots == -1), f"Expected all negative virtual slots to equal -1, got {neg_slots}"
+            )
             acc_intervals = sorted((int(s), int(s + r)) for s, r in zip(w0_slots, w0_rows, strict=True) if s >= 0)
             self.assertEqual(sum(hi - lo for lo, hi in acc_intervals), cnt0)
             for idx_i, (lo, hi) in enumerate(acc_intervals):
@@ -5304,22 +5308,37 @@ class TestSolverSteelVmm(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "raise propagation_constraint_max"):
             hard_mc.check_constraint_capacity()
 
-        # 6. Direct status matrix: hard-only, mapping-only, and simultaneous hard+mapping across world 0 (with/without
-        # responding global mirroring) and nonzero world 1, including warning slot 3.
+        # 6. Direct status & sticky matrix: hard-only, mapping-only, and simultaneous hard+mapping across world 0
+        # (with/without responding global mirroring) and nonzero world 1, including warning slot 3 and vmm_record_mf_overflow.
         zero2 = wp.zeros((2,), dtype=wp.int32, device=self.device)
         zero3 = wp.zeros((3,), dtype=wp.int32, device=self.device)
         zero1 = wp.zeros((1,), dtype=wp.int32, device=self.device)
-        for case_name, raw_p, drop_p, hard_cap, mapped_cap, resp_global, exp_hard, exp_vmm, exp_warn3 in (
-            ("hard_only_w0_glob", [40, 4], [8, 0], 32, 32, 1, True, False, 1),
-            ("hard_only_w0_noglob", [40, 4], [8, 0], 32, 32, 0, True, False, 1),
-            ("map_only_w0_glob", [24, 4], [8, 0], 32, 16, 1, False, True, 0),
-            ("simul_hard_map_w1", [4, 40], [0, 24], 32, 16, 1, True, True, 1),
+        for (
+            case_name,
+            raw_p,
+            drop_p,
+            hard_cap,
+            mapped_cap,
+            resp_global,
+            exp_hard,
+            exp_vmm,
+            exp_warn3,
+            exp_sdem,
+            exp_sovf,
+        ) in (
+            ("hard_only_w0_glob", [40, 4], [8, 0], 32, 32, 1, True, False, 1, 32, 0),
+            ("hard_only_w0_noglob", [40, 4], [8, 0], 32, 32, 0, True, False, 1, 32, 0),
+            ("map_only_w0_glob", [24, 4], [8, 0], 32, 16, 1, False, True, 0, 24, 1),
+            ("simul_hard_map_w1", [4, 40], [0, 24], 32, 16, 1, True, True, 1, 32, 1),
         ):
             p_raw = wp.array(raw_p, dtype=wp.int32, device=self.device)
+            p_drop = wp.array(drop_p, dtype=wp.int32, device=self.device)
             drop_all = wp.array([[0, 0], [0, 0], drop_p], dtype=wp.int32, device=self.device)
             ovf = wp.zeros((3,), dtype=wp.bool, device=self.device)
             causes = wp.zeros((3, _OVERFLOW_CAUSE_COUNT), dtype=wp.int32, device=self.device)
             warn_emit = wp.zeros((5,), dtype=wp.int32, device=self.device)
+            s_demand = wp.zeros((1,), dtype=wp.int32, device=self.device)
+            s_ovf = wp.zeros((1,), dtype=wp.int32, device=self.device)
             wp.launch(
                 _finalize_constraint_status,
                 dim=3,
@@ -5357,13 +5376,19 @@ class TestSolverSteelVmm(unittest.TestCase):
                     32,
                     0,
                     p_raw,
-                    wp.array(drop_p, dtype=wp.int32, device=self.device),
+                    p_drop,
                     hard_cap,
                     1,
                     zero3,
                     0,
                     warn_emit,
                 ],
+                device=self.device,
+            )
+            wp.launch(
+                steel_kernels.vmm_record_mf_overflow,
+                dim=2,
+                inputs=[p_raw, p_drop, mapped_cap, hard_cap, s_demand, s_ovf],
                 device=self.device,
             )
             wp.synchronize()
@@ -5375,6 +5400,8 @@ class TestSolverSteelVmm(unittest.TestCase):
             self.assertEqual(bool(causes_np[w_idx, int(_OVERFLOW_CAUSE_PROPAGATION)]), exp_hard, case_name)
             self.assertEqual(bool(causes_np[w_idx, int(_OVERFLOW_CAUSE_VMM_PROP)]), exp_vmm, case_name)
             self.assertEqual(int(warn_emit.numpy()[3]), exp_warn3, case_name)
+            self.assertEqual(int(s_demand.numpy()[0]), exp_sdem, case_name)
+            self.assertEqual(int(s_ovf.numpy()[0]), exp_sovf, case_name)
 
     def test_vmm_prop_all_native_kernel_variants(self):
         """4B-P2: all 7 native propagation kernel families (reference, packed, staged, prefetched+torsion, block float2, serial+torsion, serial_units) with both layouts in one process."""
@@ -5602,8 +5629,18 @@ class TestSolverSteelVmm(unittest.TestCase):
             )
             _assert_finite_bitwise_equal(sb_v1.body_q.numpy(), sb_r1.body_q.numpy(), "colored_block body_q")
             _assert_finite_bitwise_equal(sb_v1.body_qd.numpy(), sb_r1.body_qd.numpy(), "colored_block body_qd")
-            # Negative control: swapping in the non-PRM (old world-major) block kernel on the row-major VMM buffer
-            # must diverge from dense, proving the _prm block kernel is actually dispatched.
+            # Fully back the propagation allocation before the wrong-layout negative control so old world-major
+            # indexing cannot touch unmapped pages on any device granularity; verify correct replay parity first.
+            vmm_blk.ensure_virtual_memory_rows(prop_rows=vmm_blk._propagation_max_constraints)
+            self.assertEqual(vmm_blk._vmm_mapped_prop_rows, vmm_blk._propagation_max_constraints)
+            sb_ok0, sb_ok1 = m_blk.state(), m_blk.state()
+            newton.eval_fk(m_blk, sb_ok0.joint_q, sb_ok0.joint_qd, sb_ok0)
+            vmm_blk.reset(sb_ok0)
+            vmm_blk.step(sb_ok0, sb_ok1, ctrl_b, c_blk, 1.0 / 240.0)
+            wp.synchronize()
+            _assert_finite_bitwise_equal(
+                vmm_blk._propagation_impulses.numpy(), ref_blk._propagation_impulses.numpy(), "colored_block full pimp"
+            )
             orig_blk_k = vmm_blk._pgs_solve_propagation_colored_block_kernel
             vmm_blk._pgs_solve_propagation_colored_block_kernel = ref_blk._pgs_solve_propagation_colored_block_kernel
             try:
@@ -5612,8 +5649,10 @@ class TestSolverSteelVmm(unittest.TestCase):
                 vmm_blk.reset(sb_bad0)
                 vmm_blk.step(sb_bad0, sb_bad1, ctrl_b, c_blk, 1.0 / 240.0)
                 wp.synchronize()
+                bad_imp = vmm_blk._propagation_impulses.numpy()
+                self.assertTrue(np.all(np.isfinite(bad_imp)), "Negative control impulses must be finite")
                 self.assertFalse(
-                    np.array_equal(vmm_blk._propagation_impulses.numpy(), ref_blk._propagation_impulses.numpy()),
+                    np.array_equal(bad_imp, ref_blk._propagation_impulses.numpy()),
                     "Negative control: old world-major block kernel must not match dense on row-major VMM buffer",
                 )
             finally:
@@ -5731,7 +5770,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             finally:
                 vmm_a.close()
 
-        # 2. Exact boundary row == mapped - 1 (32 rows with mapped == 32 < hard_max) + remap + latency_fused rebuild.
+        # 2. Exact boundary row == mapped - 1 (32 rows with mapped == 32 < hard_max) + eager growth + latency_fused.
         w_f = min(64, int(wp.get_device(self.device).sm_count))
         # Clear 4 MiB per prop buffer: w_f * prop_rows * 24 >= 4 MiB.
         prop_hard = max(3072, ((4 * 1024 * 1024 + (w_f * 24 - 1)) // (w_f * 24) + 31) // 32 * 32)
@@ -5740,33 +5779,29 @@ class TestSolverSteelVmm(unittest.TestCase):
         SolverSteel.register_custom_attributes(b_bnd)
         tmpl_bnd = newton.ModelBuilder()
         SolverSteel.register_custom_attributes(tmpl_bnd)
-        l0 = tmpl_bnd.add_link(xform=wp.transform((0.0, 0.0, 0.049), wp.quat_identity()))
+        # Keep articulated link above ground so only the 12 spheres contribute contacts:
+        # 10 spheres at z=0.049 (gap -0.001 <= 0 -> 3 rows each = 30) + 2 at z=0.054 (gap +0.004 > 0 -> 1 row each = 2).
+        l0 = tmpl_bnd.add_link(xform=wp.transform((0.0, 0.0, 2.0), wp.quat_identity()))
         tmpl_bnd.add_shape_box(l0, hx=0.05, hy=0.05, hz=0.05, cfg=cfg_b)
         j0 = tmpl_bnd.add_joint_prismatic(-1, l0, axis=(0.0, 0.0, 1.0))
         tmpl_bnd.add_articulation([j0])
-        # 10 spheres (30 rows) + 1 pair of ground boxes or 2 spheres? Wait: 10 spheres = 30 rows, plus 1 sphere with
-        # 2 contacts? Better: 10 spheres = 30 rows + 1 2-row? Use 1 box (4 contacts * 3 = 12 rows) + 10?
-        # 8 spheres (24 rows) + 2 boxes (24 rows) = 48 rows; or for EXACT 32 rows: 2 boxes (24 rows) + 8?
-        # Use 10 spheres (30 rows) + 1 normal-only or simply 10 spheres (30 rows) + 2 distance? No, 10 BALL closures = 30,
-        # OR 10 spheres + 2 single-row? Actually: 2 spheres (6 rows) + 1 box (12 rows) + ... wait: 3*10 = 30, 3*11 = 33.
-        # Every contact with friction is 3 rows; 1 FIXED closure (6 rows) + 1 BALL? 6+3=9. Wait: 32 = 3*10 + 2 (frictionless?
-        # No, 2 normal-only contacts = 2 rows: friction_gap=0 -> 1 row each!). Better: 10 spheres with mu=0.5 (30 rows)
-        # + 2 spheres with mu=0.0? Wait: mu=0 still allocates 3 rows unless friction_gap_max excludes friction.
-        # Simplest exact 32: 10 spheres (30 rows) + 1 2-DOF? Actually 32 % 3 == 2, so with 3-row contacts, 32-row boundary
-        # is hit at row 31 when we have 10 spheres (30 rows) + 2 normal-only contacts (contact_friction_gap_max=-0.02)!
         for k in range(10):
             fb = tmpl_bnd.add_body(xform=wp.transform((0.3 * (k + 1), 0.0, 0.049), wp.quat_identity()))
+            tmpl_bnd.add_shape_sphere(fb, radius=0.05, cfg=cfg_b)
+        for k in range(2):
+            fb = tmpl_bnd.add_body(xform=wp.transform((0.3 * (k + 1), 0.4, 0.054), wp.quat_identity()))
             tmpl_bnd.add_shape_sphere(fb, radius=0.05, cfg=cfg_b)
         tmpl_bnd.add_ground_plane(cfg=cfg_b)
         b_bnd.replicate(tmpl_bnd, copy_count=w_f, spacing=(5.0, 5.0, 0.0))
         m_bnd = b_bnd.finalize(device=self.device)
-        p_bnd = newton.CollisionPipeline(m_bnd, include_static_kinematic_pairs=False)
+        p_bnd = newton.CollisionPipeline(m_bnd, include_static_kinematic_pairs=False, rigid_contact_margin=0.01)
         c_bnd = p_bnd.contacts()
         common_lf = {
             "articulated_contact_response": "propagation",
             "solve_mode": "colored",
             "articulation_constraint_max": 32,
             "free_body_constraint_max": prop_hard - 32,
+            "contact_friction_gap_max": 0.0,
             "nesterov_momentum": False,
             "friction_anchor_beta": 0.0,
             "iterations": 4,
@@ -5788,30 +5823,59 @@ class TestSolverSteelVmm(unittest.TestCase):
             self.assertTrue(vmm_lf._latency_fused, "Expected latency_fused rebuild with prop_row_major=True")
             self.assertIsNone(vmm_lf._propagation_block_branch)
             self.assertEqual(vmm_lf._vmm_mapped_prop_rows, 32)
+            self.assertLess(vmm_lf._vmm_mapped_prop_rows, prop_hard)
             sl_r0, sl_r1, ctrl_l = m_bnd.state(), m_bnd.state(), m_bnd.control()
             sl_v0, sl_v1 = m_bnd.state(), m_bnd.state()
             newton.eval_fk(m_bnd, sl_r0.joint_q, sl_r0.joint_qd, sl_r0)
             newton.eval_fk(m_bnd, sl_v0.joint_q, sl_v0.joint_qd, sl_v0)
             p_bnd.collide(sl_r0, c_bnd)
-            # Step 1: 30 contact rows (10 spheres) + box contacts -> grows past 32 (remap).
+            # Step 1: exact 32-row fit at logical mapped limit 32 (last accepted group ends at 32, no overflow).
             ref_lf.step(sl_r0, sl_r1, ctrl_l, c_bnd, 1.0 / 240.0)
             vmm_lf.step(sl_v0, sl_v1, ctrl_l, c_bnd, 1.0 / 240.0)
             wp.synchronize()
-            self.assertGreater(vmm_lf._vmm_mapped_prop_rows, 32)
+            self.assertEqual(vmm_lf._vmm_mapped_prop_rows, 32)
+            self.assertEqual(int(vmm_lf._propagation_constraint_count.numpy()[0]), 32)
+            self.assertFalse(bool(np.any(vmm_lf.constraint_overflow.numpy())))
+            entries_b = PROPAGATION_COLOR_TAIL + 2
+            offs_b = vmm_lf._color_world_offsets.numpy().reshape(w_f, entries_b)
+            ustart_b = vmm_lf._color_unit_start.numpy().reshape(w_f, vmm_lf._propagation_unit_max)
+            ulen_b = vmm_lf._color_unit_len.numpy().reshape(w_f, vmm_lf._propagation_unit_max)
+            n_u0 = int(offs_b[0, -1])
+            w0_starts = ustart_b[0, :n_u0]
+            w0_lens = ulen_b[0, :n_u0]
+            self.assertEqual(set(w0_lens.tolist()), {1, 3})
+            self.assertEqual(int(np.max(w0_starts + w0_lens)), 32)
             _assert_finite_bitwise_equal(
-                vmm_lf._propagation_impulses.numpy(), ref_lf._propagation_impulses.numpy(), "latency_fused prop pimp"
+                vmm_lf._propagation_impulses.numpy(), ref_lf._propagation_impulses.numpy(), "exact32 prop pimp"
             )
-            _assert_finite_bitwise_equal(sl_v1.body_q.numpy(), sl_r1.body_q.numpy(), "latency_fused prop body_q")
-            # Now step at exact mapped == 64 boundary with unmapped tail (64 < prop_hard) & after remap to 96.
-            vmm_lf.ensure_virtual_memory_rows(prop_rows=64)
-            self.assertEqual(vmm_lf._vmm_mapped_prop_rows, 64)
-            self.assertLess(vmm_lf._vmm_mapped_prop_rows, prop_hard)
-            vmm_lf.ensure_virtual_memory_rows(prop_rows=96)
-            self.assertEqual(vmm_lf._vmm_mapped_prop_rows, 96)
-            ref_lf.step(sl_r1, sl_r0, ctrl_l, c_bnd, 1.0 / 240.0)
-            vmm_lf.step(sl_v1, sl_v0, ctrl_l, c_bnd, 1.0 / 240.0)
+            _assert_finite_bitwise_equal(sl_v1.body_q.numpy(), sl_r1.body_q.numpy(), "exact32 prop body_q")
+            _assert_finite_bitwise_equal(sl_v1.body_qd.numpy(), sl_r1.body_qd.numpy(), "exact32 prop body_qd")
+            # Step 2: lower the 2 normal-only spheres to z=0.049 -> 12 * 3 = 36 rows > 32, triggering eager growth.
+            sl_g0 = m_bnd.state()
+            q_np = sl_r0.joint_q.numpy().copy()
+            # Per world: 1 prismatic DOF + 12 free-body 7-DOF poses; lower the last 2 spheres' z from 0.054 to 0.049.
+            q_per_w = len(q_np) // w_f
+            for w_i in range(w_f):
+                base_q = w_i * q_per_w
+                q_np[base_q + 1 + 10 * 7 + 2] = 0.049
+                q_np[base_q + 1 + 11 * 7 + 2] = 0.049
+            sl_g0.joint_q = wp.array(q_np, dtype=wp.float32, device=self.device)
+            sl_gv0 = m_bnd.state()
+            sl_gv0.joint_q = wp.array(q_np, dtype=wp.float32, device=self.device)
+            newton.eval_fk(m_bnd, sl_g0.joint_q, sl_g0.joint_qd, sl_g0)
+            newton.eval_fk(m_bnd, sl_gv0.joint_q, sl_gv0.joint_qd, sl_gv0)
+            p_bnd.collide(sl_g0, c_bnd)
+            ref_lf.step(sl_g0, sl_r0, ctrl_l, c_bnd, 1.0 / 240.0)
+            vmm_lf.step(sl_gv0, sl_v0, ctrl_l, c_bnd, 1.0 / 240.0)
             wp.synchronize()
-            _assert_finite_bitwise_equal(sl_v0.body_q.numpy(), sl_r0.body_q.numpy(), "post-remap prop body_q")
+            self.assertGreater(vmm_lf._vmm_mapped_prop_rows, 32)
+            self.assertEqual(int(vmm_lf._propagation_constraint_count.numpy()[0]), 36)
+            self.assertFalse(bool(np.any(vmm_lf.constraint_overflow.numpy())))
+            _assert_finite_bitwise_equal(
+                vmm_lf._propagation_impulses.numpy(), ref_lf._propagation_impulses.numpy(), "post-growth prop pimp"
+            )
+            _assert_finite_bitwise_equal(sl_v0.body_q.numpy(), sl_r0.body_q.numpy(), "post-growth prop body_q")
+            _assert_finite_bitwise_equal(sl_v0.body_qd.numpy(), sl_r0.body_qd.numpy(), "post-growth prop body_qd")
         finally:
             vmm_lf.close()
 
