@@ -12108,11 +12108,13 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._immediate_block = ImmediateBlock(self)
             # Fuse the pinch block solve into the serial MF-GS sweep when static shared memory allows, keeping
             # velocities, impulses, and pair cache resident across all iterations in a single kernel launch.
+            # Joint friction stays unfused: ImmediateBlock.solve re-solves its rows after each block solve.
             if (
                 self._immediate_colors is None
                 and self._contact_unit_sweep is None
                 and self._row_schedule == "interleaved"
                 and not self._nesterov_momentum
+                and not self._joint_friction_warp_kernels
                 and self._mfgs_worlds_per_warp == 1
                 and not self._mfgs_stream_mf_lambda
             ):
