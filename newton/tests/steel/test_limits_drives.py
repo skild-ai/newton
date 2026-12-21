@@ -3252,6 +3252,8 @@ class TestSteelJointFriction(unittest.TestCase):
             ("driven", {"pinch_blocks": True}),
             ("driven", {"pinch_blocks": True, "row_schedule": "phased"}),
             ("driven", {"pinch_blocks": True, "articulated_contact_response": "propagation"}),
+            # Nesterov off lets the serial immediate route fuse the block solve into its sweep.
+            ("driven", {"pinch_blocks": True, "nesterov_momentum": False}),
         ]
         for jaws, route in cases:
             with self.subTest(jaws=jaws, **route):
