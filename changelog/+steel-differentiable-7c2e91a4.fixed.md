@@ -1,0 +1,1 @@
+Fix the implicit PGS adjoint of `SolverSteel(differentiable=True)` leaving part of each sliding friction pair's damping in place when `implicit_refinement` refines a world with more than 128 active rows. Refined gradients of such worlds change slightly, including under `friction_patch_limit_surface="anchors"`, and now match those of smaller worlds.
