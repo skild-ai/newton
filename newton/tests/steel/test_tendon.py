@@ -1577,11 +1577,17 @@ add_function_test(
 
 
 def _two_slider_tendon_mjcf(tendon_attributes):
-    """Two sliders along x on a fixed frame, coupled by one fixed tendon ``q1 + 2 q2``."""
-    return f"""<mujoco>{_HEAD}<worldbody>
-      {_frame(_slider("m1", "0 -0.2 1", axis="1 0 0") + _slider("m2", "0 0.2 1", axis="1 0 0", mass=2.0))}
-    </worldbody><tendon><fixed {tendon_attributes}><joint joint="m1" coef="1"/><joint joint="m2" coef="2"/></fixed>
-    </tendon></mujoco>"""
+    """A slider ``m2`` on a slider ``m1`` along x, coupled by one fixed tendon ``q1 + 2 q2``, beside a slider ``b``.
+
+    The nested sliders keep a full mass matrix, and ``b`` is a second articulation in the world.
+    """
+    inner = '<body name="m2" pos="0 0.1 0"><joint name="m2" type="slide" axis="1 0 0"/>'
+    inner += '<geom type="box" size="0.05 0.05 0.05" mass="2"/></body>'
+    outer = '<body name="m1" pos="0 0 1"><joint name="m1" type="slide" axis="1 0 0"/>'
+    outer += f'<geom type="box" size="0.05 0.05 0.05" mass="1"/>{inner}</body>'
+    return f"""<mujoco>{_HEAD}<worldbody>{outer}{_slider("b", "0 0.6 1", axis="1 0 0")}</worldbody>
+    <tendon><fixed {tendon_attributes}><joint joint="m1" coef="1"/><joint joint="m2" coef="2"/></fixed></tendon>
+    </mujoco>"""
 
 
 def test_tendon_differentiable_step_is_refused(test, device):
@@ -1603,7 +1609,8 @@ def test_tendon_differentiable_step_is_refused(test, device):
     run.solver.notify_model_changed(newton.ModelFlags.TENDON_PROPERTIES)
     run.step(dt, 1)
     jac = np.array([1.0, 2.0])
-    accel = np.linalg.solve(np.diag([1.0, 2.0]) + a * np.outer(jac, jac), [1.0, 0.0])
+    accel = np.linalg.solve(np.array([[3.0, 2.0], [2.0, 2.0]]) + a * np.outer(jac, jac), [1.0, 0.0])
+    test.assertAlmostEqual(run.qd("m1"), accel[0] * dt, delta=1.0e-7)
     test.assertAlmostEqual(run.qd("m2"), accel[1] * dt, delta=1.0e-7)
 
 
