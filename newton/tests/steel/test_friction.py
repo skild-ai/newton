@@ -278,15 +278,18 @@ class TestSteelFrictionAnchors(unittest.TestCase):
         # contact buffer instead of through its stale match index.
         drift_sub, _, _ = squeeze(5.0, steps, substeps=2, friction_anchor_beta=0.2)
         self.assertLess(abs(drift_sub), 2.0e-5, f"anchored pinch with 2 substeps per collide drifted {drift_sub:.2e} m")
-        flat_off, _, _ = squeeze(0.0, steps, friction_anchor_beta=0.0)
         flat_on, _, _ = squeeze(0.0, steps, friction_anchor_beta=0.05)
         self.assertLess(
             abs(flat_on), 0.03 * abs(drift_off), f"anchored flat pinch drifted {flat_on:.2e} m vs {drift_off:.2e} m"
         )
         self.assertLess(abs(flat_on), 5.0e-5, f"anchored flat pinch drifted {flat_on:.2e} m")
-        if not momentum:
-            # Without anchors only the tilt should leak drift. Momentum shrinks the tilted reference and leaks some
-            # drift of its own (4.3e-4 and 1.9e-4 m at 8 iterations), so the ratio holds for plain sweeps only.
+        flat_off, _, _ = squeeze(0.0, steps, friction_anchor_beta=0.0)
+        if momentum:
+            # Momentum leaks drift of its own (1.9e-4 m at 8 iterations) and shrinks the tilted reference (4.3e-4 m),
+            # so the flat pinch gets an absolute bound. Jaws tilted by 5 degrees drift 4.3e-4 m and fail it.
+            self.assertLess(abs(flat_off), 3.0e-4, f"flat pinch without anchors drifted {flat_off:.2e} m")
+        else:
+            # Without anchors only the tilt should leak drift.
             self.assertLess(abs(flat_off), 0.25 * abs(drift_off))
 
     def test_anchors_hold_a_pinched_box_at_a_coarse_timestep(self):

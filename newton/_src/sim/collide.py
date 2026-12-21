@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Literal
 import numpy as np
 import warp as wp
 
+from ..core import vmm as _vmm
 from ..core.reset import normalize_reset_world_mask
 from ..exceptions import NewtonWarning
 from ..geometry.broad_phase_nxn import BroadPhaseAllPairs, BroadPhaseExplicit
@@ -49,10 +50,16 @@ from ..geometry.sdf_planar_recovery import (
 from ..geometry.soft_contacts_heightfield import _HEIGHTFIELD_CELLS_PER_TASK, launch_soft_heightfield_contacts
 from ..geometry.soft_contacts_mesh import (
     MeshContactData,
+    MeshContactSorter,
     allocate_soft_mesh_contact_buffers,
     launch_soft_mesh_contacts,
 )
-from ..geometry.soft_contacts_sdf import _SDF_COMPACTION_MIN_PAIRS, _SDF_SPECIALIZED_GEO_TYPES, launch_soft_ef_contacts
+from ..geometry.soft_contacts_sdf import (
+    _SDF_COMPACTION_MIN_PAIRS,
+    _SDF_SPECIALIZED_GEO_TYPES,
+    launch_soft_ef_contacts,
+    launch_soft_vertex_sdf_contacts,
+)
 from ..geometry.support_function import (
     GenericShapeData,
     SupportMapDataProvider,
@@ -61,7 +68,7 @@ from ..geometry.support_function import (
 from ..geometry.tri_mesh_collision import TriMeshCollisionDetector
 from ..geometry.types import GeoType
 from ..geometry.utils import _INFINITE_PLANE_EXTENT, WARP_DETERMINISM_OFF, resolve_deterministic_mode
-from ..sim.contacts import GENERATION_SENTINEL, Contacts
+from ..sim.contacts import GENERATION_SENTINEL, Contacts, _finalize_vmm_rigid_contacts
 from ..sim.enums import BodyFlags
 from ..sim.model import Model
 from ..sim.shape_contact_pairs import (
@@ -1851,6 +1858,46 @@ def _warn_full_surface_fallbacks(model: Model, capable: np.ndarray) -> None:
     )
 
 
+def _volume_sdf_mask(sdf_index: np.ndarray, coarse_textures: list | None) -> np.ndarray:
+    """Boolean mask over SDF indices: ``True`` where the index names a sampleable volume SDF.
+
+    A nonnegative index can still point at an empty descriptor whose coarse texture is ``None``,
+    so the texture itself is checked.
+    """
+    sdf_index = np.asarray(sdf_index)
+    mask = np.zeros(len(sdf_index), dtype=bool)
+    if coarse_textures is None or len(coarse_textures) == 0:
+        return mask
+    has_texture = np.fromiter((texture is not None for texture in coarse_textures), dtype=bool)
+    valid = (sdf_index >= 0) & (sdf_index < len(has_texture))
+    mask[valid] = has_texture[sdf_index[valid]]
+    return mask
+
+
+def _shape_volume_sdf_mask(model: Model) -> np.ndarray:
+    """Boolean mask over shapes: ``True`` where the shape carries a sampleable volume SDF."""
+    sdf_index = getattr(model, "_shape_sdf_index", None)
+    if sdf_index is None:
+        return np.zeros(model.shape_count, dtype=bool)
+    return _volume_sdf_mask(sdf_index.numpy(), getattr(model, "_texture_sdf_coarse_textures", None))
+
+
+def _warn_mesh_sdf_backend_fallbacks(model: Model, fallback: np.ndarray) -> None:
+    """Warn about participating meshes that stay on BVH contacts because they have no volume SDF."""
+    shapes = np.flatnonzero(fallback)
+    if shapes.size == 0:
+        return
+    labels = model.shape_label
+    names = [labels[i] if i < len(labels) and labels[i] else f"shape {int(i)}" for i in shapes]
+    warnings.warn(
+        "rigid_soft_full_surface_mesh_backend='sdf': these participating mesh shapes have no volume SDF "
+        f"and keep BVH feature contacts -- {names}. Volume SDFs require a CUDA device; provision one "
+        "with ShapeConfig.configure_sdf(force_sdf=True) or Mesh.build_sdf() before ModelBuilder.finalize().",
+        NewtonWarning,
+        stacklevel=3,
+    )
+
+
 def _immovable_shapes(model: Model) -> np.ndarray | None:
     """Return the mask of static and kinematic shapes, or ``None`` when no shape is kinematic."""
     shape_body = model.shape_body.numpy()
@@ -1881,6 +1928,88 @@ def _immovable_shape_pair_count(
     shape_body = model.shape_body.numpy()
     both_immovable = immovable[first] & immovable[second] & (shape_body[first] != shape_body[second])
     return int(np.count_nonzero(both_immovable))
+
+
+@wp.kernel(enable_backward=False)
+def _mark_soft_contacts(tids: wp.array[int], offsets: wp.array[int]):
+    i = wp.tid()
+    offsets[i] = wp.int32(tids[i] >= 0)
+
+
+@wp.kernel
+def _gather_soft_contacts(
+    offsets: wp.array[int],
+    source_tids: wp.array[int],
+    source_particle: wp.array[int],
+    source_indices: wp.array[wp.vec3i],
+    source_barycentric: wp.array[wp.vec3],
+    source_shape: wp.array[int],
+    source_body_pos: wp.array[wp.vec3],
+    source_body_vel: wp.array[wp.vec3],
+    source_normal: wp.array[wp.vec3],
+    tids: wp.array[int],
+    particle: wp.array[int],
+    indices: wp.array[wp.vec3i],
+    barycentric: wp.array[wp.vec3],
+    shape: wp.array[int],
+    body_pos: wp.array[wp.vec3],
+    body_vel: wp.array[wp.vec3],
+    normal: wp.array[wp.vec3],
+):
+    i = wp.tid()
+    src = source_tids[i]
+    dst = offsets[i]
+    if src < 0 or dst >= particle.shape[0]:
+        if i < tids.shape[0]:
+            tids[i] = -1
+        return
+    if i < tids.shape[0]:
+        tids[i] = dst
+    particle[dst] = source_particle[src]
+    indices[dst] = source_indices[src]
+    barycentric[dst] = source_barycentric[src]
+    shape[dst] = source_shape[src]
+    body_pos[dst] = source_body_pos[src]
+    body_vel[dst] = source_body_vel[src]
+    normal[dst] = source_normal[src]
+
+
+def _soft_contact_fields(contacts: Contacts) -> list:
+    return [
+        contacts.soft_contact_tids,
+        contacts.soft_contact_particle,
+        contacts.soft_contact_indices,
+        contacts.soft_contact_barycentric,
+        contacts.soft_contact_shape,
+        contacts.soft_contact_body_pos,
+        contacts.soft_contact_body_vel,
+        contacts.soft_contact_normal,
+    ]
+
+
+def _order_soft_contacts(source: Contacts, contacts: Contacts):
+    # Each non-mesh producer has a unique replay index and emits at most one
+    # row. Scanning those indices gives a stable order even for compacted SDF
+    # queues. Keep the unsorted slots alive for counter_increment_replay.
+    n = source.soft_contact_max
+    offsets = contacts._soft_contact_offsets
+    wp.launch(
+        _mark_soft_contacts,
+        dim=n,
+        inputs=[source.soft_contact_tids],
+        outputs=[offsets],
+        device=source.device,
+        record_tape=False,
+    )
+    wp.utils.array_scan(offsets, offsets, inclusive=False, **contacts._soft_contact_scan_kwargs)
+    wp.launch(
+        _gather_soft_contacts,
+        dim=n,
+        inputs=[offsets, *_soft_contact_fields(source)],
+        outputs=_soft_contact_fields(contacts),
+        device=source.device,
+    )
+    wp.copy(contacts.soft_contact_count, source.soft_contact_count)
 
 
 class CollisionPipeline:
@@ -1987,6 +2116,7 @@ class CollisionPipeline:
         soft_contact_max: int | None = None,
         soft_contact_gap: float | None = None,
         enable_rigid_soft_full_surface_contact: bool = False,
+        rigid_soft_full_surface_mesh_backend: Literal["bvh", "sdf"] = "bvh",
         requires_grad: bool | None = None,
         broad_phase: Literal["nxn", "sap", "tree", "explicit"]
         | BroadPhaseAllPairs
@@ -2009,6 +2139,7 @@ class CollisionPipeline:
         speculative_contact_gap_max: float | None = None,
         dynamic_shape_scale: bool = False,
         publish_capacity: bool = True,
+        virtual_memory_contacts: bool = False,
     ):
         """
         Initialize the CollisionPipeline (expert API).
@@ -2088,6 +2219,36 @@ class CollisionPipeline:
                 collision/solver time. Set ``soft_contact_max`` to size storage explicitly;
                 this does not reduce the number of feature pairs queried.
                 See :ref:`full-surface-mesh-contact-costs`.
+            rigid_soft_full_surface_mesh_backend: Contact query used for rigid mesh and convex-mesh
+                shapes when ``enable_rigid_soft_full_surface_contact`` is ``True``; ignored otherwise.
+                ``"bvh"`` (default) generates the exact feature contacts described above.
+                ``"sdf"`` samples the shape's volume SDF at soft vertices and minimizes it over
+                soft edges and faces, as analytic shapes do. Depth and direction then come from
+                the signed distance field, which stays defined deep inside the shape, so this
+                back-end is more robust when the solver does not keep the soft body free of
+                penetration. The contact surface is as accurate as the SDF voxel size. On
+                nonconvex meshes, the bounded edge and face searches can miss a narrow
+                penetration when the distance field has multiple local minima. A mesh
+                needs a volume SDF, provisioned with
+                :meth:`ModelBuilder.ShapeConfig.configure_sdf` (``force_sdf=True``) or
+                :meth:`Mesh.build_sdf`, which requires a CUDA device. Every mesh with a volume
+                SDF is selected, and :attr:`~newton.ShapeFlags.COLLIDE_PARTICLES` is honored at
+                each collision, so such a mesh adds candidate pairs and default contact capacity
+                even while that flag is clear. A mesh without one that collides with particles at
+                construction keeps ``"bvh"`` contacts, and a warning lists such meshes. With a
+                nonuniform shape scale, bake that same scale into the SDF
+                (``Mesh.build_sdf(scale=...)``) for correct depth and direction deep inside the
+                mesh; an SDF baked with another scale does not match the shape. The
+                complete feature-pair coverage used by rigid-soft Divide-and-Truncate holds only
+                for meshes on ``"bvh"`` contacts. ``"sdf"`` contacts ignore per-vertex mesh
+                surface velocities (``Mesh.mesh.velocities``), which ``"bvh"`` and per-particle
+                mesh contacts apply to friction and normal contact damping; the motion of the
+                shape's body is applied by all of them. For a mesh that is not watertight,
+                ``"bvh"`` signs distances with pseudo-normals, while an SDF built with
+                ``Mesh.build_sdf(sign_method="auto")`` or through ``force_sdf`` uses winding
+                numbers, so the two back-ends can classify inside and outside differently near
+                an opening. Gradients through ``"sdf"`` mesh contacts are not validated. Fixed
+                at construction.
             requires_grad: Whether pipeline-generated soft contacts require gradients.
                 If None, uses ``model.requires_grad``. Rigid-contact gradients come from
                 :func:`newton.eval_rigid_contact_kinematics` and do not depend on this flag.
@@ -2146,11 +2307,11 @@ class CollisionPipeline:
             deterministic: Run-to-run determinism of contact generation and
                 ordering. Pass a :class:`warp.DeterministicMode`, or ``None``
                 (default) to inherit ``wp.config.deterministic``, which defaults
-                to ``NOT_GUARANTEED``. With ``RUN_TO_RUN`` contacts are sorted
-                after the narrow phase so that results are independent of GPU
-                thread scheduling, and hydroelastic accumulation and contact
-                allocation become deterministic. Adds a radix sort + gather
-                pass. Limits the shape count; see :ref:`Deterministic Contacts`.
+                to ``NOT_GUARANTEED``. With ``RUN_TO_RUN`` the pipeline sorts
+                rigid contacts after the narrow phase, orders rigid-soft contacts
+                by candidate or mesh feature, and makes hydroelastic accumulation
+                deterministic. See :ref:`Deterministic Contacts` for storage,
+                capacity and conditional CUDA graph capture requirements.
                 ``GPU_TO_GPU`` is not supported: passing it raises
                 :class:`ValueError`, and an inherited one emits a
                 :class:`~newton.NewtonWarning` and runs ``RUN_TO_RUN``.
@@ -2249,6 +2410,12 @@ class CollisionPipeline:
             :func:`newton.eval_rigid_contact_kinematics` may change
             without prior notice; see :meth:`collide`.
         """
+        if rigid_soft_full_surface_mesh_backend not in ("bvh", "sdf"):
+            raise ValueError(
+                "rigid_soft_full_surface_mesh_backend must be 'bvh' or 'sdf', "
+                f"got {rigid_soft_full_surface_mesh_backend!r}"
+            )
+        self.rigid_soft_full_surface_mesh_backend = rigid_soft_full_surface_mesh_backend
         if contact_matching not in ("disabled", "latest", "sticky"):
             raise ValueError(
                 f"contact_matching must be one of 'disabled', 'latest', 'sticky', got {contact_matching!r}"
@@ -2605,13 +2772,7 @@ class CollisionPipeline:
                     mesh_sdf_max_edges = int(shape_edge_range[mesh_sdf_shapes, 1].max(initial=0))
                     coarse_textures = getattr(model, "_texture_sdf_coarse_textures", None)
                     if coarse_textures is not None and len(coarse_textures) > 0:
-                        has_texture_sdf = np.array(
-                            [
-                                sdf_idx >= 0 and sdf_idx < len(coarse_textures) and coarse_textures[sdf_idx] is not None
-                                for sdf_idx in shape_sdf_index
-                            ],
-                            dtype=bool,
-                        )
+                        has_texture_sdf = _volume_sdf_mask(shape_sdf_index, coarse_textures)
                         mesh_sdf_texture_only = bool(
                             np.any(mesh_sdf_shapes) and np.all(has_texture_sdf[mesh_sdf_shapes])
                         )
@@ -2958,14 +3119,28 @@ class CollisionPipeline:
         # Built here (not in finalize) so models/tasks that never collide don't pay for it.
         # Host-side, so not graph-capture-safe -- construct the pipeline before any capture.
         is_mesh = np.zeros(model.shape_count, dtype=bool)
+        # Meshes whose vertex, edge, and face contacts use the mesh BVH.
         mesh_mask = is_mesh
+        # Meshes whose vertex, edge, and face contacts sample their volume SDF.
+        sdf_mesh_mask = is_mesh
         if enable_rigid_soft_full_surface_contact and model.shape_count:
             is_mesh = np.isin(model.shape_type.numpy(), (int(GeoType.MESH), int(GeoType.CONVEX_MESH)))
             # Mesh feature precompute is costly, so only meshes that collide with particles at
             # construction use it. The rest keep the per-particle path, which still honors
             # COLLIDE_PARTICLES being enabled later.
             mesh_mask = is_mesh & ((model.shape_flags.numpy() & int(ShapeFlags.COLLIDE_PARTICLES)) != 0)
-        self.soft_rigid_contact_pairs = _build_soft_particle_rigid_contact_pairs(model, shape_ok=~mesh_mask)
+            if rigid_soft_full_surface_mesh_backend == "sdf":
+                # SDF contacts need no BVH topology precompute, so every mesh with a volume SDF
+                # uses them and the kernels honor COLLIDE_PARTICLES at each collide, as for
+                # analytic shapes. Meshes that never collide with particles still cost candidate
+                # pairs, replay slots, and default contact capacity.
+                sdf_mesh_mask = is_mesh & _shape_volume_sdf_mask(model)
+                mesh_mask = mesh_mask & ~sdf_mesh_mask
+                _warn_mesh_sdf_backend_fallbacks(model, mesh_mask)
+        self._soft_sdf_mesh_shapes = np.flatnonzero(sdf_mesh_mask)
+        self.soft_rigid_contact_pairs = _build_soft_particle_rigid_contact_pairs(
+            model, shape_ok=~(mesh_mask | sdf_mesh_mask)
+        )
         self._soft_contact_pair_count = len(self.soft_rigid_contact_pairs)
         self.enable_rigid_soft_full_surface_contact = enable_rigid_soft_full_surface_contact
         self._soft_mesh_contact_data = None
@@ -2973,7 +3148,7 @@ class CollisionPipeline:
 
         if enable_rigid_soft_full_surface_contact and model.shape_count:
             shape_types = model.shape_type.numpy()
-            common_capable = _full_surface_capable_shape_mask(model) & ~is_mesh
+            common_capable = (_full_surface_capable_shape_mask(model) & ~is_mesh) | sdf_mesh_mask
             heightfield_capable = shape_types == int(GeoType.HFIELD)
             _warn_full_surface_fallbacks(model, common_capable | mesh_mask | heightfield_capable)
             self._soft_face_sdf_geo_types = tuple(
@@ -2990,10 +3165,16 @@ class CollisionPipeline:
                     mesh_mask,
                     mesh_vertex_pairs,
                 )
+            self._soft_sdf_vertex_pairs = (
+                _build_soft_particle_rigid_contact_pairs(model, shape_ok=sdf_mesh_mask)
+                if len(self._soft_sdf_mesh_shapes)
+                else empty_pairs
+            )
         else:
             self.soft_edge_rigid_pairs = empty_pairs
             self.soft_face_rigid_pairs = empty_pairs
             self._soft_heightfield_face_pairs = empty_pairs
+            self._soft_sdf_vertex_pairs = empty_pairs
             self._soft_face_sdf_geo_types = ()
             self._soft_edge_sdf_geo_types = ()
 
@@ -3003,6 +3184,7 @@ class CollisionPipeline:
                 self.soft_edge_rigid_pairs,
                 self.soft_face_rigid_pairs,
                 self._soft_heightfield_face_pairs,
+                self._soft_sdf_vertex_pairs,
             )
         )
         if self._soft_contact_tids_size > np.iinfo(np.int32).max:
@@ -3032,6 +3214,11 @@ class CollisionPipeline:
         self.soft_self_contact_margin = 0.0
         self.soft_self_contact_gap = 0.0
         self.soft_self_contact_rest_shape_exclusion_radius = 0.0
+        self._soft_mesh_sorter = (
+            MeshContactSorter(soft_contact_max, self.device)
+            if deterministic and self._soft_mesh_contact_data is not None
+            else None
+        )
         self._soft_contact_max = soft_contact_max
         model._validate_contact_capacity(rigid_contact_max, soft_contact_max)
 
@@ -3048,9 +3235,43 @@ class CollisionPipeline:
             )
         self.deterministic = deterministic_mode
         per_contact_props = self.narrow_phase.hydroelastic_sdf is not None
+        wp_device = wp.get_device(device)
+        self._vmm_contacts_enabled = (
+            bool(virtual_memory_contacts)
+            and rigid_contact_max > 0
+            and soft_contact_max == 0
+            and not requires_grad
+            and not matching_enabled
+            and not contact_report
+            and not per_contact_props
+            and not self._rigid_contact_surface_velocity
+            and not using_expert_components
+            and not self._mesh_recovery_pair_max
+            and wp_device.is_cuda
+            and _vmm.is_vmm_supported(wp_device)
+        )
+        self._vmm_initial_contacts = (
+            min(int(rigid_contact_max), max(_vmm._current_vmm_initial_contacts(), 1)) if rigid_contact_max > 0 else 0
+        )
+        self._vmm_sort_key_buf: _vmm.CudaVmmBuffer | None = None
+        self._vmm_sort_key_group: _vmm.CudaVmmBufferGroup | None = None
+        self._vmm_tearing_down = False
+        self._vmm_closed = False
         if deterministic:
-            with wp.ScopedDevice(device):
-                self._sort_key_array = wp.zeros(rigid_contact_max, dtype=wp.int64, device=device)
+            if self._vmm_contacts_enabled:
+                sk_buf = _vmm.CudaVmmBuffer(int(rigid_contact_max) * 8, wp_device, init_byte=0x00)
+                try:
+                    sk_group = _vmm.CudaVmmBufferGroup(wp_device, [(sk_buf, 8)])
+                    sk_group.ensure_mapped_elements(self._vmm_initial_contacts)
+                except Exception:
+                    sk_buf.close(best_effort=True)
+                    raise
+                self._vmm_sort_key_buf = sk_buf
+                self._vmm_sort_key_group = sk_group
+                self._sort_key_array = sk_buf.view((self._vmm_initial_contacts,), wp.int64)
+            else:
+                with wp.ScopedDevice(device):
+                    self._sort_key_array = wp.zeros(rigid_contact_max, dtype=wp.int64, device=device)
             self._contact_sorter = ContactSorter(
                 rigid_contact_max,
                 key_bit_count=self._contact_sort_sub_key_bits + 2 * self._contact_sort_key_shape_index_bits,
@@ -3058,6 +3279,8 @@ class CollisionPipeline:
                 per_contact_shape_properties=per_contact_props,
                 allocate_simple_scratch=False,
                 device=device,
+                virtual_memory_buffers=self._vmm_contacts_enabled,
+                virtual_memory_initial_capacity=self._vmm_initial_contacts,
             )
         else:
             self._sort_key_array = wp.zeros(0, dtype=wp.int64, device=device)
@@ -3218,7 +3441,8 @@ class CollisionPipeline:
         This is the base of the default ``soft_contact_max``, which additionally reserves
         edge/face headroom when ``enable_rigid_soft_full_surface_contact`` is set. With that
         flag, mesh and convex-mesh shapes are excluded here: their particle contacts come from
-        the full-surface mesh pass.
+        the full-surface mesh pass, or from the volume-SDF vertex pass for meshes selected by
+        ``rigid_soft_full_surface_mesh_backend="sdf"``.
         """
         return self._soft_contact_pair_count
 
@@ -3226,6 +3450,33 @@ class CollisionPipeline:
     def _has_rigid_soft_queries(self) -> bool:
         """Whether any rigid-soft contact pass has candidates, including full-surface passes."""
         return self._soft_contact_tids_size > 0 or self._soft_mesh_contact_data is not None
+
+    @property
+    def _hydroelastic_speculative_stiffness(self):
+        """Speculative stiffness mode of the hydroelastic contacts, or None without hydroelastic pairs."""
+        hydro = self.narrow_phase.hydroelastic_sdf
+        return None if hydro is None else hydro._speculative_stiffness
+
+    def _prepare_soft_contact_ordering(self, contacts: Contacts):
+        # Allocate per output buffer so the tape can replay several steps.
+        # Stage all possible emissions before applying a smaller user capacity.
+        n = self._soft_contact_tids_size
+        if not self.deterministic or not n or not self.soft_contact_max:
+            return None
+        stage = contacts._soft_contact_stage
+        if stage is None or stage.soft_contact_max != n:
+            stage = Contacts(0, n, requires_grad=contacts.requires_grad, device=contacts.device)
+            offsets = wp.empty(n, dtype=int, device=contacts.device)
+            # Conditional CUDA graph bodies cannot allocate scan scratch. Warp
+            # 1.19 only supports the internally allocated scan.
+            scan_kwargs = {}
+            if contacts.device.is_cuda and hasattr(wp.utils, "array_scan_temp_storage_size"):
+                size = wp.utils.array_scan_temp_storage_size(n, offsets.dtype, contacts.device)
+                scan_kwargs["temp_storage"] = wp.empty(size, dtype=wp.uint8, device=contacts.device)
+            contacts._soft_contact_stage = stage
+            contacts._soft_contact_offsets = offsets
+            contacts._soft_contact_scan_kwargs = scan_kwargs
+        return stage
 
     def contacts(self) -> Contacts:
         """
@@ -3243,36 +3494,44 @@ class CollisionPipeline:
         """
         detector = self._soft_self_contact_detector
         soft_self_contact = detector is not None
-        contacts = Contacts(
-            self.rigid_contact_max,
-            self.soft_contact_max,
-            # Self-contact buffer sizing mirrors the detector configured by
-            # init_soft_self_contact(); Contacts ignores it when the flag is False.
-            soft_self_contact=soft_self_contact,
-            particle_count=self.model.particle_count,
-            tri_count=self.model.tri_count,
-            edge_count=self.model.edge_count,
-            soft_self_contact_vertex_buffer_pre_alloc=(
-                detector.vertex_collision_buffer_pre_alloc if soft_self_contact else 0
-            ),
-            soft_self_contact_edge_buffer_pre_alloc=(
-                detector.edge_collision_buffer_pre_alloc if soft_self_contact else 0
-            ),
-            soft_self_contact_record_triangle_vertices=(
-                detector.record_triangle_contacting_vertices if soft_self_contact else False
-            ),
-            # The per-thread replay array must span every soft candidate-pair thread (particle + edge +
-            # face), independent of soft_contact_max (which the caller may set smaller). See E2 fix.
-            soft_contact_tids_size=self._soft_contact_tids_size,
-            requires_grad=self.requires_grad,
-            device=self.model.device,
-            per_contact_shape_properties=self.narrow_phase.hydroelastic_sdf is not None,
-            contact_matching=self._matching_enabled,
-            contact_report=self.contact_report,
-            rigid_contact_surface_velocity=self._rigid_contact_surface_velocity,
-        )
+        with _vmm._override_vmm_initial_contacts(self._vmm_initial_contacts):
+            contacts = Contacts(
+                self.rigid_contact_max,
+                self.soft_contact_max,
+                # Self-contact buffer sizing mirrors the detector configured by
+                # init_soft_self_contact(); Contacts ignores it when the flag is False.
+                soft_self_contact=soft_self_contact,
+                particle_count=self.model.particle_count,
+                tri_count=self.model.tri_count,
+                edge_count=self.model.edge_count,
+                soft_self_contact_vertex_buffer_pre_alloc=(
+                    detector.vertex_collision_buffer_pre_alloc if soft_self_contact else 0
+                ),
+                soft_self_contact_edge_buffer_pre_alloc=(
+                    detector.edge_collision_buffer_pre_alloc if soft_self_contact else 0
+                ),
+                soft_self_contact_record_triangle_vertices=(
+                    detector.record_triangle_contacting_vertices if soft_self_contact else False
+                ),
+                # The per-thread replay array must span every soft candidate-pair thread (particle + edge +
+                # face), independent of soft_contact_max (which the caller may set smaller). See E2 fix.
+                soft_contact_tids_size=self._soft_contact_tids_size,
+                requires_grad=self.requires_grad,
+                device=self.model.device,
+                per_contact_shape_properties=self.narrow_phase.hydroelastic_sdf is not None,
+                contact_matching=self._matching_enabled,
+                contact_report=self.contact_report,
+                rigid_contact_surface_velocity=self._rigid_contact_surface_velocity,
+                virtual_memory_buffers=self._vmm_contacts_enabled
+                and not soft_self_contact
+                and not self._mesh_recovery_pair_max,
+            )
+        if contacts._vmm_enabled:
+            contacts._vmm_owner_pipeline_id = id(self)
         contacts._contact_matching_mode = self.contact_matching
         contacts._rigid_contact_body_pair_reduced = self._reduces_body_pairs
+        # Host copy of the speculative stiffness mode, so a solver can check it without a device read.
+        contacts._hydroelastic_speculative_stiffness = self._hydroelastic_speculative_stiffness
         self._prepare_mesh_recovery(contacts)
         if self._soft_mesh_contact_data is not None:
             allocate_soft_mesh_contact_buffers(contacts)
@@ -3293,7 +3552,166 @@ class CollisionPipeline:
 
         # attach custom attributes with assignment==CONTACT
         self.model._add_custom_attributes(contacts, Model.AttributeAssignment.CONTACT, requires_grad=self.requires_grad)
+        self._prepare_soft_contact_ordering(contacts)
         return contacts
+
+    @property
+    def vmm_contacts_enabled(self) -> bool:
+        """Whether this pipeline creates and accepts VMM-backed rigid Contacts buffers."""
+        return self._vmm_contacts_enabled
+
+    @property
+    def vmm_resident_bytes(self) -> int:
+        """Physical GPU bytes currently mapped for pipeline-owned VMM sort buffers (0 when dense)."""
+        total = self._vmm_sort_key_group.resident_bytes if self._vmm_sort_key_group is not None else 0
+        if self._contact_sorter is not None:
+            total += self._contact_sorter.vmm_resident_bytes
+        return total
+
+    def ensure_virtual_memory_contacts(
+        self,
+        contacts: Contacts,
+        new_capacity: int,
+        *,
+        _fail_on_index: int | None = None,
+    ) -> int:
+        """Atomically grow a VMM Contacts buffer and any deterministic sorter buffers owned by this pipeline."""
+        if not contacts._vmm_enabled:
+            return 0
+        if self._vmm_closed or self._vmm_tearing_down or contacts._vmm_closed or contacts._vmm_tearing_down:
+            raise RuntimeError("Cannot grow a closed or tearing-down VMM CollisionPipeline or Contacts buffer.")
+        if _vmm.is_stream_capturing(wp.get_stream(self.device)):
+            raise RuntimeError("ensure_virtual_memory_contacts() must be called outside CUDA stream capture.")
+        if not self._vmm_contacts_enabled:
+            raise ValueError("Contacts buffer cannot be grown by a non-VMM CollisionPipeline.")
+        if str(contacts.device) != str(self.device) or contacts.rigid_contact_max != self._rigid_contact_max:
+            raise ValueError(
+                f"VMM Contacts device/capacity ({contacts.device}, {contacts.rigid_contact_max}) does not match "
+                f"CollisionPipeline ({self.device}, {self._rigid_contact_max})."
+            )
+        if contacts._vmm_owner_pipeline_id is not None and contacts._vmm_owner_pipeline_id != id(self):
+            raise ValueError("Contacts buffer is not owned by this VMM CollisionPipeline.")
+        shared_cap = self._sort_key_array.shape[0] if self._vmm_sort_key_group is not None else 0
+        if self._contact_sorter is not None and self._contact_sorter.vmm_enabled:
+            shared_cap = max(shared_cap, self._contact_sorter.active_capacity)
+        target = min(
+            max(int(new_capacity), contacts.rigid_contact_active_capacity, shared_cap),
+            int(contacts.rigid_contact_max),
+        )
+        needs_contacts = target > contacts.rigid_contact_active_capacity
+        needs_shared = target > shared_cap and (
+            self._vmm_sort_key_group is not None
+            or (self._contact_sorter is not None and self._contact_sorter.vmm_enabled)
+        )
+        if not needs_contacts and not needs_shared and _fail_on_index is None:
+            if contacts._vmm_owner_pipeline_id is None:
+                contacts._vmm_owner_pipeline_id = id(self)
+            return 0
+        groups: list[tuple[_vmm.CudaVmmBufferGroup, int]] = []
+        if contacts._vmm_group is not None:
+            groups.append((contacts._vmm_group, target))
+        if self._vmm_sort_key_group is not None:
+            groups.append((self._vmm_sort_key_group, target))
+        if self._contact_sorter is not None and self._contact_sorter._vmm_group is not None:
+            groups.append((self._contact_sorter._vmm_group, target))
+        delta = _vmm.CudaVmmBufferGroup.ensure_mapped_groups(
+            wp.get_device(self.device), groups, _fail_on_index=_fail_on_index
+        )
+        if contacts._vmm_owner_pipeline_id is None:
+            contacts._vmm_owner_pipeline_id = id(self)
+        if target > contacts._vmm_active_capacity:
+            contacts._vmm_active_capacity = target
+            contacts._rebind_vmm_views()
+            contacts._vmm_mapping_generation += 1
+        if self._vmm_sort_key_buf is not None:
+            self._sort_key_array = self._vmm_sort_key_buf.view((target,), wp.int64)
+        if self._contact_sorter is not None and self._contact_sorter.vmm_enabled:
+            self._contact_sorter._active_capacity = target
+            self._contact_sorter._rebind_vmm_views()
+        return delta
+
+    def _validate_vmm_contacts_for_collide(self, contacts: Contacts) -> None:
+        """Validate VMM Contacts ownership, device, logical capacity, and sorter sync before any mutation."""
+        if self._vmm_closed or self._vmm_tearing_down:
+            raise RuntimeError("Cannot collide with a closed or tearing-down VMM CollisionPipeline.")
+        if not contacts._vmm_enabled:
+            if self.deterministic and contacts.rigid_contact_max != self._sort_key_array.shape[0]:
+                raise ValueError(
+                    f"Contacts buffer capacity ({contacts.rigid_contact_max}) does not match the "
+                    f"deterministic sort buffer size ({self._sort_key_array.shape[0]}). "
+                    f"Use CollisionPipeline.contacts() or pass matching rigid_contact_max."
+                )
+            return
+        if contacts._vmm_closed or contacts._vmm_tearing_down:
+            raise RuntimeError("Cannot collide with a closed or tearing-down VMM Contacts buffer.")
+        if not self._vmm_contacts_enabled:
+            raise ValueError(
+                "VMM Contacts buffer cannot be used with a non-VMM CollisionPipeline "
+                "(pass virtual_memory_contacts=True on a whitelisted rigid-only pipeline)."
+            )
+        if str(contacts.device) != str(self.device) or contacts.rigid_contact_max != self._rigid_contact_max:
+            raise ValueError(
+                f"VMM Contacts device/capacity ({contacts.device}, {contacts.rigid_contact_max}) does not match "
+                f"CollisionPipeline ({self.device}, {self._rigid_contact_max})."
+            )
+        if contacts._vmm_owner_pipeline_id is not None and contacts._vmm_owner_pipeline_id != id(self):
+            raise ValueError("VMM Contacts buffer belongs to a different CollisionPipeline instance.")
+        if (
+            type(self.narrow_phase).launch_custom_write is not NarrowPhase.launch_custom_write
+            or contacts._mesh_recovery_contacts is not None
+            or self._mesh_recovery_pair_max
+            or self.hydroelastic_sdf is not None
+            or self._contact_matcher is not None
+            or self.requires_grad
+            or self._soft_contact_max > 0
+        ):
+            raise ValueError("VMM Contacts buffer is not supported with custom writers or unaudited pipeline options.")
+        usable_cap = contacts.rigid_contact_active_capacity
+        if self.deterministic:
+            sorter_cap = (
+                self._contact_sorter.active_capacity
+                if self._contact_sorter is not None
+                else self._sort_key_array.shape[0]
+            )
+            if usable_cap != self._sort_key_array.shape[0] or usable_cap != sorter_cap:
+                raise ValueError(
+                    f"Contacts active capacity ({usable_cap}) does not match the "
+                    f"deterministic sort buffer size ({self._sort_key_array.shape[0]}, sorter={sorter_cap}). "
+                    f"Use CollisionPipeline.contacts() and pipeline.ensure_virtual_memory_contacts() "
+                    f"to keep Contacts and sorter capacities synchronized."
+                )
+        if contacts._vmm_owner_pipeline_id is None:
+            contacts._vmm_owner_pipeline_id = id(self)
+
+    def close(self, *, best_effort: bool = False) -> None:
+        """Release any pipeline-owned CUDA VMM buffers (deterministic sort keys and ContactSorter scratch)."""
+        if self._vmm_closed:
+            return
+        self._vmm_tearing_down = True
+        first_err: Exception | None = None
+        if self._vmm_sort_key_group is not None and not self._vmm_sort_key_group.is_closed:
+            try:
+                self._vmm_sort_key_group.close(best_effort=best_effort)
+            except Exception as exc:
+                first_err = exc
+        if (
+            self._contact_sorter is not None
+            and self._contact_sorter.vmm_enabled
+            and not self._contact_sorter._vmm_closed
+        ):
+            try:
+                self._contact_sorter.close(best_effort=best_effort)
+            except Exception as exc:
+                if first_err is None:
+                    first_err = exc
+        sk_closed = self._vmm_sort_key_group is None or self._vmm_sort_key_group.is_closed
+        sorter_closed = (
+            self._contact_sorter is None or not self._contact_sorter.vmm_enabled or self._contact_sorter._vmm_closed
+        )
+        if sk_closed and sorter_closed:
+            self._vmm_closed = True
+        if first_err is not None and not best_effort:
+            raise first_err
 
     def init_soft_self_contact(
         self,
@@ -3532,6 +3950,10 @@ class CollisionPipeline:
         hardcoded ``record_tape=False`` internally.  The differentiable
         soft-contact generation kernels are recorded on the tape so that
         gradients flow through ``state.body_q`` and ``state.particle_q``.
+        With ``enable_rigid_soft_full_surface_contact``, the SDF edge and
+        face kernels are differentiable and recorded only when
+        ``requires_grad`` is true; otherwise forward-only variants run with
+        ``record_tape=False``.
         Call :func:`newton.eval_rigid_contact_kinematics` after collision
         detection for differentiable rigid-contact quantities.
 
@@ -3564,6 +3986,7 @@ class CollisionPipeline:
             contacts.rigid_contact_max != self._rigid_contact_max or str(contacts.device) != str(self.device)
         ):
             raise ValueError("body_pair_reduction requires a Contacts buffer allocated by this pipeline's contacts()")
+        self._validate_vmm_contacts_for_collide(contacts)
         # Keep the buffer's full-surface capability marker in sync with this pipeline on every call.
         # collide() may be handed a Contacts created elsewhere (or by a flag-off pipeline); the edge/
         # face passes below would otherwise populate records while the marker stayed False, so
@@ -3727,8 +4150,9 @@ class CollisionPipeline:
             )
 
         # Create ContactWriterData struct for custom contact writing
+        usable_contact_cap = contacts.rigid_contact_active_capacity
         writer_data = ContactWriterData()
-        writer_data.contact_max = contacts.rigid_contact_max
+        writer_data.contact_max = usable_contact_cap
         writer_data.shape_index_bits = self._contact_sort_key_shape_index_bits
         writer_data.sub_key_bits = self._contact_sort_sub_key_bits
         writer_data.body_q = state.body_q
@@ -3749,14 +4173,6 @@ class CollisionPipeline:
         writer_data.out_stiffness = contacts.rigid_contact_stiffness
         writer_data.out_damping = contacts.rigid_contact_damping
         writer_data.out_friction = contacts.rigid_contact_friction
-        if self.deterministic and contacts.rigid_contact_max != self._sort_key_array.shape[0]:
-            raise ValueError(
-                f"Contacts buffer capacity ({contacts.rigid_contact_max}) does not match the "
-                f"deterministic sort buffer size ({self._sort_key_array.shape[0]}). "
-                f"The sorter operates over fixed-capacity buffers for CUDA graph capture "
-                f"compatibility, so the sizes must match exactly. Use CollisionPipeline.contacts() "
-                f"or pass matching rigid_contact_max."
-            )
         writer_data.out_sort_key = self._sort_key_array
         writer_data.shape_transform = self.geom_transform
         writer_data.shape_linear_velocity = self._shape_linear_velocity
@@ -3841,6 +4257,21 @@ class CollisionPipeline:
                 _record_body_pair_fallback,
                 dim=1,
                 inputs=[self.narrow_phase.group_contact_reducer.group_fallback, contacts._body_pair_reduction_fallback],
+                device=self.device,
+                record_tape=False,
+            )
+
+        # Finalize VMM Contacts after auxiliary joins and reducer overflow recording, before sorting/solving.
+        if contacts._vmm_enabled and contacts._vmm_saturation_state is not None:
+            wp.launch(
+                _finalize_vmm_rigid_contacts,
+                dim=1,
+                inputs=[
+                    contacts.contact_counters,
+                    contacts.rigid_contact_active_capacity,
+                    contacts.rigid_contact_max,
+                    contacts._vmm_saturation_state,
+                ],
                 device=self.device,
                 record_tape=False,
             )
@@ -4007,6 +4438,14 @@ class CollisionPipeline:
                 **sticky_offsets,
             )
 
+        stage = self._prepare_soft_contact_ordering(contacts)
+        soft_contacts = contacts
+        if stage is not None:
+            stage.soft_contact_count.zero_()
+            stage.soft_contact_tids.fill_(-1)
+            stage._soft_heightfield_work = getattr(contacts, "_soft_heightfield_work", None)
+            soft_contacts = stage
+
         # Generate soft contacts for particles and shapes
         if state.particle_q and self.soft_contact_max > 0 and self.soft_contact_pair_count > 0:
             wp.launch(
@@ -4032,7 +4471,7 @@ class CollisionPipeline:
                     model.shape_gap,
                     soft_contact_gap,
                     model.shape_margin,
-                    self.soft_contact_max,
+                    soft_contacts.soft_contact_max,
                     model.shape_flags,
                     model.shape_heightfield_index,
                     model.heightfield_data,
@@ -4040,15 +4479,15 @@ class CollisionPipeline:
                     self.enable_rigid_soft_full_surface_contact,
                 ],
                 outputs=[
-                    contacts.soft_contact_count,
-                    contacts.soft_contact_particle,
-                    contacts.soft_contact_indices,
-                    contacts.soft_contact_barycentric,
-                    contacts.soft_contact_shape,
-                    contacts.soft_contact_body_pos,
-                    contacts.soft_contact_body_vel,
-                    contacts.soft_contact_normal,
-                    contacts.soft_contact_tids,
+                    soft_contacts.soft_contact_count,
+                    soft_contacts.soft_contact_particle,
+                    soft_contacts.soft_contact_indices,
+                    soft_contacts.soft_contact_barycentric,
+                    soft_contacts.soft_contact_shape,
+                    soft_contacts.soft_contact_body_pos,
+                    soft_contacts.soft_contact_body_vel,
+                    soft_contacts.soft_contact_normal,
+                    soft_contacts.soft_contact_tids,
                 ],
                 device=self.device,
             )
@@ -4058,10 +4497,26 @@ class CollisionPipeline:
         # edge/face records append after the active particle-contact prefix.
         # The flag is fixed at construction because soft_contact_max headroom is sized there.
         if self.enable_rigid_soft_full_surface_contact and state.particle_q:
+            # Meshes on the SDF path get their vertex contacts from the same volume SDF as their
+            # edge and face contacts. Their replay slots follow every other fixed-size pass.
+            launch_soft_vertex_sdf_contacts(
+                model=model,
+                state=state,
+                contacts=soft_contacts,
+                margin=soft_contact_gap,
+                device=self.device,
+                vertex_pairs=self._soft_sdf_vertex_pairs,
+                tid_base=self.soft_contact_pair_count
+                + len(self.soft_edge_rigid_pairs)
+                + len(self.soft_face_rigid_pairs)
+                + len(self._soft_heightfield_face_pairs),
+                shape_aabb_lower=None if self.requires_grad else self.narrow_phase.shape_aabb_lower,
+                shape_aabb_upper=None if self.requires_grad else self.narrow_phase.shape_aabb_upper,
+            )
             launch_soft_ef_contacts(
                 model=model,
                 state=state,
-                contacts=contacts,
+                contacts=soft_contacts,
                 margin=soft_contact_gap,
                 device=self.device,
                 edge_pairs=self.soft_edge_rigid_pairs,
@@ -4077,11 +4532,12 @@ class CollisionPipeline:
                 # so differentiable pipelines skip it (empty arrays disable the test in-kernel).
                 shape_aabb_lower=None if self.requires_grad else self.narrow_phase.shape_aabb_lower,
                 shape_aabb_upper=None if self.requires_grad else self.narrow_phase.shape_aabb_upper,
+                has_volume_sdf_shapes=len(self._soft_sdf_mesh_shapes) > 0,
             )
             launch_soft_heightfield_contacts(
                 model=model,
                 state=state,
-                contacts=contacts,
+                contacts=soft_contacts,
                 margin=soft_contact_gap,
                 device=self.device,
                 face_pairs=self._soft_heightfield_face_pairs,
@@ -4089,19 +4545,25 @@ class CollisionPipeline:
                 + len(self.soft_edge_rigid_pairs)
                 + len(self.soft_face_rigid_pairs),
             )
+
+        if stage is not None:
+            _order_soft_contacts(stage, contacts)
+
+        if self._soft_mesh_contact_data is not None and state.particle_q:
             # Run the variable-output mesh pass last so its saturated overflow
             # sentinel cannot be incremented by a subsequent contact producer.
-            if self._soft_mesh_contact_data is not None:
-                launch_soft_mesh_contacts(
-                    model=model,
-                    state=state,
-                    contacts=contacts,
-                    gap=soft_contact_gap,
-                    data=self._soft_mesh_contact_data,
-                )
+            launch_soft_mesh_contacts(
+                model=model,
+                state=state,
+                contacts=contacts,
+                gap=soft_contact_gap,
+                data=self._soft_mesh_contact_data,
+                sorter=self._soft_mesh_sorter,
+            )
 
         # Preserve the previous provenance if validation or collision setup fails.
         contacts._contact_matching_mode = self.contact_matching
+        contacts._hydroelastic_speculative_stiffness = self._hydroelastic_speculative_stiffness
 
         # Soft (cloth) self-contact detection (opt-in per call; results land in
         # contacts.soft_self_contact_data).

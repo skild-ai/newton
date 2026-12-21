@@ -14,8 +14,11 @@ are filled with ``0x7FFFFFFFFFFFFFFF`` so they sort to the end.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import warp as wp
 
+from ..core import vmm as _vmm
 from ..core.types import Devicelike
 from .utils import WARP_DETERMINISM_OFF
 
@@ -282,27 +285,96 @@ class ContactSorter:
         per_contact_shape_properties: bool = False,
         allocate_simple_scratch: bool = True,
         device: Devicelike = None,
+        virtual_memory_buffers: bool = False,
+        virtual_memory_initial_capacity: int = 65536,
     ):
         if not 1 <= key_bit_count <= 64:
             raise ValueError(f"key_bit_count must be in [1, 64], got {key_bit_count}")
         if not 0 <= pair_shape_index_bits <= 31:
             raise ValueError(f"pair_shape_index_bits must be in [0, 31], got {pair_shape_index_bits}")
         with wp.ScopedDevice(device):
+            wp_device = wp.get_device(device)
+            self._device = wp_device
             self._capacity = capacity
+            self._active_capacity = capacity
             self._key_bit_count = key_bit_count
+            self._pair_shape_index_bits = pair_shape_index_bits
+            self._has_shape_props = per_contact_shape_properties
+            self._has_simple_scratch = allocate_simple_scratch
+            self._vmm_enabled = False
+            self._vmm_group: _vmm.CudaVmmBufferGroup | None = None
+            self._vmm_fields: list[tuple[str, _vmm.CudaVmmBuffer, object, int]] = []
+            self._vmm_tearing_down = False
+            self._vmm_closed = False
+
+            vmm_eligible = (
+                bool(virtual_memory_buffers)
+                and capacity > 0
+                and not allocate_simple_scratch
+                and not per_contact_shape_properties
+                and wp_device.is_cuda
+                and _vmm.is_vmm_supported(wp_device)
+            )
+            if vmm_eligible:
+                init_cap = min(int(capacity), max(int(virtual_memory_initial_capacity), 1))
+                # 2x radix buffers store (2 * active_capacity) elements; scale bytes_per_elem by 2 in the group.
+                specs: list[tuple[str, object, int, int]] = [
+                    ("_sort_indices", wp.int32, 4, 2),
+                    ("_sort_keys_copy", wp.int64, 8, 2),
+                    ("_full_shape0_buf", wp.int32, 4, 1),
+                    ("_full_shape1_buf", wp.int32, 4, 1),
+                    ("_full_point0_buf", wp.vec3, 12, 1),
+                    ("_full_point1_buf", wp.vec3, 12, 1),
+                    ("_full_offset0_buf", wp.vec3, 12, 1),
+                    ("_full_offset1_buf", wp.vec3, 12, 1),
+                    ("_full_normal_buf", wp.vec3, 12, 1),
+                    ("_full_margin0_buf", wp.float32, 4, 1),
+                    ("_full_margin1_buf", wp.float32, 4, 1),
+                    ("_full_tids_buf", wp.int32, 4, 1),
+                    ("_full_match_index_buf", wp.int32, 4, 1),
+                ]
+                if pair_shape_index_bits > 0:
+                    specs.append(("_pair_keys", wp.int64, 8, 2))
+                entries: list[tuple[_vmm.CudaVmmBuffer, int]] = []
+                created: list[tuple[str, _vmm.CudaVmmBuffer, object, int]] = []
+                try:
+                    for attr, dtype, elem_bytes, mult in specs:
+                        buf = _vmm.CudaVmmBuffer(int(capacity) * elem_bytes * mult, wp_device, init_byte=0x00)
+                        created.append((attr, buf, dtype, mult))
+                        entries.append((buf, elem_bytes * mult))
+                    group = _vmm.CudaVmmBufferGroup(wp_device, entries)
+                    group.ensure_mapped_elements(init_cap)
+                except Exception:
+                    for _, buf, _, _ in created:
+                        buf.close(best_effort=True)
+                    raise
+                self._vmm_enabled = True
+                self._vmm_group = group
+                self._vmm_fields = created
+                self._active_capacity = init_cap
+                if pair_shape_index_bits == 0:
+                    self._pair_keys = wp.zeros(0, dtype=wp.int64)
+                self._simple_pair_buf = wp.zeros(0, dtype=wp.vec2i)
+                self._simple_position_buf = wp.zeros(0, dtype=wp.vec3)
+                self._simple_normal_buf = wp.zeros(0, dtype=wp.vec3)
+                self._simple_penetration_buf = wp.zeros(0, dtype=float)
+                self._simple_tangent_buf = wp.zeros(0, dtype=wp.vec3)
+                self._simple_match_index_buf = wp.zeros(1, dtype=wp.int32)
+                self._full_stiffness_buf = wp.zeros(0, dtype=float)
+                self._full_damping_buf = wp.zeros(0, dtype=float)
+                self._full_friction_buf = wp.zeros(0, dtype=float)
+                self._rebind_vmm_views()
+                return
+
             # radix_sort_pairs uses the second half as scratch, so allocate 2x.
             self._sort_indices = wp.zeros(2 * capacity, dtype=wp.int32)
             self._sort_keys_copy = wp.zeros(2 * capacity, dtype=wp.int64)
 
             # Second pass on the shape pair, only for models past the packed key's shape limit.
-            self._pair_shape_index_bits = pair_shape_index_bits
             pair_capacity = capacity if pair_shape_index_bits > 0 else 0
             self._pair_keys = wp.zeros(2 * pair_capacity, dtype=wp.int64)
 
-            self._has_shape_props = per_contact_shape_properties
-
             # Scratch buffers for the simple gather (NarrowPhase.launch path).
-            self._has_simple_scratch = allocate_simple_scratch
             simple_capacity = capacity if allocate_simple_scratch else 0
             self._simple_pair_buf = wp.zeros(simple_capacity, dtype=wp.vec2i)
             self._simple_position_buf = wp.zeros(simple_capacity, dtype=wp.vec3)
@@ -331,6 +403,56 @@ class ContactSorter:
                 self._full_damping_buf = wp.zeros(0, dtype=float)
                 self._full_friction_buf = wp.zeros(0, dtype=float)
             self._full_match_index_buf = wp.zeros(capacity, dtype=wp.int32)
+
+    def _rebind_vmm_views(self) -> None:
+        cap = self._active_capacity
+        for attr, buf, dtype, mult in self._vmm_fields:
+            setattr(self, attr, buf.view((cap * mult,), dtype))
+
+    @property
+    def vmm_enabled(self) -> bool:
+        return self._vmm_enabled
+
+    @property
+    def active_capacity(self) -> int:
+        return self._active_capacity
+
+    @property
+    def vmm_resident_bytes(self) -> int:
+        return self._vmm_group.resident_bytes if self._vmm_group is not None else 0
+
+    def ensure_virtual_memory_capacity(
+        self,
+        new_capacity: int,
+        *,
+        consumer_streams: Sequence[wp.Stream] = (),
+        _fail_on_index: int | None = None,
+    ) -> int:
+        if not self._vmm_enabled or self._vmm_group is None:
+            return 0
+        if self._vmm_closed or self._vmm_tearing_down:
+            raise RuntimeError("Cannot grow a closed or tearing-down VMM ContactSorter.")
+        if _vmm.is_stream_capturing(wp.get_stream(self._device)):
+            raise RuntimeError("ensure_virtual_memory_capacity() must be called outside CUDA stream capture.")
+        target = min(max(int(new_capacity), self._active_capacity), int(self._capacity))
+        if target <= self._active_capacity:
+            return 0
+        delta = self._vmm_group.ensure_mapped_elements(
+            target, consumer_streams=consumer_streams, _fail_on_index=_fail_on_index
+        )
+        self._active_capacity = target
+        self._rebind_vmm_views()
+        return delta
+
+    def close(self, *, streams: Sequence[wp.Stream] = (), best_effort: bool = False) -> None:
+        if self._vmm_closed or self._vmm_group is None:
+            return
+        self._vmm_tearing_down = True
+        try:
+            self._vmm_group.close(streams=streams, best_effort=best_effort)
+        finally:
+            if self._vmm_group.is_closed:
+                self._vmm_closed = True
 
     # ------------------------------------------------------------------
     # Public API
@@ -444,7 +566,14 @@ class ContactSorter:
                 permuted alongside the other contact fields during sorting.
             device: Device to launch on.
         """
-        n = self._capacity
+        if self._vmm_closed or self._vmm_tearing_down:
+            raise RuntimeError("Cannot sort with a closed or tearing-down VMM ContactSorter.")
+        n = self._active_capacity
+        if self._vmm_enabled and (sort_keys.shape[0] != n or shape0.shape[0] != n):
+            raise ValueError(
+                f"VMM ContactSorter active_capacity ({n}) must match sort_keys ({sort_keys.shape[0]}) "
+                f"and shape0 ({shape0.shape[0]})."
+            )
 
         has_props = self._has_shape_props
         has_match = match_index is not None and match_index.shape[0] > 0
@@ -490,17 +619,18 @@ class ContactSorter:
             dim=n,
             inputs=[data, contact_count, sort_keys, self._sort_keys_copy, self._sort_indices],
             device=device,
+            record_tape=False,
         )
         perm = self._sort_permutation(
             _pair_keys_from_shapes_kernel, [data.shape0_buf, data.shape1_buf], contact_count, device
         )
-        wp.launch(_gather_full_kernel, dim=n, inputs=[data, perm, contact_count], device=device)
+        wp.launch(_gather_full_kernel, dim=n, inputs=[data, perm, contact_count], device=device, record_tape=False)
 
     def _sort_permutation(
         self, pair_keys_kernel, shape_inputs: list, contact_count: wp.array[wp.int32], device: Devicelike
     ) -> wp.array[wp.int32]:
         """Radix-sort the backed-up keys and return the gather permutation."""
-        n = self._capacity
+        n = self._active_capacity
         wp.utils.radix_sort_pairs(self._sort_keys_copy, self._sort_indices, n, end_bit=self._key_bit_count)
         if self._pair_shape_index_bits == 0:
             return self._sort_indices
@@ -513,6 +643,7 @@ class ContactSorter:
             inputs=[*shape_inputs, contact_count, self._sort_indices, bits],
             outputs=[self._pair_keys],
             device=device,
+            record_tape=False,
         )
         # One bit above the pair key keeps the sentinel past every real pair.
         wp.utils.radix_sort_pairs(self._pair_keys, self._sort_indices, n, end_bit=2 * bits + 1)
@@ -528,13 +659,13 @@ class ContactSorter:
         """View of sorted keys (first half of internal buffer).
 
         Valid only after :meth:`sort_simple` or :meth:`sort_full` returns.
-        The array has ``capacity`` elements; active entries are
+        The array has ``active_capacity`` elements; active entries are
         ``sorted_keys_view[:contact_count]``.  With a second pair pass these
         are the sorted ``(shape_a, shape_b)`` pair keys.
         """
         if self._pair_shape_index_bits > 0:
-            return self._pair_keys[: self._capacity]
-        return self._sort_keys_copy[: self._capacity]
+            return self._pair_keys[: self._active_capacity]
+        return self._sort_keys_copy[: self._active_capacity]
 
     @property
     def scratch_pos_world(self) -> wp.array:

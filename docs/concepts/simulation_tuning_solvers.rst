@@ -278,7 +278,8 @@ repository examples spend tuning effort, not a shared solver API.
        ``friction_mode`` values, ``nesterov_momentum`` and sleeping with
        ``solve_mode="colored"`` require CUDA.
        Joint limits are enforced only with ``enable_joint_limits=True`` (off by
-       default). Joint friction (:attr:`~newton.Model.joint_friction`, for
+       default; the default warns at construction when a simulated DOF has a
+       finite limit, and ``enable_joint_limits=False`` silences it). Joint friction (:attr:`~newton.Model.joint_friction`, for
        example from MJCF ``frictionloss``) is enforced only with
        ``enable_joint_friction=True`` (off by default). A positive per-DOF
        ``steel:joint_friction_load_coefficient`` adds the joint friction law of
@@ -397,8 +398,10 @@ repository examples spend tuning effort, not a shared solver API.
        is sized the same way with the ``"immediate"`` response: three rows (six with
        free-body rolling and spin friction) per estimated contact between bodies that
        are free, static or without response DOFs in the busiest world, at most the pipeline's contact
-       capacity, plus the velocity-limit rows, between 512 and 1024 rows. With
-       ``"propagation"`` or without free bodies it stays 512. Rows beyond
+       capacity, plus the velocity-limit rows, between 512 and 1024 rows. The estimate
+       counts every shape pair, so about 12 free shapes on a ground plane already get
+       1024 rows. With ``"propagation"`` or without shapes it counts only the
+       velocity-limit rows, and without free bodies it stays 512. Rows beyond
        ``articulation_constraint_max`` (articulated bodies),
        ``free_body_constraint_max`` (free bodies) or
        ``propagation_constraint_max`` (propagation rows, see below) per world

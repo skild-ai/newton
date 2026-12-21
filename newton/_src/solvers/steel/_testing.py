@@ -38,8 +38,24 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     velocity), ``rod_tree_kernel`` and ``rod_tree_factor``/``rod_tree_response``/``rod_tree_propagate``
     (``False`` keeps rod trees on the generic multi-DOF tree kernels), ``rod_serial_immediate`` (``False``
     colors the immediate response of rod worlds in ``solve_mode="colored"``), ``propagation_serial_units``
-    (``False`` keeps the serial propagation sweep on its row-at-a-time kernel) and the ``colored_*`` sweep
-    variants.
+    (``False`` keeps the serial propagation sweep on its row-at-a-time kernel), ``response_provider``
+    (internal construction-time velocity-solve extension point tracking the solver version; see
+    ``provider_response.py`` for the full ``prepare`` / ``finish`` / ``mark_awake`` contract) and the
+    ``colored_*`` sweep variants.
+
+    ``drive_effort_saturation`` sets how ``drive_mode="augmented"`` applies
+    :attr:`~newton.Model.joint_effort_limit`. ``"explicit"`` (the default) clamps only the explicit drive force; the
+    implicit ``dt * kd + dt^2 * ke`` stays in the mass matrix, so a saturated drive still adds that much mass and
+    damping to its DOF. ``"total"`` solves the clamped implicit step of each limited drive for its own DOF (the
+    joint-space diagonal mass of its subtree and the other forces of the step) and replaces the implicit term by the
+    secant slope between the clamped force at the start of the step and that solution. A drive that stays saturated
+    then adds no stiffness and no damping and acts as a constant force at the limit, and a drive that reaches its
+    target within the step stops on it. The slope is also capped so that the force stays within the limit if a contact
+    or limit stops the DOF. Drives that the test finds unsaturated keep their terms bit for bit. The test sees no
+    contacts: a drive that is unsaturated at the start of the step and saturates only because a contact stops it keeps
+    its implicit terms for that step. For a chain the per-DOF mass ignores the coupling to the other DOFs.
+    ``"total"`` requires ``update_mass_matrix_interval=1`` and has no effect with ``drive_mode="rows"``, whose rows
+    bound the complete force inside the solve.
 
     ``closure_direct_factor="sparse"`` replaces the serial sweep over loop-closure rows by the
     experimental sparse direct solve (see ``closure_direct_sparse.py``), tuned by
@@ -143,6 +159,11 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     2.37 ms with ``mass_solve="articulated_body"``), so pair it with the articulated-body solve there. Past the
     device's shared memory for its tiled triangular solve (157 DOFs at 99 KiB per block), the Cholesky
     mass solve takes one thread block per articulation instead.
+    Internal VMM tuning keys (used when ``virtual_memory_buffers=True``): ``virtual_memory_initial_rows``
+    (optional initial mapped rows per world), ``virtual_memory_row_block`` (row growth alignment, default ``32``),
+    ``virtual_memory_min_worlds`` (row-pool world-count gate, default ``2048``) and
+    ``virtual_memory_patch_min_worlds`` (friction-patch world-count gate, default ``0`` unless
+    ``virtual_memory_min_worlds`` is specified).
     """
     token = _KERNEL_OVERRIDES.set(dict(overrides))
     try:

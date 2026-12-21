@@ -1,1 +1,1 @@
-Account for the fused diagonal reduction when selecting the Steel tiled constraint response size on GPUs with limited shared memory.
+Fix SolverSteel's tiled constraint response failing to launch on GPUs with limited shared memory per block when it also computes the effective-mass diagonal.

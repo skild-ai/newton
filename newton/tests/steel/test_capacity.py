@@ -616,8 +616,78 @@ def test_free_body_capacity_does_not_change_results_without_overflow(test, devic
     np.testing.assert_array_equal(automatic, explicit)
 
 
+def _limited_free_bodies(device, shapes, count=44):
+    """Free bodies 1 m apart without gravity, each with velocity limits of 1 and a start at 3 on every axis."""
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=wp.vec3(0.0))
+    SolverSteel.register_custom_attributes(builder)
+    limits = {"steel:rigid_body_max_linear_velocity": 1.0, "steel:rigid_body_max_angular_velocity": 1.0}
+    for i in range(count):
+        body = builder.add_body(
+            xform=wp.transform(wp.vec3(float(i), 0.0, 1.0), wp.quat_identity()),
+            mass=1.0,
+            inertia=wp.mat33(np.eye(3) * 0.01),
+            custom_attributes=limits,
+        )
+        if shapes:
+            builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05)
+    builder.joint_qd[:] = [3.0] * len(builder.joint_qd)
+    return builder.finalize(device=device)
+
+
+def test_default_free_body_capacity_counts_velocity_limits_on_every_path(test, device):
+    """Keep the velocity-limit rows of 44 limited free bodies (528 rows) without shapes and under propagation."""
+    for shapes, response in ((False, "immediate"), (False, "propagation"), (True, "propagation")):
+        with test.subTest(shapes=shapes, response=response):
+            model = _limited_free_bodies(device, shapes)
+            solver = SolverSteel(model, articulated_contact_response=response, warn_constraint_overflow=False)
+            # Twelve rows per limited free body.
+            test.assertEqual(solver.free_body_constraint_max, 528)
+            state, output = model.state(), model.state()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+            solver.step(state, output, model.control(), None, 1.0 / 60.0)
+            solver.check_constraint_capacity()
+            test.assertLess(float(np.abs(output.body_qd.numpy()).max()), 1.0 + 1.0e-3)
+    # The velocity-limit rows alone are capped at 1024, also without shapes and under propagation.
+    for shapes, response in ((False, "immediate"), (True, "propagation")):
+        with test.subTest(shapes=shapes, response=response, bodies=100):
+            model = _limited_free_bodies(device, shapes, count=100)
+            solver = SolverSteel(model, articulated_contact_response=response, warn_constraint_overflow=False)
+            test.assertEqual(solver.free_body_constraint_max, 1024)
+
+
+def test_default_free_body_capacity_without_free_bodies(test, device):
+    """Keep 512 free-body rows for a model whose bodies are all articulated links, also with velocity limits."""
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    SolverSteel.register_custom_attributes(builder)
+    builder.add_ground_plane()
+    # Velocity limits on links take no free-body rows; 44 limited free bodies would take 528.
+    limits = {"steel:rigid_body_max_linear_velocity": 1.0, "steel:rigid_body_max_angular_velocity": 1.0}
+    joints = []
+    for i in range(44):
+        link = builder.add_link(
+            xform=wp.transform(wp.vec3(0.3 * i, 0.0, 0.5), wp.quat_identity()), custom_attributes=limits
+        )
+        builder.add_shape_box(link, hx=0.05, hy=0.05, hz=0.05)
+        joints.append(
+            builder.add_joint_revolute(
+                -1, link, parent_xform=wp.transform(wp.vec3(0.3 * i, 0.0, 0.5), wp.quat_identity())
+            )
+        )
+    builder.add_articulation(joints)
+    model = builder.finalize(device=device)
+    for response in ("immediate", "propagation"):
+        with test.subTest(response=response):
+            solver = SolverSteel(model, articulated_contact_response=response)
+            test.assertEqual(solver.free_body_constraint_max, 512)
+
+
 for name, function in (
     ("test_default_free_body_capacity_holds_a_box_pile", test_default_free_body_capacity_holds_a_box_pile),
+    (
+        "test_default_free_body_capacity_counts_velocity_limits_on_every_path",
+        test_default_free_body_capacity_counts_velocity_limits_on_every_path,
+    ),
+    ("test_default_free_body_capacity_without_free_bodies", test_default_free_body_capacity_without_free_bodies),
     ("test_default_free_body_capacity_keeps_small_scenes", test_default_free_body_capacity_keeps_small_scenes),
     (
         "test_free_body_capacity_does_not_change_results_without_overflow",

@@ -1,1 +1,1 @@
-Preserve the starting velocity when `SolverSteel.step` runs in place with velocity iterations so `body_parent_f` reports the solved joint wrench.
+Fix `SolverSteel` reporting the wrong `body_parent_f` when `step()` runs in place with `velocity_iterations > 0`.

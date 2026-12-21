@@ -77,6 +77,7 @@ from ...core.reset import reset_world_selected
 from ...math.spatial import velocity_at_point
 from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT, JointType, ShapeFrictionMode
 from ..solver import contact_friction_mode
+from . import vmm as _vmm
 from .friction import contact_tangent_basis, patch_ellipsoid_measure
 
 # Steel orders its own order-dependent atomics; Warp's deterministic lowering would overflow on its loops.
@@ -141,6 +142,8 @@ class _PatchFrame:
     tangent_impulse: wp.array[wp.vec3]
     # Per sorted pair start: nonzero when a frozen pair's contacts differ from the previous frame's.
     carry_failed: wp.array[int]
+    # Per anchor: the previous anchor its carried displacement was interpolated with, else -1.
+    partner: wp.array[int]
 
 
 @wp.func
@@ -239,6 +242,7 @@ def _prepare(
     frame.valid[c] = 0
     frame.used[c] = 0
     frame.source[c] = -1
+    frame.partner[c] = -1
     frame.eligible[c] = 0
     frame.tangent_impulse[c] = wp.vec3(0.0)
     frame.carry_failed[c] = 0
@@ -1328,6 +1332,7 @@ def _build(
                         span -= n * wp.dot(span, n)
                         span_sq = wp.length_sq(span)
                         if span_sq > 1.0e-8 * r * r:
+                            frame.partner[c] = partner
                             other_error = _carried_displacement(q, prev, partner, n)
                             spin = wp.dot(other_error - error, wp.cross(n, span)) / span_sq
                             error = 0.5 * (error + other_error) + spin * wp.cross(
@@ -1786,14 +1791,34 @@ def _copy_carried_history(
     dst.tangent_impulse[c] = src.tangent_impulse[c]
 
 
-class _FrictionPatchState:
-    """Own preallocated patch frames; never read device counters on the host."""
+@wp.kernel(enable_backward=False)
+def _fill_int64_sentinel(arr: wp.array[wp.int64], start: int, end: int):
+    i = start + wp.tid()
+    if i < end:
+        arr[i] = wp.int64(0x7FFFFFFFFFFFFFFF)
 
-    def __init__(self, model, capacity, enabled, phi, ellipsoid=False, compact=False, history_max=None):
+
+class _FrictionPatchState:
+    """Own preallocated patch frames; never read device counters on the host unless VMM growth is active."""
+
+    def __init__(
+        self,
+        model,
+        capacity,
+        enabled,
+        phi,
+        ellipsoid=False,
+        compact=False,
+        history_max=None,
+        *,
+        virtual_memory: bool = False,
+        initial_capacity: int | None = None,
+        world_count: int = 1,
+    ):
         self.view = FrictionPatches()
         self.view.enabled = int(enabled)
-        self.view.phi = phi
         self.capacity = capacity
+        self._active_capacity = capacity
         # Compact history keeps one carried record per friction location, packed in sorted order
         # (see _store_history_compact), instead of mirroring the whole current frame. A location
         # budget (history_max < capacity) shrinks that table; overflow is counted, never silent.
@@ -1806,23 +1831,36 @@ class _FrictionPatchState:
                 raise ValueError(f"friction_locations_max must be in [1, {capacity}], got {history_max}")
             self.history_max = int(history_max)
         device = model.device
+        self._device = device
+        self._vmm_enabled = bool(
+            virtual_memory and enabled and not self.compact and capacity >= 393216 and _vmm.is_vmm_supported(device)
+        )
+        self._vmm_group: _vmm.CudaVmmBufferGroup | None = None
+        self._vmm_bindings: list[tuple[object, str, _vmm.CudaVmmBuffer, object, int]] = []
+        self._vmm_key_bufs: list[tuple[_vmm.CudaVmmBuffer, int]] = []
+        self._vmm_pinned_count: _vmm.CudaPinnedInt32 | None = None
+        self._vmm_block = 65536
+        self._vmm_initial_capacity = initial_capacity
+        self._vmm_world_count = max(int(world_count), 1)
+        self._vmm_peak_demand = 0
+        self._history_snapshot = None
+
+        self.view.ellipsoid = int(bool(ellipsoid) and enabled)
+        if self._vmm_enabled:
+            self._init_vmm_buffers(model, capacity, device)
+            return
+
+        self.view.phi = phi
         n = capacity if enabled else 0
         self.view.weight = wp.zeros(n, dtype=float, device=device)
         self.view.share = wp.zeros(n, dtype=float, device=device)
-        self.view.ellipsoid = int(bool(ellipsoid) and enabled)
         self.view.kappa = wp.zeros(n if self.view.ellipsoid else 0, dtype=float, device=device)
         self.view.next_contact = wp.full(n, -1, dtype=int, device=device)
         self.view.point_a = wp.zeros(n, dtype=wp.vec3, device=device)
         self.view.point_b = wp.zeros(n, dtype=wp.vec3, device=device)
-        self._history_snapshot = None
         if not enabled:
             return
-        self.body_world = model.body_world
-        self.body_radius = wp.zeros(model.body_count, dtype=float, device=device)
-        self._refresh_body_radius(model)
-        self._seen_geometry = [wp.clone(getattr(model, name)) for name in _GEOMETRY_FIELDS]
-        self._changed_shapes = wp.zeros(model.shape_body.shape[0], dtype=int, device=device)
-        self._changed_bodies = wp.zeros(model.body_count, dtype=int, device=device)
+        self._init_common_state(model, capacity, device)
         self.current = self._frame(capacity, device)
         # The previous frame holds the carried history and the two fields _build and _check_frozen_carry use as
         # scratch on it; the rest only the current frame builds and reads.
@@ -1834,25 +1872,209 @@ class _FrictionPatchState:
             self.previous = self._frame(capacity, device, _CARRIED_HISTORY_FIELDS | _PREVIOUS_SCRATCH_FIELDS)
         # [record-count high water, records dropped past the table (cumulative)]
         self._history_status = wp.zeros(2, dtype=int, device=device)
-        self.previous_q = wp.zeros(model.body_count, dtype=wp.transform, device=device)
         # Body pairs large enough for the warp flood: at most one per _FLOOD_MIN_CONTACTS + 1
         # contacts, grown by a fixed grid of warps so the launch does not scale with capacity.
         pair_capacity = capacity // (_FLOOD_MIN_CONTACTS + 1) + 1
         self._flood_pair_list = wp.zeros(pair_capacity, dtype=int, device=device)
-        self._flood_pair_count = wp.zeros(1, dtype=int, device=device)
         self._flood_tiles = min(pair_capacity, 1024)
+        # Every row is reset by the first build; later builds reset only rows a contact count reached.
+        self._clean_from = wp.full(1, capacity, dtype=int, device=device)
+
+    def _init_common_state(self, model, capacity, device):
+        self.body_world = model.body_world
+        self.body_radius = wp.zeros(model.body_count, dtype=float, device=device)
+        self._refresh_body_radius(model)
+        self._seen_geometry = [wp.clone(getattr(model, name)) for name in _GEOMETRY_FIELDS]
+        self._changed_shapes = wp.zeros(model.shape_body.shape[0], dtype=int, device=device)
+        self._changed_bodies = wp.zeros(model.body_count, dtype=int, device=device)
+        # [record-count high water, records dropped past the table (cumulative)]
+        self._history_status = wp.zeros(2, dtype=int, device=device)
+        self.previous_q = wp.zeros(model.body_count, dtype=wp.transform, device=device)
+        self._flood_pair_count = wp.zeros(1, dtype=int, device=device)
         self._no_frozen_bodies = wp.zeros(0, dtype=int, device=device)
         self._no_body_com = wp.zeros(0, dtype=wp.vec3, device=device)
         self._split_bodies = self._contact_held_bodies(model, device)
         self._no_route_bodies = wp.zeros(0, dtype=wp.int32, device=device)
-        # Every row is reset by the first build; later builds reset only rows a contact count reached.
-        self._clean_from = wp.full(1, capacity, dtype=int, device=device)
         # Pair keys pack two body/shape ids of key_bits each, so the sort skips bits that are always zero.
         # The sentinel's low 2 * key_bits bits are all ones, above every packed key.
         ids = model.body_count + model.shape_body.shape[0] + 2
         key_bits = max(int(ids).bit_length(), 1)
         self._key_shift = key_bits if 2 * key_bits <= 62 else 32
         self._sort_end_bit = 2 * key_bits if 2 * key_bits <= 62 else None
+
+    def _init_vmm_buffers(self, model, capacity, device):
+        self._init_common_state(model, capacity, device)
+        self.current = _PatchFrame()
+        self.previous = _PatchFrame()
+        entries: list[tuple[_vmm.CudaVmmBuffer, int]] = []
+
+        def _add(owner, attr: str, dtype, elem_bytes: int, mult: int = 1, init_byte: int = 0, is_key: bool = False):
+            buf = _vmm.CudaVmmBuffer(capacity * mult * elem_bytes, device, init_byte=init_byte)
+            entries.append((buf, mult * elem_bytes))
+            self._vmm_bindings.append((owner, attr, buf, dtype, mult))
+            if is_key:
+                self._vmm_key_bufs.append((buf, mult))
+
+        # View fields
+        _add(self.view, "weight", wp.float32, 4)
+        _add(self.view, "share", wp.float32, 4)
+        if self.view.ellipsoid:
+            _add(self.view, "kappa", wp.float32, 4)
+        else:
+            self.view.kappa = wp.zeros(0, dtype=float, device=device)
+        _add(self.view, "next_contact", wp.int32, 4, init_byte=0xFF)
+        _add(self.view, "point_a", wp.vec3, 12)
+        _add(self.view, "point_b", wp.vec3, 12)
+        _add(self.view, "phi", wp.vec2, 8)
+
+        # Frame fields for current (all) and previous (carried + scratch)
+        vec3_fields = (
+            "center",
+            "normal",
+            "displacement",
+            "anchor_a",
+            "anchor_b",
+            "surface_a",
+            "surface_b",
+            "tangent_impulse",
+        )
+        int_fields = (
+            "body_a",
+            "body_b",
+            "shape_a",
+            "shape_b",
+            "flipped",
+            "owner",
+            "valid",
+            "used",
+            "source",
+            "eligible",
+            "members",
+            "first",
+            "region_stop",
+            "second",
+            "carry_failed",
+            "partner",
+        )
+        prev_fields = _CARRIED_HISTORY_FIELDS | _PREVIOUS_SCRATCH_FIELDS
+
+        for frame, keep in ((self.current, None), (self.previous, prev_fields)):
+
+            def _want(name: str, _keep=keep) -> bool:
+                return _keep is None or name in _keep
+
+            if _want("keys"):
+                _add(frame, "keys", wp.int64, 8, mult=2, is_key=True)
+            else:
+                frame.keys = wp.zeros(0, dtype=wp.int64, device=device)
+            if _want("indices"):
+                _add(frame, "indices", wp.int32, 4, mult=2)
+            else:
+                frame.indices = wp.zeros(0, dtype=int, device=device)
+            for f in vec3_fields:
+                if _want(f):
+                    _add(frame, f, wp.vec3, 12)
+                else:
+                    setattr(frame, f, wp.zeros(0, dtype=wp.vec3, device=device))
+            for f in ("mu", "angular"):
+                if _want(f):
+                    _add(frame, f, wp.vec2, 8)
+                else:
+                    setattr(frame, f, wp.zeros(0, dtype=wp.vec2, device=device))
+            for f in ("radius", "support_gap_limit", "gap", "separation"):
+                if _want(f):
+                    _add(frame, f, wp.float32, 4)
+                else:
+                    setattr(frame, f, wp.zeros(0, dtype=float, device=device))
+            for f in int_fields:
+                if _want(f):
+                    _add(frame, f, wp.int32, 4)
+                else:
+                    setattr(frame, f, wp.zeros(0, dtype=int, device=device))
+
+        # Flood pair list (at most capacity // (_FLOOD_MIN_CONTACTS + 1) + 1 <= capacity).
+        _add(self, "_flood_pair_list", wp.int32, 4)
+
+        self._vmm_group = _vmm.CudaVmmBufferGroup(device, entries)
+        self._vmm_pinned_count = _vmm.CudaPinnedInt32(1, device)
+        self._active_capacity = 0
+        block = self._vmm_block
+        if self._vmm_initial_capacity is not None:
+            raw_init = max(block, int(self._vmm_initial_capacity))
+        else:
+            raw_init = max(block, min(capacity // 2, 128 * self._vmm_world_count))
+        init_cap = min(capacity, ((raw_init + block - 1) // block) * block)
+        self.ensure_capacity(init_cap)
+        self._clean_from = wp.full(1, self._active_capacity, dtype=int, device=device)
+
+    def ensure_capacity(self, needed: int, *, consumer_streams=()) -> int:
+        if not self._vmm_enabled or self._vmm_group is None:
+            return self._active_capacity
+        target = min(self.capacity, max(int(needed), self._active_capacity))
+        if target <= self._active_capacity:
+            return self._active_capacity
+        if target < self.capacity:
+            block = self._vmm_block
+            target = min(self.capacity, ((target + block - 1) // block) * block)
+        old_cap = self._active_capacity
+        self._vmm_group.ensure_mapped_elements(target, consumer_streams=consumer_streams)
+        for owner, attr, buf, dtype, mult in self._vmm_bindings:
+            if owner is self and attr == "_flood_pair_list":
+                pair_cap = target // (_FLOOD_MIN_CONTACTS + 1) + 1
+                setattr(owner, attr, buf.view((pair_cap,), dtype))
+            else:
+                setattr(owner, attr, buf.view((target * mult,), dtype))
+        # Initialize [old_cap, 2 * target) of keys to the radix-sort sentinel (0x7FFFFFFFFFFFFFFF):
+        # [old_cap, 2 * old_cap) held the previous step's radix-sort ping-pong scratch and [2 * old_cap, 2 * target)
+        # are the newly exposed tail slots; [0, old_cap) preserves the carried sorted keys.
+        for buf, mult in self._vmm_key_bufs:
+            start = old_cap
+            end = target * mult
+            if end > start:
+                wp.launch(
+                    _fill_int64_sentinel,
+                    dim=end - start,
+                    inputs=[buf.view((end,), wp.int64), start, end],
+                    device=self._device,
+                )
+        # Prewarm CUB radix-sort scratch at the new target outside capture without touching `previous`,
+        # committing _active_capacity and _vmm_generation only after warmup and sentinel reset succeed.
+        wp.utils.radix_sort_pairs(self.current.keys, self.current.indices, target, 0, self._sort_end_bit)
+        wp.launch(
+            _fill_int64_sentinel,
+            dim=target * 2,
+            inputs=[self.current.keys, 0, target * 2],
+            device=self._device,
+        )
+        self._active_capacity = target
+        self._flood_tiles = min(target // (_FLOOD_MIN_CONTACTS + 1) + 1, 1024)
+        self._vmm_generation = getattr(self, "_vmm_generation", 0) + 1
+        return self._active_capacity
+
+    def vmm_stats(self) -> dict[str, int | bool]:
+        if not self._vmm_enabled or self._vmm_group is None:
+            return {
+                "patch_vmm_enabled": False,
+                "patch_active_capacity": int(self._active_capacity),
+                "patch_max_capacity": int(self.capacity),
+                "patch_virtual_bytes": 0,
+                "patch_resident_bytes": 0,
+            }
+        return {
+            "patch_vmm_enabled": True,
+            "patch_active_capacity": int(self._active_capacity),
+            "patch_max_capacity": int(self.capacity),
+            "patch_virtual_bytes": int(self._vmm_group.virtual_bytes),
+            "patch_resident_bytes": int(self._vmm_group.resident_bytes),
+        }
+
+    def close(self, *, streams=()) -> None:
+        if self._vmm_pinned_count is not None:
+            self._vmm_pinned_count.close()
+            self._vmm_pinned_count = None
+        if self._vmm_group is not None:
+            self._vmm_group.close(streams=streams)
+            self._vmm_group = None
 
     @staticmethod
     def _contact_held_bodies(model, device):
@@ -1893,7 +2115,7 @@ class _FrictionPatchState:
         # Unrelated bodies and static shapes keep their history.
         wp.launch(
             _invalidate_geometry_history,
-            dim=self.previous.valid.shape[0],
+            dim=self._active_capacity if self._vmm_enabled else self.previous.valid.shape[0],
             inputs=[self.previous, self._changed_bodies, self._changed_shapes],
             device=model.device,
         )
@@ -1952,6 +2174,7 @@ class _FrictionPatchState:
             "region_stop",
             "second",
             "carry_failed",
+            "partner",
         ):
             setattr(frame, field, wp.zeros(size(field, n), dtype=int, device=device))
         return frame
@@ -1969,6 +2192,10 @@ class _FrictionPatchState:
         angular_mu=None,
         recovery_phi=None,
         dt=0.0,
+        record_tape=True,
+        contact_count=None,
+        allow_partial_capture: bool = False,
+        capturing: bool | None = None,
     ):
         """Build this step's friction patches.
 
@@ -1976,14 +2203,29 @@ class _FrictionPatchState:
         coefficients [m], a per-body flag of the bodies whose contacts take the free-rigid route and the
         per-shape friction modes that enable the rows. Such
         contacts then share a patch only if their pair coefficients match.
+        ``record_tape=False`` keeps the build off an active :class:`warp.Tape`; the patches are stop-gradient.
         """
         if self.compact and frozen_bodies is not None and frozen_bodies.shape[0] > 0:
             raise NotImplementedError("compact friction history does not support frozen (sleeping) body pairs yet")
+        if self._vmm_enabled and self._active_capacity < self.capacity and not allow_partial_capture:
+            is_cap = _vmm.is_stream_capturing(wp.get_stream(model.device)) if capturing is None else capturing
+            if is_cap:
+                raise RuntimeError(
+                    "SolverSteel VMM buffers must be pre-mapped via ensure_virtual_memory_rows(full=True) "
+                    "before CUDA stream capture."
+                )
+            n_contacts = self._vmm_pinned_count.read_from_device(contacts.rigid_contact_count)[0]
+            if n_contacts > self._vmm_peak_demand:
+                self._vmm_peak_demand = int(n_contacts)
+            if n_contacts > self._active_capacity:
+                self.ensure_capacity(n_contacts)
+        cc = contact_count if contact_count is not None else contacts.rigid_contact_count
+        cap = self._active_capacity
         wp.launch(
             _prepare,
-            dim=self.capacity,
+            dim=cap,
             inputs=[
-                contacts.rigid_contact_count,
+                cc,
                 contacts.rigid_contact_shape0,
                 contacts.rigid_contact_shape1,
                 contacts.rigid_contact_point0,
@@ -2011,21 +2253,24 @@ class _FrictionPatchState:
                 self.view,
             ],
             device=model.device,
+            record_tape=record_tape,
         )
-        wp.launch(_mark_clean_from, dim=1, inputs=[contacts.rigid_contact_count, self._clean_from], device=model.device)
-        wp.utils.radix_sort_pairs(self.current.keys, self.current.indices, self.capacity, 0, self._sort_end_bit)
+        wp.launch(_mark_clean_from, dim=1, inputs=[cc, self._clean_from], device=model.device)
+        wp.utils.radix_sort_pairs(self.current.keys, self.current.indices, cap, 0, self._sort_end_bit)
         if frozen_bodies is not None:
             wp.launch(
                 _check_frozen_carry,
-                dim=self.capacity,
-                inputs=[contacts.rigid_contact_count, frozen_bodies, self.current, self.previous],
+                dim=cap,
+                inputs=[cc, frozen_bodies, self.current, self.previous],
                 device=model.device,
+                record_tape=record_tape,
             )
             wp.launch(
                 _carry_frozen_pairs,
-                dim=self.capacity,
-                inputs=[contacts.rigid_contact_count, state.body_q, frozen_bodies, self.current, self.previous],
+                dim=cap,
+                inputs=[cc, state.body_q, frozen_bodies, self.current, self.previous],
                 device=model.device,
+                record_tape=record_tape,
             )
         # The warp-per-pair flood matches the serial one exactly; the switch exists so
         # tests can compare them.
@@ -2034,10 +2279,10 @@ class _FrictionPatchState:
             self._flood_pair_count.zero_()
             wp.launch(
                 _list_flood_pairs,
-                dim=self.capacity,
+                dim=cap,
                 inputs=[
-                    self.capacity,
-                    contacts.rigid_contact_count,
+                    cap,
+                    cc,
                     self.current.keys,
                     _FLOOD_MIN_CONTACTS,
                     frozen_bodies if frozen_bodies is not None else self._no_frozen_bodies,
@@ -2046,16 +2291,17 @@ class _FrictionPatchState:
                     self._flood_pair_count,
                 ],
                 device=model.device,
+                record_tape=record_tape,
             )
             wp.launch_tiled(
                 _flood_regions,
                 dim=[self._flood_tiles],
                 inputs=[
                     self._flood_tiles,
-                    self.capacity,
+                    cap,
                     self._flood_pair_list,
                     self._flood_pair_count,
-                    contacts.rigid_contact_count,
+                    cc,
                     model.shape_transform,
                     model.shape_collision_radius,
                     self.current,
@@ -2063,6 +2309,7 @@ class _FrictionPatchState:
                 ],
                 block_dim=32,
                 device=model.device,
+                record_tape=record_tape,
             )
         # Test fixtures may pass a model without centers of mass: their regions then start with equal shares.
         body_com = getattr(model, "body_com", None)
@@ -2070,9 +2317,9 @@ class _FrictionPatchState:
             body_com = self._no_body_com
         wp.launch(
             _build,
-            dim=self.capacity,
+            dim=cap,
             inputs=[
-                contacts.rigid_contact_count,
+                cc,
                 state.body_q,
                 self.previous_q,
                 body_com,
@@ -2088,21 +2335,35 @@ class _FrictionPatchState:
                 dt,
             ],
             device=model.device,
+            record_tape=record_tape,
         )
 
     def reserve_history_snapshot(self):
         """Allocate the buffers :meth:`snapshot_history` writes; call outside graph capture."""
         if self.view.enabled and self._history_snapshot is None:
-            device = self.previous_q.device
-            frame = _PatchFrame()
-            for name in _PatchFrame.vars:
-                count = (
-                    min(getattr(self.previous, name).shape[0], self.history_max)
-                    if name in _CARRIED_HISTORY_FIELDS
-                    else 0
-                )
-                setattr(frame, name, wp.empty(count, dtype=getattr(self.previous, name).dtype, device=device))
-            self._history_snapshot = (frame, wp.empty_like(self.previous_q))
+            self._history_snapshot = self.history_buffers()
+
+    def history_buffers(self):
+        """New ``(frame, previous_q)`` buffers for a copy of the carried history (see :meth:`copy_history`)."""
+        # The copy reads every capacity row, so map the whole virtual-memory table first.
+        if self._vmm_enabled and self._active_capacity < self.capacity:
+            self.ensure_capacity(self.capacity)
+        device = self.previous_q.device
+        frame = _PatchFrame()
+        for name in _PatchFrame.vars:
+            count = (
+                min(getattr(self.previous, name).shape[0], self.history_max) if name in _CARRIED_HISTORY_FIELDS else 0
+            )
+            setattr(frame, name, wp.empty(count, dtype=getattr(self.previous, name).dtype, device=device))
+        return frame, wp.empty_like(self.previous_q)
+
+    def copy_history(self, buffers, *, restore=False):
+        """Copy the carried history into ``buffers`` from :meth:`history_buffers`, or back with ``restore``."""
+        frame, q = buffers
+        if restore:
+            self._copy_history(frame, q, self.previous, self.previous_q)
+        else:
+            self._copy_history(self.previous, self.previous_q, frame, q)
 
     def snapshot_history(self):
         """Save the carried history so a repeated solve of the same step can restore it."""
@@ -2147,9 +2408,11 @@ class _FrictionPatchState:
             "friction_history_dropped": dropped,
         }
 
-    def store(self, state, contacts=None):
+    def store(self, state, contacts=None, *, contact_count=None):
         """Carry this step's patch history; without ``contacts`` every capacity row is copied."""
-        if contacts is not None:
+        if contact_count is not None:
+            count = contact_count
+        elif contacts is not None:
             count = contacts.rigid_contact_count
         else:
             if getattr(self, "_full_count", None) is None:
@@ -2180,7 +2443,7 @@ class _FrictionPatchState:
             return
         wp.launch(
             _store_history,
-            dim=max(self.capacity, self.previous_q.shape[0]),
+            dim=max(self._active_capacity, self.previous_q.shape[0]),
             inputs=[state.body_q, self.current, self.previous, self.previous_q, count],
             device=state.body_q.device,
         )
@@ -2189,7 +2452,7 @@ class _FrictionPatchState:
         """Discard the carried anchors of the worlds selected by a ``(world_count + 1,)`` mask."""
         wp.launch(
             _reset_history,
-            dim=self.previous.valid.shape[0],
+            dim=self._active_capacity if self._vmm_enabled else self.previous.valid.shape[0],
             inputs=[world_mask, world_count, self.body_world, self.previous],
             device=self.body_world.device,
         )

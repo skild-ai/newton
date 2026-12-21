@@ -50,6 +50,7 @@ from .pinch import (
     moving,
     write_block_row,
 )
+from .provider_response import pinch_blocks
 
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 
@@ -674,6 +675,21 @@ class PropagationBlock:
     def _fast_T(self, T) -> None:
         s = self.solver
         dev = s.model.device
+        if s._provider_propagation is not None:
+            wp.launch(
+                pinch_blocks,
+                (s._world_count, self.nb_max, self.nb_max, 36),
+                [
+                    self.blk_body,
+                    self.blk_nb,
+                    s._body_to_articulation,
+                    s._articulation_response_dof_count,
+                    s._provider_propagation.W,
+                    T,
+                ],
+                device=dev,
+            )
+            return
         chain_flag, chain_pos, CR = s._refine_chain_inputs()
         wp.launch(
             pblock_fast_T,

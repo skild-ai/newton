@@ -34,6 +34,7 @@ def steel_mode_options(mode: str) -> dict[str, str]:
 
 
 IGNORED_JOINT_LIMITS_WARNING = "SolverSteel ignores the finite position limits"
+IGNORED_JOINT_FRICTION_WARNING = "SolverSteel ignores the joint friction"
 
 
 def printf_capture_is_reliable() -> bool:

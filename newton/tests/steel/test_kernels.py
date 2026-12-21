@@ -75,6 +75,9 @@ def test_kernel_overrides_are_scoped_to_construction(test, device):
     test.assertEqual((default._tile_threads, default._serial_kernel_block_dim), (64, "auto"))
     test.assertEqual(pinned._kernel_overrides, {"tile_threads": 32, "serial_kernel_block_dim": 64})
     test.assertEqual(default._kernel_overrides, {})
+    # Some serial kernels do not launch on CUDA with 1024 threads per block.
+    with kernel_overrides({"serial_kernel_block_dim": 1024}), test.assertRaises(ValueError):
+        SolverSteel(model)
 
 
 def test_serial_block_dim_is_bitwise(test, device):
@@ -101,6 +104,14 @@ def test_serial_launch_block_dim_spreads_threads_over_the_sms(test, device):
             test.assertEqual(_serial_launch_block_dim(threads, sms), expected)
     # 1024 threads make 128 blocks for the 188 SMs instead of the 4 blocks of 256.
     test.assertEqual(-(-1024 // _serial_launch_block_dim(1024, sms)), 128)
+    # A solver's launches take the rule's size under "auto" and the pinned size otherwise.
+    model = _build_contact_scene(device)
+    auto = SolverSteel(model)
+    with kernel_overrides({"serial_kernel_block_dim": 256}):
+        pinned = SolverSteel(model)
+    for solver, expected in ((auto, (8, 64)), (pinned, (256, 256))):
+        solver._sm_count = sms
+        test.assertEqual((solver._serial_block_dim(1024), solver._serial_block_dim(24064)), expected)
 
 
 def test_kernel_overrides_validate_their_values(test, device):
@@ -2577,20 +2588,44 @@ def test_momentum_chain_keeps_accuracy_at_intermediate_budgets(test, device):
             test.assertLess(np.abs(J @ v[: len(entry)]).max(), 2.0e-5)
 
 
+def test_idle_velocity_limit_row_keeps_a_sparse_momentum_solve(test, device):
+    """A stateless velocity-limit row that never projects leaves independent three-slider drives bitwise unchanged.
+
+    The rebuild never sums stateless velocity-limit rows, so a limit spanning the world does not make its response dense.
+    """
+    for drives in (16, 17):
+        J = np.kron(np.eye(drives), _CHAIN_J)
+        mass = np.tile([2.0, 2.0, 0.5], drives)
+        entry = np.tile([5.0, 0.0, 6.0], drives)
+        with test.subTest(drives=drives):
+            v, impulses = _solve_momentum_chain(device, mass, entry, 60, J=J, velocity_limit=False)
+            v_limit, impulses_limit = _solve_momentum_chain(device, mass, entry, 60, J=J, velocity_limit=True)
+            np.testing.assert_array_equal(v_limit, v)
+            np.testing.assert_array_equal(impulses_limit, impulses)
+
+
 # Two bilateral rows that make the adjacent velocities of a three-DOF chain agree.
 _CHAIN_J = np.array([[1.0, -1.0, 0.0], [0.0, 1.0, -1.0]])
 
 
-def _solve_momentum_chain(device, inverse_mass, v_in, iterations, free_body=False, J=_CHAIN_J, deferred=False):
+def _solve_momentum_chain(
+    device, inverse_mass, v_in, iterations, free_body=False, J=_CHAIN_J, deferred=False, velocity_limit=None
+):
     """Run one serial momentum sweep launch on bilateral rows from zero impulses and return velocity and impulses.
 
     ``deferred`` adds an independent dense block at rest, so the same chain exercises the deferred rebuild.
+    A bool ``velocity_limit`` emits the stateless velocity-limit pass in a padded kernel; ``True`` also appends one
+    never-active limit row on all DOFs.
     """
     connect, contact = steel_kernels.PGS_CONSTRAINT_TYPE_CONNECT, steel_kernels.PGS_CONSTRAINT_TYPE_CONTACT
     chain_rows, n = J.shape
     idle_dofs = 33 if deferred else 0  # One more than a CUDA warp.
-    rows = chain_rows + idle_dofs
-    dofs = max(9, n + 6 * free_body + idle_dofs)
+    rows = chain_rows + idle_dofs + int(velocity_limit is True)
+    used_dofs = n + 6 * free_body + idle_dofs
+    capacity, dofs = rows, max(9, used_dofs)
+    if velocity_limit is not None:
+        # Both arms compile one padded kernel, so only the limit row differs between them.
+        capacity, dofs = 64, 64
 
     def arr(value, dtype=float):
         return wp.array(np.asarray(value), dtype=dtype, device=device)
@@ -2599,31 +2634,39 @@ def _solve_momentum_chain(device, inverse_mass, v_in, iterations, free_body=Fals
         return wp.zeros(shape, dtype=dtype, device=device)
 
     kernel = _get_pgs_solve_mf_gs_kernel(
-        rows,
+        capacity,
         1,
         dofs,
         wp.get_device(device).arch,
-        has_dense_velocity_limit_rows=False,
+        has_dense_velocity_limit_rows=velocity_limit is not None,
         shared_metadata=True,
         nesterov_momentum=True,
+        stateless_velocity_limits=velocity_limit is not None,
     )
-    world_J, world_Y = np.zeros((1, rows, dofs)), np.zeros((1, rows, dofs))
+    world_J, world_Y = np.zeros((1, capacity, dofs)), np.zeros((1, capacity, dofs))
     world_J[0, :chain_rows, :n], world_Y[0, :chain_rows, :n] = J, J * inverse_mass
     if deferred:
         block = np.eye(idle_dofs) + 1 / idle_dofs
-        world_J[0, chain_rows:, -idle_dofs:], world_Y[0, chain_rows:, -idle_dofs:] = block, block
-    row_types = np.full((1, rows), connect, np.int32)
+        idle = slice(used_dofs - idle_dofs, used_dofs)
+        block_rows = slice(chain_rows, chain_rows + idle_dofs)
+        world_J[0, block_rows, idle], world_Y[0, block_rows, idle] = block, block
+    row_types = np.full((1, capacity), connect, np.int32)
+    rhs = np.zeros((1, capacity), np.float32)
+    if velocity_limit is True:
+        world_J[0, rows - 1, :n], world_Y[0, rows - 1, :n] = 1.0, inverse_mass
+        row_types[0, rows - 1] = steel_kernels.PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT
+        rhs[0, rows - 1] = 1.0e6
     velocity = np.zeros(dofs)
     velocity[:n] = v_in
     dof_indices = np.full((1, dofs), -1, np.int32)
-    dof_indices[0, : n + 6 * free_body + idle_dofs] = np.arange(n + 6 * free_body + idle_dofs)
+    dof_indices[0, :used_dofs] = np.arange(used_dofs)
     meta = np.zeros((1, 4), np.int32)
     J_a, MiJt_a = np.zeros((1, 1, 6)), np.zeros((1, 1, 6))
     if free_body:
         velocity[5] = -1.0
         J_a[0, 0, 2], MiJt_a[0, 0, 2] = 1.0, 0.5
         meta[0] = (3 << 16) | 0xFFFF, np.float32(2.0).view(np.int32), 0, contact | (-1 << 8)
-    impulses = zeros((1, rows))
+    impulses = zeros((1, capacity))
     v_out = arr(velocity.astype(np.float32))
     wp.launch_tiled(
         kernel,
@@ -2632,15 +2675,15 @@ def _solve_momentum_chain(device, inverse_mass, v_in, iterations, free_body=Fals
             None,  # No global torsion lists.
             arr([rows], int),
             arr(dof_indices, int),
-            zeros((1, rows)),
+            arr(rhs),
             arr(np.einsum("wrd,wrd->wr", world_J, world_Y).astype(np.float32)),
             impulses,
             arr(world_J.astype(np.float32)),
             arr(world_Y.astype(np.float32)),
             arr(row_types, int),
-            arr(np.full((1, rows), -1, np.int32), int),
-            zeros((1, rows)),
-            *(zeros((1, rows)) for _ in range(5)),
+            arr(np.full((1, capacity), -1, np.int32), int),
+            zeros((1, capacity)),
+            *(zeros((1, capacity)) for _ in range(5)),
             arr(np.full(2 * dofs, -1, np.int32), int),
             zeros(2 * dofs),
             arr([int(free_body)], int),
@@ -2652,13 +2695,13 @@ def _solve_momentum_chain(device, inverse_mass, v_in, iterations, free_body=Fals
             arr(MiJt_a.astype(np.float32)),
             zeros((1, 1, 6)),
             zeros((1, 1)),
-            arr(np.ones((1, rows), np.float32)),
+            arr(np.ones((1, capacity), np.float32)),
             zeros((1, 1)),
-            arr(np.full((1, rows), -1, np.int32), int),
-            zeros((1, rows)),
-            zeros((1, rows)),
+            arr(np.full((1, capacity), -1, np.int32), int),
+            zeros((1, capacity)),
+            zeros((1, capacity)),
             zeros((1, 1)),
-            zeros((1, 2 * (rows + 1))),
+            zeros((1, 2 * (capacity + 1))),
             None,  # No split-sweep velocity history.
             None,  # No per-world symmetric momentum flags.
             iterations,
@@ -2714,6 +2757,12 @@ add_function_test(
     TestSteelMatrixFreeMomentumExit,
     "test_momentum_chain_keeps_accuracy_at_intermediate_budgets",
     test_momentum_chain_keeps_accuracy_at_intermediate_budgets,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelMatrixFreeMomentumExit,
+    "test_idle_velocity_limit_row_keeps_a_sparse_momentum_solve",
+    test_idle_velocity_limit_row_keeps_a_sparse_momentum_solve,
     devices=get_cuda_test_devices(),
 )
 
@@ -2862,7 +2911,7 @@ def test_block_hinv_jt_matches_par_row(test, device):
                 wp.launch(
                     steel_kernels.hinv_jt_par_row,
                     dim=arts * rows,
-                    inputs=[*inputs, 0],
+                    inputs=[*inputs, 0, 1],
                     outputs=[Y, J_world, Y_world],
                     device=device,
                 )

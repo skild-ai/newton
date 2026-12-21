@@ -3,11 +3,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Literal
 
 import warp as wp
 from warp import DeviceLike as Devicelike
 
+from ..core import vmm as _vmm
 from ..geometry.tri_mesh_collision import TriMeshCollisionInfo, build_tri_mesh_collision_info
 
 GENERATION_SENTINEL = -1
@@ -32,6 +34,29 @@ def _clear_counters_and_bump_generation(
         else:
             g = g + 1
         generation[0] = g
+
+
+@wp.kernel(enable_backward=False)
+def _finalize_vmm_rigid_contacts(
+    contact_counters: wp.array[wp.int32],
+    active_capacity: int,
+    logical_max: int,
+    saturation_state: wp.array[wp.int32],
+):
+    """Latch conservative saturation/peak demand; zero contacts while growable, retain at hard logical cap."""
+    raw = contact_counters[0]
+    red_ovf = contact_counters[2]
+    if raw > saturation_state[1]:
+        saturation_state[1] = raw
+    if raw >= active_capacity or raw >= logical_max or red_ovf != 0:
+        saturation_state[0] = 1
+        demand = active_capacity + 1
+        if raw > demand:
+            demand = raw
+        if demand > saturation_state[1]:
+            saturation_state[1] = demand
+        if active_capacity < logical_max:
+            contact_counters[0] = 0
 
 
 @wp.func
@@ -116,6 +141,7 @@ class Contacts:
         soft_self_contact_vertex_buffer_pre_alloc: int = 16,
         soft_self_contact_edge_buffer_pre_alloc: int = 32,
         soft_self_contact_record_triangle_vertices: bool = False,
+        virtual_memory_buffers: bool = False,
     ):
         """
         Initialize Contacts storage.
@@ -175,6 +201,8 @@ class Contacts:
         self.per_contact_shape_properties = per_contact_shape_properties
         self.clear_buffers = clear_buffers
         self._contact_matching_mode: Literal["disabled", "latest", "sticky"] = "disabled"
+        # Hydroelastic speculative stiffness mode of the producing pipeline; None without one.
+        self._hydroelastic_speculative_stiffness = None
         self._mesh_recovery_contacts = None
         with wp.ScopedDevice(device):
             # Two contact counts, [0] rigid and [1] soft, plus flags: overflow in [2] global
@@ -204,43 +232,105 @@ class Contacts:
             contact set changed since the last conversion pass."""
 
             # rigid contacts — never requires_grad (narrow phase has enable_backward=False)
-            self.rigid_contact_point_id = wp.zeros(rigid_contact_max, dtype=wp.int32)
-            self.rigid_contact_shape0 = wp.full(rigid_contact_max, -1, dtype=wp.int32)
-            self.rigid_contact_shape1 = wp.full(rigid_contact_max, -1, dtype=wp.int32)
-            self.rigid_contact_point0 = wp.zeros(rigid_contact_max, dtype=wp.vec3)
-            """Body-frame contact point on shape 0 [m], shape (rigid_contact_max,), dtype :class:`vec3`."""
-            self.rigid_contact_point1 = wp.zeros(rigid_contact_max, dtype=wp.vec3)
-            """Body-frame contact point on shape 1 [m], shape (rigid_contact_max,), dtype :class:`vec3`."""
-            self.rigid_contact_surface_velocity = (
-                wp.zeros(rigid_contact_max, dtype=wp.vec3) if rigid_contact_surface_velocity else None
+            wp_device = wp.get_device(device)
+            self._vmm_enabled = False
+            self._vmm_group: _vmm.CudaVmmBufferGroup | None = None
+            self._vmm_fields: list[tuple[str, _vmm.CudaVmmBuffer, object, int]] = []
+            self._vmm_active_capacity = int(rigid_contact_max)
+            self._vmm_mapping_generation = 0
+            self._vmm_owner_pipeline_id: int | None = None
+            self._vmm_saturation_state: wp.array[wp.int32] | None = None
+            self._vmm_tearing_down = False
+            self._vmm_closed = False
+
+            vmm_eligible = (
+                bool(virtual_memory_buffers)
+                and rigid_contact_max > 0
+                and soft_contact_max == 0
+                and not requires_grad
+                and not contact_matching
+                and not contact_report
+                and not per_contact_shape_properties
+                and not rigid_contact_surface_velocity
+                and not soft_self_contact
+                and wp_device.is_cuda
+                and _vmm.is_vmm_supported(wp_device)
             )
-            """World-space surface velocity of shape 1 relative to shape 0 [m/s], or None when disabled."""
-            self.rigid_contact_offset0 = wp.zeros(rigid_contact_max, dtype=wp.vec3)
-            """Body-frame friction anchor offset for shape 0 [m], shape (rigid_contact_max,), dtype :class:`vec3`.
+            if vmm_eligible:
+                init_cap = min(int(rigid_contact_max), max(_vmm._current_vmm_initial_contacts(), 1))
+                field_specs = [
+                    ("rigid_contact_point_id", wp.int32, 4, 0x00),
+                    ("rigid_contact_shape0", wp.int32, 4, 0xFF),
+                    ("rigid_contact_shape1", wp.int32, 4, 0xFF),
+                    ("rigid_contact_point0", wp.vec3, 12, 0x00),
+                    ("rigid_contact_point1", wp.vec3, 12, 0x00),
+                    ("rigid_contact_offset0", wp.vec3, 12, 0x00),
+                    ("rigid_contact_offset1", wp.vec3, 12, 0x00),
+                    ("rigid_contact_normal", wp.vec3, 12, 0x00),
+                    ("rigid_contact_margin0", wp.float32, 4, 0x00),
+                    ("rigid_contact_margin1", wp.float32, 4, 0x00),
+                    ("rigid_contact_tids", wp.int32, 4, 0xFF),
+                    ("rigid_contact_force", wp.vec3, 12, 0x00),
+                ]
+                entries: list[tuple[_vmm.CudaVmmBuffer, int]] = []
+                created_fields: list[tuple[str, _vmm.CudaVmmBuffer, object, int]] = []
+                try:
+                    for name, dtype, elem_bytes, init_byte in field_specs:
+                        buf = _vmm.CudaVmmBuffer(int(rigid_contact_max) * elem_bytes, wp_device, init_byte=init_byte)
+                        created_fields.append((name, buf, dtype, elem_bytes))
+                        entries.append((buf, elem_bytes))
+                    group = _vmm.CudaVmmBufferGroup(wp_device, entries)
+                    group.ensure_mapped_elements(init_cap)
+                except Exception:
+                    for _, buf, _, _ in created_fields:
+                        buf.close(best_effort=True)
+                    raise
+                self._vmm_enabled = True
+                self._vmm_group = group
+                self._vmm_fields = created_fields
+                self._vmm_active_capacity = init_cap
+                self._vmm_mapping_generation = 1
+                self._vmm_saturation_state = wp.zeros(2, dtype=wp.int32, device=wp_device)
+                self.rigid_contact_surface_velocity = None
+                self._rebind_vmm_views()
+            else:
+                self.rigid_contact_point_id = wp.zeros(rigid_contact_max, dtype=wp.int32)
+                self.rigid_contact_shape0 = wp.full(rigid_contact_max, -1, dtype=wp.int32)
+                self.rigid_contact_shape1 = wp.full(rigid_contact_max, -1, dtype=wp.int32)
+                self.rigid_contact_point0 = wp.zeros(rigid_contact_max, dtype=wp.vec3)
+                """Body-frame contact point on shape 0 [m], shape (rigid_contact_max,), dtype :class:`vec3`."""
+                self.rigid_contact_point1 = wp.zeros(rigid_contact_max, dtype=wp.vec3)
+                """Body-frame contact point on shape 1 [m], shape (rigid_contact_max,), dtype :class:`vec3`."""
+                self.rigid_contact_surface_velocity = (
+                    wp.zeros(rigid_contact_max, dtype=wp.vec3) if rigid_contact_surface_velocity else None
+                )
+                """World-space surface velocity of shape 1 relative to shape 0 [m/s], or None when disabled."""
+                self.rigid_contact_offset0 = wp.zeros(rigid_contact_max, dtype=wp.vec3)
+                """Body-frame friction anchor offset for shape 0 [m], shape (rigid_contact_max,), dtype :class:`vec3`.
 
-            Equal to the contact normal scaled by ``effective_radius + margin`` and
-            expressed in shape 0's body frame. Combined with
-            ``rigid_contact_point0`` to form a shifted friction anchor that accounts
-            for rotational effects of finite contact thickness in tangential friction
-            calculations."""
-            self.rigid_contact_offset1 = wp.zeros(rigid_contact_max, dtype=wp.vec3)
-            """Body-frame friction anchor offset for shape 1 [m], shape (rigid_contact_max,), dtype :class:`vec3`.
+                Equal to the contact normal scaled by ``effective_radius + margin`` and
+                expressed in shape 0's body frame. Combined with
+                ``rigid_contact_point0`` to form a shifted friction anchor that accounts
+                for rotational effects of finite contact thickness in tangential friction
+                calculations."""
+                self.rigid_contact_offset1 = wp.zeros(rigid_contact_max, dtype=wp.vec3)
+                """Body-frame friction anchor offset for shape 1 [m], shape (rigid_contact_max,), dtype :class:`vec3`.
 
-            Equal to the contact normal scaled by ``effective_radius + margin`` and
-            expressed in shape 1's body frame. Combined with
-            ``rigid_contact_point1`` to form a shifted friction anchor that accounts
-            for rotational effects of finite contact thickness in tangential friction
-            calculations."""
-            self.rigid_contact_normal = wp.zeros(rigid_contact_max, dtype=wp.vec3)
-            """Contact normal pointing from shape 0 toward shape 1 (A-to-B) [unitless], shape (rigid_contact_max,), dtype :class:`vec3`."""
-            self.rigid_contact_margin0 = wp.zeros(rigid_contact_max, dtype=wp.float32)
-            """Surface thickness for shape 0: effective radius + margin [m], shape (rigid_contact_max,), dtype float."""
-            self.rigid_contact_margin1 = wp.zeros(rigid_contact_max, dtype=wp.float32)
-            """Surface thickness for shape 1: effective radius + margin [m], shape (rigid_contact_max,), dtype float."""
-            self.rigid_contact_tids = wp.full(rigid_contact_max, -1, dtype=wp.int32)
-            # to be filled by the solver (currently unused)
-            self.rigid_contact_force = wp.zeros(rigid_contact_max, dtype=wp.vec3)
-            """Contact force [N], shape (rigid_contact_max,), dtype :class:`vec3`."""
+                Equal to the contact normal scaled by ``effective_radius + margin`` and
+                expressed in shape 1's body frame. Combined with
+                ``rigid_contact_point1`` to form a shifted friction anchor that accounts
+                for rotational effects of finite contact thickness in tangential friction
+                calculations."""
+                self.rigid_contact_normal = wp.zeros(rigid_contact_max, dtype=wp.vec3)
+                """Contact normal pointing from shape 0 toward shape 1 (A-to-B) [unitless], shape (rigid_contact_max,), dtype :class:`vec3`."""
+                self.rigid_contact_margin0 = wp.zeros(rigid_contact_max, dtype=wp.float32)
+                """Surface thickness for shape 0: effective radius + margin [m], shape (rigid_contact_max,), dtype float."""
+                self.rigid_contact_margin1 = wp.zeros(rigid_contact_max, dtype=wp.float32)
+                """Surface thickness for shape 1: effective radius + margin [m], shape (rigid_contact_max,), dtype float."""
+                self.rigid_contact_tids = wp.full(rigid_contact_max, -1, dtype=wp.int32)
+                # to be filled by the solver (currently unused)
+                self.rigid_contact_force = wp.zeros(rigid_contact_max, dtype=wp.vec3)
+                """Contact force [N], shape (rigid_contact_max,), dtype :class:`vec3`."""
 
             # contact stiffness/damping/friction (only allocated if per_contact_shape_properties is enabled)
             if self.per_contact_shape_properties:
@@ -374,6 +464,9 @@ class Contacts:
             # smaller soft_contact_max never drops a thread's replay slot. Defaults to soft_contact_max.
             _tids_size = soft_contact_tids_size if soft_contact_tids_size is not None else soft_contact_max
             self.soft_contact_tids = wp.full(_tids_size, -1, dtype=int)
+            self._soft_contact_stage = None
+            self._soft_contact_offsets = None
+            self._soft_contact_scan_kwargs = None
 
             # Private capability flag: set by the collision pipeline when full-surface (edge/face)
             # soft contacts are enabled, so soft_contact_indices may hold edge/face records. Solvers
@@ -436,6 +529,8 @@ class Contacts:
                 generation via another fused kernel (e.g. :func:`compute_shape_aabbs`) can pass
                 ``False`` to avoid an unnecessary double-bump per collision pass.
         """
+        if self._vmm_enabled and (self._vmm_closed or self._vmm_tearing_down):
+            raise RuntimeError("Cannot clear a closed or tearing-down VMM Contacts buffer.")
         # Clear all counters and (optionally) bump generation in a single kernel launch.
         num_counters = self.contact_counters.shape[0]
         wp.launch(
@@ -449,10 +544,18 @@ class Contacts:
         if self.clear_buffers:
             # Conservative path: clear all buffers with sentinel values and zeros.
             # Slower than the fast path but may be useful for debugging or special cases.
-            self.rigid_contact_shape0.fill_(-1)
-            self.rigid_contact_shape1.fill_(-1)
-            self.rigid_contact_tids.fill_(-1)
-            self.rigid_contact_force.zero_()
+            if self._vmm_enabled:
+                cur_stream = wp.get_stream(self.device)
+                for name, buf, _, _ in self._vmm_fields:
+                    if name in ("rigid_contact_shape0", "rigid_contact_shape1", "rigid_contact_tids"):
+                        buf.fill_resident_byte(0xFF, cur_stream)
+                    elif name == "rigid_contact_force":
+                        buf.zero_resident(cur_stream)
+            else:
+                self.rigid_contact_shape0.fill_(-1)
+                self.rigid_contact_shape1.fill_(-1)
+                self.rigid_contact_tids.fill_(-1)
+                self.rigid_contact_force.zero_()
 
             if self.per_contact_shape_properties:
                 self.rigid_contact_stiffness.zero_()
@@ -518,6 +621,110 @@ class Contacts:
         Directly constructed buffers report ``"disabled"`` until then.
         """
         return self._contact_matching_mode
+
+    def _rebind_vmm_views(self) -> None:
+        """Bind every public rigid-contact field to the currently mapped prefix ``[:active_capacity]``."""
+        cap = self._vmm_active_capacity
+        for name, buf, dtype, _ in self._vmm_fields:
+            setattr(self, name, buf.view((cap,), dtype))
+
+    @property
+    def vmm_enabled(self) -> bool:
+        """Whether rigid-contact arrays are backed by CUDA virtual-memory buffers."""
+        return self._vmm_enabled
+
+    @property
+    def rigid_contact_active_capacity(self) -> int:
+        """Usable mapped rigid-contact capacity (equals ``rigid_contact_max`` when dense)."""
+        return self._vmm_active_capacity if self._vmm_enabled else self.rigid_contact_max
+
+    @property
+    def vmm_mapping_generation(self) -> int:
+        """Monotonic generation counter bumped whenever the mapped VMM prefix grows."""
+        return self._vmm_mapping_generation
+
+    @property
+    def vmm_resident_bytes(self) -> int:
+        """Physical GPU bytes currently mapped for rigid-contact VMM arrays (0 when dense)."""
+        return self._vmm_group.resident_bytes if self._vmm_group is not None else 0
+
+    def _check_vmm_host_op(self, op_name: str) -> None:
+        if self._vmm_closed or self._vmm_tearing_down:
+            raise RuntimeError(f"Cannot call {op_name}() on a closed or tearing-down VMM Contacts buffer.")
+        if self._vmm_enabled and _vmm.is_stream_capturing(wp.get_stream(self.device)):
+            raise RuntimeError(f"{op_name}() must be called outside CUDA stream capture.")
+
+    def virtual_memory_saturated(self) -> bool:
+        """Return whether any collision pass since the last acknowledgment saturated the VMM prefix."""
+        if not self._vmm_enabled or self._vmm_saturation_state is None:
+            return False
+        self._check_vmm_host_op("virtual_memory_saturated")
+        return bool(int(self._vmm_saturation_state.numpy()[0]) != 0)
+
+    def virtual_memory_peak_demand(self) -> int:
+        """Return the sticky peak rigid-contact demand lower bound observed since the last acknowledgment."""
+        if not self._vmm_enabled or self._vmm_saturation_state is None:
+            return 0
+        self._check_vmm_host_op("virtual_memory_peak_demand")
+        return int(self._vmm_saturation_state.numpy()[1])
+
+    def reset_virtual_memory_saturation(self) -> None:
+        """Clear the sticky VMM saturation latch and peak demand after explicit host acknowledgment."""
+        if not self._vmm_enabled or self._vmm_saturation_state is None:
+            return
+        self._check_vmm_host_op("reset_virtual_memory_saturation")
+        wp.synchronize_stream(wp.get_stream(self.device))
+        self._vmm_saturation_state.zero_()
+
+    def ensure_virtual_memory_contacts(
+        self,
+        new_capacity: int,
+        *,
+        consumer_streams: Sequence[wp.Stream] = (),
+        _fail_on_index: int | None = None,
+    ) -> int:
+        """Grow the mapped VMM prefix to at least ``new_capacity`` (capped at ``rigid_contact_max``).
+
+        Preserves the saturation latch and existing mapping on failure; callers must explicitly call
+        :meth:`reset_virtual_memory_saturation` after restoring/discarding any saturated trajectory.
+        """
+        if not self._vmm_enabled or self._vmm_group is None:
+            return 0
+        if self._vmm_owner_pipeline_id is not None:
+            raise RuntimeError(
+                "Contacts owned by a CollisionPipeline must be grown via "
+                "pipeline.ensure_virtual_memory_contacts(contacts, ...)."
+            )
+        self._check_vmm_host_op("ensure_virtual_memory_contacts")
+        target = min(max(int(new_capacity), self._vmm_active_capacity), int(self.rigid_contact_max))
+        if target <= self._vmm_active_capacity:
+            return 0
+        delta = self._vmm_group.ensure_mapped_elements(
+            target, consumer_streams=consumer_streams, _fail_on_index=_fail_on_index
+        )
+        self._vmm_active_capacity = target
+        self._rebind_vmm_views()
+        self._vmm_mapping_generation += 1
+        return delta
+
+    def close(self, *, streams: Sequence[wp.Stream] = (), best_effort: bool = False) -> None:
+        """Release any CUDA virtual-memory allocations owned by this Contacts buffer."""
+        if self._vmm_closed or self._vmm_group is None:
+            return
+        self._vmm_tearing_down = True
+        try:
+            self._vmm_group.close(streams=streams, best_effort=best_effort)
+        finally:
+            if self._vmm_group.is_closed:
+                self._vmm_closed = True
+
+    def _assert_dense_rigid_contacts(self, caller_name: str) -> None:
+        """Raise if an unwhitelisted solver or pipeline attempts to consume a VMM Contacts buffer."""
+        if self._vmm_enabled:
+            raise NotImplementedError(
+                f"{caller_name} does not support virtual-memory Contacts buffers; "
+                "use virtual_memory_buffers=False or the whitelisted SolverSteel pipeline."
+            )
 
     def _assert_particle_only_soft_contacts(self, solver_name: str):
         """Raise if these contacts include full-surface (edge/face) soft records.
