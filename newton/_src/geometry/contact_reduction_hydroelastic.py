@@ -72,6 +72,11 @@ MIN_FRICTION_SCALE = 1e-2
 SPECULATIVE_BIN_OFFSET = 128
 SPECULATIVE_CONTACT_AREA = 1.0e-2
 """Area [m^2] that turns the pair's material stiffness into the activation stiffness of a speculative contact."""
+PATCH_FLOOR_TOLERANCE = 1.0e-3
+"""Relative margin below the ``PATCH`` stiffness floor within which a penetrating row keeps its own stiffness.
+
+Under the linear pressure law the floor equals the force-matching stiffness in exact arithmetic, so without this
+margin the floor would replace most rows by a value that differs only in rounding."""
 _NUM_VOXEL_GROUPS = (NUM_VOXEL_DEPTH_SLOTS + NUM_SPATIAL_DIRECTIONS) // (NUM_SPATIAL_DIRECTIONS + 1)
 assert NUM_NORMAL_BINS + _NUM_VOXEL_GROUPS <= SPECULATIVE_BIN_OFFSET
 assert SPECULATIVE_BIN_OFFSET + _NUM_VOXEL_GROUPS <= 256
@@ -289,6 +294,28 @@ def _effective_stiffness(k_a: wp.float32, k_b: wp.float32) -> wp.float32:
     if denom <= 0.0:
         return 0.0
     return (k_a * k_b) / denom
+
+
+@wp.func
+def _patch_stiffness_floor(k_eff: wp.float32, depth_volume: wp.vec3, reduced_depth: wp.float32) -> wp.float32:
+    """Lowest stiffness of a normal bin's penetrating reduced rows under ``PATCH`` speculative stiffness.
+
+    ``depth_volume`` is the sum of area times depth over the bin's penetrating faces and ``reduced_depth`` the
+    depth over which the bin's reduced rows share its force. With this stiffness, the rows carry the linear law's
+    force ``k_eff * |depth_volume|``. When every face has the same depth, the rows sum to ``k_eff`` times the
+    penetrating area, the field's slope.
+    """
+    if reduced_depth <= 0.0:
+        return 0.0
+    return k_eff * wp.length(depth_volume) / reduced_depth
+
+
+@wp.func
+def _apply_patch_stiffness_floor(stiffness: wp.float32, floor: wp.float32) -> wp.float32:
+    """Raise ``stiffness`` to ``floor`` when it is more than :data:`PATCH_FLOOR_TOLERANCE` below it."""
+    if floor > stiffness * wp.static(1.0 + PATCH_FLOOR_TOLERANCE):
+        return floor
+    return stiffness
 
 
 @wp.func
@@ -1241,6 +1268,9 @@ def create_export_hydroelastic_reduced_contacts_kernel(
             shared_stiffness = float(0.0)
             if agg_force_mag > wp.static(EPS_SMALL) and total_depth_with_anchor > 0.0:
                 shared_stiffness = agg_force_mag / total_depth_with_anchor
+            entry_floor = float(0.0)
+            if wp.static(speculative_patch_stiffness):
+                entry_floor = _patch_stiffness_floor(k_eff_first, agg_depth_volume[entry_idx], total_depth_with_anchor)
 
             # Moment matching: hybrid uniform / per-contact strategy.
             moment_alpha = float(0.0)
@@ -1320,12 +1350,14 @@ def create_export_hydroelastic_reduced_contacts_kernel(
                 pressure_i = contact_pressure[contact_id]
 
                 c_friction_scale = float(1.0)
+                pen_floor = float(0.0)
 
                 if has_reliable_agg_direction:
                     # --- Normal-bin entry ---
                     if wp.static(normal_matching) and depth < 0.0:
                         final_normal = wp.normalize(wp.quat_rotate(rotation_q, contact_normal))
                     c_stiffness = shared_stiffness
+                    pen_floor = entry_floor
                     if shared_stiffness == 0.0:
                         # Normal-bin entry but aggregate stiffness unavailable.
                         # Penetrating: pick c_stiffness so F = c_stiffness*(-d)
@@ -1393,6 +1425,10 @@ def create_export_hydroelastic_reduced_contacts_kernel(
                             c_stiffness = nbin_agg_mag / nbin_effective_depth
                         else:
                             c_stiffness = area_i * pressure_i / wp.max(-depth, wp.static(EPS_SMALL))
+                        if wp.static(speculative_patch_stiffness):
+                            pen_floor = _patch_stiffness_floor(
+                                k_eff_first, agg_depth_volume[nbin_entry_idx], nbin_effective_depth
+                            )
 
                         # Moment matching friction adjustment (voxel entry)
                         if wp.static(moment_matching):
@@ -1451,6 +1487,12 @@ def create_export_hydroelastic_reduced_contacts_kernel(
                     # stiffness, its area times the series stiffness.
                     if depth < 0.0 and c_stiffness <= 0.0:
                         c_stiffness = area_i * k_eff_first
+                    # The reduced rows of a normal bin share its stiffness. If the faces' pressure lags their
+                    # depth (a face grazes by nanometres, so its centroid pressure is near zero), the rows can sum
+                    # to far less than the field's slope, and a body that arrives at speed sinks before they catch
+                    # it. Keep each row at least at the linear law's force-matching stiffness from the bin's depth.
+                    if depth < 0.0:
+                        c_stiffness = _apply_patch_stiffness_floor(c_stiffness, pen_floor)
 
                 # Transform contact to world space
                 normal_world = wp.transform_vector(transform_b, final_normal)
@@ -1505,9 +1547,12 @@ def create_export_hydroelastic_reduced_contacts_kernel(
                 contact_data.shape_a = shape_a_first
                 contact_data.shape_b = shape_b_first
                 contact_data.gap_sum = gap_sum
-                contact_data.contact_stiffness = shared_stiffness
+                anchor_stiffness = shared_stiffness
+                if wp.static(speculative_patch_stiffness):
+                    anchor_stiffness = _apply_patch_stiffness_floor(anchor_stiffness, entry_floor)
+                contact_data.contact_stiffness = anchor_stiffness
                 contact_data.contact_damping = _hydroelastic_damping(
-                    shared_stiffness, shape_material_ke, shape_material_kd, shape_a_first, shape_b_first
+                    anchor_stiffness, shape_material_ke, shape_material_kd, shape_a_first, shape_b_first
                 )
                 contact_data.contact_friction_scale = wp.float32(anchor_friction_scale)
                 bin_id = int((ht_keys[entry_idx] >> wp.uint64(55)) & wp.uint64(0xFF))
@@ -1540,7 +1585,8 @@ class HydroelasticReductionConfig:
             when allocating the reduction hashtable. Must be positive.
         speculative_patch_stiffness: Activate speculative contacts of a pair that
             already has a penetrating contact with their own face area instead of
-            ``SPECULATIVE_CONTACT_AREA``.
+            ``SPECULATIVE_CONTACT_AREA``, and keep each normal bin's penetrating
+            contacts at least at the linear law's stiffness for its faces' depth.
     """
 
     normal_matching: bool = True

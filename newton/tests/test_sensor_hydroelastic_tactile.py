@@ -146,13 +146,15 @@ def test_images_carry_each_counterparts_solver_wrench(test, device):
     for x in (-0.007, 0.007):
         body = builder.add_body(xform=wp.transform((x, 0.0, 0.005), wp.quat_identity()))
         builder.add_shape_box(body, hx=0.004, hy=0.004, hz=0.005, cfg=cfg)
-        # heavy cubes settle where the field balances the load also with the default speculative stiffness
+        # heavy cubes settle where the field balances the load
         builder.body_mass[body] = 1.0
         builder.body_inv_mass[body] = 1.0
         builder.body_inertia[body] = wp.mat33(np.eye(3) * 1.0e-4)
         builder.body_inv_inertia[body] = wp.mat33(np.eye(3) * 1.0e4)
     model = builder.finalize(device=device)
-    pipeline = _pipeline(model, output_pressure_faces=True)
+    pipeline = _pipeline(
+        model, output_pressure_faces=True, speculative_stiffness=HydroelasticSDF.SpeculativeStiffness.PATCH
+    )
     solver = SolverSteel(model, contact_compliance=True, friction_anchor_beta=0.0, free_body_constraint_max=8192)
     contacts = pipeline.contacts()
     sensor = SensorHydroelasticTactile(
@@ -515,7 +517,10 @@ def test_pinch_images_carry_the_spin_couple(test, device):
         )
         model = b.finalize()
         pipeline = newton.CollisionPipeline(
-            model, sdf_hydroelastic_config=HydroelasticSDF.Config(output_pressure_faces=True)
+            model,
+            sdf_hydroelastic_config=HydroelasticSDF.Config(
+                output_pressure_faces=True, speculative_stiffness=HydroelasticSDF.SpeculativeStiffness.PATCH
+            ),
         )
         contacts = pipeline.contacts()
         solver = SolverSteel(

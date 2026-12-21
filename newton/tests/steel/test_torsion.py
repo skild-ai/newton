@@ -553,7 +553,12 @@ def _hydroelastic_pinch(
             free_body_constraint_max=64,
         )
         pipeline = newton.CollisionPipeline(
-            model, reduce_contacts=True, broad_phase="explicit", sdf_hydroelastic_config=HydroelasticSDF.Config()
+            model,
+            reduce_contacts=True,
+            broad_phase="explicit",
+            sdf_hydroelastic_config=HydroelasticSDF.Config(
+                speculative_stiffness=HydroelasticSDF.SpeculativeStiffness.PATCH
+            ),
         )
         contacts = pipeline.contacts()
         observables = (

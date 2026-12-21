@@ -10,6 +10,8 @@ record bound (articulations x rows^2 x DOFs for the Delassus build).
 
 from __future__ import annotations
 
+import functools
+
 import warp as wp
 
 from ...sim.enums import JointType
@@ -168,6 +170,59 @@ def apply_impulses_adjoint_rows(
         for d in range(n_dofs):
             total += Y[g, c, d] * v_out_bar[dof_start + d]
     impulses_bar[world, c] = impulses_bar[world, c] + total
+
+
+def solve_capacity(n: int) -> int:
+    """The local substitution vector's length for ``n`` DOFs: a power of two of at least 16."""
+    return max(16, 1 << (n - 1).bit_length())
+
+
+@functools.cache
+def hinv_jt_kernel(capacity: int) -> wp.Kernel:
+    """Y = H^-1 J^T per (articulation, row), for articulations of up to ``capacity`` DOFs.
+
+    Each thread substitutes in a local vector, in the serial loop order of the articulation's own solve.
+    """
+    vec = wp.types.vector(capacity, wp.float32)
+
+    def hinv_jt(
+        L: wp.array3d[float],
+        J: wp.array3d[float],
+        group_to_art: wp.array[int],
+        art_to_world: wp.array[int],
+        row_count: wp.array[int],
+        n: int,
+        # outputs
+        Y: wp.array3d[float],
+    ):
+        g, row = wp.tid()
+        if row >= row_count[art_to_world[group_to_art[g]]]:
+            return
+        x = vec()
+        for i in range(n):
+            value = J[g, row, i]
+            for k in range(i):
+                value -= L[g, i, k] * x[k]
+            diag = L[g, i, i]
+            if diag != 0.0:
+                x[i] = value / diag
+            else:
+                x[i] = 0.0
+        for i_rev in range(n):
+            i = n - 1 - i_rev
+            value = x[i]
+            for k in range(i + 1, n):
+                value -= L[g, k, i] * x[k]
+            diag = L[g, i, i]
+            if diag != 0.0:
+                x[i] = value / diag
+            else:
+                x[i] = 0.0
+        for i in range(n):
+            Y[g, row, i] = x[i]
+
+    hinv_jt.__name__ = hinv_jt.__qualname__ = f"hinv_jt_{capacity}"
+    return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(hinv_jt)
 
 
 @wp.kernel

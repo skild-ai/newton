@@ -3451,6 +3451,12 @@ class CollisionPipeline:
         """Whether any rigid-soft contact pass has candidates, including full-surface passes."""
         return self._soft_contact_tids_size > 0 or self._soft_mesh_contact_data is not None
 
+    @property
+    def _hydroelastic_speculative_stiffness(self):
+        """Speculative stiffness mode of the hydroelastic contacts, or None without hydroelastic pairs."""
+        hydro = self.narrow_phase.hydroelastic_sdf
+        return None if hydro is None else hydro._speculative_stiffness
+
     def _prepare_soft_contact_ordering(self, contacts: Contacts):
         # Allocate per output buffer so the tape can replay several steps.
         # Stage all possible emissions before applying a smaller user capacity.
@@ -3524,6 +3530,8 @@ class CollisionPipeline:
             contacts._vmm_owner_pipeline_id = id(self)
         contacts._contact_matching_mode = self.contact_matching
         contacts._rigid_contact_body_pair_reduced = self._reduces_body_pairs
+        # Host copy of the speculative stiffness mode, so a solver can check it without a device read.
+        contacts._hydroelastic_speculative_stiffness = self._hydroelastic_speculative_stiffness
         self._prepare_mesh_recovery(contacts)
         if self._soft_mesh_contact_data is not None:
             allocate_soft_mesh_contact_buffers(contacts)
@@ -4555,6 +4563,7 @@ class CollisionPipeline:
 
         # Preserve the previous provenance if validation or collision setup fails.
         contacts._contact_matching_mode = self.contact_matching
+        contacts._hydroelastic_speculative_stiffness = self._hydroelastic_speculative_stiffness
 
         # Soft (cloth) self-contact detection (opt-in per call; results land in
         # contacts.soft_self_contact_data).
