@@ -951,8 +951,9 @@ def test_closure_force_uses_the_row_lever_far_from_the_origin(test, device):
             row_type,
             wp.array([[0.0, 1.0, 0.0]], dtype=wp.float32, device=device),
             1.0,
+            0,  # connect_side_start
         ],
-        outputs=[wrench],
+        outputs=[wrench, None],
         device=device,
     )
     # A unit force along y at the anchors' common point, 0.15 mm along x from both hinges.
