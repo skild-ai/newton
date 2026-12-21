@@ -936,32 +936,24 @@ def _validate_contact_view_count(
     view_count: wp.array[int],
     step_count: wp.array[int],
     step_veto: wp.array[int],
-    overflow: wp.array[wp.bool],
-    overflow_causes: wp.array2d[int],
 ):
-    """Zero the step's contact counts and flag every status entry when the raw count overruns a short view.
+    """Zero the step's contact counts when the raw count overruns a view shorter than the buffer.
 
     That happens only when a CUDA graph captured before a VMM Contacts buffer grew replays against a later fill.
-    The flag is set here because a model without articulations returns before the status pass.
     """
-    slot = wp.tid()
     n = raw_count[0]
     if view_capacity < contact_capacity and n > view_capacity:
-        overflow_causes[slot, _OVERFLOW_CAUSE_CONTACT_VIEW] = 1
-        overflow[slot] = True
-        if slot == 0:
-            view_count[0] = 0
-            step_count[0] = 0
-            step_veto[0] = 1
-            if warn != 0 and wp.atomic_exch(warning_emitted, 0, 1) == 0:
-                wp.printf(
-                    "Warning: Steel read a Contacts buffer holding %d contacts through views of %d and solved none "
-                    "of them. Recapture CUDA graphs after the Contacts buffer grows, and discard and restore this "
-                    "step.\n",
-                    n,
-                    view_capacity,
-                )
-    elif slot == 0:
+        view_count[0] = 0
+        step_count[0] = 0
+        step_veto[0] = 1
+        if warn != 0 and wp.atomic_exch(warning_emitted, 0, 1) == 0:
+            wp.printf(
+                "Warning: Steel read a Contacts buffer holding %d contacts through views of %d and solved none of "
+                "them. Recapture CUDA graphs after the Contacts buffer grows, and discard and restore this step.\n",
+                n,
+                view_capacity,
+            )
+    else:
         view_count[0] = n
         if patch_clamped != 0:
             step_count[0] = patch_count[0]
@@ -13405,7 +13397,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if contacts is not None and contacts._vmm_enabled:
             wp.launch(
                 _validate_contact_view_count,
-                dim=self.constraint_overflow.shape[0],
+                dim=1,
                 inputs=[
                     contacts.rigid_contact_count,
                     int(contacts.rigid_contact_shape0.shape[0]),
@@ -13416,13 +13408,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     int(self._warn_constraint_overflow),
                     self._contact_view_warning_emitted,
                 ],
-                outputs=[
-                    self._contact_view_count,
-                    self._contact_view_step_count,
-                    self._contact_view_veto,
-                    self.constraint_overflow,
-                    self._overflow_causes,
-                ],
+                outputs=[self._contact_view_count, self._contact_view_step_count, self._contact_view_veto],
                 device=self.model.device,
             )
         self._check_rigid_body_velocity_limit_slots()
@@ -14939,10 +14925,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         ``steel:rigid_body_max_angular_velocity`` on a solver constructed without velocity-limit rows
         (an edit made without notifying ``BODY_PROPERTIES``, which would have raised); those steps
         ignored the limit, so discard their output and reconstruct the solver, or restore unbounded
-        limits and :meth:`reset`. Also flags every world of a step that read a virtual-memory
-        :class:`~newton.Contacts` buffer holding more contacts than its captured views, as a CUDA graph
-        captured before the buffer grew does when replayed after a larger fill; that step solved no
-        contacts. Recapture graphs that read a Contacts buffer when its
+        limits and :meth:`reset`. Also flags every world when a step of a model with articulations read a
+        virtual-memory :class:`~newton.Contacts` buffer holding more contacts than its captured views, as a
+        CUDA graph captured before the buffer grew does when replayed after a larger fill; that step solved
+        no contacts. Recapture graphs that read a Contacts buffer when its
         :attr:`~newton.Contacts.vmm_mapping_generation` changes, and discard and restore the flagged steps.
 
         Reads the status on the host, so call it outside CUDA graph capture, for example at

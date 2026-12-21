@@ -917,8 +917,8 @@ class TestSolverSteelContactViews(unittest.TestCase):
                     contacts.close()
                     pipe.close()
 
-    def test_stale_view_flags_a_model_without_articulations(self) -> None:
-        """A step that returns before the status pass still flags every entry, sticky until reset."""
+    def test_stale_view_on_a_model_without_articulations_reads_no_contacts(self) -> None:
+        """A model without articulations reads no contacts, so its stale-view step zeroes the counts and loses nothing."""
         tmpl = newton.ModelBuilder()
         root = tmpl.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.5)))
         tmpl.add_shape_box(root, hx=0.1, hy=0.1, hz=0.1)
@@ -942,32 +942,21 @@ class TestSolverSteelContactViews(unittest.TestCase):
         try:
             self.assertTrue(contacts.vmm_enabled)
             state_in, state_out = model.state(), model.state()
-            solver.step(state_in, state_out, None, contacts, _DT)
+            observables = solver.observables({SolverBase.ObservableKind.CONTACT_F}, contacts=contacts)
+            solver.step(state_in, state_out, None, contacts, _DT, observables=observables)
             with wp.ScopedCapture(device=self.device) as capture:
-                solver.step(state_in, state_out, None, contacts, _DT)
+                solver.step(state_in, state_out, None, contacts, _DT, observables=observables)
             pipe.ensure_virtual_memory_contacts(contacts, 64)
             # A count past the captured views stands in for an eager fill of the grown buffer.
             contacts.rigid_contact_count.fill_(20)
+            observables.contact_f.fill_(wp.spatial_vector(1.0, 1.0, 1.0, 1.0, 1.0, 1.0))
             wp.capture_launch(capture.graph)
             wp.synchronize()
             del capture
-            causes = solver._overflow_causes.numpy()
-            np.testing.assert_array_equal(causes[:, _OVERFLOW_CAUSE_CONTACT_VIEW], 1)
-            np.testing.assert_array_equal(np.delete(causes, _OVERFLOW_CAUSE_CONTACT_VIEW, axis=1), 0)
-            np.testing.assert_array_equal(solver.constraint_overflow.numpy(), True)
-            self.assertEqual(int(solver._contact_view_warning_emitted.numpy()[0]), 0)
-            with self.assertRaisesRegex(RuntimeError, "recapture CUDA graphs after the Contacts buffer grows"):
-                solver.check_constraint_capacity()
-            # The flag survives a clean step and clears on reset.
-            contacts.rigid_contact_count.fill_(2)
-            solver.step(state_in, state_out, None, contacts, _DT)
-            wp.synchronize()
-            np.testing.assert_array_equal(solver.constraint_overflow.numpy(), True)
-            with self.assertRaisesRegex(RuntimeError, "recapture CUDA graphs after the Contacts buffer grows"):
-                solver.check_constraint_capacity()
-            solver.reset(state_in)
-            solver.step(state_in, state_out, None, contacts, _DT)
-            wp.synchronize()
+            self.assertEqual(int(solver._contact_view_step_count.numpy()[0]), 0)
+            self.assertEqual(int(solver._contact_view_veto.numpy()[0]), 1)
+            np.testing.assert_array_equal(observables.contact_f.numpy(), 0.0)
+            np.testing.assert_array_equal(state_out.body_q.numpy(), state_in.body_q.numpy())
             self.assertFalse(np.any(solver._overflow_causes.numpy()))
             solver.check_constraint_capacity()
         finally:
