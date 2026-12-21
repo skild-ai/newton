@@ -110,6 +110,8 @@ class Example(DeterminismExample):
             build_scene(),
             solver_options={
                 "enable_joint_limits": True,
+                # The position drives dominate the FR3 URDF's joint friction; enforcing it would slow the solve.
+                "enable_joint_friction": False,
                 "articulation_constraint_max": 384,
                 "free_body_constraint_max": 128,
             },

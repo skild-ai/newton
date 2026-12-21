@@ -141,6 +141,7 @@ def make_solver(
     same_articulation_contacts=None,
     parallel_tree=False,
     enable_joint_limits=False,
+    enable_joint_friction=None,
     propagation_interval=None,
     deterministic=False,
     **vbd_options,
@@ -190,6 +191,7 @@ def make_solver(
             propagation_interval=propagation_interval if propagation else 1,
             parallel_tree=parallel_tree,
             enable_joint_limits=enable_joint_limits,
+            enable_joint_friction=enable_joint_friction,
             # Rows reserved in a fixed order: with a deterministic collision pipeline every world of a replicated
             # scene then steps bitwise alike, run to run (cheap with few contacts per world, as in a grasp).
             deterministic=wp.DeterministicMode.RUN_TO_RUN if deterministic else None,
