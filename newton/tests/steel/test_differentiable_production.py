@@ -666,7 +666,7 @@ def test_default_options_run_the_production_forward(test, device):
 
 
 def test_branch_level_adjoint(test, device):
-    """Compare joint gradients of branched contact chains with and without level scheduling."""
+    """Branched contact chains give the same joint gradients with ordered and plain backward atomics."""
     model = _build_gripper(device, worlds=2)
     rng = np.random.default_rng(74)
     inputs = {
@@ -683,7 +683,6 @@ def test_branch_level_adjoint(test, device):
             _options(deterministic_adjoint=ordered),
         )
         results.append(_loss_gradient(model, solver, inputs, 2, weights))
-        test.assertEqual(bool(solver._differentiable_step._kinematic_levels), not ordered)
     (expected, contacts, _), (actual, other_contacts, _) = results
     test.assertEqual(contacts, other_contacts)
     test.assertGreater(min(contacts), 0)

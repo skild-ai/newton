@@ -9,6 +9,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.steel import differentiable
 from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT, PGS_CONSTRAINT_TYPE_MIMIC
 from newton.solvers import steel
 from newton.tests.steel.test_differentiable import (
@@ -231,6 +232,112 @@ def test_stuck_velocity_limit_rows_are_unsupported(test, device):
             test.assertFalse(np.all(np.isfinite(control.joint_f.grad.numpy())))
 
 
+def _one_step_joint_qd_gradient(test, device, build, options, differentiable_options, joint_qd, eps):
+    """Gradient of a weighted output velocity w.r.t. each input velocity, against central differences of the step."""
+    weights = np.linspace(0.5, -0.8, len(joint_qd)).astype(np.float32)
+    model = build(device)
+    solver = SolverSteel(model, differentiable=True, differentiable_options=differentiable_options, **options)
+    zero_f = np.zeros(len(joint_qd), np.float32)
+    tape = wp.Tape()
+    states, _ = _chain_rollout(model, solver, zero_f, joint_qd, 1, tape)
+    tape.backward(grads={states[1].joint_qd: wp.array(weights, dtype=float, device=device)})
+    gradient = states[0].joint_qd.grad.numpy()
+    for dof in range(len(joint_qd)):
+        values = []
+        for sign in (1.0, -1.0):
+            qd = joint_qd.copy()
+            qd[dof] += sign * eps
+            values.append(float(weights @ _chain_rollout(model, solver, zero_f, qd, 1)[0][1].joint_qd.numpy()))
+        fd = (values[0] - values[1]) / (2.0 * eps)
+        with test.subTest(dof=dof):
+            test.assertAlmostEqual(float(gradient[dof]), fd, delta=1.0e-2 * max(1.0, abs(fd)))
+
+
+def test_velocity_prescale_gradient_follows_the_limiting_dof(test, device):
+    """The prescale ratio's derivative goes to the DOF that sets it, here the first of three limited hinges."""
+    joint_qd = np.array([1.9, -1.75, 1.65], np.float32)
+    options = {"iterations": 48, "friction_anchor_beta": 0.0, "enable_joint_velocity_limits": True}
+
+    def build(device, requires_grad=True):
+        return _build_chain(device, requires_grad=requires_grad, velocity_limits=(1.5, 1.5, 1.5))
+
+    for name, solver_options, differentiable_options in (
+        ("mirrored", {**options, "velocity_limit_mode": "stateless"}, _adjoint_options("unrolled")),
+        ("production", options, steel.DifferentiableOptions(implicit_regularization=1.0e-6)),
+    ):
+        with test.subTest(forward=name):
+            _one_step_joint_qd_gradient(test, device, build, solver_options, differentiable_options, joint_qd, 1.0e-3)
+
+
+def test_production_angular_speed_limit_with_damping(test, device):
+    """A free body over its angular speed limit, with the default angular damping the integrator applies."""
+    joint_qd = np.array([0.3, -0.1, 0.2, 1.0, -1.5, 4.0], np.float32)
+    options = {"iterations": 16, "friction_anchor_beta": 0.0, "articulation_constraint_max": 32}
+    differentiable_options = steel.DifferentiableOptions(implicit_regularization=1.0e-6)
+    _one_step_joint_qd_gradient(
+        test, device, _build_speed_limited_box, options, differentiable_options, joint_qd, 1.0e-3
+    )
+
+
+def test_velocity_limit_pairs_keep_net_impulse(test, device):
+    """Only the two sides of one limit (exactly opposite Jacobians) share their common impulse away.
+
+    Rows 0-3 limit DOF 0 and DOF 1 of one articulation; rows 4-5 limit DOF 0 of another articulation in the world.
+    """
+    kind = PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT
+    J = np.zeros((2, 6, 2), np.float32)
+    J[0, 0, 0], J[0, 1, 0], J[0, 2, 1], J[0, 3, 1] = 1.0, -1.0, 1.0, -1.0
+    J[1, 4, 0], J[1, 5, 0] = -1.0, 1.0
+    impulses = np.array([[0.5, 0.2, 0.3, 0.0, 0.4, 0.1]], np.float32)
+    row_count = wp.array([6], dtype=int, device=device)
+    row_type = wp.array(np.full((1, 6), kind, np.int32), dtype=int, device=device)
+    partner = wp.zeros((1, 6), dtype=int, device=device)
+    lam = wp.array(impulses, dtype=float, device=device)
+    group_to_art = wp.array([0, 1], dtype=int, device=device)
+    art_to_world = wp.array([0, 0], dtype=int, device=device)
+    wp.launch(
+        differentiable._pair_opposed_velocity_limit_rows,
+        dim=(2, 6),
+        inputs=[group_to_art, art_to_world, 2, row_count, row_type, wp.array(J, dtype=float, device=device)],
+        outputs=[partner],
+        device=device,
+    )
+    wp.launch(
+        differentiable._keep_net_velocity_limit_impulses,
+        dim=(1, 6),
+        inputs=[row_count, partner],
+        outputs=[lam],
+        device=device,
+    )
+    test.assertEqual(partner.numpy()[0].tolist(), [2, 1, 4, 3, 6, 5])
+    np.testing.assert_allclose(lam.numpy()[0], [0.3, 0.0, 0.3, 0.0, 0.3, 0.0], atol=1.0e-7)
+
+
+def test_residual_guard_flags_velocity_limit_history(test, device):
+    """Stateless coupled velocity limits leave impulses inside their limits: flagged as history, releasable not."""
+    history = steel.DifferentiableDiagnostics.VELOCITY_LIMIT_HISTORY
+    options = {
+        "iterations": 128,
+        "friction_anchor_beta": 0.0,
+        "enable_joint_limits": False,
+        "enable_joint_velocity_limits": True,
+        "velocity_limit_activation_fraction": 0.7,
+    }
+    for mode, expected in (("stateless", True), ("releasable", False)):
+        model = _build_limited_chain(device, velocity_limit=1.5)
+        solver = SolverSteel(
+            model,
+            differentiable=True,
+            differentiable_options=steel.DifferentiableOptions(world_diagnostics=True),
+            velocity_limit_mode=mode,
+            **options,
+        )
+        states, _ = _chain_rollout(model, solver, _VELOCITY_LIMIT_FORCE, _VELOCITY_LIMIT_QD, 3, wp.Tape())
+        flagged = [bool(solver.differentiable_diagnostics(state).flags.numpy()[0] & history) for state in states[1:]]
+        with test.subTest(mode=mode):
+            test.assertEqual(any(flagged), expected)
+
+
 def test_mimic_joints_under_every_adjoint(test, device):
     """Mimic rows: forward as the default step, gradients as central differences, for every adjoint."""
     for limits in (False, True):
@@ -295,6 +402,10 @@ for _device in get_test_devices():
         test_velocity_limits_under_every_adjoint,
         test_stuck_velocity_limit_rows_are_unsupported,
         test_rigid_velocity_limits_under_implicit_adjoints,
+        test_velocity_prescale_gradient_follows_the_limiting_dof,
+        test_production_angular_speed_limit_with_damping,
+        test_velocity_limit_pairs_keep_net_impulse,
+        test_residual_guard_flags_velocity_limit_history,
         test_mimic_joints_under_every_adjoint,
         test_mimic_rows_hold_the_relation,
         test_mimic_rejects_preelimination,

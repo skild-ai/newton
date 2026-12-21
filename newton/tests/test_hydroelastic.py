@@ -2988,14 +2988,14 @@ def _buffer_faces_kernel(
     )
 
 
-def _reduce_faces(device, faces, speculative_patch_stiffness):
+def _reduce_faces(device, faces, speculative_patch_stiffness, capacity=64):
     """Reduce hand-made faces of one shape pair; return each exported contact's separation and stiffness.
 
     ``faces`` holds ``(position, normal, separation [m], area [m^2], pressure [Pa])`` tuples.
     Both shapes have a material slope of 2e8 N/m^3, so the series slope is 1e8 N/m^3.
     """
     reduction = HydroelasticContactReduction(
-        capacity=64,
+        capacity=capacity,
         device=device,
         writer_func=_write_face_stiffness,
         config=HydroelasticReductionConfig(speculative_patch_stiffness=speculative_patch_stiffness),
@@ -3025,8 +3025,8 @@ def _reduce_faces(device, faces, speculative_patch_stiffness):
     reduction.reduce(k_hydro, transform, lower, upper, resolution, 1)
     output = _FaceStiffnessOutput()
     output.count = wp.zeros(1, dtype=wp.int32, device=device)
-    output.distance = wp.zeros(64, dtype=wp.float32, device=device)
-    output.stiffness = wp.zeros(64, dtype=wp.float32, device=device)
+    output.distance = wp.zeros(capacity, dtype=wp.float32, device=device)
+    output.stiffness = wp.zeros(capacity, dtype=wp.float32, device=device)
     reduction.export(k_hydro, gap, transform, output, 1)
     count = int(output.count.numpy()[0])
     return output.distance.numpy()[:count], output.stiffness.numpy()[:count]
@@ -3072,6 +3072,25 @@ def test_speculative_patch_keeps_first_touch_guard(test, device):
         test.assertEqual(len(distance), 2)
         test.assertTrue(np.all(distance >= 0.0))
         np.testing.assert_array_equal(stiffness, k_first_touch)
+
+
+def test_speculative_patch_grazing_face_keeps_field_slope(test, device):
+    """Keep the penetrating rows of a grazing face at the field's slope, not at the reduced faces' own areas."""
+    up = (0.0, 0.0, 1.0)
+    # A 10 x 10 mm face that grazes the other shape by 5 nm over 20 x 20 faces with zero centroid pressure.
+    side, n = 0.01, 20
+    area = (side / n) ** 2
+    centers = (np.arange(n) + 0.5) * side / n - 0.5 * side
+    faces = [((float(x), float(y), 0.0), up, -5.0e-9, area, 0.0) for x in centers for y in centers]
+    k_field = 1.0e8 * side * side  # series slope times the penetrating area [N/m]
+    distance, stiffness = _reduce_faces(device, faces, speculative_patch_stiffness=True, capacity=1024)
+    penetrating = distance < 0.0
+    # The reduction keeps a few of the 400 faces; each alone would carry only its own area (25 N/m).
+    test.assertLess(int(penetrating.sum()), len(faces) // 4)
+    np.testing.assert_allclose(np.sum(stiffness[penetrating]), k_field, rtol=1.0e-3)
+    # The default mode leaves zero-pressure rows at zero.
+    distance, stiffness = _reduce_faces(device, faces, speculative_patch_stiffness=False, capacity=1024)
+    np.testing.assert_array_equal(stiffness[distance < 0.0], 0.0)
 
 
 add_function_test(
@@ -4365,6 +4384,12 @@ add_function_test(
     "test_capture_on_a_poll_step",
     test_capture_on_a_poll_step,
     devices=cuda_devices,
+)
+add_function_test(
+    TestHydroelastic,
+    "test_speculative_patch_grazing_face_keeps_field_slope",
+    test_speculative_patch_grazing_face_keeps_field_slope,
+    devices=scan_devices,
 )
 
 

@@ -553,7 +553,12 @@ def _hydroelastic_pinch(
             free_body_constraint_max=64,
         )
         pipeline = newton.CollisionPipeline(
-            model, reduce_contacts=True, broad_phase="explicit", sdf_hydroelastic_config=HydroelasticSDF.Config()
+            model,
+            reduce_contacts=True,
+            broad_phase="explicit",
+            sdf_hydroelastic_config=HydroelasticSDF.Config(
+                speculative_stiffness=HydroelasticSDF.SpeculativeStiffness.PATCH
+            ),
         )
         contacts = pipeline.contacts()
         observables = (
@@ -645,11 +650,12 @@ def test_hydroelastic_pinch_reports_twist_in_contact_f(test, device):
 
 
 def _footprint_axes(solver, contacts, body_q):
-    """Return ``{(world, slot): (axis, normal, contact)}`` for each dense hydroelastic contact, from the contacts alone.
+    """Return ``{(world, slot): (axis, normal, contact, error)}`` for each dense hydroelastic contact, from the contacts.
 
     ``axis`` is the mean normal of the contact's shape pair, the axis its spin row should turn about: normals point
     from shape 1 to shape 0 and weigh stiffness times penetration (1 per touching contact when none penetrates); a
-    pair with no touching contact turns about each lead's own ``normal``.
+    pair with no touching contact turns about each lead's own ``normal``. ``error`` bounds the angle [rad] that
+    ``axis`` moves through when each gap shifts by a few float32 ulps, the resolution of the solver's own gaps.
     """
     n = int(contacts.rigid_contact_count.numpy()[0])
     normal = -contacts.rigid_contact_normal.numpy()[:n].astype(np.float64)
@@ -674,19 +680,29 @@ def _footprint_axes(solver, contacts, body_q):
             world[c] = np.array(wp.transform_point(wp.transform(q[:3], q[3:]), wp.vec3(*local[c])))
         points.append(world + (1.0 - 2.0 * side) * -margin[:, None] * normal)
     gap = np.sum(normal * (points[0] - points[1]), axis=1)
+    # A stiff member within this of zero penetration, or of the touch tolerance, has an unresolved weight.
+    scale = np.max(np.abs(np.concatenate(points, axis=1)), axis=1).astype(np.float32)
+    slack = 4.0 * np.spacing(scale).astype(np.float64)
     axes = {}
     for pair in {tuple(p) for p in shapes}:
         members = [c for c in range(n) if tuple(shapes[c]) == pair and paths[c] == 0 and stiffness[c] > 0.0]
         if not members:
             continue
-        weight = stiffness[members] * np.maximum(-gap[members], 0.0)
+        k, g, s = stiffness[members], gap[members], slack[members]
+        low, weight, high = (k * np.maximum(-(g + d), 0.0) for d in (s, 0.0, -s))
+        modes = {bool(low.any()), bool(weight.any()), bool(high.any())}
         if not weight.any():
-            weight = (gap[members] <= _TOUCH_TOLERANCE).astype(np.float64)
+            low, weight, high = ((g + d <= _TOUCH_TOLERANCE).astype(np.float64) for d in (s, 0.0, -s))
         axis = (weight[:, None] * normal[members]).sum(axis=0)
         length = np.linalg.norm(axis)
+        axis = axis / length if length > 0.0 else axis
+        # The weighted sum tilts by at most each weight's range times its normal's component off the axis.
+        off_axis = np.linalg.norm(normal[members] - np.outer(normal[members] @ axis, axis), axis=1)
+        remaining = length - np.sum(high - low)
+        error = float(np.sum((high - low) * off_axis) / remaining) if len(modes) == 1 and remaining > 0.0 else np.pi
         for c in members:
             # A group with no touching member turns about its lead contact's own normal.
-            axes[(int(worlds[c]), int(slots[c]))] = (axis / length if length > 0.0 else normal[c], normal[c], c)
+            axes[(int(worlds[c]), int(slots[c]))] = (axis if length > 0.0 else normal[c], normal[c], c, error)
     return axes
 
 
@@ -695,7 +711,8 @@ def test_hydroelastic_spin_couple_is_reported_about_the_row_axis(test, device):
 
     The sphere pads press curved patches whose contacts have unequal weights, so the lead contact's own normal
     differs from the group's weighted mean normal. ``CONTACT_F`` of the lead contact must then carry the couple
-    the row applied, impulse / dt times the mean normal, both on the device and on the host preparation.
+    the row applied, impulse / dt about the row's axis, and that axis must be the mean normal, both on the device
+    and on the host preparation.
     """
     for preparation in (True, False):
         records = []
@@ -706,27 +723,32 @@ def test_hydroelastic_spin_couple_is_reported_about_the_row_axis(test, device):
             row_type = solver._row_type.numpy()
             parent = solver._row_parent.numpy()
             impulse = solver._impulses.numpy()
+            row_axis = solver._torsion_row_axis.numpy().astype(np.float64)
             contact_f = observables.contact_f.numpy()
             for world in range(count.shape[0]):
                 for row in range(int(count[world])):
                     if row_type[world, row] != PGS_CONSTRAINT_TYPE_TORSION or parent[world, row] < 0:
                         continue
-                    axis, lead_normal, c = axes[(world, int(parent[world, row]))]
-                    applied = impulse[world, row] / dt * axis
-                    records.append((axis, lead_normal, applied, contact_f[c, 3:].astype(np.float64)))
+                    axis, lead_normal, c, error = axes[(world, int(parent[world, row]))]
+                    couple = impulse[world, row] / dt
+                    reported = contact_f[c, 3:].astype(np.float64)
+                    records.append((axis, lead_normal, error, couple, row_axis[world, row], reported))
 
         with test.subTest(contact_torsion_device=preparation):
             turn, _spin = _hydroelastic_pinch(
                 1.0e-4, 0.003, device=device, inspect=inspect, contact_torsion_device=preparation
             )
             test.assertLess(abs(turn), 0.5)
-            loaded = [r for r in records if np.linalg.norm(r[2]) > 1.0e-4]
-            test.assertGreater(len(loaded), 50)
-            angle = max(np.degrees(np.arccos(np.clip(np.dot(r[0], r[1]), -1.0, 1.0))) for r in loaded)
+            loaded = [r for r in records if abs(r[3]) > 1.0e-4]
+            # Steps whose contacts pin the mean normal far closer than the lead's offset; the others check loosely.
+            resolved = [r for r in loaded if r[2] < 1.0e-3]
+            test.assertGreater(len(resolved), 50)
+            angle = max(np.degrees(np.arccos(np.clip(np.dot(r[0], r[1]), -1.0, 1.0))) for r in resolved)
             # The lead normal is a few degrees off the axis; reported about it, the couple would leak that much.
             test.assertGreater(angle, 1.0)
-            for _axis, _lead, applied, reported in loaded:
-                np.testing.assert_allclose(reported, applied, atol=1.0e-3 * np.linalg.norm(applied))
+            for axis, _lead, error, couple, row_axis, reported in loaded:
+                np.testing.assert_allclose(reported, couple * row_axis, atol=1.0e-5 * abs(couple))
+                np.testing.assert_allclose(row_axis, axis, atol=error + 1.0e-5)
 
 
 def test_spin_couples_are_reported_about_the_row_axis(test, device):
@@ -775,7 +797,7 @@ def test_spin_couples_are_reported_about_the_row_axis(test, device):
                 wp.array([0, 1], dtype=int),
                 inv_dt,
             ],
-            outputs=[wrench],
+            outputs=[wrench, None],
         )
     couple = impulse * inv_dt * axis
     np.testing.assert_allclose(contact_f.numpy()[0], [0, 0, 0, *couple], rtol=1.0e-6, atol=1.0e-9)

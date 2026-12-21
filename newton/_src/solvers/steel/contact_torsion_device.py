@@ -17,6 +17,7 @@ from typing import Any
 import numpy as np
 import warp as wp
 
+from ...core import vmm as _vmm
 from .contact_torsion import _NORMAL_COSINE, _SUPPORTED_TYPES, _TORSION_WARNING, _TOUCH_TOLERANCE
 from .kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
@@ -651,23 +652,13 @@ def _summarize_hydroelastic_pairs(
 def _group_world(
     contact_capacity: int,
     world_count: int,
-    row_capacity: int,
     patch_mode: int,
-    row_count: wp.array[int],
     parents: wp.array2d[int],
     mu: wp.array2d[float],
     propagation_parents: wp.array2d[int],
     propagation_mu: wp.array2d[float],
     shape_radius: wp.array[float],
-    host_last_row: int,
     work: _Workspace,
-    torsion_head: wp.array[int],
-    torsion_first: wp.array2d[int],
-    torsion_next: wp.array2d[int],
-    overflow: wp.array[wp.bool],
-    shares_global: int,
-    warn: int,
-    warning_emitted: wp.array[wp.int32],
 ):
     segment = wp.tid()
     family = segment // world_count
@@ -768,6 +759,30 @@ def _group_world(
         work.radius[rep] = wp.max(radius, _hydroelastic_spread(work, rep, touching))
         work.lead[rep] = touching
 
+
+@wp.kernel(enable_backward=False)
+def _emit_grouped_world(
+    contact_capacity: int,
+    world_count: int,
+    row_capacity: int,
+    patch_mode: int,
+    row_count: wp.array[int],
+    host_last_row: int,
+    work: _Workspace,
+    torsion_head: wp.array[int],
+    torsion_first: wp.array2d[int],
+    torsion_next: wp.array2d[int],
+    overflow: wp.array[wp.bool],
+    shares_global: int,
+    warn: int,
+    warning_emitted: wp.array[wp.int32],
+):
+    segment = wp.tid()
+    family = segment // world_count
+    world = segment - family * world_count
+    stride = wp.int64(contact_capacity + 1)
+    start = _lower_bound(work.keys, wp.int64(segment) * stride, contact_capacity)
+    end = _lower_bound(work.keys, wp.int64(segment + 1) * stride, contact_capacity)
     row = row_count[world]
     spin = int(-1)
     requested = int(0)
@@ -809,6 +824,32 @@ def _group_world(
         _finish_dense_rows(
             work, world, row_count[world], requested, row, row_capacity, overflow, shares_global, warn, warning_emitted
         )
+
+
+@wp.kernel(enable_backward=False)
+def _or_overflow(dst: wp.array[wp.bool], src: wp.array[wp.bool]):
+    i = wp.tid()
+    if src[i]:
+        dst[i] = True
+
+
+@wp.kernel(enable_backward=False)
+def _record_vmm_torsion_demand(
+    requested: wp.array[int],
+    row_limit: int,
+    hard_max: int,
+    latch_overflow: int,
+    step_max: wp.array[int],
+    sticky_demand: wp.array[int],
+    sticky_overflow: wp.array[int],
+):
+    w = wp.tid()
+    req = requested[w]
+    capped = wp.min(req, hard_max)
+    wp.atomic_max(step_max, 0, capped)
+    wp.atomic_max(sticky_demand, 0, capped)
+    if latch_overflow != 0 and row_limit < hard_max and req > row_limit:
+        wp.atomic_max(sticky_overflow, 0, 1)
 
 
 @wp.kernel(enable_backward=False)
@@ -1062,6 +1103,15 @@ class DeviceTorsionPreparation:
         self._dummy_head = wp.full(1, -1, dtype=int, device=device)
         self._saved_state = None
         self._saved_names = ()
+        self._vmm_torsion_overflow = (
+            wp.zeros_like(solver.constraint_overflow) if getattr(solver, "_vmm_dense_enabled", False) else None
+        )
+        self._vmm_step_max = (
+            wp.zeros(1, dtype=wp.int32, device=device) if getattr(solver, "_vmm_dense_enabled", False) else None
+        )
+        self._vmm_pinned_step_max = (
+            _vmm.CudaPinnedInt32(1, device) if getattr(solver, "_vmm_dense_enabled", False) else None
+        )
 
     def update_shape_types(self, model):
         """Mark the shapes whose current type supports torsion, on the device, so it also works in CUDA graphs."""
@@ -1279,7 +1329,8 @@ class DeviceTorsionPreparation:
             ],
             device=device,
         )
-        if patches and self.patch_segments:
+        segmented = bool(patches and self.patch_segments)
+        if segmented:
             wp.launch(_patch_keys, dim=self.capacity, inputs=[s._world_count, w], device=device)
             wp.utils.radix_sort_pairs(w.keys, w.indices, self.capacity)
             # Stable sort keeps contact order inside each patch segment.
@@ -1300,21 +1351,6 @@ class DeviceTorsionPreparation:
                 _check_patch_membership,
                 dim=self.capacity,
                 inputs=[s._row_parent, *self._propagation_rows("_propagation_row_parent"), w],
-                device=device,
-            )
-            wp.launch(
-                _emit_patches,
-                dim=self.families * s._world_count,
-                inputs=[
-                    self.capacity,
-                    s._world_count,
-                    s._articulation_constraint_max,
-                    s._constraint_count,
-                    self.host_last_row,
-                    w,
-                    *self._torsion_lists(),
-                    *self._overflow_inputs(),
-                ],
                 device=device,
             )
         else:
@@ -1338,20 +1374,128 @@ class DeviceTorsionPreparation:
                 inputs=[
                     self.capacity,
                     s._world_count,
-                    s._articulation_constraint_max,
                     int(patches),
-                    s._constraint_count,
                     s._row_parent,
                     s._row_mu,
                     *self._propagation_rows("_propagation_row_parent", "_propagation_row_mu"),
                     s._contact_torsion_shape_radius,
-                    self.host_last_row,
                     w,
-                    *self._torsion_lists(),
-                    *self._overflow_inputs(),
                 ],
                 device=device,
             )
+
+        overflow_inputs = self._overflow_inputs()
+
+        def _emit(limit: int, overflow_arr: wp.array, warn_flag: int) -> None:
+            ovf = (overflow_arr, overflow_inputs[1], warn_flag, overflow_inputs[3])
+            if segmented:
+                wp.launch(
+                    _emit_patches,
+                    dim=self.families * s._world_count,
+                    inputs=[
+                        self.capacity,
+                        s._world_count,
+                        limit,
+                        s._constraint_count,
+                        self.host_last_row,
+                        w,
+                        *self._torsion_lists(),
+                        *ovf,
+                    ],
+                    device=device,
+                )
+            else:
+                wp.launch(
+                    _emit_grouped_world,
+                    dim=self.families * s._world_count,
+                    inputs=[
+                        self.capacity,
+                        s._world_count,
+                        limit,
+                        int(patches),
+                        s._constraint_count,
+                        self.host_last_row,
+                        w,
+                        *self._torsion_lists(),
+                        *ovf,
+                    ],
+                    device=device,
+                )
+
+        hard_max = s._articulation_constraint_max
+        if getattr(s, "_vmm_dense_enabled", False):
+            row_limit = s._vmm_mapped_dense_rows
+            is_capturing = wp.get_stream(device).is_capturing
+            eager_grow = (not is_capturing) and (s._virtual_memory_growth in ("auto", "sync"))
+            if eager_grow and row_limit < hard_max:
+                self._vmm_torsion_overflow.zero_()
+                _emit(row_limit, self._vmm_torsion_overflow, 0)
+                self._vmm_step_max.zero_()
+                wp.launch(
+                    _record_vmm_torsion_demand,
+                    dim=s._world_count,
+                    inputs=[
+                        w.requested_count,
+                        row_limit,
+                        hard_max,
+                        0,
+                        self._vmm_step_max,
+                        s._vmm_dense_sticky_demand,
+                        s._vmm_dense_sticky_overflow,
+                    ],
+                    device=device,
+                )
+                step_max = int(
+                    self._vmm_pinned_step_max.read_from_device(self._vmm_step_max, stream=wp.get_stream(device))[0]
+                )
+                if step_max > row_limit:
+                    s.ensure_virtual_memory_rows(dense_rows=step_max)
+                    row_limit = s._vmm_mapped_dense_rows
+                    w.spin_row.fill_(-1)
+                    w.spin_source.fill_(-1)
+                    self._vmm_torsion_overflow.zero_()
+                    _emit(row_limit, self._vmm_torsion_overflow, overflow_inputs[2])
+                    self._vmm_step_max.zero_()
+                    wp.launch(
+                        _record_vmm_torsion_demand,
+                        dim=s._world_count,
+                        inputs=[
+                            w.requested_count,
+                            row_limit,
+                            hard_max,
+                            0,
+                            self._vmm_step_max,
+                            s._vmm_dense_sticky_demand,
+                            s._vmm_dense_sticky_overflow,
+                        ],
+                        device=device,
+                    )
+                wp.launch(
+                    _or_overflow,
+                    dim=s.constraint_overflow.shape[0],
+                    inputs=[s.constraint_overflow, self._vmm_torsion_overflow],
+                    device=device,
+                )
+            else:
+                _emit(row_limit, overflow_inputs[0], overflow_inputs[2])
+                self._vmm_step_max.zero_()
+                wp.launch(
+                    _record_vmm_torsion_demand,
+                    dim=s._world_count,
+                    inputs=[
+                        w.requested_count,
+                        row_limit,
+                        hard_max,
+                        int(row_limit < hard_max),
+                        self._vmm_step_max,
+                        s._vmm_dense_sticky_demand,
+                        s._vmm_dense_sticky_overflow,
+                    ],
+                    device=device,
+                )
+        else:
+            row_limit = hard_max
+            _emit(row_limit, overflow_inputs[0], overflow_inputs[2])
         if not self.deferred_errors:
             self.validate()
         wp.launch(
@@ -1389,7 +1533,7 @@ class DeviceTorsionPreparation:
         for size, jacobian in s._J_by_size.items():
             wp.launch(
                 _jacobians,
-                dim=jacobian.shape,
+                dim=(jacobian.shape[0], min(jacobian.shape[1], row_limit), jacobian.shape[2]),
                 inputs=[
                     w,
                     s._group_to_art[size],

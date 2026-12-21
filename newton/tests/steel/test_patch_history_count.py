@@ -51,7 +51,8 @@ def _run(device, full_copy, enable_sleeping, frames=90):
         if full_copy:
             # the pre-change behavior: reset and copy every capacity row, and sort 64-bit pair keys
             store = patches.store
-            patches.store = lambda state, contacts=None: store(state)
+            # drop the count so every capacity row is copied
+            patches.store = lambda state, contacts=None, *, contact_count=None: store(state)
             patches._key_shift, patches._sort_end_bit = 32, None
             build = patches.build
 
