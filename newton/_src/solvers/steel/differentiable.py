@@ -113,6 +113,7 @@ from .kernels import (
     write_body_dynamics,
     zero_unattached_parent_wrenches,
 )
+from .tendon import model_declares_tendons
 
 if TYPE_CHECKING:
     from ..solver import SolverBase
@@ -230,7 +231,8 @@ def validate_differentiable_model(solver: SolverSteel) -> None:
         (solver._preelim_active, "enable_bilateral_preelimination=False"),
         (solver._adhesion_enabled, "no steel:adhesion"),
         (solver._distance_limit_count, "no DISTANCE joint limits"),
-        (solver._tendon.count, "no MuJoCo tendons"),
+        # A notification can give a length-only tendon mass terms later, so any declared tendon is refused.
+        (model_declares_tendons(model), "no MuJoCo tendons"),
         (solver._articulated_rolling_friction, "articulated_rolling_friction=False"),
         # The production forward would run the provider's prepare and finish, which the adjoints do not see.
         (solver._response_provider is not None, "no response_provider kernel override"),

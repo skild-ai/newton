@@ -1740,6 +1740,12 @@ def _ranges(adr: np.ndarray, num: np.ndarray, items: np.ndarray) -> tuple[np.nda
     return owner, first + np.arange(owner.size, dtype=np.int64)
 
 
+def model_declares_tendons(model) -> bool:
+    """Return whether the model declares any ``mujoco:tendon_*`` tendon, enforced or not."""
+    tendon_type = getattr(getattr(model, "mujoco", None), "tendon_type", None)
+    return tendon_type is not None and tendon_type.shape[0] > 0
+
+
 def spatial_tendon_body_mask(model, body_articulation: np.ndarray, articulation_dof_count: np.ndarray) -> np.ndarray:
     """Mark the moving bodies of the spatial tendons Steel enforces.
 

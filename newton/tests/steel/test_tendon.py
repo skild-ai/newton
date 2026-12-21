@@ -11,7 +11,8 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton.solvers import SolverMuJoCo, SolverSteel
+from newton._src.solvers.steel._testing import kernel_overrides
+from newton.solvers import SolverMuJoCo, SolverSteel, mujoco
 from newton.tests.unittest_utils import (
     StdOutCapture,
     add_function_test,
@@ -1575,23 +1576,179 @@ add_function_test(
 )
 
 
+def _two_slider_tendon_mjcf(tendon_attributes):
+    """Two sliders along x on a fixed frame, coupled by one fixed tendon ``q1 + 2 q2``."""
+    return f"""<mujoco>{_HEAD}<worldbody>
+      {_frame(_slider("m1", "0 -0.2 1", axis="1 0 0") + _slider("m2", "0 0.2 1", axis="1 0 0", mass=2.0))}
+    </worldbody><tendon><fixed {tendon_attributes}><joint joint="m1" coef="1"/><joint joint="m2" coef="2"/></fixed>
+    </tendon></mujoco>"""
+
+
 def test_tendon_differentiable_step_is_refused(test, device):
-    """The differentiable step has no tendon adjoints, so a model with tendons is refused at construction."""
-    mjcf = f"""<mujoco>{_HEAD}<worldbody>{_frame(_slider("m", "0 0 1"))}</worldbody>
-      <tendon><fixed stiffness="10"><joint joint="m" coef="1"/></fixed></tendon></mujoco>"""
-    builder = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, -G))
-    builder.add_mjcf(mjcf)
-    model = builder.finalize(device=device, requires_grad=True)
-    with test.assertRaisesRegex(ValueError, "differentiable=True requires no MuJoCo tendons"):
-        SolverSteel(model, differentiable=True)
+    """The differentiable step has no tendon terms, so any declared tendon is refused at construction.
+
+    A length-only tendon counts too: a notification can give it mass terms later, which the regular solver takes
+    (the positive control here) and the differentiable step would leave out.
+    """
+    a, dt = 0.5, 1.0e-3
+    for attributes in ('stiffness="10"', ""):
+        with test.subTest(tendon=attributes or "length-only"):
+            builder = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, -G))
+            builder.add_mjcf(_two_slider_tendon_mjcf(attributes))
+            model = builder.finalize(device=device, requires_grad=True)
+            with test.assertRaisesRegex(ValueError, "differentiable=True requires no MuJoCo tendons"):
+                SolverSteel(model, differentiable=True)
+    run = _Run(_two_slider_tendon_mjcf(""), device, joint_f={"m1": 1.0}, iterations=8)
+    run.model.mujoco.tendon_armature.assign(np.array([a], dtype=np.float32))
+    run.solver.notify_model_changed(newton.ModelFlags.TENDON_PROPERTIES)
+    run.step(dt, 1)
+    jac = np.array([1.0, 2.0])
+    accel = np.linalg.solve(np.diag([1.0, 2.0]) + a * np.outer(jac, jac), [1.0, 0.0])
+    test.assertAlmostEqual(run.qd("m2"), accel[1] * dt, delta=1.0e-7)
 
 
-add_function_test(
-    TestSteelTendon,
-    "test_tendon_differentiable_step_is_refused",
-    test_tendon_differentiable_step_is_refused,
-    devices=get_test_devices(),
-)
+def test_tendon_response_provider_is_refused(test, device):
+    """A response provider may replace the factor that holds the tendon mass terms, so tendons refuse one."""
+
+    class _Provider:
+        def prepare(self, *args):
+            pass
+
+        def finish(self, *args):
+            pass
+
+    for attributes in ('armature="0.5"', ""):
+        with test.subTest(tendon=attributes or "length-only"):
+            with kernel_overrides({"response_provider": _Provider()}):
+                with test.assertRaisesRegex(ValueError, "response_provider is incompatible with MuJoCo tendons"):
+                    _Run(_two_slider_tendon_mjcf(attributes), device)
+
+
+def test_tendon_rows_keep_dense_vmm_off(test, device):
+    """Tendon rows keep the dense VMM mapping off: they sit outside the row bound that sizes it.
+
+    Tendon mass terms alone write no row, so with stiffness only the mapping stays on and matches the dense
+    buffers.
+    """
+    worlds, dt, steps = 4096, 1.0e-3, 10
+    options = {"articulation_constraint_max": 192, "warn_constraint_overflow": False, "iterations": 8}
+    vmm_options = {"virtual_memory_buffers": True, "virtual_memory_growth": "sync"}
+    for attributes, vmm_on in (
+        ('frictionloss="0.5"', False),
+        ('limited="true" range="-0.1 0.1"', False),
+        ('stiffness="10"', True),
+    ):
+        with test.subTest(tendon=attributes):
+            template = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, -G))
+            template.add_mjcf(_two_slider_tendon_mjcf(attributes))
+            builder = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, -G))
+            builder.replicate(template, worlds)
+            model = builder.finalize(device=device)
+            joint_qd = model.joint_qd.numpy()
+            joint_qd[0::2] = 0.3
+            model.joint_qd.assign(joint_qd)
+            with kernel_overrides({"virtual_memory_min_worlds": 0}):
+                vmm = SolverSteel(model, **options, **vmm_options)
+            test.assertEqual(vmm._vmm_dense_enabled, vmm_on)
+            dense = SolverSteel(model, **options)
+            results = []
+            for solver in (vmm, dense):
+                state_0, state_1, control = model.state(), model.state(), model.control()
+                newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+                for _ in range(steps):
+                    solver.step(state_0, state_1, control, None, dt)
+                    state_0, state_1 = state_1, state_0
+                results.append(state_0.joint_qd.numpy())
+            np.testing.assert_allclose(results[0], results[1], atol=1.0e-6)
+
+
+def test_tendon_friction_rows_follow_the_immediate_pinch_blocks(test, device):
+    """Tendon friction loss holds a tray against creep after each pinch block solve, as joint friction does.
+
+    Two driven jaws pinch a free sleeve; a tray slides on it along x against a velocity drive, with no joint friction
+    and a fixed-tendon friction loss on the slide. The pinch blocks move the slide after each sweep, so the friction
+    rows have to run again after the blocks, or the held trays creep.
+    """
+    frictions, efforts, damping = (0.5, 5.0, 0.5), (0.0, 0.0, 0.6), 0.5
+    builder = newton.ModelBuilder()
+    massless = newton.ModelBuilder.ShapeConfig(density=0.0)
+    for friction in frictions:
+        world = newton.ModelBuilder()
+        sleeve = world.add_link(mass=0.004, inertia=wp.mat33(np.diag([8.0e-7, 1.0e-6, 1.4e-6])))
+        tray = world.add_link(
+            com=wp.vec3(0.0007, 0.0, 0.0047), mass=0.008, inertia=wp.mat33(np.diag([9.0e-7, 1.9e-6, 2.6e-6]))
+        )
+        root = world.add_joint_free(sleeve)
+        start = world.joint_q_start[root]
+        world.joint_q[start : start + 7] = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+        world.add_shape_box(sleeve, hx=0.026, hy=0.018, hz=0.008, cfg=massless)
+        slide = world.add_joint_prismatic(
+            sleeve,
+            tray,
+            axis=(1.0, 0.0, 0.0),
+            armature=0.0,
+            target_kd=damping,
+            actuator_mode=newton.JointTargetMode.VELOCITY,
+        )
+        world.add_articulation([root, slide])
+        mujoco.add_tendon_fixed(world, [(slide, 1.0)], frictionloss=friction)
+        for side in (-1.0, 1.0):
+            jaw = world.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 1.0e-3))
+            joint = world.add_joint_prismatic(
+                -1,
+                jaw,
+                parent_xform=wp.transform((0.0, side * 0.022, 1.0), wp.quat_identity()),
+                axis=(0.0, 1.0, 0.0),
+                target_q=-side * 3.0e-4,
+                target_ke=2.0e4,
+                target_kd=200.0,
+                actuator_mode=newton.JointTargetMode.POSITION_VELOCITY,
+            )
+            world.add_articulation([joint])
+            world.add_shape_box(jaw, hx=0.008, hy=0.004, hz=0.006, cfg=massless)
+        builder.add_world(world)
+    model = builder.finalize(device=device)
+    slides = np.arange(len(frictions)) * (model.joint_dof_count // len(frictions)) + 6
+    coords = np.arange(len(frictions)) * (model.joint_coord_count // len(frictions)) + 7
+    for route in ({}, {"row_schedule": "phased"}):
+        with test.subTest(**route):
+            pipeline = newton.CollisionPipeline(model, broad_phase="nxn", include_static_kinematic_pairs=False)
+            contacts = pipeline.contacts()
+            solver = SolverSteel(
+                model,
+                enable_joint_limits=False,
+                enable_joint_friction=False,
+                iterations=16,
+                contact_regularization=0.01,
+                pinch_blocks=True,
+                **route,
+            )
+            solver._rigid_body_angular_damping.zero_()
+            test.assertIsNotNone(solver._immediate_block)
+            states, control = [model.state(), model.state()], model.control()
+            joint_f = control.joint_f.numpy()
+            joint_f[slides] = efforts
+            control.joint_f.assign(joint_f)
+            newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+            q = [states[0].joint_q.numpy()[coords]]
+            for step in range(200):
+                pipeline.collide(states[0], contacts)
+                solver.step(states[0], states[1], control, contacts, 0.001)
+                states.reverse()
+                if step in (99, 199):
+                    q.append(states[0].joint_q.numpy()[coords])
+            test.assertEqual(int(solver._immediate_block.any_block.numpy()[0]), 1)
+            np.testing.assert_allclose(q[2][:2] - q[0][:2], 0.0, atol=1.0e-7)
+            np.testing.assert_allclose(states[0].joint_qd.numpy()[slides[:2]], 0.0, atol=1.0e-5)
+            speed = float(q[2][2] - q[1][2]) / 0.1
+            test.assertAlmostEqual(speed, (efforts[2] - frictions[2]) / damping, delta=4.0e-3)
+
+
+for _name in ("test_tendon_differentiable_step_is_refused", "test_tendon_response_provider_is_refused"):
+    add_function_test(TestSteelTendon, _name, globals()[_name], devices=get_test_devices())
+for _name in ("test_tendon_rows_keep_dense_vmm_off", "test_tendon_friction_rows_follow_the_immediate_pinch_blocks"):
+    add_function_test(TestSteelTendon, _name, globals()[_name], devices=get_selected_cuda_test_devices())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -384,6 +384,7 @@ from .tendon import (
     gate_tendon_limit_rows,
     gather_tendon_forces,
     invert_tendon_mass_factor_for_size,
+    model_declares_tendons,
     populate_tendon_free_root_velocity_limit_rows_for_size,
     populate_tendon_rows_for_size,
     project_tendon_link_impulses_for_size,
@@ -5080,6 +5081,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 (self._update_mass_matrix_interval != 1, "cached mass factors"),
                 (self._mass_solve != "cholesky", "articulated-body response"),
                 (np.any(self._model_plan.loop_joint_articulation >= 0), "loop joints"),
+                # A provider may replace the factor that holds the tendon mass terms.
+                (model_declares_tendons(model), "MuJoCo tendons"),
             ):
                 if condition:
                     raise ValueError(f"response_provider is incompatible with {option}")
@@ -11523,6 +11526,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._ds_row_offset
             and not self._paired_factor_coordinates
             and not (self._contact_torsion_enabled and not self._contact_torsion_device)
+            # Tendon rows and the speed-limit rows of tendon-carrying free bodies sit outside the pre-contact row
+            # bound that sizes the mapping, and their builders write grouped J before any growth.
+            and not self._tendon.has_rows
+            and not self._has_tendon_free_root_velocity_limits
             and self._rod_material is None
             and not any(128 < s <= _dense_trisolve.MAX_DOFS for s in self._size_groups)
             and not (
