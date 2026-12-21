@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import unittest
 import warnings
+from unittest import mock
 
 import numpy as np
 import warp as wp
@@ -686,12 +687,59 @@ def _contact_view_solver(model, **options):
             return SolverSteel(model, **options)
 
 
+def _contact_view_scene(kind: str, device: str):
+    """Eight worlds of two resting boxes (64 ground contacts): free boxes, adhesive boxes or articulated torsion feet."""
+    tmpl = newton.ModelBuilder()
+    SolverSteel.register_custom_attributes(tmpl)
+    for i in range(2):
+        if kind == "torsion":
+            # Four-DOF feet route their contacts to the dense rows that device torsion groups.
+            cfg = newton.ModelBuilder.ShapeConfig(mu=0.6, friction_mode=newton.ShapeFrictionMode.SLIDING_TORSIONAL)
+            links = [tmpl.add_link(xform=wp.transform((0.40 * i, 0.0, 0.049), wp.quat_identity())) for _ in range(4)]
+            tmpl.add_shape_box(
+                links[3],
+                hx=0.04,
+                hy=0.04,
+                hz=0.05,
+                cfg=cfg,
+                custom_attributes={"steel:min_torsional_patch_radius": 0.03},
+            )
+            joints = [
+                tmpl.add_joint_prismatic(
+                    -1,
+                    links[0],
+                    parent_xform=wp.transform((0.40 * i, 0.0, 0.049), wp.quat_identity()),
+                    axis=(1.0, 0.0, 0.0),
+                ),
+                tmpl.add_joint_prismatic(links[0], links[1], axis=(0.0, 1.0, 0.0)),
+                tmpl.add_joint_prismatic(links[1], links[2], axis=(0.0, 0.0, 1.0)),
+                tmpl.add_joint_revolute(links[2], links[3], axis=(0.0, 0.0, 1.0)),
+            ]
+            tmpl.add_articulation(joints)
+        else:
+            body = tmpl.add_body(xform=wp.transform((0.40 * i, 0.0, 0.04), wp.quat_identity()))
+            attributes = {"steel:adhesion": 0.5} if kind == "adhesion" else None
+            tmpl.add_shape_box(body, hx=0.04, hy=0.04, hz=0.04, custom_attributes=attributes)
+    tmpl.add_ground_plane()
+    builder = newton.ModelBuilder()
+    SolverSteel.register_custom_attributes(builder)
+    builder.replicate(tmpl, copy_count=8, spacing=(2.0, 2.0, 0.0))
+    return builder.finalize(device=device)
+
+
 def _lifted(model):
     """A state whose bodies are clear of the ground, so a collision pass finds no contacts."""
     state = model.state()
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
     body_q = state.body_q.numpy()
     body_q[:, 2] += 5.0
     state.body_q.assign(body_q)
+    return state
+
+
+def _resting(model):
+    state = model.state()
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
     return state
 
 
@@ -707,12 +755,14 @@ class TestSolverSteelContactViews(unittest.TestCase):
     def test_stale_step_graph_flags_contact_view_and_solves_no_contacts(self) -> None:
         """A step graph captured before Contacts grew, replayed past its views, flags every world and routes no contact."""
         configs = (
-            ("default", 4096, {"warn_constraint_overflow": True}),
-            ("device_torsion", 4096, {"contact_torsion_device": True}),
-            ("sleeping", 4096, {"enable_sleeping": True}),
+            ("default", "boxes", 4096, {"warn_constraint_overflow": True}),
+            ("device_torsion", "torsion", 4096, {"contact_torsion_device": True}),
+            ("sleeping", "boxes", 4096, {"enable_sleeping": True}),
+            ("adhesion", "adhesion", 4096, {}),
             # Patch VMM needs a 393,216-contact capacity; next_step growth clamps every step's patch count.
             (
                 "patch_clamped",
+                "boxes",
                 393216,
                 {
                     "friction_anchor_beta": 0.2,
@@ -723,9 +773,9 @@ class TestSolverSteelContactViews(unittest.TestCase):
                 },
             ),
         )
-        for label, rigid_contact_max, options in configs:
+        for label, kind, rigid_contact_max, options in configs:
             with self.subTest(config=label):
-                model = _build_boxes_scene(num_worlds=8, boxes_per_world=2, z0=0.04, device=self.device)
+                model = _contact_view_scene(kind, self.device)
                 model.rigid_contact_max = rigid_contact_max
                 pipe = _make_vmm_pipeline(
                     model,
@@ -740,10 +790,16 @@ class TestSolverSteelContactViews(unittest.TestCase):
                 twin = _contact_view_solver(model, **options)
                 try:
                     self.assertTrue(contacts.vmm_enabled)
-                    if label == "patch_clamped":
-                        self.assertTrue(stale._friction_patches._vmm_enabled)
+                    for solver in (stale, twin):
+                        if label == "device_torsion":
+                            self.assertTrue(solver._contact_torsion_enabled)
+                            self.assertIsNotNone(solver._device_torsion)
+                        if label == "adhesion":
+                            self.assertTrue(solver._adhesion_enabled)
+                        if label == "patch_clamped":
+                            self.assertTrue(solver._friction_patches._vmm_enabled)
                     ctrl = model.control()
-                    lifted, resting = _lifted(model), model.state()
+                    lifted, resting = _lifted(model), _resting(model)
                     s_out, twin_out = model.state(), model.state()
                     kinds = {SolverBase.ObservableKind.CONTACT_F}
                     stale_obs = stale.observables(kinds, contacts=contacts)
@@ -754,8 +810,26 @@ class TestSolverSteelContactViews(unittest.TestCase):
                     self.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 0)
                     stale.step(lifted, model.state(), ctrl, contacts, _DT, observables=stale_obs)
                     twin.step(lifted, model.state(), ctrl, contacts, _DT, observables=twin_obs)
+                    launched: list[tuple[str, list]] = []
+                    original_launch = wp.launch
+
+                    def _record_launch(kernel, *args, _launched=launched, _launch=original_launch, **kwargs):
+                        _launched.append((getattr(kernel, "key", ""), list(kwargs.get("inputs", ()))))
+                        return _launch(kernel, *args, **kwargs)
+
                     with wp.ScopedCapture(device=self.device) as capture:
-                        stale.step(resting, s_out, ctrl, contacts, _DT, observables=stale_obs)
+                        with mock.patch.object(wp, "launch", side_effect=_record_launch):
+                            stale.step(resting, s_out, ctrl, contacts, _DT, observables=stale_obs)
+                    if label == "device_torsion":
+                        gathers = [inputs for key, inputs in launched if key == "_gather" or key.endswith("._gather")]
+                        self.assertEqual(len(gathers), 1)
+                        self.assertIs(gathers[0][0], contacts.rigid_contact_count)
+                        self.assertIs(gathers[0][-2], stale._contact_view_step_count)
+                    if label == "adhesion":
+                        pulls = [inputs for key, inputs in launched if key.endswith("compute_contact_adhesion_impulse")]
+                        self.assertGreaterEqual(len(pulls), 1)
+                        for inputs in pulls:
+                            self.assertIs(inputs[0], stale._contact_view_count)
 
                     # Grow the buffer, then fill it past the captured views with an eager pass.
                     pipe.ensure_virtual_memory_contacts(contacts, _GROWN_VIEW)
@@ -766,16 +840,16 @@ class TestSolverSteelContactViews(unittest.TestCase):
                     self.assertLess(raw, _GROWN_VIEW)
                     self.assertFalse(contacts.virtual_memory_saturated())
 
-                    # Leave plausible routing in the solver's scratch past the captured views.
+                    # Leave plausible routing in the solver's scratch for every contact of the fill.
                     for name, value in (
                         ("_contact_slot", 0),
-                        ("_contact_path", 1),
+                        ("_contact_path", 0 if kind == "torsion" else 1),
                         ("_contact_world", 0),
                         ("_contact_slots_needed", 3),
                     ):
                         scratch = getattr(stale, name)
                         values = scratch.numpy()
-                        values[_STALE_VIEW:raw] = value
+                        values[:raw] = value
                         scratch.assign(values)
 
                     check_output = label == "default" and printf_capture_is_reliable()
@@ -797,6 +871,11 @@ class TestSolverSteelContactViews(unittest.TestCase):
                     self.assertEqual(int(stale._contact_view_step_count.numpy()[0]), 0)
                     self.assertEqual(int(stale._contact_view_veto.numpy()[0]), 1)
                     np.testing.assert_array_equal(stale_obs.contact_f.numpy(), 0.0)
+                    if label == "device_torsion":
+                        # No contact entered torsion grouping.
+                        np.testing.assert_array_equal(stale._device_torsion.work.eligible.numpy(), 0)
+                    if label == "adhesion":
+                        np.testing.assert_array_equal(stale._contact_adhesion_impulse.numpy(), 0.0)
                     with self.assertRaisesRegex(RuntimeError, "recapture CUDA graphs after the Contacts buffer grows"):
                         stale.check_constraint_capacity()
                     if label == "default":
@@ -806,7 +885,7 @@ class TestSolverSteelContactViews(unittest.TestCase):
                             self.assertEqual(len(lines), 1, printed)
                             self.assertIn(f"holding {raw} contacts through views of {_STALE_VIEW}", lines[0])
 
-                    # The flagged frame matches the same frame stepped with no contacts.
+                    # The flagged frame routes like the same frame stepped with no contacts.
                     contacts.rigid_contact_count.zero_()
                     twin.step(resting, twin_out, ctrl, contacts, _DT, observables=twin_obs)
                     wp.synchronize()
@@ -837,6 +916,64 @@ class TestSolverSteelContactViews(unittest.TestCase):
                     twin.close()
                     contacts.close()
                     pipe.close()
+
+    def test_stale_view_flags_a_model_without_articulations(self) -> None:
+        """A step that returns before the status pass still flags every entry, sticky until reset."""
+        tmpl = newton.ModelBuilder()
+        root = tmpl.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.5)))
+        tmpl.add_shape_box(root, hx=0.1, hy=0.1, hz=0.1)
+        tmpl.add_joint_fixed(parent=-1, child=root)
+        body = tmpl.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.69)), is_kinematic=True)
+        tmpl.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+        builder = newton.ModelBuilder()
+        builder.replicate(tmpl, copy_count=4, spacing=(2.0, 2.0, 0.0))
+        model = builder.finalize(device=self.device, skip_validation_joints=True)
+        self.assertEqual(model.articulation_count, 0)
+        model.rigid_contact_max = 256
+        pipe = _make_vmm_pipeline(
+            model,
+            include_static_kinematic_pairs=False,
+            rigid_contact_max=256,
+            virtual_memory_contacts=True,
+            virtual_memory_initial_contacts=8,
+        )
+        contacts = pipe.contacts()
+        solver = _contact_view_solver(model)
+        try:
+            self.assertTrue(contacts.vmm_enabled)
+            state_in, state_out = model.state(), model.state()
+            solver.step(state_in, state_out, None, contacts, _DT)
+            with wp.ScopedCapture(device=self.device) as capture:
+                solver.step(state_in, state_out, None, contacts, _DT)
+            pipe.ensure_virtual_memory_contacts(contacts, 64)
+            # A count past the captured views stands in for an eager fill of the grown buffer.
+            contacts.rigid_contact_count.fill_(20)
+            wp.capture_launch(capture.graph)
+            wp.synchronize()
+            del capture
+            causes = solver._overflow_causes.numpy()
+            np.testing.assert_array_equal(causes[:, _OVERFLOW_CAUSE_CONTACT_VIEW], 1)
+            np.testing.assert_array_equal(np.delete(causes, _OVERFLOW_CAUSE_CONTACT_VIEW, axis=1), 0)
+            np.testing.assert_array_equal(solver.constraint_overflow.numpy(), True)
+            self.assertEqual(int(solver._contact_view_warning_emitted.numpy()[0]), 0)
+            with self.assertRaisesRegex(RuntimeError, "recapture CUDA graphs after the Contacts buffer grows"):
+                solver.check_constraint_capacity()
+            # The flag survives a clean step and clears on reset.
+            contacts.rigid_contact_count.fill_(2)
+            solver.step(state_in, state_out, None, contacts, _DT)
+            wp.synchronize()
+            np.testing.assert_array_equal(solver.constraint_overflow.numpy(), True)
+            with self.assertRaisesRegex(RuntimeError, "recapture CUDA graphs after the Contacts buffer grows"):
+                solver.check_constraint_capacity()
+            solver.reset(state_in)
+            solver.step(state_in, state_out, None, contacts, _DT)
+            wp.synchronize()
+            self.assertFalse(np.any(solver._overflow_causes.numpy()))
+            solver.check_constraint_capacity()
+        finally:
+            solver.close()
+            contacts.close()
+            pipe.close()
 
     def test_dense_contacts_never_flag_contact_view(self) -> None:
         """Dense Contacts skip the view check, replayed past a capture or overflowing their capacity."""
