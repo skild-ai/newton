@@ -553,9 +553,10 @@ def test_masked_restore_maps_global_closures(test, device):
     history = sim.solver.step_history()
     sim.solver.save_step_history(history)
     impulse = sim.solver._propagation_connect_impulse
-    saved = impulse.numpy()
+    # Copies: on CPU numpy() shares the live memory.
+    saved = impulse.numpy().copy()
     sim.run(3)
-    current = impulse.numpy()
+    current = impulse.numpy().copy()
     # The mask's last entry selects global entities.
     closure_world = model.articulation_world.numpy()[sim.solver._connect_art_np]
     closure_world = np.where(closure_world < 0, WORLDS, closure_world)
@@ -836,13 +837,12 @@ class TestSteelStepHistory(unittest.TestCase):
     pass
 
 
-# Graph capture, virtual memory, carried kinematics, cables and the colored sweep need CUDA.
+# Graph capture, virtual memory, carried kinematics and cables need CUDA.
 for _fn in (
     test_restore_replays_articulated_scenes,
     test_restore_replays_virtual_memory_patches,
     test_restore_replays_under_graph_capture,
     test_restore_carries_kinematics_into_either_state,
-    test_masked_restore_maps_global_closures,
     test_capture_rejects_host_buffer_parity,
 ):
     add_function_test(TestSteelStepHistory, _fn.__name__, _fn, devices=get_cuda_test_devices())
@@ -852,6 +852,7 @@ for _fn in (
     test_restore_replays_sleeping_islands,
     test_masked_restore_selects_worlds,
     test_masked_restore_rejects_shared_history,
+    test_masked_restore_maps_global_closures,
     test_closed_solver_rejects_history,
     test_restore_undoes_resets,
     test_restore_replays_patch_frames,
