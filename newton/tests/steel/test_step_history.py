@@ -529,6 +529,21 @@ def test_restore_carries_kinematics_into_either_state(test, device):
         test.assertEqual(full.keys(), masked.keys())
         for name, values in full.items():
             np.testing.assert_array_equal(values, masked[name], err_msg=name)
+    # A captured restore checks the saved kinematics against the State the latest save was given.
+    sim.tick = 0
+    sim.solver.save_step_history(history, state=sim.states[1])
+    with wp.ScopedCapture(device=device) as capture:
+        sim.solver.restore_step_history(history, state=sim.states[0])
+    for source, carried in ((sim.states[1], True), (sim.states[0], False)):
+        sim.tick = 0
+        sim.run(1)
+        sim.solver.save_step_history(history, state=source)
+        saved_valid = history.buffers["kinematics.valid"].numpy()
+        test.assertTrue(saved_valid.all())
+        sim.solver._fk_id_valid.fill_(0 if carried else 1)
+        wp.capture_launch(capture.graph)
+        expected = saved_valid if carried else np.zeros_like(saved_valid)
+        np.testing.assert_array_equal(sim.solver._fk_id_valid.numpy(), expected)
 
 
 def test_masked_restore_rejects_shared_history(test, device):

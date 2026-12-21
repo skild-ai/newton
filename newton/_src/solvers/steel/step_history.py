@@ -113,11 +113,14 @@ class StepHistory:
         self._matcher = matcher
         self._row_world = _row_worlds(solver, self._fields)
         self._host_parity = any(field.name.startswith("mass_factor.H_set") for field in self._fields)
-        # With reuse_kinematics, the token of the State save_step_history was given, and the mask a full restore uses.
-        self._kinematics_source = 0
+        # With reuse_kinematics: the token of the State the last save was given, on the device so a captured restore
+        # reads the latest save's, and the mask a full restore uses.
+        self._kinematics_source = None
         self._all_worlds = None
         if solver._reuse_kinematics_enabled:
-            self._all_worlds = wp.ones(int(solver.model.world_count) + 1, dtype=wp.bool, device=solver.model.device)
+            device = solver.model.device
+            self._kinematics_source = wp.zeros(1, dtype=wp.int32, device=device)
+            self._all_worlds = wp.ones(int(solver.model.world_count) + 1, dtype=wp.bool, device=device)
         self._buffer_index = 0
         self._saved = False
 
@@ -163,8 +166,15 @@ class StepHistory:
     def _save(self, solver: SolverSteel, state: State | None) -> None:
         self._owner(solver)
         self._check_capture(solver, "save_step_history")
-        if self._all_worlds is not None:
-            self._kinematics_source = solver._fk_id_state_token(_require_state(state, "save_step_history"))
+        if self._kinematics_source is not None:
+            source = solver._fk_id_state_token(_require_state(state, "save_step_history"))
+            wp.launch(
+                publish_fk_id_source,
+                dim=1,
+                inputs=[source],
+                outputs=[self._kinematics_source],
+                device=solver.model.device,
+            )
         for field in self._fields:
             live = field.live(solver)
             count = live.shape[0]
@@ -179,7 +189,7 @@ class StepHistory:
             raise RuntimeError("restore_step_history needs a history filled by save_step_history.")
         self._check_capture(solver, "restore_step_history")
         target = 0
-        if self._all_worlds is not None:
+        if self._kinematics_source is not None:
             target = solver._fk_id_state_token(_require_state(state, "restore_step_history"))
         patch_chain = solver._differentiable_step is not None and solver._friction_anchors_enabled
         if patch_chain and solver.model.device.is_capturing:
@@ -207,7 +217,7 @@ class StepHistory:
                 )
         else:
             self._restore_all(solver)
-        if self._all_worlds is not None:
+        if self._kinematics_source is not None:
             self._restore_kinematics(solver, self._all_worlds if world_mask is None else world_mask, target)
         solver._buffer_index = self._buffer_index
         solver._coupling_history_snapshot_pending = False
@@ -602,7 +612,7 @@ def _restore_selected_rows(
 def _restore_kinematics_source(
     saved_valid: wp.array[wp.int32],
     saved_token: wp.array[wp.int32],
-    saved_source: int,
+    saved_source: wp.array[wp.int32],
     live_token: wp.array[wp.int32],
     target: int,
     row_world: wp.array[wp.int32],
@@ -616,7 +626,7 @@ def _restore_kinematics_source(
     if world == world_count:
         world = -1
     if reset_world_selected(world, world_mask, world_count):
-        if saved_token[0] == saved_source:
+        if saved_token[0] == saved_source[0]:
             valid[row] = saved_valid[row]
         else:
             valid[row] = 0
