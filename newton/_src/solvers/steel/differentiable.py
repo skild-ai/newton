@@ -5772,6 +5772,7 @@ class _ContactBuffers:
         self.patch_local_a = zeros(capacity, wp.vec3, False)
         self.patch_local_b = zeros(capacity, wp.vec3, False)
         self.patch_phi_unused = zeros(capacity, wp.vec2, False)
+        # Region labels on normal rows; under the ellipsoid, _ellipsoid_partners' marks on first tangent rows.
         self.ring = zeros((worlds, rows), wp.int32, False)
         # Coupled patches: each lower anchor's partner rows (upper anchors -2, else -1).
         ellipsoid_shape = (worlds, rows) if solver._friction_patch_ellipsoid else (1, 1)
