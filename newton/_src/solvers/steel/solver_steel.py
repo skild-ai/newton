@@ -6843,7 +6843,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise RuntimeError("Cannot allocate a step history for a closed SolverSteel.")
         return StepHistory(self, collision_pipeline)
 
-    def save_step_history(self, history: StepHistory) -> None:
+    def save_step_history(self, history: StepHistory, state: State | None = None) -> None:
         """Copy this solver's cross-step state into ``history``.
 
         Call it between steps, at the point the history should be restored to. The copies are launched
@@ -6852,18 +6852,22 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         Args:
             history: A history allocated by :meth:`step_history` of this solver.
+            state: The ``State`` the next step reads, whose contents the caller saves with the history.
+                Required with ``reuse_kinematics``: the history carries the kinematics published into
+                that ``State``. Ignored otherwise.
 
         .. experimental::
         """
         if self._vmm_closed:
             raise RuntimeError("Cannot save the step history of a closed SolverSteel.")
-        history._save(self)
+        history._save(self, state)
 
     def restore_step_history(
         self,
         history: StepHistory,
         world_mask: wp.array[wp.bool] | None = None,
         contacts: Contacts | None = None,
+        state: State | None = None,
     ) -> None:
         """Write the cross-step state saved in ``history`` back into this solver.
 
@@ -6872,6 +6876,12 @@ class SolverSteel(SolverBase, CouplingInterface):
         under ``deterministic=RUN_TO_RUN``. Solver observables are not part of the history. A
         virtual-memory step that dropped rows for lack of mapped capacity between the save and the
         restore does not repeat; map the capacity first (see :meth:`prepare_for_capture`).
+
+        With ``reuse_kinematics``, pass ``state`` to both the save and the restore. The saved contents
+        may be written into either ping-pong ``State``: the restored worlds carry the saved kinematics
+        into the ``State`` given here, and the other worlds keep theirs when it is the ``State`` the last
+        step wrote. Any other world recomputes its kinematics on the next step. A full restore and a
+        restore whose mask selects every world do the same.
 
         The tags in :attr:`StepHistory.tag_names <newton.solvers.SolverSteel.StepHistory.tag_names>` are
         restored as saved and compared for equality only; contact generations only grow until they wrap
@@ -6900,6 +6910,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 if the saved warm-start, sleep or matching history refers to another buffer; a history
                 saved before any contact pass refers to none. Reads the history back from the device, so
                 leave it ``None`` under CUDA graph capture.
+            state: The ``State`` the next step reads, into which the caller wrote the saved contents.
+                Required with ``reuse_kinematics``; ignored otherwise.
 
         .. experimental::
         """
@@ -6907,13 +6919,15 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise RuntimeError("Cannot restore a closed SolverSteel.")
         if contacts is not None:
             history._check_contacts(self, contacts)
-        history._restore(self, self._normalize_reset_world_mask(world_mask))
+        history._restore(self, self._normalize_reset_world_mask(world_mask), state)
 
     def step_history_mismatches(self, history: StepHistory) -> dict[str, StepHistory.Mismatch]:
         """Compare the live buffers with ``history`` and return how each differing buffer differs.
 
         Synchronizes with the device; call it outside CUDA graph capture. Right after
-        :meth:`save_step_history` or a full :meth:`restore_step_history` the result is empty. Tags
+        :meth:`save_step_history` or a full :meth:`restore_step_history` the result is empty, except
+        that with ``reuse_kinematics`` a restore tags the carried kinematics for the ``State`` it was
+        given (``kinematics.published_token``) and clears ``kinematics.valid`` where it drops them. Tags
         (:attr:`StepHistory.tag_names <newton.solvers.SolverSteel.StepHistory.tag_names>`) are compared
         like every other buffer.
 

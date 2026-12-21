@@ -15,10 +15,12 @@ import warp as wp
 
 from ...core.reset import reset_world_selected
 from .friction_patches import _CARRIED_HISTORY_FIELDS, WARP_DETERMINISM_OFF
+from .kernels import publish_fk_id_source
 
 if TYPE_CHECKING:
     from ...sim.collide import CollisionPipeline
     from ...sim.contacts import Contacts
+    from ...sim.state import State
     from .solver_steel import SolverSteel
 
 wp.set_module_options(WARP_DETERMINISM_OFF)
@@ -31,7 +33,7 @@ _ROWS_DOF = "dof"
 _ROWS_COORD = "coord"
 _ROWS_CONNECT = "connect"
 _ROWS_SHARED = "shared"
-# A solver-wide tag that names the caller's State object rather than a world's data: a masked restore keeps it.
+# A solver-wide tag that names the caller's State object rather than a world's data.
 _ROWS_TAG = "tag"
 _ROWS_CONTACT = "contact"
 _WORLD_ROWS = (_ROWS_WORLD, _ROWS_ARTICULATION, _ROWS_BODY, _ROWS_DOF, _ROWS_COORD, _ROWS_CONNECT)
@@ -49,6 +51,9 @@ _TAG_BUFFERS = frozenset(
         "contact_matcher.prev_frame",
     }
 )
+
+# Restored by _restore_kinematics for the State the restore targets, in a full and a masked restore alike.
+_KINEMATICS_SOURCE = ("kinematics.valid", "kinematics.published_token")
 
 _KEY_SENTINEL = wp.constant(wp.int64(0x7FFFFFFFFFFFFFFF))
 
@@ -108,6 +113,11 @@ class StepHistory:
         self._matcher = matcher
         self._row_world = _row_worlds(solver, self._fields)
         self._host_parity = any(field.name.startswith("mass_factor.H_set") for field in self._fields)
+        # With reuse_kinematics, the token of the State save_step_history was given, and the mask a full restore uses.
+        self._kinematics_source = 0
+        self._all_worlds = None
+        if solver._reuse_kinematics_enabled:
+            self._all_worlds = wp.ones(int(solver.model.world_count) + 1, dtype=wp.bool, device=solver.model.device)
         self._buffer_index = 0
         self._saved = False
 
@@ -150,9 +160,11 @@ class StepHistory:
         if self._solver() is not solver:
             raise ValueError("This StepHistory belongs to another SolverSteel.")
 
-    def _save(self, solver: SolverSteel) -> None:
+    def _save(self, solver: SolverSteel, state: State | None) -> None:
         self._owner(solver)
         self._check_capture(solver, "save_step_history")
+        if self._all_worlds is not None:
+            self._kinematics_source = solver._fk_id_state_token(_require_state(state, "save_step_history"))
         for field in self._fields:
             live = field.live(solver)
             count = live.shape[0]
@@ -161,11 +173,14 @@ class StepHistory:
         self._buffer_index = solver._buffer_index
         self._saved = True
 
-    def _restore(self, solver: SolverSteel, world_mask: wp.array[wp.bool] | None) -> None:
+    def _restore(self, solver: SolverSteel, world_mask: wp.array[wp.bool] | None, state: State | None) -> None:
         self._owner(solver)
         if not self._saved:
             raise RuntimeError("restore_step_history needs a history filled by save_step_history.")
         self._check_capture(solver, "restore_step_history")
+        target = 0
+        if self._all_worlds is not None:
+            target = solver._fk_id_state_token(_require_state(state, "restore_step_history"))
         patch_chain = solver._differentiable_step is not None and solver._friction_anchors_enabled
         if patch_chain and solver.model.device.is_capturing:
             # The host breaks the differentiable patch history chain below, which a graph replay cannot repeat.
@@ -175,7 +190,7 @@ class StepHistory:
             if shared:
                 raise ValueError(f"A masked restore needs world-local history; these buffers are shared: {shared}")
             for field, row_world in zip(self._fields, self._row_world, strict=True):
-                if row_world is None:
+                if row_world is None or field.name in _KINEMATICS_SOURCE:
                     continue
                 live = field.live(solver)
                 rows = live.shape[0]
@@ -192,6 +207,9 @@ class StepHistory:
                 )
         else:
             self._restore_all(solver)
+        if self._all_worlds is not None:
+            self._restore_kinematics(solver, self._all_worlds if world_mask is None else world_mask, target)
+        solver._buffer_index = self._buffer_index
         solver._coupling_history_snapshot_pending = False
         solver._coupling_history_restore_pending = False
         if patch_chain:
@@ -200,6 +218,8 @@ class StepHistory:
 
     def _restore_all(self, solver: SolverSteel) -> None:
         for field in self._fields:
+            if field.name in _KINEMATICS_SOURCE:
+                continue
             live = field.live(solver)
             count = min(field.saved_rows, live.shape[0])
             elements = count * (live.size // max(live.shape[0], 1))
@@ -211,7 +231,33 @@ class StepHistory:
                 _clear_grown_patch_rows(patches, self._field("friction_patches.previous.valid").saved_rows)
             # Rows mapped after the save hold the discarded steps' bytes; the next build resets their keys and flags.
             patches._clean_from.fill_(patches._active_capacity)
-        solver._buffer_index = self._buffer_index
+
+    def _restore_kinematics(self, solver: SolverSteel, world_mask: wp.array[wp.bool], target: int) -> None:
+        """Carry the selected worlds' saved kinematics and the others' live ones into the ``target`` State token."""
+        valid, token = self._field("kinematics.valid"), self._field("kinematics.published_token")
+        wp.launch(
+            _restore_kinematics_source,
+            dim=valid.saved_rows,
+            inputs=[
+                valid.storage,
+                token.storage,
+                self._kinematics_source,
+                token.live(solver),
+                target,
+                self._row_world[self._fields.index(valid)],
+                world_mask,
+                int(solver.model.world_count),
+            ],
+            outputs=[valid.live(solver)],
+            device=solver.model.device,
+        )
+        wp.launch(
+            publish_fk_id_source,
+            dim=1,
+            inputs=[target],
+            outputs=[token.live(solver)],
+            device=solver.model.device,
+        )
 
     def _check_contacts(self, solver: SolverSteel, contacts: Contacts) -> None:
         if not self._saved:
@@ -508,6 +554,12 @@ def _row_worlds(solver: SolverSteel, fields: list[_Field]) -> list[wp.array | No
     return out
 
 
+def _require_state(state: State | None, method: str) -> State:
+    if state is None:
+        raise ValueError(f"{method} needs state=, the State the next step reads, with reuse_kinematics.")
+    return state
+
+
 def _clear_grown_patch_rows(patches, saved_rows: int) -> None:
     """Invalidate patch rows a virtual-memory growth mapped after the history was saved."""
     rows = patches._active_capacity
@@ -544,3 +596,29 @@ def _restore_selected_rows(
         world = -1
     if reset_world_selected(world, world_mask, world_count):
         live[row, byte] = saved[row, byte]
+
+
+@wp.kernel(enable_backward=False)
+def _restore_kinematics_source(
+    saved_valid: wp.array[wp.int32],
+    saved_token: wp.array[wp.int32],
+    saved_source: int,
+    live_token: wp.array[wp.int32],
+    target: int,
+    row_world: wp.array[wp.int32],
+    world_mask: wp.array[wp.bool],
+    world_count: int,
+    valid: wp.array[wp.int32],
+):
+    """Keep the selected worlds' saved kinematics if saved for the saved State, the others' if live for ``target``."""
+    row = wp.tid()
+    world = row_world[row]
+    if world == world_count:
+        world = -1
+    if reset_world_selected(world, world_mask, world_count):
+        if saved_token[0] == saved_source:
+            valid[row] = saved_valid[row]
+        else:
+            valid[row] = 0
+    elif live_token[0] != target:
+        valid[row] = 0

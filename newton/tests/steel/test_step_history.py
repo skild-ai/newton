@@ -33,6 +33,15 @@ ROWS = {
 WARM = {**ROWS, "contact_warmstart": True}
 LATEST = {"contact_matching": "latest"}
 ARTICULATED = {"articulation_constraint_max": 256, "warn_constraint_overflow": False}
+# Carried kinematics and delayed velocity terms on the world-local four-bars, so a restore can be masked.
+FOUR_BAR_CARRY = {
+    "iterations": 16,
+    "enable_joint_limits": True,
+    "friction_anchor_beta": 0.0,
+    "reuse_kinematics": True,
+    "velocity_terms_theta": 0.5,
+    "warn_constraint_overflow": False,
+}
 
 CONTACT_CONFIGS = {
     "warm_start_anchors": ({**WARM, "velocity_iterations": 2}, {"contact_matching": "latest"}, {}),
@@ -171,6 +180,11 @@ class _Sim:
             h.update(self.observables.body_parent_f.numpy().tobytes())
         return h.hexdigest()
 
+    @property
+    def state_in(self):
+        """The State the next step reads."""
+        return self.states[self.tick % 2]
+
     def run(self, steps):
         digests = []
         for _ in range(steps):
@@ -206,7 +220,7 @@ def _check_carried_buffers(test, sim, sentinel, warmup=21, steps=3):
     arrays = _reachable_arrays(sim.solver, "solver", excluded)
     arrays.update(_reachable_arrays(sim.pipeline._contact_matcher, "matcher", excluded))
     held = {field.name: field.live(sim.solver) for field in history._fields}
-    sim.solver.save_step_history(history)
+    sim.solver.save_step_history(history, state=sim.state_in)
     saved = sim.save_state()
     before = {path: array.numpy().copy() for path, array in arrays.items()}
     reference = sim.run(steps)
@@ -216,7 +230,7 @@ def _check_carried_buffers(test, sim, sentinel, warmup=21, steps=3):
         for path, array in arrays.items():
             array.assign(before[path])
         sim.load_state(saved)
-        sim.solver.restore_step_history(history)
+        sim.solver.restore_step_history(history, state=sim.state_in)
         if stale is not None:
             arrays[stale].assign(after[stale])
         return sim.run(steps)
@@ -266,17 +280,38 @@ def _overlaps(a, b):
     return a.ptr < b.ptr + b.capacity and b.ptr < a.ptr + a.capacity
 
 
+def _read_state(state):
+    return {name: array.numpy().copy() for name, array in _state_arrays(state).items()}
+
+
+def _outputs(sim, steps):
+    """Step ``steps`` times and return each step's output state."""
+    outputs = []
+    for _ in range(steps):
+        sim.step()
+        outputs.append(_read_state(sim.state_in))
+    return outputs
+
+
+def _state_rows(model):
+    """The world of each row of the state arrays."""
+    body = model.body_world.numpy()
+    coord = np.repeat(model.joint_world.numpy(), np.diff(model.joint_q_start.numpy()))
+    dof = np.repeat(model.joint_world.numpy(), np.diff(model.joint_qd_start.numpy()))
+    return {"body_q": body, "body_qd": body, "joint_q": coord, "joint_qd": dof}
+
+
 def _check_replay(test, sim, warmup, steps, pipeline=True):
     """Save after ``warmup`` steps, run ``steps``, restore, rerun them; a run without the restore must diverge."""
     sim.run(warmup)
     history = sim.solver.step_history(sim.pipeline if pipeline else None)
-    sim.solver.save_step_history(history)
+    sim.solver.save_step_history(history, state=sim.state_in)
     saved = sim.save_state()
     test.assertEqual(sim.solver.step_history_mismatches(history), {})
     reference = sim.run(steps)
     test.assertTrue(sim.solver.step_history_mismatches(history))
     sim.load_state(saved)
-    sim.solver.restore_step_history(history)
+    sim.solver.restore_step_history(history, state=sim.state_in)
     test.assertEqual(sim.solver.step_history_mismatches(history), {})
     test.assertEqual(sim.run(steps), reference)
     # The state alone does not replay: the history is what the steps carry.
@@ -424,51 +459,76 @@ def test_restore_replays_under_graph_capture(test, device):
 def test_masked_restore_selects_worlds(test, device):
     """Restore one world of an articulated scene: it replays, and the other worlds keep their own trajectory."""
     model = _four_bars(device)
-    options = {
-        "iterations": 16,
-        "enable_joint_limits": True,
-        "friction_anchor_beta": 0.0,
-        "reuse_kinematics": True,
-        "velocity_terms_theta": 0.5,
-        "warn_constraint_overflow": False,
-    }
-    sim = _Sim(model, options, None)
+    rows = _state_rows(model)
+    for gap in (4, 5):
+        # An odd gap restores into the other ping-pong State than the one the save was given.
+        with test.subTest(gap=gap):
+            sim = _Sim(model, FOUR_BAR_CARRY, None)
+            sim.run(10)
+            history = sim.solver.step_history()
+            test.assertTrue(history.world_maskable)
+            sim.solver.save_step_history(history, state=sim.state_in)
+            saved = _read_state(sim.state_in)
+            sim.run(gap)
+            continued = sim.save_state()
+            following = _outputs(sim, 5)
+            original = _Sim(model, FOUR_BAR_CARRY, None)
+            original.run(10)
+            replayed_original = _outputs(original, 5)
+
+            sim.load_state(continued)
+            for name, array in _state_arrays(sim.state_in).items():
+                merged = array.numpy()
+                merged[rows[name] == 0] = saved[name][rows[name] == 0]
+                array.assign(merged)
+            world_mask = np.zeros(WORLDS + 1, dtype=bool)
+            world_mask[0] = True
+            sim.solver.restore_step_history(
+                history, world_mask=wp.array(world_mask, dtype=wp.bool, device=device), state=sim.state_in
+            )
+            for own, other, current in zip(replayed_original, following, _outputs(sim, 5), strict=True):
+                for name, values in current.items():
+                    selected = rows[name] == 0
+                    np.testing.assert_array_equal(values[selected], own[name][selected])
+                    np.testing.assert_array_equal(values[~selected], other[name][~selected])
+
+
+def test_restore_carries_kinematics_into_either_state(test, device):
+    """Carry the saved kinematics into either ping-pong State, alike for a full restore and an all-world mask."""
+    model = _four_bars(device)
+    sim = _Sim(model, FOUR_BAR_CARRY, None)
     sim.run(10)
     history = sim.solver.step_history()
-    test.assertTrue(history.world_maskable)
-    sim.solver.save_step_history(history)
-    saved = sim.save_state()
-    # An even gap keeps the State the next step reads.
-    sim.run(4)
-    continued = sim.save_state()
-    following = [(sim.step(), sim.save_state())[1] for _ in range(5)]
-    original = _Sim(model, options, None)
-    original.run(10)
-    replayed_original = [(original.step(), original.save_state())[1] for _ in range(5)]
-
-    rows = {
-        "body_q": model.body_world.numpy(),
-        "joint_q": np.repeat(model.joint_world.numpy(), np.diff(model.joint_q_start.numpy())),
-        "joint_qd": np.repeat(model.joint_world.numpy(), np.diff(model.joint_qd_start.numpy())),
-    }
-    rows["body_qd"] = rows["body_q"]
-    sim.load_state(continued)
-    for state, values in zip(sim.states, saved[1], strict=True):
-        for name, array in _state_arrays(state).items():
-            merged = array.numpy()
-            merged[rows[name] == 0] = values[name][rows[name] == 0]
-            array.assign(merged)
-    world_mask = np.zeros(WORLDS + 1, dtype=bool)
-    world_mask[0] = True
-    sim.solver.restore_step_history(history, world_mask=wp.array(world_mask, dtype=wp.bool, device=device))
-    for own, other in zip(replayed_original, following, strict=True):
-        sim.step()
-        current = sim.tick % 2
-        for name, array in _state_arrays(sim.states[current]).items():
-            values = array.numpy()
-            selected = rows[name] == 0
-            np.testing.assert_array_equal(values[selected], own[1][current][name][selected])
-            np.testing.assert_array_equal(values[~selected], other[1][current][name][~selected])
+    with test.assertRaisesRegex(ValueError, "state="):
+        sim.solver.save_step_history(history)
+    sim.solver.save_step_history(history, state=sim.state_in)
+    with test.assertRaisesRegex(ValueError, "state="):
+        sim.solver.restore_step_history(history)
+    saved, tick = _read_state(sim.state_in), sim.tick
+    test.assertTrue(history.buffers["kinematics.valid"].numpy().all())
+    reference = sim.run(6)
+    all_worlds = wp.ones(WORLDS + 1, dtype=wp.bool, device=device)
+    restored = sim.solver.step_history()
+    results = {}
+    for shift, world_mask in itertools.product((0, 1), (None, all_worlds)):
+        sim.run(3)
+        # A shift of one writes the saved contents into the other State, which the next step then reads.
+        sim.tick = tick + shift
+        for name, array in _state_arrays(sim.state_in).items():
+            array.assign(saved[name])
+        sim.solver.restore_step_history(history, world_mask=world_mask, state=sim.state_in)
+        mismatches = set(sim.solver.step_history_mismatches(history))
+        test.assertEqual(mismatches, {"kinematics.published_token"} if shift else set())
+        # The next step reuses the carried kinematics: its input State is the one they are published for.
+        published = sim.solver._fk_id_published_token.numpy()[0]
+        test.assertEqual(published, sim.solver._fk_id_state_token(sim.state_in))
+        sim.solver.save_step_history(restored, state=sim.state_in)
+        results.setdefault(shift, []).append({name: a.numpy().copy() for name, a in restored.buffers.items()})
+        test.assertEqual(sim.run(6), reference)
+    for full, masked in results.values():
+        test.assertEqual(full.keys(), masked.keys())
+        for name, values in full.items():
+            np.testing.assert_array_equal(values, masked[name], err_msg=name)
 
 
 def test_masked_restore_rejects_shared_history(test, device):
@@ -561,7 +621,7 @@ def test_restore_undoes_resets(test, device):
             sim = _Sim(model, options, {"contact_matching": "sticky"}, observables=True)
             sim.run(warmup)
             history = sim.solver.step_history(sim.pipeline)
-            sim.solver.save_step_history(history)
+            sim.solver.save_step_history(history, state=sim.state_in)
             saved = sim.save_state()
             sleeping = sim.solver._sleeping
             asleep = sleeping.body_awake.numpy() == 0 if sleeping is not None else None
@@ -579,7 +639,7 @@ def test_restore_undoes_resets(test, device):
                 sim.run(3)
             test.assertTrue(sim.solver.step_history_mismatches(history))
             sim.load_state(saved)
-            sim.solver.restore_step_history(history, contacts=sim.contacts)
+            sim.solver.restore_step_history(history, contacts=sim.contacts, state=sim.state_in)
             test.assertEqual(sim.run(6), reference)
             if sleeping is not None:
                 np.testing.assert_array_equal(sleeping.last_parent_wrenches.numpy()[asleep], latched)
@@ -781,6 +841,7 @@ for _fn in (
     test_restore_replays_articulated_scenes,
     test_restore_replays_virtual_memory_patches,
     test_restore_replays_under_graph_capture,
+    test_restore_carries_kinematics_into_either_state,
     test_masked_restore_maps_global_closures,
     test_capture_rejects_host_buffer_parity,
 ):
