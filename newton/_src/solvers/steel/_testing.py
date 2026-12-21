@@ -43,6 +43,20 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     ``provider_response.py`` for the full ``prepare`` / ``finish`` / ``mark_awake`` contract) and the
     ``colored_*`` sweep variants.
 
+    ``drive_effort_saturation`` sets how ``drive_mode="augmented"`` applies
+    :attr:`~newton.Model.joint_effort_limit`. ``"explicit"`` (the default) clamps only the explicit drive force; the
+    implicit ``dt * kd + dt^2 * ke`` stays in the mass matrix, so a saturated drive still adds that much mass and
+    damping to its DOF. ``"total"`` solves the clamped implicit step of each limited drive for its own DOF (the
+    joint-space diagonal mass of its subtree and the other forces of the step) and replaces the implicit term by the
+    secant slope between the clamped force at the start of the step and that solution. A drive that stays saturated
+    then adds no stiffness and no damping and acts as a constant force at the limit, and a drive that reaches its
+    target within the step stops on it. The slope is also capped so that the force stays within the limit if a contact
+    or limit stops the DOF. Drives that the test finds unsaturated keep their terms bit for bit. The test sees no
+    contacts: a drive that is unsaturated at the start of the step and saturates only because a contact stops it keeps
+    its implicit terms for that step. For a chain the per-DOF mass ignores the coupling to the other DOFs.
+    ``"total"`` requires ``update_mass_matrix_interval=1`` and has no effect with ``drive_mode="rows"``, whose rows
+    bound the complete force inside the solve.
+
     ``closure_direct_factor="sparse"`` replaces the serial sweep over loop-closure rows by the
     experimental sparse direct solve (see ``closure_direct_sparse.py``), tuned by
     ``closure_direct_eps`` (row regularization, default ``1e-3``), ``closure_direct_bias``

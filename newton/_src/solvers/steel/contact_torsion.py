@@ -37,6 +37,7 @@ import warp as wp
 from ...exceptions import NewtonWarning
 from ...geometry import GeoType, ShapeFlags
 from ...sim.enums import FRICTION_TORSIONAL_BIT
+from ...utils.deprecation import external_stacklevel
 from .closure_direct_sweep import rows_assign, rows_numpy
 from .kernels import (
     _CONTACT_END_GAP_SLOP,
@@ -138,8 +139,10 @@ def _validate_torsion_mode(solver):
     """Reject unsupported construction and runtime mode combinations."""
     # Torsion rows carry no history: every step clears its rows before the warm-start gather, which seeds only
     # contact and friction rows, so a warm-started solve starts each torsion row cold.
-    if not solver.model.device.is_cuda or solver.model.requires_grad:
-        raise ValueError("Contact torsion requires a non-differentiable CUDA model")
+    if not solver.model.device.is_cuda or (solver.model.requires_grad and not solver._differentiable):
+        raise ValueError("Contact torsion requires a non-differentiable CUDA model unless differentiable=True")
+    if solver._differentiable and solver._contact_warmstart:
+        raise ValueError("Differentiable contact torsion requires contact_warmstart=False")
     if solver._friction_mode != "fixed_normal":
         raise ValueError(
             f"Contact torsion requires SolverSteel(friction_mode='fixed_normal'), got {solver._friction_mode!r}"
@@ -585,7 +588,7 @@ def _flag_torsion_overflow(solver, requested, count):
         f"limit {solver._articulation_constraint_max}; dropped {int(requested[world] - count[world])} torsion rows. "
         "Increase articulation_constraint_max.",
         NewtonWarning,
-        stacklevel=5,
+        stacklevel=external_stacklevel(),
     )
 
 
@@ -639,7 +642,7 @@ def torque_links_source(max_constraints, *, global_lists=False):
 """
 
 
-def torque_sweep_source(dofs, *, linked=False, worlds_per_warp=1):
+def torque_sweep_source(dofs, *, linked=False, worlds_per_warp=1, jy_world_row_major=False):
     """Return the coupled residual-budget angular solve inside each PGS sweep.
 
     ``linked`` walks the lists of :func:`torque_links_source`; otherwise every dense row is scanned
@@ -664,10 +667,13 @@ def torque_sweep_source(dofs, *, linked=False, worlds_per_warp=1):
     first_skip = f"if ({non_member}) continue;" if non_member else ""
     rescale_skip = f"{non_member} ||" if non_member else ""
     lanes = [f"lane + {k * L}" if k else "lane" for k in range((dofs + L - 1) // L)]
+    jy_spin = "(long long)spin * jy_row_stride" if jy_world_row_major else f"spin * {dofs}"
+    jy_n1 = "(long long)(n + 1) * jy_row_stride" if jy_world_row_major else f"(n + 1) * {dofs}"
+    jy_n2 = "(long long)(n + 2) * jy_row_stride" if jy_world_row_major else f"(n + 2) * {dofs}"
     # The spin row's own loads do not depend on the member walk, so they are issued before it.
     row_loads = "\n".join(
-        f"""                float spin_J_{k} = {d} < {dofs} ? J_world.data[jy_world_base + spin * {dofs} + {d}] : 0.0f;
-                float spin_Y_{k} = {d} < {dofs} ? Y_world.data[jy_world_base + spin * {dofs} + {d}] : 0.0f;"""
+        f"""                float spin_J_{k} = {d} < {dofs} ? J_world.data[jy_world_base + {jy_spin} + {d}] : 0.0f;
+                float spin_Y_{k} = {d} < {dofs} ? Y_world.data[jy_world_base + {jy_spin} + {d}] : 0.0f;"""
         for k, d in enumerate(lanes)
     )
     spin_dot = "\n".join(
@@ -737,8 +743,8 @@ def torque_sweep_source(dofs, *, linked=False, worlds_per_warp=1):
                                 s_lam_dense[n + 2] = t2;
                             }}
                             for (int d = lane; d < {dofs}; d += {L}) {{
-                                s_v[d] += Y_world.data[jy_world_base + (n + 1) * {dofs} + d] * delta1
-                                    + Y_world.data[jy_world_base + (n + 2) * {dofs} + d] * delta2;
+                                s_v[d] += Y_world.data[jy_world_base + {jy_n1} + d] * delta1
+                                    + Y_world.data[jy_world_base + {jy_n2} + d] * delta2;
                             }}
                         }}
                         sliding_used += sqrtf(t1 * t1 + t2 * t2);

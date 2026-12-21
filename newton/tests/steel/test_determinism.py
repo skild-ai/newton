@@ -4,6 +4,7 @@
 import contextlib
 import gc
 import hashlib
+import itertools
 import os
 import re
 import subprocess
@@ -78,6 +79,9 @@ PROPAGATION_RESPONSES = {
     "propagation": {"articulated_contact_response": "propagation"},
     "colored": {"solve_mode": "colored", "articulated_contact_response": "propagation"},
 }
+
+# Sleeping needs a cold start; a short quiet time lets the undriven arms fall asleep within the rollout.
+SLEEPING_OPTIONS = {"enable_sleeping": True, "sleep_quiet_time": 0.05, "iterations": 16}
 
 # Ants alone select the sparse mass factors and their one-warp joint-limit builder.
 SPARSE_OPTIONS = {
@@ -364,6 +368,141 @@ def test_deterministic_propagation_runs_are_bitwise_identical(test, device):
                 second = _run_hashes(model, options, 40, graph=graph)
                 test.assertEqual(first, second)
                 test.assertTrue(all(finite for _, finite in first))
+
+
+def _parent_wrench_rollout(model, options, steps, graph=False):
+    """Step a RUN_TO_RUN solver that publishes BODY_PARENT_F; return it and one sample per step or graph replay.
+
+    A sample is the state hash, the parent-force bytes, the largest parent-force entry and the count of sleeping bodies.
+    """
+    solver = SolverSteel(model, deterministic=RUN_TO_RUN, **options)
+    pipeline = _make_pipeline(model, options)
+    contacts = pipeline.contacts()
+    kinds = {SolverSteel.ObservableKind.BODY_PARENT_F}
+    if options.get("enable_sleeping"):
+        kinds.add(SolverSteel.ObservableKind.BODY_AWAKE)
+    observables = solver.observables(kinds)
+    state_0, state_1, control = model.state(), model.state(), model.control()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+
+    def step(state_in, state_out):
+        state_in.clear_forces()
+        pipeline.collide(state_in, contacts)
+        solver.step(state_in, state_out, control, contacts, 0.005, observables=observables)
+
+    def sample():
+        parent_f = observables.body_parent_f.numpy()
+        asleep = 0
+        if observables.body_awake is not None:
+            asleep = int((observables.body_awake.numpy() == 0).sum())
+        return _sample(state_0)[0], parent_f.tobytes(), float(np.abs(parent_f).max()), asleep
+
+    samples = []
+    if graph:
+        with wp.ScopedCapture(device=model.device) as capture:
+            step(state_0, state_1)
+            step(state_1, state_0)
+        for _ in range(steps // 2):
+            wp.capture_launch(capture.graph)
+            samples.append(sample())
+        return solver, samples
+    for _ in range(steps):
+        step(state_0, state_1)
+        state_0, state_1 = state_1, state_0
+        samples.append(sample())
+    return solver, samples
+
+
+def _build_arm_scene(device, worlds=3, driven=True):
+    """Per world: a limited three-link arm on the ground and free boxes dropped on it, with contact torsion.
+
+    ``driven`` puts a position drive on each hinge; undriven arms can fall asleep.
+    """
+    env = newton.ModelBuilder()
+    SolverSteel.register_custom_attributes(env)
+    links = []
+    for index in range(3):
+        link = env.add_link(xform=wp.transform(wp.vec3(0.15 * index, 0.0, 0.06), wp.quat_identity()))
+        env.add_shape_box(link, hx=0.07, hy=0.04, hz=0.04, cfg=newton.ModelBuilder.ShapeConfig(density=400.0))
+        links.append(link)
+    joints = [env.add_joint_free(links[0])]
+    for parent, child in itertools.pairwise(links):
+        joints.append(
+            env.add_joint_revolute(
+                parent,
+                child,
+                axis=newton.Axis.Z,
+                parent_xform=wp.transform(wp.vec3(0.075, 0.0, 0.0), wp.quat_identity()),
+                child_xform=wp.transform(wp.vec3(-0.075, 0.0, 0.0), wp.quat_identity()),
+                limit_lower=-0.6,
+                limit_upper=0.6,
+                target_ke=20.0 if driven else 0.0,
+                target_kd=0.5 if driven else 0.0,
+            )
+        )
+    env.add_articulation(joints)
+    rng = np.random.default_rng(5)
+    for box in range(5):
+        body = env.add_body(
+            xform=wp.transform(
+                wp.vec3(0.1 * (box % 3) + 0.01 * rng.standard_normal(), 0.08 * (box // 3), 0.2 + 0.11 * box),
+                wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), float(rng.uniform(0.0, 3.0))),
+            )
+        )
+        env.add_shape_box(body, hx=0.04, hy=0.05, hz=0.04, cfg=newton.ModelBuilder.ShapeConfig(density=300.0, mu=0.7))
+    builder = newton.ModelBuilder()
+    SolverSteel.register_custom_attributes(builder)
+    builder.replicate(env, worlds)
+    builder.add_ground_plane()
+    model = builder.finalize(device=device)
+    model.joint_velocity_limit.fill_(8.0)
+    model.steel.min_torsional_patch_radius.fill_(0.02)
+    model.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING_TORSIONAL))
+    if not driven:
+        return model
+    joint_type = model.joint_type.numpy()
+    hinge_coord = np.repeat(joint_type, np.diff(model.joint_q_start.numpy())) == newton.JointType.REVOLUTE
+    hinge_dof = np.repeat(joint_type, np.diff(model.joint_qd_start.numpy())) == newton.JointType.REVOLUTE
+    model.joint_target_q.assign(np.where(hinge_coord, 0.5, model.joint_target_q.numpy()).astype(np.float32))
+    mode = np.where(hinge_dof, int(newton.JointTargetMode.POSITION), model.joint_target_mode.numpy())
+    model.joint_target_mode.assign(mode.astype(np.int32))
+    return model
+
+
+def _free_four_bars(device, worlds=4):
+    """Free four-bars with a ball, a revolute and a fixed loop closure dropped on the ground in every world."""
+    root = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    root.add_ground_plane()
+    for w in range(worlds):
+        world = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        for i, closure in enumerate(("ball", "revolute", "fixed")):
+            _add_free_four_bar(world, 0.4 * i, 0.1 + 0.07 * ((w + i) % 5), closure)
+        root.add_world(world)
+    return root.finalize(device=device)
+
+
+def test_deterministic_parent_wrenches_are_bitwise_identical(test, device):
+    """Repeat BODY_PARENT_F bitwise in two fresh runs over contacts, spin rows, loop closures and sleeping bodies."""
+    arms = _build_arm_scene(device)
+    # Name, model, options, steps, graph capture, and the solver routes the run must take.
+    configurations = [
+        ("torsion", arms, TORSION_OPTIONS, 60, False, ("_contact_torsion_enabled", "_free_rigid_angular_rows")),
+        ("torsion_colored_graph", arms, TORSION_COLORED_OPTIONS, 60, True, ("_propagation_torsion_rows",)),
+        ("closures", _free_four_bars(device), SERIAL_OPTIONS, 60, False, ("_connect_count",)),
+        ("sleeping", _build_arm_scene(device, driven=False), SLEEPING_OPTIONS, 200, False, ("_sleeping",)),
+    ]
+    for name, model, options, steps, graph, routes in configurations:
+        with test.subTest(name):
+            solver, first = _parent_wrench_rollout(model, options, steps, graph=graph)
+            for route in routes:
+                test.assertTrue(getattr(solver, route), route)
+            _, second = _parent_wrench_rollout(model, options, steps, graph=graph)
+            test.assertEqual([sample[0] for sample in first], [sample[0] for sample in second])
+            differing = [i for i, (a, b) in enumerate(zip(first, second, strict=True)) if a[1] != b[1]]
+            test.assertEqual(differing, [])
+            test.assertGreater(max(sample[2] for sample in first), 1.0)
+            if options.get("enable_sleeping"):
+                test.assertGreater(max(sample[3] for sample in first), 0)
 
 
 def test_deterministic_step_runs_under_an_external_capture(test, device):
@@ -1145,6 +1284,7 @@ add_function_test(
 for _fn in (
     test_crba_fill_par_dof_is_batch_invariant,
     test_deterministic_runs_are_bitwise_identical,
+    test_deterministic_parent_wrenches_are_bitwise_identical,
     test_deterministic_step_runs_under_an_external_capture,
     test_warm_started_full_reset_matches_fresh_solver,
     test_deterministic_launches_replay_identically,

@@ -175,7 +175,12 @@ class _SpeculativeStiffness(enum.Enum):
     so under a compliant contact law (for example ``SolverSteel(contact_compliance=True)``)
     the speculative contacts form a stiff layer at first touch and a light or slowly
     loaded body can rest on it: the solver's normal force then far exceeds the pressure
-    integral of the contact surface."""
+    integral of the contact surface. A held body that moves along the surface, for
+    example a part lifted in a soft grasp, can also come to rest on this layer
+    instead of the pressure field.
+    ``SolverSteel(contact_compliance=True)`` warns once when it gets such contacts;
+    use ``PATCH`` with that option (see ``contact_compliance`` in
+    :class:`~newton.solvers.SolverSteel`)."""
 
     PATCH = "patch"
     """Make the contact layer no stiffer than the pressure field once the body is on it.
@@ -183,18 +188,23 @@ class _SpeculativeStiffness(enum.Enum):
     area times the series stiffness, and a penetrating contact whose centroid carries no
     pressure yet (a face that only grazes, by nanometres) takes the same face-area
     stiffness instead of zero, which a compliant solver would treat as a rigid contact
-    holding the body at first touch. Before any contact of the pair penetrates, the
-    speculative contacts keep the fixed area, which stops a fast approach. This
-    first-touch guard ends as soon as one face of the pair penetrates, even by
-    nanometres; in that frame the grazing faces and the speculative ring each take only
-    one reduced face's area, so the pair can be much softer than the field (a 10 mm cube
-    grazing a ``kh`` = 3e8 N/m^3 pad by 5 nm gets rows that sum to about 700 N/m, against
-    15,000 N/m for the series stiffness times the face area), and a body that arrives
-    fast can sink far past the field depth (a 20 g cube dropped 5 cm onto a ``kh`` =
-    1e8 N/m^3 pad sinks about 3 mm, and settles at 0.045 mm). Under a
-    compliant law the body then settles where the pressure integral balances the load.
-    Known limits: when the field's depth is far below the SDF voxel and the field is
-    stiff for the body's mass and the time step (for example a 0.5 kg cube on a
+    holding the body at first touch. The penetrating contacts of one normal direction
+    also keep at least the stiffness at which they carry the linear law's force for
+    the depth of all their faces, so a face that grazes over its whole area is not
+    held only by the few faces the reduction keeps. Before any contact of the pair
+    penetrates, the speculative contacts keep the fixed area, which stops a fast
+    approach. This first-touch guard ends as soon as one face of the pair penetrates,
+    even by nanometres. Under a compliant law the body then settles where the pressure
+    integral balances the load. Known limits: a body that arrives fast can still sink
+    far past the field depth on the steps after first touch, because the first faces
+    to penetrate are few and the speculative ring then carries only their face areas
+    (a 20 g cube dropped 5 cm onto a ``kh`` = 1e8 N/m^3 pad sinks 0.9 to 2.0 mm at
+    240 Hz and about 2.4 mm at 60 Hz, against 0.7 mm at 4 kHz, and settles at
+    0.045 mm; dropped 46 cm, it sinks 2.6 mm at 240 Hz and 6 mm at 60 Hz; dropped
+    20 cm onto a ``kh`` = 1e7 N/m^3 pad, it sinks 9 mm into the 10 mm pad, where
+    ``CONSTANT`` stops it at 0.4 mm); when the field's depth is far below the SDF
+    voxel and the field is stiff for the body's mass and the time step
+    (for example a 0.5 kg cube on a
     ``kh`` = 2.7e9 N/m^3 pad under 1 N, a 7 um field depth; or ``kh`` = 1e10 with 2 to
     10 um), the body rests short of the field depth or up to twice as deep; a soft pad can let a fast body pass through it (as the
     pressure field would); a second face of a touching pair that approaches from another
@@ -761,6 +771,8 @@ class HydroelasticSDF:
         self.config = config
         # Validate again here: a field changed after construction skips ``__post_init__``.
         speculative_stiffness = _check_speculative_stiffness(config)
+        # The mode the kernels compile with; solvers read it on the host from the contacts buffer.
+        self._speculative_stiffness = speculative_stiffness
         if device is None:
             device = wp.get_device()
         self.device = device

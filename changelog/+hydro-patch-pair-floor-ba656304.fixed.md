@@ -1,0 +1,1 @@
+Fix a body sinking far past the hydroelastic field depth on first touch with `HydroelasticSDF.SpeculativeStiffness.PATCH`: when a face grazes the other shape (its centroid pressure is near zero), the penetrating contacts of each normal bin now keep at least the linear law's stiffness for the depth of all the bin's faces, instead of only the reduced faces' own areas.
