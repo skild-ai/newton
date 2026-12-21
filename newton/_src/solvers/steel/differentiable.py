@@ -45,7 +45,7 @@ from .differentiable_implicit import (
     cholesky_adjoint_scatter,
     pgs_implicit_adjoint,
 )
-from .friction import _ellipsoid_reduce, contact_tangent_basis, patch_ellipsoid_solve
+from .friction import contact_tangent_basis, patch_ellipsoid_root, patch_ellipsoid_solve
 from .friction_patches import (
     FrictionPatches,
     _PatchFrame,
@@ -8682,27 +8682,10 @@ def _patch_ellipsoid_parts(A: wp.mat44, r: wp.vec4, x: wp.vec4, s1: float, s2: f
     """patch_ellipsoid_solve's unrelaxed root, its shift and mode, and the reduction it ran, for the adjoint."""
     if bound <= 0.0 or kappa <= 0.0:
         return wp.vec3(0.0), 0.0, _ELLIPSOID_ZERO, wp.vec2(1.0, 0.0), wp.identity(3, dtype=float), 1.0, wp.vec3(0.0)
-    Ay, ry, y_old, e = _ellipsoid_reduce(A, r, x, s1, s2, kappa)
-    scale = wp.max(wp.max(Ay[0, 0], Ay[1, 1]), wp.max(Ay[2, 2], 1.0e-20))
-    shifted = Ay / scale + 1.0e-6 * wp.identity(3, dtype=float)
-    c = shifted * y_old - ry / scale
-    y = wp.inverse(shifted) * c
-    nu = float(0.0)
+    y, nu, slides, e, shifted, scale, y_old = patch_ellipsoid_root(A, r, x, s1, s2, kappa, bound)
     mode = _ELLIPSOID_STICK
-    if wp.length(y) > bound:
+    if slides:
         mode = _ELLIPSOID_SLIDE
-        trial = float(0.0)
-        for _ in range(16):
-            inv = wp.inverse(shifted + trial * wp.identity(3, dtype=float))
-            y = inv * c
-            nu = trial
-            norm = wp.length(y)
-            if wp.abs(norm - bound) <= 1.0e-6 * bound:
-                break
-            slope = wp.dot(y, inv * y)
-            if slope <= 0.0:
-                break
-            trial = wp.max(trial + (norm / bound - 1.0) * norm * norm / slope, 0.0)
     return y, nu, mode, e, shifted, scale, y_old
 
 
