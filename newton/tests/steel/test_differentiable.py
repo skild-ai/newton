@@ -2791,13 +2791,13 @@ def _build_patch_box(device, *, requires_grad=True):
     return builder.finalize(device=device, requires_grad=requires_grad)
 
 
-def _patch_box_loss(model, options, force, weights, *, settle=20, steps=4, tape=None):
+def _patch_box_loss(model, options, force, weights, *, settle=20, steps=4, tape=None, deterministic=None):
     """Push the settled box with ``force`` (wrench on its free joint) for ``steps`` steps; return the loss.
 
     A fresh solver repeats the same settling steps, so every evaluation starts from the same patch history.
     """
     solver = newton.solvers.SolverSteel(model, **options)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64 * model.body_count)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64 * model.body_count, deterministic=deterministic)
     states = [model.state(requires_grad=True) for _ in range(settle + steps + 1)]
     newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
     settling, control = model.control(), model.control()
@@ -2892,6 +2892,86 @@ def test_friction_patch_ellipsoid_gradient_matches_finite_difference(test, devic
                 fd = differences[key]
                 with test.subTest(adjoint=name, trial=trial, eps=eps):
                     test.assertAlmostEqual(float(gradient @ direction), fd, delta=3.0e-4 + 2.0e-3 * abs(fd))
+
+
+def _build_stretching_sheet_box(device, *, requires_grad=True):
+    """The patch box on a static mesh sheet whose surface stretches along x about the box's center."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.5, gap=0.0, restitution=0.0)
+    sheet = newton.Mesh.create_box(1.0, 1.0, 0.05, compute_inertia=False)
+    sheet.enable_surface_velocity = True
+    builder.add_shape_mesh(-1, xform=wp.transform((0.0, 0.0, -0.05), wp.quat_identity()), mesh=sheet, cfg=cfg)
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.0495), wp.quat_rpy(0.0, 0.0, 0.3)))
+    builder.add_shape_box(body, hx=0.15, hy=0.08, hz=0.05, cfg=cfg)
+    model = builder.finalize(device=device, requires_grad=requires_grad)
+    points = sheet.mesh.points.numpy()
+    sheet.mesh.velocities.assign(np.stack([6.0 * points[:, 0], np.zeros(len(points)), np.zeros(len(points))], axis=1))
+    return model
+
+
+def test_friction_patch_ellipsoid_twist_axis_gradient(test, device):
+    """Tape against central differences while the surface under a sliding coupled patch stretches along its span.
+
+    The stretch gives the patch's null couple a velocity, so the implicit adjoint's twist axis term is nonzero.
+    """
+    model = _build_stretching_sheet_box(device)
+    rng = np.random.default_rng(3)
+    weights = (rng.normal(size=model.joint_coord_count), rng.normal(size=model.joint_dof_count))
+    force = np.array([32.0, 8.0, 0.0, 0.0, 0.0, 2.4], np.float32)
+    precise = {"implicit_regularization": 1.0e-4, "implicit_refinement": 2}
+    adjoints = {
+        "unrolled": steel.DifferentiableOptions(pgs_adjoint="unrolled"),
+        "implicit_mirrored": steel.DifferentiableOptions(pgs_adjoint="implicit", forward="mirrored", **precise),
+        "implicit_production": steel.DifferentiableOptions(pgs_adjoint="implicit", **precise),
+    }
+    directions = [unit / np.linalg.norm(unit) for unit in rng.normal(size=(2, model.joint_dof_count))]
+    deterministic = wp.DeterministicMode.RUN_TO_RUN
+    gradients, differences = {}, {}
+    for name, differentiable_options in adjoints.items():
+        options = {
+            **_ELLIPSOID_OPTIONS,
+            "iterations": 64,
+            "nesterov_momentum": False,
+            "differentiable": True,
+            "differentiable_options": differentiable_options,
+        }
+        tape = wp.Tape()
+        _, final, control, solver = _patch_box_loss(
+            model, options, force, weights, tape=tape, deterministic=deterministic
+        )
+        test.assertGreaterEqual(int(np.max(final._steel_differentiable_buffers.contacts.ellipsoid_partner.numpy())), 0)
+        tape.backward(
+            grads={
+                final.joint_q: wp.array(weights[0].astype(np.float32), dtype=float, device=device),
+                final.joint_qd: wp.array(weights[1].astype(np.float32), dtype=float, device=device),
+            }
+        )
+        gradients[name] = gradient = control.joint_f.grad.numpy().astype(np.float64)
+        if differentiable_options.pgs_adjoint == "implicit":
+            # The twist axis term's C_bar block of the first step, the last one the backward ran.
+            axis_block = solver._differentiable_step._ellipsoid_scratch["block_bar"].numpy()
+            test.assertGreater(float(np.abs(axis_block).max()), 1.0e-2)
+        forward = differentiable_options.forward
+        for trial, direction in enumerate(directions):
+            for eps in (5.0e-2, 3.0e-2, 2.0e-2):
+                key = (forward, trial, eps)
+                if key not in differences:
+                    losses = [
+                        _patch_box_loss(
+                            model,
+                            options,
+                            (force + sign * eps * direction).astype(np.float32),
+                            weights,
+                            deterministic=deterministic,
+                        )[0]
+                        for sign in (1.0, -1.0)
+                    ]
+                    differences[key] = (losses[0] - losses[1]) / (2.0 * eps)
+                fd = differences[key]
+                with test.subTest(adjoint=name, trial=trial, eps=eps):
+                    test.assertAlmostEqual(float(gradient @ direction), fd, delta=3.0e-4 + 2.0e-3 * abs(fd))
+    # Both differentiate the mirrored forward's solution.
+    np.testing.assert_allclose(gradients["implicit_mirrored"], gradients["unrolled"], rtol=0.0, atol=1.0e-4)
 
 
 def test_friction_patch_ellipsoid_forward_residual(test, device):
@@ -3795,6 +3875,7 @@ for _device in get_test_devices():
             test_friction_patches_backward_ignores_later_steps,
             test_friction_patch_ellipsoid_matches_default,
             test_friction_patch_ellipsoid_gradient_matches_finite_difference,
+            test_friction_patch_ellipsoid_twist_axis_gradient,
             test_friction_patch_ellipsoid_forward_residual,
             test_friction_patch_island_refinement_matches_compact,
             test_production_profile_matches_default,
