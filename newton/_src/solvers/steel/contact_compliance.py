@@ -223,7 +223,7 @@ def prepare_rows(solver, contacts, dt):
         _prepare_contacts,
         dim=contacts.rigid_contact_max,
         inputs=[
-            contacts.rigid_contact_count,
+            solver._view_checked_contact_count(contacts),
             contacts.rigid_contact_stiffness,
             contacts.rigid_contact_damping,
             contacts.rigid_contact_friction,

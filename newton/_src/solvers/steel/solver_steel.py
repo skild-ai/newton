@@ -898,7 +898,8 @@ _OVERFLOW_CAUSE_REDUCTION = wp.constant(5)
 _OVERFLOW_CAUSE_VMM_PATCH = wp.constant(6)
 _OVERFLOW_CAUSE_VMM_MF = wp.constant(7)
 _OVERFLOW_CAUSE_VMM_DENSE = wp.constant(8)
-_OVERFLOW_CAUSE_COUNT = 9
+_OVERFLOW_CAUSE_CONTACT_VIEW = wp.constant(9)
+_OVERFLOW_CAUSE_COUNT = 10
 
 
 @wp.kernel(enable_backward=False)
@@ -922,6 +923,46 @@ def _vmm_clamp_contact_count(
     effective_count[0] = wp.min(n, limit)
 
 
+@wp.kernel(enable_backward=False)
+def _validate_contact_view_count(
+    raw_count: wp.array[int],
+    view_capacity: int,
+    contact_capacity: int,
+    patch_count: wp.array[int],
+    patch_veto: wp.array[int],
+    patch_clamped: int,
+    warn: int,
+    warning_emitted: wp.array[wp.int32],
+    view_count: wp.array[int],
+    step_count: wp.array[int],
+    step_veto: wp.array[int],
+):
+    """Zero the step's contact counts when the raw count overruns a view shorter than the buffer.
+
+    That happens only when a CUDA graph captured before a VMM Contacts buffer grew replays against a later fill.
+    """
+    n = raw_count[0]
+    if view_capacity < contact_capacity and n > view_capacity:
+        view_count[0] = 0
+        step_count[0] = 0
+        step_veto[0] = 1
+        if warn != 0 and wp.atomic_exch(warning_emitted, 0, 1) == 0:
+            wp.printf(
+                "Warning: Steel read a Contacts buffer holding %d contacts through views of %d and solved none of "
+                "them. Recapture CUDA graphs after the Contacts buffer grows, and discard and restore this step.\n",
+                n,
+                view_capacity,
+            )
+    else:
+        view_count[0] = n
+        if patch_clamped != 0:
+            step_count[0] = patch_count[0]
+            step_veto[0] = patch_veto[0]
+        else:
+            step_count[0] = n
+            step_veto[0] = 0
+
+
 @wp.kernel
 def _finalize_constraint_status(
     dense_count: wp.array[int],
@@ -937,6 +978,7 @@ def _finalize_constraint_status(
     mf_mapped_capacity: int,
     propagation_capacity: int,
     contact_capacity: int,
+    contact_view_capacity: int,
     patch_active_capacity: int,
     has_responding_global: int,
     overflow: wp.array[wp.bool],
@@ -954,6 +996,10 @@ def _finalize_constraint_status(
     lost = False
     if contact_count[0] > contact_capacity:
         overflow_causes[slot, _OVERFLOW_CAUSE_CONTACTS] = 1
+        lost = True
+    # More contacts than the step's views hold: a graph replayed after the Contacts buffer grew.
+    if contact_view_capacity < contact_capacity and contact_count[0] > contact_view_capacity:
+        overflow_causes[slot, _OVERFLOW_CAUSE_CONTACT_VIEW] = 1
         lost = True
     if patch_active_capacity < contact_capacity and contact_count[0] > patch_active_capacity:
         overflow_causes[slot, _OVERFLOW_CAUSE_VMM_PATCH] = 1
@@ -5624,6 +5670,11 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         # Capacity status is allocated before any CUDA graph capture.
         self._row_overflow_warning_emitted = wp.zeros(5, dtype=wp.int32, device=model.device)
+        # Contact counts a step on a VMM Contacts buffer uses after checking them against its views.
+        self._contact_view_count = wp.zeros((1,), dtype=wp.int32, device=model.device)
+        self._contact_view_step_count = wp.zeros((1,), dtype=wp.int32, device=model.device)
+        self._contact_view_veto = wp.zeros((1,), dtype=wp.int32, device=model.device)
+        self._contact_view_warning_emitted = wp.zeros((1,), dtype=wp.int32, device=model.device)
         self.constraint_overflow = wp.zeros(int(model.world_count) + 1, dtype=wp.bool, device=model.device)
         """Capacity failure flags, shape ``[model.world_count + 1]``, dtype ``bool``.
 
@@ -11452,9 +11503,15 @@ class SolverSteel(SolverBase, CouplingInterface):
         return int(getattr(self, "_vmm_mapping_generation", 0)) + int(fp_gen)
 
     def _vmm_step_contact_count(self, contacts: Contacts) -> wp.array:
+        if contacts._vmm_enabled:
+            return self._contact_view_step_count
         if getattr(self, "_vmm_patch_clamped_step", False) and self._vmm_effective_contact_count is not None:
             return self._vmm_effective_contact_count
         return contacts.rigid_contact_count
+
+    def _view_checked_contact_count(self, contacts: Contacts) -> wp.array:
+        """The raw contact count, or zero on a VMM Contacts buffer read through views it overruns."""
+        return self._contact_view_count if contacts._vmm_enabled else contacts.rigid_contact_count
 
     def ensure_virtual_memory_rows(
         self,
@@ -13337,6 +13394,23 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ],
                 device=self.model.device,
             )
+        if contacts is not None and contacts._vmm_enabled:
+            wp.launch(
+                _validate_contact_view_count,
+                dim=1,
+                inputs=[
+                    contacts.rigid_contact_count,
+                    int(contacts.rigid_contact_shape0.shape[0]),
+                    contacts.rigid_contact_max,
+                    self._vmm_effective_contact_count if self._vmm_patch_clamped_step else self._dummy_contact_count,
+                    self._vmm_patch_step_veto if self._vmm_patch_clamped_step else self._dummy_contact_count,
+                    int(self._vmm_patch_clamped_step),
+                    int(self._warn_constraint_overflow),
+                    self._contact_view_warning_emitted,
+                ],
+                outputs=[self._contact_view_count, self._contact_view_step_count, self._contact_view_veto],
+                device=self.model.device,
+            )
         self._check_rigid_body_velocity_limit_slots()
         if self._coupling_history_restore_pending:
             self._friction_patches.restore_history()
@@ -13425,7 +13499,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 control,
                 contacts,
                 contact_count=self._vmm_step_contact_count(contacts) if contacts is not None else None,
-                vmm_patch_veto=self._vmm_patch_step_veto if self._vmm_patch_clamped_step else None,
+                vmm_patch_veto=(
+                    self._contact_view_veto
+                    if contacts is not None and contacts._vmm_enabled
+                    else (self._vmm_patch_step_veto if self._vmm_patch_clamped_step else None)
+                ),
             )
         if self._double_buffered:
             self._select_double_buffer()
@@ -14847,7 +14925,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         ``steel:rigid_body_max_angular_velocity`` on a solver constructed without velocity-limit rows
         (an edit made without notifying ``BODY_PROPERTIES``, which would have raised); those steps
         ignored the limit, so discard their output and reconstruct the solver, or restore unbounded
-        limits and :meth:`reset`.
+        limits and :meth:`reset`. Also flags every world of a step that read a virtual-memory
+        :class:`~newton.Contacts` buffer holding more contacts than its captured views, as a CUDA graph
+        captured before the buffer grew does when replayed after a larger fill; that step solved no
+        contacts. Recapture graphs that read a Contacts buffer when its
+        :attr:`~newton.Contacts.vmm_mapping_generation` changes, and discard and restore the flagged steps.
 
         Reads the status on the host, so call it outside CUDA graph capture, for example at
         an observation boundary. Kernels can read :attr:`constraint_overflow` directly without
@@ -14940,6 +15022,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                     (_OVERFLOW_CAUSE_FREE_BODY, "raise free_body_constraint_max"),
                     (_OVERFLOW_CAUSE_PROPAGATION, "raise propagation_constraint_max"),
                     (_OVERFLOW_CAUSE_CONTACTS, "raise the collision pipeline's rigid_contact_max"),
+                    (
+                        _OVERFLOW_CAUSE_CONTACT_VIEW,
+                        "recapture CUDA graphs after the Contacts buffer grows (its vmm_mapping_generation changes), then discard and restore the flagged steps",
+                    ),
                     (_OVERFLOW_CAUSE_REDUCTION, "enlarge the collision pipeline's contact-reduction buffers"),
                     (_OVERFLOW_CAUSE_CROSS_WORLD, "add bodies that touch several worlds to every world"),
                     (
@@ -18212,6 +18298,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 mf_cap,
                 self._propagation_max_constraints,
                 contacts.rigid_contact_max if contacts is not None else 0,
+                int(contacts.rigid_contact_shape0.shape[0]) if contacts is not None else 0,
                 int(self._friction_patches._active_capacity)
                 if (self._vmm_patch_clamped_step and self._friction_patches is not None)
                 else (contacts.rigid_contact_max if contacts is not None else 0),

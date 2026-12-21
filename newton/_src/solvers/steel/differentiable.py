@@ -1521,6 +1521,7 @@ class DifferentiableStep:
                 solver._free_body_constraint_max,
                 solver._propagation_max_constraints,
                 contacts.rigid_contact_max if has_contacts else 0,
+                int(contacts.rigid_contact_shape0.shape[0]) if has_contacts else 0,
                 contacts.rigid_contact_max if has_contacts else 0,
                 int(solver._has_responding_global),
                 solver.constraint_overflow,
