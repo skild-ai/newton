@@ -13,7 +13,8 @@ from newton._src.solvers.steel import vmm as _vmm
 from newton._src.solvers.steel._testing import kernel_overrides
 from newton.solvers import SolverBase, SolverSteel
 from newton.tests.steel._fixtures import CONTACT_MAX, _build_four_bar, _heap
-from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices
+from newton.tests.steel.test_determinism import _build_contact_scene as _ant_scene
+from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
 
 RUN_TO_RUN = wp.DeterministicMode.RUN_TO_RUN
 DT = 0.005
@@ -31,6 +32,7 @@ ROWS = {
 }
 WARM = {**ROWS, "contact_warmstart": True}
 LATEST = {"contact_matching": "latest"}
+ARTICULATED = {"articulation_constraint_max": 256, "warn_constraint_overflow": False}
 
 CONTACT_CONFIGS = {
     "warm_start_anchors": ({**WARM, "velocity_iterations": 2}, {"contact_matching": "latest"}, {}),
@@ -166,6 +168,7 @@ class _Sim:
             # Slots past the contact count keep whatever an earlier step wrote.
             count = int(self.contacts.rigid_contact_count.numpy()[0])
             h.update(self.observables.contact_f.numpy()[:count].tobytes())
+            h.update(self.observables.body_parent_f.numpy().tobytes())
         return h.hexdigest()
 
     def run(self, steps):
@@ -195,6 +198,74 @@ def _state_arrays(state):
     }
 
 
+def _check_carried_buffers(test, sim, sentinel, warmup=21, steps=3):
+    # After an odd step count, the first replayed step of a mass interval of 2 reads the kept factors.
+    sim.run(warmup)
+    history = sim.solver.step_history(sim.pipeline)
+    excluded = {array.ptr for array in _reachable_arrays(sim.model, "model").values()}
+    arrays = _reachable_arrays(sim.solver, "solver", excluded)
+    arrays.update(_reachable_arrays(sim.pipeline._contact_matcher, "matcher", excluded))
+    held = {field.name: field.live(sim.solver) for field in history._fields}
+    sim.solver.save_step_history(history)
+    saved = sim.save_state()
+    before = {path: array.numpy().copy() for path, array in arrays.items()}
+    reference = sim.run(steps)
+    after = {path: array.numpy().copy() for path, array in arrays.items()}
+
+    def replay(stale=None):
+        for path, array in arrays.items():
+            array.assign(before[path])
+        sim.load_state(saved)
+        sim.solver.restore_step_history(history)
+        if stale is not None:
+            arrays[stale].assign(after[stale])
+        return sim.run(steps)
+
+    test.assertEqual(replay(), reference)
+    # The check sees a history buffer left stale.
+    test.assertNotEqual(replay(next(path for path, array in arrays.items() if array is held[sentinel])), reference)
+    written = [
+        path
+        for path, array in arrays.items()
+        if before[path].tobytes() != after[path].tobytes()
+        and not any(_overlaps(array, other) for other in held.values())
+    ]
+    test.assertTrue(written)
+    carried = [path for path in written if replay(path) != reference]
+    test.assertEqual(carried, [], "the steps carry these arrays, which the history does not hold")
+
+
+def _reachable_arrays(root, path, excluded=frozenset()):
+    """Every non-empty ``wp.array`` reachable through the newton objects, dicts and sequences under ``root``."""
+    found, visited = {}, set()
+
+    def visit(value, path):
+        if isinstance(value, wp.array):
+            if value.ptr and value.size and value.ptr not in excluded and all(value is not a for a in found.values()):
+                found[path] = value
+            return
+        if id(value) in visited or isinstance(value, (newton.State, newton.Control, newton.Contacts)):
+            return
+        if isinstance(value, dict):
+            items = list(value.items())
+        elif isinstance(value, (list, tuple)):
+            items = list(enumerate(value))
+        elif (type(value).__module__ or "").startswith("newton") and hasattr(value, "__dict__"):
+            items = list(vars(value).items())
+        else:
+            return
+        visited.add(id(value))
+        for key, item in items:
+            visit(item, f"{path}.{key}")
+
+    visit(root, path)
+    return found
+
+
+def _overlaps(a, b):
+    return a.ptr < b.ptr + b.capacity and b.ptr < a.ptr + a.capacity
+
+
 def _check_replay(test, sim, warmup, steps, pipeline=True):
     """Save after ``warmup`` steps, run ``steps``, restore, rerun them; a run without the restore must diverge."""
     sim.run(warmup)
@@ -218,6 +289,8 @@ def test_restore_replays_contact_scenes(test, device):
     """Repeat the steps after a save bit for bit, across contact matching, warm start, patches and propagation."""
     for name, (options, pipeline_options, scene) in CONTACT_CONFIGS.items():
         with test.subTest(name):
+            if scene.get("torsion") and not wp.get_device(device).is_cuda:
+                test.skipTest("device contact torsion needs CUDA")
             model = _contact_scene(device, torsion=scene.get("torsion", False))
             sim = _Sim(model, options, pipeline_options, observables=scene.get("observables", False))
             _check_replay(test, sim, scene.get("warmup", 30), 6)
@@ -550,6 +623,54 @@ def test_restore_replays_patch_frames(test, device):
         test.assertEqual(end.buffers[name].numpy().tobytes(), array.tobytes(), name)
 
 
+def test_history_holds_every_carried_buffer(test, device):
+    """Leave each solver and matcher array the steps write stale in turn: only history buffers change the replay."""
+    configs = {
+        "contacts_mass_interval": (
+            _contact_scene(device),
+            {**WARM, "velocity_iterations": 2, "update_mass_matrix_interval": 3, "mass_solve": "articulated_body"},
+            {"contact_matching": "sticky", "contact_matching_body_frame": True, "contact_report": True},
+            "warm_start.prev_impulses",
+        ),
+        "warm_loop_closures": (
+            _four_bars(device),
+            {**ARTICULATED, "articulated_contact_response": "propagation", "contact_warmstart": True, "iterations": 4},
+            LATEST,
+            "propagation.connect_impulse",
+        ),
+    }
+    if wp.get_device(device).is_cuda:
+        configs["colored_propagation"] = (
+            _contact_scene(device),
+            *CONTACT_CONFIGS["colored_propagation"][:2],
+            "propagation.color_step",
+        )
+        configs["carried_kinematics"] = (
+            _contact_scene(device),
+            {
+                **ARTICULATED,
+                "iterations": 8,
+                "reuse_kinematics": True,
+                "velocity_terms_theta": 0.5,
+                "drive_stiffness_theta": 0.5,
+            },
+            LATEST,
+            "kinematics.body_f_s",
+        )
+        configs["sparse_mass_interval"] = (
+            _ant_scene(device, worlds=WORLDS, boxes=0),
+            {**ARTICULATED, "enable_joint_limits": True, "friction_anchor_beta": 0.0, "update_mass_matrix_interval": 2},
+            LATEST,
+            "mass_factor.sparse_Linv_flat",
+        )
+    for name, (model, options, pipeline_options, sentinel) in configs.items():
+        with test.subTest(name):
+            overrides = {"sparse_mass_matrix": True} if name == "sparse_mass_interval" else None
+            sim = _Sim(model, options, pipeline_options, overrides=overrides)
+            test.assertEqual(sim.solver._sparse_mass_matrix_active, name == "sparse_mass_interval")
+            _check_carried_buffers(test, sim, sentinel)
+
+
 def test_history_reports_saved_buffers(test, device):
     """Expose the saved contents and tags, and report how live buffers differ from them."""
     sim = _Sim(_contact_scene(device), WARM, LATEST)
@@ -655,24 +776,30 @@ class TestSteelStepHistory(unittest.TestCase):
     pass
 
 
+# Graph capture, virtual memory, carried kinematics, cables and the colored sweep need CUDA.
 for _fn in (
-    test_restore_replays_contact_scenes,
-    test_restore_replays_sleeping_islands,
     test_restore_replays_articulated_scenes,
     test_restore_replays_virtual_memory_patches,
     test_restore_replays_under_graph_capture,
-    test_masked_restore_selects_worlds,
-    test_masked_restore_rejects_shared_history,
     test_masked_restore_maps_global_closures,
     test_capture_rejects_host_buffer_parity,
+):
+    add_function_test(TestSteelStepHistory, _fn.__name__, _fn, devices=get_cuda_test_devices())
+
+for _fn in (
+    test_restore_replays_contact_scenes,
+    test_restore_replays_sleeping_islands,
+    test_masked_restore_selects_worlds,
+    test_masked_restore_rejects_shared_history,
     test_closed_solver_rejects_history,
     test_restore_undoes_resets,
     test_restore_replays_patch_frames,
+    test_history_holds_every_carried_buffer,
     test_history_reports_saved_buffers,
     test_restore_checks_contacts,
     test_history_belongs_to_its_solver,
 ):
-    add_function_test(TestSteelStepHistory, _fn.__name__, _fn, devices=get_cuda_test_devices())
+    add_function_test(TestSteelStepHistory, _fn.__name__, _fn, devices=get_test_devices())
 
 
 if __name__ == "__main__":

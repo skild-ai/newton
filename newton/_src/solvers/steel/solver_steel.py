@@ -6869,10 +6869,9 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         Together with the simulation state, written by the caller into the ``State`` the next step
         reads, a restore makes the following steps repeat the steps that followed the save bit for bit
-        under ``deterministic=RUN_TO_RUN``. Solver observables are not part of the history, and
-        ``BODY_PARENT_F`` sums contributions in an order that can vary between runs, so it is outside
-        that claim. A virtual-memory step that dropped rows for lack of mapped capacity between the save
-        and the restore does not repeat; map the capacity first (see :meth:`prepare_for_capture`).
+        under ``deterministic=RUN_TO_RUN``. Solver observables are not part of the history. A
+        virtual-memory step that dropped rows for lack of mapped capacity between the save and the
+        restore does not repeat; map the capacity first (see :meth:`prepare_for_capture`).
 
         The tags in :attr:`StepHistory.tag_names <newton.solvers.SolverSteel.StepHistory.tag_names>` are
         restored as saved and compared for equality only; contact generations only grow until they wrap

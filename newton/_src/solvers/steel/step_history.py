@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import weakref
 from collections.abc import Callable
+from operator import attrgetter
 from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
@@ -55,11 +56,12 @@ _KEY_SENTINEL = wp.constant(wp.int64(0x7FFFFFFFFFFFFFFF))
 class _Field:
     """One history buffer: how to find the live array, where it is saved and how a masked restore splits it."""
 
-    def __init__(self, name: str, live: Callable[[], wp.array], rows: str, capacity: int | None = None):
+    def __init__(
+        self, name: str, live: Callable[[SolverSteel], wp.array], rows: str, capacity: int | None, array: wp.array
+    ):
         self.name = name
         self.live = live
         self.rows = rows
-        array = live()
         shape = tuple(array.shape)
         if capacity is not None:
             # A growable virtual-memory buffer is saved at the capacity it can grow to.
@@ -88,6 +90,7 @@ class StepHistory:
         """Largest absolute difference of those components (``inf`` when one side is NaN or rows differ)."""
 
     def __init__(self, solver: SolverSteel, collision_pipeline: CollisionPipeline | None = None):
+        # Getters take the solver, so a history does not keep the solver alive.
         self._solver = weakref.ref(solver)
         buffers = list(_history_buffers(solver))
         matcher = collision_pipeline._contact_matcher if collision_pipeline is not None else None
@@ -95,12 +98,13 @@ class StepHistory:
             buffers += [(name, live, _ROWS_CONTACT, None) for name, live in _matcher_buffers(matcher)]
         self._fields = []
         seen = set()
-        for buffer in buffers:
-            array = buffer[1]()
+        for name, live, rows, capacity in buffers:
+            array = live(solver)
+            if not isinstance(array, wp.array):
+                raise TypeError(f"Step history buffer {name} is {type(array).__name__}, not a wp.array.")
             if array.size and array.ptr not in seen:
                 seen.add(array.ptr)
-                self._fields.append(_Field(*buffer))
-        self._patches = solver._friction_patches if solver._friction_anchors_enabled else None
+                self._fields.append(_Field(name, live, rows, capacity, array))
         self._matcher = matcher
         self._row_world = _row_worlds(solver, self._fields)
         self._host_parity = any(field.name.startswith("mass_factor.H_set") for field in self._fields)
@@ -150,7 +154,7 @@ class StepHistory:
         self._owner(solver)
         self._check_capture(solver, "save_step_history")
         for field in self._fields:
-            live = field.live()
+            live = field.live(solver)
             count = live.shape[0]
             wp.copy(field.storage, live, count=live.size)
             field.saved_rows = count
@@ -173,7 +177,7 @@ class StepHistory:
             for field, row_world in zip(self._fields, self._row_world, strict=True):
                 if row_world is None:
                     continue
-                live = field.live()
+                live = field.live(solver)
                 rows = live.shape[0]
                 row_bytes = live.size * wp.types.type_size_in_bytes(live.dtype) // rows
                 device = live.device
@@ -187,27 +191,27 @@ class StepHistory:
                     device=device,
                 )
         else:
-            self._restore_all()
+            self._restore_all(solver)
         solver._coupling_history_snapshot_pending = False
         solver._coupling_history_restore_pending = False
         if patch_chain:
             # The restored patch history is constant to the tape, as after an untaped step.
             solver._differentiable_step._patch_history_buffers = None
 
-    def _restore_all(self) -> None:
+    def _restore_all(self, solver: SolverSteel) -> None:
         for field in self._fields:
-            live = field.live()
+            live = field.live(solver)
             count = min(field.saved_rows, live.shape[0])
             elements = count * (live.size // max(live.shape[0], 1))
             if elements:
                 wp.copy(live, field.storage, count=elements)
-        patches = self._patches
-        if patches is not None:
+        if solver._friction_anchors_enabled:
+            patches = solver._friction_patches
             if patches._vmm_enabled:
                 _clear_grown_patch_rows(patches, self._field("friction_patches.previous.valid").saved_rows)
             # Rows mapped after the save hold the discarded steps' bytes; the next build resets their keys and flags.
             patches._clean_from.fill_(patches._active_capacity)
-        self._solver()._buffer_index = self._buffer_index
+        solver._buffer_index = self._buffer_index
 
     def _check_contacts(self, solver: SolverSteel, contacts: Contacts) -> None:
         if not self._saved:
@@ -236,7 +240,7 @@ class StepHistory:
             raise RuntimeError("step_history_mismatches needs a history filled by save_step_history.")
         mismatches = {}
         for field in self._fields:
-            live = field.live()
+            live = field.live(solver)
             rows = live.shape[0]
             if field.rows == _ROWS_CONTACT:
                 # Contact rows grown or released by virtual memory past the saved count are not compared.
@@ -274,15 +278,15 @@ def _compare(saved: np.ndarray, current: np.ndarray) -> StepHistory.Mismatch:
 
 
 def _history_buffers(solver: SolverSteel):
-    """Yield ``(name, live array getter, rows kind, saved capacity)`` for every cross-step buffer of ``solver``."""
+    """Yield ``(name, live array getter, rows kind, saved capacity)`` for every cross-step buffer of ``solver``.
 
-    def attr(owner, name):
-        return lambda: getattr(owner, name)
-
+    Each buffer is looked up by its exact attribute path under the options that allocate it, so a renamed or
+    missing buffer raises when the history is allocated.
+    """
     model = solver.model
     if model.articulation_count:
-        yield "mass_update_phase", attr(solver, "_mass_update_phase"), _ROWS_ARTICULATION, None
-        yield "mass_update_requested", attr(solver, "_mass_update_requested"), _ROWS_ARTICULATION, None
+        yield "mass_update_phase", attrgetter("_mass_update_phase"), _ROWS_ARTICULATION, None
+        yield "mass_update_requested", attrgetter("_mass_update_requested"), _ROWS_ARTICULATION, None
     if solver._contact_warmstart and solver._world_count:
         families = [""]
         if solver._mf_rows_possible:
@@ -291,56 +295,54 @@ def _history_buffers(solver: SolverSteel):
             families.append("propagation_")
         for prefix in families:
             for kind in ("impulses", "row_type", "row_parent"):
-                name = f"_ws_prev_{prefix}{kind}"
-                yield f"warm_start.prev_{prefix}{kind}", attr(solver, name), _ROWS_CONTACT, None
+                yield f"warm_start.prev_{prefix}{kind}", attrgetter(f"_ws_prev_{prefix}{kind}"), _ROWS_CONTACT, None
         for name in ("dense_slot", "mf_slot", "propagation_slot", "contact_normal"):
-            if getattr(solver, f"_ws_prev_{name}", None) is not None:
-                yield f"warm_start.prev_{name}", attr(solver, f"_ws_prev_{name}"), _ROWS_CONTACT, None
+            yield f"warm_start.prev_{name}", attrgetter(f"_ws_prev_{name}"), _ROWS_CONTACT, None
         for name in ("dt", "generation", "stream"):
-            yield f"warm_start.history_{name}", attr(solver, f"_ws_history_{name}"), _ROWS_CONTACT, None
+            yield f"warm_start.history_{name}", attrgetter(f"_ws_history_{name}"), _ROWS_CONTACT, None
     if solver._friction_anchors_enabled:
         patches = solver._friction_patches
         # The next step stores its current frame into the previous one, including rows it does not rebuild,
         # such as patch members and frozen pairs, so both frames are history.
-        for frame_name in ("previous", "current"):
-            frame = getattr(patches, frame_name)
+        for frame in ("previous", "current"):
             for name in sorted(_CARRIED_HISTORY_FIELDS):
                 capacity = None
                 if patches._vmm_enabled:
                     capacity = patches.capacity * (2 if name in ("keys", "indices") else 1)
-                yield f"friction_patches.{frame_name}.{name}", attr(frame, name), _ROWS_CONTACT, capacity
-        yield "friction_patches.previous_q", attr(patches, "previous_q"), _ROWS_CONTACT, None
+                live = attrgetter(f"_friction_patches.{frame}.{name}")
+                yield f"friction_patches.{frame}.{name}", live, _ROWS_CONTACT, capacity
+        yield "friction_patches.previous_q", attrgetter("_friction_patches.previous_q"), _ROWS_CONTACT, None
     if solver._sleeping is not None:
-        sleeping = solver._sleeping
-        for name in _SLEEP_FIELDS:
-            if getattr(sleeping, name, None) is not None:
-                yield f"sleeping.{name}", attr(sleeping, name), _ROWS_SHARED, None
+        names = _SLEEP_FIELDS
+        if solver._sleeping.contact_force_history is not None:
+            names += _SLEEP_CONTACT_FORCE_FIELDS
+        for name in names:
+            yield f"sleeping.{name}", attrgetter(f"_sleeping.{name}"), _ROWS_SHARED, None
     if solver._update_mass_matrix_interval > 1:
         for name, live in _mass_factor_buffers(solver):
             yield f"mass_factor.{name}", live, _ROWS_SHARED, None
     if solver._reuse_kinematics_enabled:
-        yield "kinematics.valid", attr(solver, "_fk_id_valid"), _ROWS_ARTICULATION, None
-        yield "kinematics.published_token", attr(solver, "_fk_id_published_token"), _ROWS_TAG, None
+        yield "kinematics.valid", attrgetter("_fk_id_valid"), _ROWS_ARTICULATION, None
+        yield "kinematics.published_token", attrgetter("_fk_id_published_token"), _ROWS_TAG, None
         for name, rows in _CARRIED_KINEMATICS:
-            if getattr(solver, name, None) is not None:
-                yield f"kinematics.{name.lstrip('_')}", attr(solver, name), rows, None
+            yield f"kinematics.{name.lstrip('_')}", attrgetter(name), rows, None
     rod = solver._rod_material
     if rod is not None and rod.has_history:
         for name in ("strain", "stress", "initialized"):
-            yield f"rod.dahl_{name}", attr(rod.history, name), _ROWS_SHARED, None
+            yield f"rod.dahl_{name}", attrgetter(f"_rod_material.history.{name}"), _ROWS_SHARED, None
     if rod is not None and rod.carried:
-        yield "rod.carried_q", attr(rod, "carried_q"), _ROWS_COORD, None
-        yield "rod.carried_qd", attr(rod, "carried_qd"), _ROWS_DOF, None
-        yield "rod.carried_twist", attr(rod, "carried_twist"), _ROWS_BODY, None
+        yield "rod.carried_q", attrgetter("_rod_material.carried_q"), _ROWS_COORD, None
+        yield "rod.carried_qd", attrgetter("_rod_material.carried_qd"), _ROWS_DOF, None
+        yield "rod.carried_twist", attrgetter("_rod_material.carried_twist"), _ROWS_BODY, None
     if solver._ivt_buffers is not None:
         for name in ("lag_acc", "qd_published"):
-            yield f"velocity_terms.{name}", (lambda n=name: solver._ivt_buffers[n]), _ROWS_DOF, None
+            yield f"velocity_terms.{name}", (lambda s, n=name: s._ivt_buffers[n]), _ROWS_DOF, None
     if solver._connect_count and solver._articulated_contact_response != "immediate":
-        yield "propagation.connect_anchor", attr(solver, "_propagation_connect_anchor"), _ROWS_CONNECT, None
+        yield "propagation.connect_anchor", attrgetter("_propagation_connect_anchor"), _ROWS_CONNECT, None
         # Seeds the next step's closure rows under contact_warmstart.
-        yield "propagation.connect_impulse", attr(solver, "_propagation_connect_impulse"), _ROWS_CONNECT, None
-    if getattr(solver, "_propagation_colored", False) and getattr(solver, "_color_step", None) is not None:
-        yield "propagation.color_step", attr(solver, "_color_step"), _ROWS_SHARED, None
+        yield "propagation.connect_impulse", attrgetter("_propagation_connect_impulse"), _ROWS_CONNECT, None
+    if solver._propagation_colored:
+        yield "propagation.color_step", attrgetter("_color_step"), _ROWS_SHARED, None
 
 
 _SLEEP_FIELDS = (
@@ -363,6 +365,10 @@ _SLEEP_FIELDS = (
     "parent_wrenches",
     "last_parent_wrenches",
     "last_parent_wrench_history_active",
+)
+
+# Latched contact forces of sleeping islands, allocated when sleep skips their constraints.
+_SLEEP_CONTACT_FORCE_FIELDS = (
     "contact_force_history",
     "contact_force_history_step",
     "contact_force_history_generation",
@@ -381,65 +387,75 @@ _CARRIED_KINEMATICS = (
     ("_joint_S_s", _ROWS_DOF),
 )
 
+# Mass-factor buffers by size, and single buffers, that the solver allocates in every configuration (``None`` or
+# an empty dict when unused).
+_MASS_FACTOR_GROUPS = ("L", "R", "Hinv", "Linv", "ab_U", "ab_S", "ab_Dinv", "ab_diag")
+_MASS_FACTOR_ARRAYS = (
+    "_body_I_c",
+    "_body_inertia_terms",
+    "_body_I_s",
+    "_diagonal_inverse_mass",
+    "_fused_drive_dof_K",
+    "_ab_body_I_A",
+)
+# The sparse factors of every topology, allocated when the sparse mass matrix is active.
+_SPARSE_MASS_FACTOR_ARRAYS = ("_sparse_Linv_flat", "_sparse_mass_matrix_status", "_sparse_drive_dof_K")
+
 
 def _mass_factor_buffers(solver: SolverSteel):
     """Yield the joint-space mass matrices and factors a masked refresh keeps between steps."""
-    yield "factor_dt", lambda: solver._mass_factor_dt
-    groups = ["L", "R", "Hinv", "Linv", "ab_U", "ab_S", "ab_Dinv", "ab_diag"]
+    yield "factor_dt", attrgetter("_mass_factor_dt")
+    groups = list(_MASS_FACTOR_GROUPS)
     if solver._H_bufs is None:
         groups.insert(0, "H")
     else:
         # Both sets of a double-buffered H, whichever one the next step selects.
         for index, buffers in enumerate(solver._H_bufs):
             for size in sorted(buffers):
-                yield f"H_set{index}[{size}]", (lambda i=index, s=size: solver._H_bufs[i][s])
+                yield f"H_set{index}[{size}]", (lambda s, i=index, n=size: s._H_bufs[i][n])
     for group in groups:
-        by_size = getattr(solver, f"_{group}_by_size", None) or {}
+        by_size = getattr(solver, f"_{group}_by_size")
         for size in sorted(by_size):
             if by_size[size] is not None and by_size[size].size:
-                yield f"{group}[{size}]", (lambda g=group, s=size: getattr(solver, f"_{g}_by_size")[s])
-    for name in (
-        "_body_I_c",
-        "_body_inertia_terms",
-        "_body_I_s",
-        "_diagonal_inverse_mass",
-        "_fused_drive_dof_K",
-        "_sparse_drive_dof_K",
-        "_ab_body_I_A",
-    ):
-        array = getattr(solver, name, None)
+                yield f"{group}[{size}]", (lambda s, g=group, n=size: getattr(s, f"_{g}_by_size")[n])
+    for name in _MASS_FACTOR_ARRAYS:
+        array = getattr(solver, name)
         if isinstance(array, wp.array) and array.size:
-            yield name.lstrip("_"), (lambda n=name: getattr(solver, n))
-    for size, topo in sorted((getattr(solver, "_sparse_topos_by_size", None) or {}).items()):
-        if topo is not None and isinstance(topo.get("Linv"), wp.array):
-            yield f"sparse_Linv[{size}]", (lambda t=topo: t["Linv"])
+            yield name.lstrip("_"), attrgetter(name)
+    if solver._sparse_mass_matrix_active:
+        for name in _SPARSE_MASS_FACTOR_ARRAYS:
+            yield name.lstrip("_"), attrgetter(name)
+
+
+# Previous-frame buffers of a contact matcher; the options that leave one unused set it to ``None``.
+_MATCHER_FIELDS = (
+    "_prev_sorted_keys",
+    "_prev_count",
+    "_prev_frame",
+    "_reset_world_mask",
+    "_prev_pos_world",
+    "_prev_normal",
+    "_prev_claim",
+    "_prev_was_matched",
+    "_prev_row",
+    "_prev_point0",
+    "_prev_point1",
+    "_prev_offset_world0",
+    "_prev_offset_world1",
+    "_prev_separation",
+    "_prev_offset0",
+    "_prev_offset1",
+    "_prev_recovered",
+    "_prev_normal0",
+    "_prev_normal1",
+)
 
 
 def _matcher_buffers(matcher):
     """Yield ``(name, live array getter)`` for the contact matcher's previous-frame buffers."""
-    for name in (
-        "_prev_sorted_keys",
-        "_prev_count",
-        "_prev_frame",
-        "_reset_world_mask",
-        "_prev_pos_world",
-        "_prev_normal",
-        "_prev_claim",
-        "_prev_was_matched",
-        "_prev_row",
-        "_prev_point0",
-        "_prev_point1",
-        "_prev_offset_world0",
-        "_prev_offset_world1",
-        "_prev_separation",
-        "_prev_offset0",
-        "_prev_offset1",
-        "_prev_recovered",
-        "_prev_normal0",
-        "_prev_normal1",
-    ):
-        if getattr(matcher, name, None) is not None:
-            yield f"contact_matcher.{name.lstrip('_')}", (lambda n=name: getattr(matcher, n))
+    for name in _MATCHER_FIELDS:
+        if getattr(matcher, name) is not None:
+            yield f"contact_matcher.{name.lstrip('_')}", (lambda _solver, n=name: getattr(matcher, n))
 
 
 def _row_worlds(solver: SolverSteel, fields: list[_Field]) -> list[wp.array | None]:
@@ -484,7 +500,7 @@ def _row_worlds(solver: SolverSteel, fields: list[_Field]) -> list[wp.array | No
         if field.rows not in _WORLD_ROWS:
             out.append(None)
             continue
-        rows = field.live().shape[0]
+        rows = field.live(solver).shape[0]
         values = worlds(field.rows)
         padded = np.full(rows, world_count, dtype=np.int32)
         padded[: min(rows, len(values))] = values[:rows]
