@@ -1723,10 +1723,12 @@ def _world_compatible_pairs(
 def _build_soft_particle_rigid_contact_pairs(model: Model, *, shape_ok: np.ndarray | None = None) -> wp.array[wp.vec2i]:
     """Build the soft-rigid (particle-shape) candidate pairs for ``model``.
 
-    Emits every particle-shape pair whose worlds are compatible (see :func:`_world_compatible_pairs`).
-    :attr:`~newton.ParticleFlags.ACTIVE` and :attr:`~newton.ShapeFlags.COLLIDE_PARTICLES` are applied
-    per-thread in :func:`~newton._src.geometry.kernels.create_soft_contacts`, not here, so the
-    candidate set stays valid when those flags change after the pipeline is constructed.
+    Emits every particle-shape pair whose worlds are compatible (see :func:`_world_compatible_pairs`),
+    limited to the shapes in ``shape_ok`` when given. With ``soft_contact_shapes_fixed``, the pipeline
+    leaves out of ``shape_ok`` the shapes without :attr:`~newton.ShapeFlags.COLLIDE_PARTICLES` at
+    construction. Both that flag and :attr:`~newton.ParticleFlags.ACTIVE` are also checked
+    per-thread in :func:`~newton._src.geometry.kernels.create_soft_contacts`, so clearing either
+    later still turns contacts off.
     """
     particle_count = int(getattr(model, "particle_count", 0) or 0)
     shape_count = int(getattr(model, "shape_count", 0) or 0)
