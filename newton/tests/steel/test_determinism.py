@@ -81,7 +81,7 @@ PROPAGATION_RESPONSES = {
 }
 
 # Sleeping needs a cold start; a short quiet time lets the undriven arms fall asleep within the rollout.
-SLEEPING_OPTIONS = {"enable_sleeping": True, "sleep_quiet_time": 0.05, "iterations": 16}
+SLEEPING_OPTIONS = {"enable_sleeping": True, "sleep_quiet_time": 0.05, "iterations": 16, "enable_joint_limits": False}
 
 # Ants alone select the sparse mass factors and their one-warp joint-limit builder.
 SPARSE_OPTIONS = {
