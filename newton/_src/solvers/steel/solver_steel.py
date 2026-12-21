@@ -13716,14 +13716,17 @@ class SolverSteel(SolverBase, CouplingInterface):
             # The propagation response solves loop closures as propagation rows, not internal rows.
             or (self._connect_count and self._articulated_contact_response == "immediate")
         )
-        has_velocity_limits = bool(
-            (
-                self._enable_joint_velocity_limits
-                or self._velocity_limits_fused
-                or (self._has_rigid_body_velocity_limits and self._has_free_rigid_bodies)
+        has_velocity_limits = (
+            bool(
+                (
+                    self._enable_joint_velocity_limits
+                    or self._velocity_limits_fused
+                    or (self._has_rigid_body_velocity_limits and self._has_free_rigid_bodies)
+                )
+                and not np.isinf(self._velocity_limit_activation_fraction)
             )
-            and not np.isinf(self._velocity_limit_activation_fraction)
-        ) or bool(self._joint_friction_warp_kernels)
+            or self._dense_joint_friction_rows
+        )
         return has_internal_rows, has_velocity_limits
 
     def _launch_sparse_diagonal_solve(

@@ -1575,5 +1575,23 @@ add_function_test(
 )
 
 
+def test_tendon_differentiable_step_is_refused(test, device):
+    """The differentiable step has no tendon adjoints, so a model with tendons is refused at construction."""
+    mjcf = f"""<mujoco>{_HEAD}<worldbody>{_frame(_slider("m", "0 0 1"))}</worldbody>
+      <tendon><fixed stiffness="10"><joint joint="m" coef="1"/></fixed></tendon></mujoco>"""
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, -G))
+    builder.add_mjcf(mjcf)
+    model = builder.finalize(device=device, requires_grad=True)
+    with test.assertRaisesRegex(ValueError, "differentiable=True requires no MuJoCo tendons"):
+        SolverSteel(model, differentiable=True)
+
+
+add_function_test(
+    TestSteelTendon,
+    "test_tendon_differentiable_step_is_refused",
+    test_tendon_differentiable_step_is_refused,
+    devices=get_test_devices(),
+)
+
 if __name__ == "__main__":
     unittest.main()

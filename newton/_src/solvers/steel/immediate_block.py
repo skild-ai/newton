@@ -776,7 +776,7 @@ class ImmediateBlock:
             block_dim=32 * WARP_WORLDS,
             device=self.device,
         )  # fmt: skip
-        if solver._joint_friction_warp_kernels:
+        if solver._dense_joint_friction_rows:
             wp.launch_tiled(
                 _joint_friction_after_blocks,
                 dim=[(self.worlds + WARP_WORLDS - 1) // WARP_WORLDS],
