@@ -5,6 +5,7 @@
 
 import inspect
 import unittest
+import warnings
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -80,7 +81,11 @@ def run_native_hydro_fixture(*, device, articulated=True, response="immediate"):
             rigid_contact_max=512,
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
             sdf_hydroelastic_config=HydroelasticSDF.Config(
-                reduce_contacts=True, moment_matching=True, anchor_contact=True, buffer_fraction=1.0
+                reduce_contacts=True,
+                moment_matching=True,
+                anchor_contact=True,
+                buffer_fraction=1.0,
+                speculative_stiffness=HydroelasticSDF.SpeculativeStiffness.PATCH,
             ),
         )
         model.rigid_contact_max = 512
@@ -364,7 +369,9 @@ def _hydro_box_rest_depth(device, speculative_stiffness, load=2.0, kh=1.0e8, ste
 
 def test_hydro_speculative_stiffness_rest_depth(test, device):
     """Settle a compliant hydroelastic contact at the field's depth only with ``"patch"`` speculative stiffness."""
-    depth, field_depth = _hydro_box_rest_depth(device, HydroelasticSDF.SpeculativeStiffness.CONSTANT)
+    constant_warning = (newton.NewtonWarning, "SpeculativeStiffness.CONSTANT")
+    with test.assertWarnsRegex(*constant_warning):
+        depth, field_depth = _hydro_box_rest_depth(device, HydroelasticSDF.SpeculativeStiffness.CONSTANT)
     # The 0.01 m^2 speculative layer holds the cube at first touch, far above the field's depth.
     test.assertLess(depth, 0.1 * field_depth)
     # The SDF rounds the cube's edges, so its pressed area is a little below A and it sinks up to ~17 % deeper.
@@ -372,9 +379,10 @@ def test_hydro_speculative_stiffness_rest_depth(test, device):
     np.testing.assert_allclose(depth, field_depth, rtol=0.2)
     # A light load on a heavier cube: it came to rest at first touch on grazing contacts that exported zero
     # stiffness, which a compliant solver treats as rigid; PATCH gives them their face-area stiffness.
-    depth, field_depth = _hydro_box_rest_depth(
-        device, HydroelasticSDF.SpeculativeStiffness.CONSTANT, load=1.0, kh=2.4e8, mass=0.5
-    )
+    with test.assertWarnsRegex(*constant_warning):
+        depth, field_depth = _hydro_box_rest_depth(
+            device, HydroelasticSDF.SpeculativeStiffness.CONSTANT, load=1.0, kh=2.4e8, mass=0.5
+        )
     test.assertLess(depth, 0.1 * field_depth)
     depth, field_depth = _hydro_box_rest_depth(
         device, HydroelasticSDF.SpeculativeStiffness.PATCH, load=1.0, kh=2.4e8, mass=0.5
@@ -384,6 +392,42 @@ def test_hydro_speculative_stiffness_rest_depth(test, device):
 
 class TestContactComplianceIntegration(unittest.TestCase):
     """Gate the experimental compliance against the dense and free-body contact rows."""
+
+
+def test_compliance_warns_once_on_constant_speculative_stiffness(test, device):
+    """Warn once when compliant contacts come from hydroelastic speculative contacts of constant stiffness."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    cfg = newton.ModelBuilder.ShapeConfig(
+        density=1000.0, mu=0.8, is_hydroelastic=True, kh=1.0e8, gap=0.002, sdf_max_resolution=32
+    )
+    builder.add_shape_box(
+        -1, xform=wp.transform((0.0, 0.0, -0.005), wp.quat_identity()), hx=0.015, hy=0.015, hz=0.005, cfg=cfg
+    )
+    body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.005), wp.quat_identity()))
+    builder.add_shape_box(body, hx=0.005, hy=0.005, hz=0.005, cfg=cfg)
+    model = builder.finalize(device=device)
+    modes = HydroelasticSDF.SpeculativeStiffness
+    for mode, compliant, expected in ((modes.CONSTANT, True, 1), (modes.PATCH, True, 0), (modes.CONSTANT, False, 0)):
+        with test.subTest(mode=mode, compliant=compliant):
+            pipeline = newton.CollisionPipeline(
+                model, sdf_hydroelastic_config=HydroelasticSDF.Config(reduce_contacts=True, speculative_stiffness=mode)
+            )
+            solver = SolverSteel(model, contact_compliance=compliant, friction_anchor_beta=0.0)
+            contacts = pipeline.contacts()
+            states = [model.state(), model.state()]
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                for _ in range(3):
+                    pipeline.collide(states[0], contacts)
+                    solver.step(states[0], states[1], model.control(), contacts, 1.0 / 240.0)
+                    states.reverse()
+            hits = [w for w in caught if "SpeculativeStiffness.CONSTANT" in str(w.message)]
+            test.assertEqual(len(hits), expected)
+            if hits:
+                test.assertTrue(issubclass(hits[0].category, newton.NewtonWarning))
+                test.assertIn("PATCH", str(hits[0].message))
+                # The warning points at the caller of step(), not at the solver.
+                test.assertEqual(hits[0].filename, __file__)
 
 
 devices = get_cuda_test_devices()
@@ -403,6 +447,7 @@ for _fn in (
     test_shape_restitution_is_rejected,
     test_runtime_shape_restitution_is_rejected,
     test_hydro_speculative_stiffness_rest_depth,
+    test_compliance_warns_once_on_constant_speculative_stiffness,
 ):
     add_function_test(TestContactComplianceIntegration, _fn.__name__, _fn, devices=devices)
 
@@ -1395,8 +1440,10 @@ def test_colored_mixed_routes_match_immediate(test, device):
             traces[response] = trace
         with test.subTest(nesterov_momentum=momentum):
             if momentum is None:
-                # Only immediate runs momentum's roundoff correction, so the routes part by rounding that accumulates
-                # with the step count (1.2e-6 after 60 steps on an RTX 4090); a route mismatch grows much faster.
+                # Only immediate runs momentum's roundoff correction, so the routes part by rounding, in the velocities
+                # (the poses stay within 1.5e-8 over these 60 steps). The gap grows in jumps with the step count: on an
+                # RTX 4090 it is 1.2e-6 from step 54, 1.8e-6 from step 186, 2.4e-6 at 400 and 2.7e-5 at 421. A route
+                # mismatch grows much faster.
                 gap = np.abs(traces["colored"] - traces["immediate"]).max(axis=1)
                 bound = 1.0e-6 + 1.0e-7 * np.arange(1, len(gap) + 1)
                 test.assertTrue(

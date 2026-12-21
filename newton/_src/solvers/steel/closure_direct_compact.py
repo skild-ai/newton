@@ -971,7 +971,11 @@ def launch_rows(solver, state_in, state_aug, contacts, contact_build_threads: in
         ds_compact_contact_rows,
         dim=contact_build_threads,
         inputs=[
-            contacts.rigid_contact_count,
+            (
+                solver._vmm_step_contact_count(contacts)
+                if getattr(solver, "_vmm_step_contact_count", None) is not None
+                else contacts.rigid_contact_count
+            ),
             contact_build_threads,
             contacts.rigid_contact_point0,
             contacts.rigid_contact_point1,

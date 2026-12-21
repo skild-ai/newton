@@ -1,0 +1,1 @@
+Enable opt-in CUDA virtual memory backing (``virtual_memory_buffers=True``) for ``SolverSteel`` dense ``J``/``Y`` and grouped ``J``/``Y`` buffers on serial routes when device contact torsion (``contact_torsion_device=True``) is active.

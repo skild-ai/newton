@@ -287,13 +287,18 @@ def validate_free_rigid_angular_friction(solver) -> None:
         _check_mode_values(values)
 
 
+def _step_contact_count(solver, contacts):
+    fn = getattr(solver, "_vmm_step_contact_count", None)
+    return fn(contacts) if fn is not None else contacts.rigid_contact_count
+
+
 def launch_free_rigid_angular_friction_rows(solver, state_aug, contacts, threads: int) -> None:
     """Write the rolling and spin rows that follow each free-body contact's sliding pair."""
     wp.launch(
         build_mf_angular_friction_rows,
         dim=threads,
         inputs=[
-            contacts.rigid_contact_count,
+            _step_contact_count(solver, contacts),
             threads,
             contacts.rigid_contact_normal,
             contacts.rigid_contact_shape0,
@@ -335,7 +340,7 @@ def launch_propagation_free_rigid_angular_friction_rows(solver, state_aug, conta
         build_propagation_free_rigid_angular_rows,
         dim=threads,
         inputs=[
-            contacts.rigid_contact_count,
+            _step_contact_count(solver, contacts),
             threads,
             contacts.rigid_contact_normal,
             contacts.rigid_contact_shape0,
@@ -372,13 +377,15 @@ def launch_propagation_free_rigid_angular_friction_rows(solver, state_aug, conta
     )
 
 
-def accumulate_free_rigid_angular_wrenches(solver, contacts, rigid_contact_max: int, inv_dt: float, wrench) -> None:
+def accumulate_free_rigid_angular_wrenches(
+    solver, contacts, rigid_contact_max: int, inv_dt: float, wrench, side_wrench=None
+) -> None:
     """Add the solved rolling and spin torques of free-body contacts to the ``BODY_PARENT_F`` contact wrenches."""
     wp.launch(
         accumulate_free_rigid_angular_wrenches_from_impulses,
         dim=rigid_contact_max,
         inputs=[
-            contacts.rigid_contact_count,
+            _step_contact_count(solver, contacts),
             rigid_contact_max,
             solver._contact_world,
             solver._contact_slot,
@@ -400,7 +407,7 @@ def accumulate_free_rigid_angular_wrenches(solver, contacts, rigid_contact_max: 
             solver._impulses,
             inv_dt,
         ],
-        outputs=[wrench],
+        outputs=[wrench, side_wrench],
         device=solver.model.device,
     )
 
@@ -411,7 +418,7 @@ def report_free_rigid_angular_contact_torques(solver, contacts, inv_dt: float, c
         add_free_rigid_angular_torques_to_contact_f,
         dim=contact_f.shape[0],
         inputs=[
-            contacts.rigid_contact_count,
+            _step_contact_count(solver, contacts),
             contacts.rigid_contact_max,
             solver._contact_world,
             solver._contact_slot,
@@ -473,7 +480,7 @@ def free_rigid_angular_friction_gs_sources() -> tuple[str, str, str]:
                 new_impulse = fminf(fmaxf(new_impulse, -angular_radius), angular_radius);
             }} else if (mf_rt == {rolling}) {{
                 int sib = i + 1;
-                int sib_mf6 = mf6_base + sib * 6;
+                long long sib_mf6 = mf6_base + (long long)sib * mf6_row_stride;
                 float2 pair = make_float2(0.0f, 0.0f);
                 if (angular_radius > 0.0f) {{
                     float sibling_residual = 0.0f;

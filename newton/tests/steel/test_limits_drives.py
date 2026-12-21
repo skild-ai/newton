@@ -14,6 +14,7 @@ import warp as wp
 import newton
 from newton._src.core.types import MAXVAL
 from newton._src.sim.enums import BodyFlags, JointType
+from newton._src.solvers.steel._testing import kernel_overrides
 from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_FRICTION,
@@ -33,6 +34,7 @@ from newton._src.solvers.steel.solver_steel import _get_joint_limit_warp_kernel,
 from newton.solvers import SolverBase, SolverSteel
 from newton.solvers.experimental.coupled import SolverCoupled
 from newton.tests.steel._fixtures import (
+    IGNORED_JOINT_FRICTION_WARNING,
     IGNORED_JOINT_LIMITS_WARNING,
     _build_four_bar,
     _trajectory,
@@ -420,6 +422,109 @@ def test_ignored_limits_warning_counts_only_simulated_dynamic_dofs(test, device)
     root_view = solver.view("root")
     test.assertFalse(bool(root_view.joint_enabled.numpy()[hinge]))
     np.testing.assert_array_equal(root_view.coupling_disabled_joints.numpy(), [hinge])
+
+
+def _ignored_friction_warnings(**options) -> tuple[list[warnings.WarningMessage], object]:
+    """Construct ``SolverSteel(**options)`` and return its ignored-joint-friction warnings and the solver."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        solver = SolverSteel(**options)
+    return [w for w in caught if IGNORED_JOINT_FRICTION_WARNING in str(w.message)], solver
+
+
+def test_disabled_joint_friction_warns_at_construction(test, device):
+    """Warn once per default construction, counting each tree DOF with positive friction; explicit options are silent."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    SolverSteel.register_custom_attributes(builder)
+    parent, joints = -1, []
+    for kind, friction in (("revolute", 0.5), ("revolute", 0.0), ("prismatic", 0.1)):
+        link = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.1))
+        add = builder.add_joint_revolute if kind == "revolute" else builder.add_joint_prismatic
+        joints.append(add(parent, link, axis=newton.Axis.Z, friction=friction))
+        parent = link
+    link = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.1))
+    joints.append(
+        builder.add_joint_d6(
+            parent,
+            link,
+            angular_axes=[
+                newton.ModelBuilder.JointDofConfig(axis=newton.Axis.X, friction=0.3),
+                newton.ModelBuilder.JointDofConfig(axis=newton.Axis.Y),
+            ],
+        )
+    )
+    builder.add_articulation(joints)
+    model = builder.finalize(device=device)
+    test.assertEqual(model.joint_dof_count, 5)
+
+    ignored, solver = _ignored_friction_warnings(model=model, enable_joint_limits=False)
+    test.assertEqual(len(ignored), 1, [str(w.message) for w in ignored])
+    test.assertIs(ignored[0].category, newton.NewtonWarning)
+    test.assertIn("of 3 joint DOF(s)", str(ignored[0].message))
+    test.assertIn("enable_joint_friction=True", str(ignored[0].message))
+    test.assertIn("enable_joint_friction=False", str(ignored[0].message))
+    test.assertEqual(ignored[0].filename, __file__)
+    test.assertIs(solver.enable_joint_friction, False)
+
+    # Friction rows require CUDA, so enable_joint_friction=True is checked only there.
+    for enabled in (False, True) if device.is_cuda else (False,):
+        with test.subTest(enable_joint_friction=enabled):
+            ignored, solver = _ignored_friction_warnings(
+                model=model, enable_joint_limits=False, enable_joint_friction=enabled
+            )
+            test.assertFalse(ignored)
+            test.assertIs(solver.enable_joint_friction, enabled)
+
+    # A load coefficient alone is ignored friction too.
+    model.joint_friction.zero_()
+    model.steel.joint_friction_load_coefficient.fill_(0.2)
+    ignored, _ = _ignored_friction_warnings(model=model, enable_joint_limits=False)
+    test.assertEqual(len(ignored), 1)
+    test.assertIn("of 5 joint DOF(s)", str(ignored[0].message))
+
+    # The builder's default joint friction is zero, so a model that never sets it is silent.
+    ignored, _ = _ignored_friction_warnings(model=_build_default_limit_chain(device, 3), enable_joint_limits=False)
+    test.assertFalse(ignored)
+
+
+def test_ignored_friction_warning_counts_only_simulated_dynamic_dofs(test, device):
+    """Leave kinematic DOFs and joints another coupled entry simulates out of the ignored-friction warning."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    root = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    child = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    builder.add_shape_box(root, hx=0.1, hy=0.1, hz=0.1)
+    builder.add_shape_box(child, hx=0.1, hy=0.1, hz=0.1)
+    free = builder.add_joint_free(root)
+    hinge = builder.add_joint_revolute(root, child, axis=newton.Axis.Z, friction=0.5)
+    builder.add_articulation([free, hinge])
+    kinematic = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), is_kinematic=True)
+    pin = builder.add_joint_revolute(-1, kinematic, axis=newton.Axis.Z, friction=0.5)
+    builder.add_articulation([pin])
+    model = builder.finalize(device=device)
+
+    ignored, _ = _ignored_friction_warnings(model=model)
+    test.assertEqual(len(ignored), 1, [str(w.message) for w in ignored])
+    test.assertIn("of 1 joint DOF(s)", str(ignored[0].message))
+
+    # The entry that owns the hinge sets the option; the other entry still holds the hinge, disabled.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        solver = SolverCoupled(
+            model=model,
+            entries=[
+                SolverCoupled.Entry(
+                    name="root", solver=SolverSteel, bodies=[root, kinematic], joints=[free, pin], shapes=[0, 1]
+                ),
+                SolverCoupled.Entry(
+                    name="hinge",
+                    solver=lambda view: SolverSteel(view, enable_joint_friction=False),
+                    bodies=[child],
+                    joints=[hinge],
+                ),
+            ],
+        )
+    test.assertFalse([str(w.message) for w in caught if IGNORED_JOINT_FRICTION_WARNING in str(w.message)])
+    np.testing.assert_array_equal(solver.view("root").coupling_disabled_joints.numpy(), [hinge])
 
 
 def _build_default_limit_chain(device, count: int, limit: float | None = None):
@@ -895,6 +1000,11 @@ for _name, _func in (
     (
         "test_ignored_limits_warning_counts_only_simulated_dynamic_dofs",
         test_ignored_limits_warning_counts_only_simulated_dynamic_dofs,
+    ),
+    ("test_disabled_joint_friction_warns_at_construction", test_disabled_joint_friction_warns_at_construction),
+    (
+        "test_ignored_friction_warning_counts_only_simulated_dynamic_dofs",
+        test_ignored_friction_warning_counts_only_simulated_dynamic_dofs,
     ),
 ):
     add_function_test(TestSteelJointLimitActivationGap, _name, _func, devices=all_devices)
@@ -2257,6 +2367,287 @@ add_function_test(
 )
 
 
+def _clamped_implicit_drive_trajectory(steps, *, dt, mass, ke, kd, target, limit, force=0.0, q=0.0, qd=0.0):
+    """Reference of a force-limited implicit drive on one DOF, kernel override ``drive_effort_saturation="total"``.
+
+    ``u = -(ke (q - q_t + dt qd) + kd qd)`` is the drive force at ``dv = 0`` and ``c = dt ke + kd``. The exact
+    clamped step ``m dv = dt (F + clamp(u - c dv, -L, L))`` ends with the force
+    ``f* = clamp((m u - c dt F) / (m + dt c), -L, L)``. The drive applies ``f0 = clamp(u, -L, L)`` with the
+    secant slope through ``f*``, capped so that the force at ``dv = -qd`` stays within ``L``. When ``-qd`` and
+    ``dv*`` lie on the two sides of ``dv = 0`` and the cap binds, the line turns about ``(dv*, f*)``: the force
+    at ``dv = 0`` changes so that the step ends on ``dv*`` and the force at ``dv = -qd`` stays within ``L``.
+    """
+    history = []
+    c = dt * ke + kd
+    for _ in range(steps):
+        u = -(ke * (q - target + dt * qd) + kd * qd)
+        f_free = (mass * u - c * dt * force) / (mass + dt * c)
+        if abs(u) <= limit and abs(f_free) <= limit:
+            slope, f0 = c, u
+        else:
+            f0 = float(np.clip(u, -limit, limit))
+            f_end = float(np.clip(f_free, -limit, limit))
+            dv_end = dt * (force + f_end) / mass
+            slope = 0.0 if f0 == f_end else float(np.clip((f0 - f_end) / dv_end, 0.0, c))
+            if qd != 0.0:
+                # The force where a contact would stop the DOF stays within the limit.
+                cap = (limit - np.sign(qd) * f0) / abs(qd)
+                if cap < slope:
+                    if dv_end * qd > 0.0:
+                        slope = float(np.clip((limit - np.sign(qd) * f_end) / (abs(qd) + abs(dv_end)), 0.0, c))
+                        f0 = f_end + slope * dv_end
+                    else:
+                        slope = cap
+        qd = qd + dt * (force + f0) / (mass + dt * slope)
+        q = q + dt * qd
+        history.append((q, qd))
+    return np.asarray(history)
+
+
+def _limited_slider(device, *, ke, kd, target, limit, mass=MASS, armature=ARMATURE):
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    body = builder.add_link(mass=mass, inertia=wp.mat33(np.eye(3)))
+    joint = builder.add_joint_prismatic(
+        -1,
+        body,
+        axis=newton.Axis.X,
+        target_ke=ke,
+        target_kd=kd,
+        target_q=target,
+        armature=armature,
+        effort_limit=limit,
+    )
+    builder.add_articulation([joint])
+    return builder.finalize(device=device)
+
+
+def _saturation_solver(model, saturation=None, **kwargs):
+    """Construct a solver, with the ``drive_effort_saturation`` kernel override when ``saturation`` is given."""
+    if saturation is None:
+        return SolverSteel(model, **kwargs)
+    with kernel_overrides({"drive_effort_saturation": saturation}):
+        return SolverSteel(model, **kwargs)
+
+
+def _augmented_trajectory(model, steps, dt, *, body_force=None, saturation=None, solver=None):
+    if solver is None:
+        solver = _saturation_solver(model, saturation)
+    state_0, state_1 = model.state(), model.state()
+    control = model.control()
+    history = []
+    for _ in range(steps):
+        if body_force is not None:
+            state_0.body_f.assign(body_force)
+        solver.step(state_0, state_1, control, None, dt)
+        state_0, state_1 = state_1, state_0
+        history.append((float(state_0.joint_q.numpy()[0]), float(state_0.joint_qd.numpy()[0])))
+    return np.asarray(history)
+
+
+def test_total_saturation_accelerates_at_limit_over_mass(test, device):
+    """Accelerate a saturated drive at ``limit / mass`` for every gain and step, unlike the explicit clamp."""
+    limit = 5.0
+    for ke, dt in itertools.product((1.0e3, 1.0e5, 1.0e7), (1.0 / 60.0, 1.0 / 240.0, 1.0 / 1000.0)):
+        with test.subTest(ke=ke, dt=dt):
+            model = _limited_slider(device, ke=ke, kd=0.0, target=100.0, limit=limit)
+            total = _augmented_trajectory(model, 3, dt, saturation="total")
+            np.testing.assert_allclose(total[:, 1] / (dt * np.arange(1, 4)), limit / (MASS + ARMATURE), rtol=1.0e-4)
+            explicit = _augmented_trajectory(model, 1, dt)
+            test.assertAlmostEqual(
+                explicit[0, 1], dt * limit / (MASS + ARMATURE + dt * dt * ke), delta=1.0e-6 * dt * limit / MASS
+            )
+
+
+def test_total_saturation_matches_the_clamped_implicit_reference(test, device):
+    """Follow the clamped implicit step through saturation, the exit from it and the hold on the target.
+
+    A drive at its limit cannot brake harder than the limit, so fine steps overshoot the target; the
+    reference does the same.
+    """
+    limit = 5.0
+    mass = MASS + ARMATURE
+    for ke, dt in itertools.product((1.0e3, 1.0e5, 1.0e7), (1.0 / 60.0, 1.0 / 240.0, 1.0 / 1000.0)):
+        kd = 2.0 * np.sqrt(ke * mass)
+        steps = int(0.5 / dt)
+        with test.subTest(ke=ke, dt=dt):
+            model = _limited_slider(device, ke=ke, kd=kd, target=0.05, limit=limit)
+            result = _augmented_trajectory(model, steps, dt, saturation="total")
+            reference = _clamped_implicit_drive_trajectory(
+                steps, dt=dt, mass=mass, ke=ke, kd=kd, target=0.05, limit=limit
+            )
+            np.testing.assert_allclose(result, reference, rtol=1.0e-3, atol=1.0e-5)
+
+
+def _welded_slider(device, masses, ke, kd, target, limit, *, parent_first):
+    """A driven slider carrying a chain of welded bodies; ``parent_first=False`` lists the joints child first."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    bodies = [builder.add_link(mass=m, inertia=wp.mat33(np.eye(3))) for m in masses]
+    offset = wp.transform(wp.vec3(0.1, 0.0, 0.0), wp.quat_identity())
+
+    def slider():
+        return builder.add_joint_prismatic(
+            -1, bodies[0], axis=newton.Axis.X, target_ke=ke, target_kd=kd, target_q=target, effort_limit=limit
+        )
+
+    def welds(order):
+        return [builder.add_joint_fixed(bodies[k - 1], bodies[k], parent_xform=offset) for k in order]
+
+    joints = [slider(), *welds((1, 2))] if parent_first else [*welds((2, 1)), slider()]
+    builder.add_articulation(joints)
+    return builder.finalize(device=device)
+
+
+def test_total_saturation_uses_the_subtree_mass_in_any_joint_order(test, device):
+    """Test saturation with the mass of the drive's whole subtree, for parent-first and other joint orders."""
+    # Light bodies and a stiff drive: the saturation test depends on the mass (the welded bodies are 43 % of it).
+    masses = (0.2, 0.1, 0.05)
+    ke, kd, limit, target, dt = 1.0e4, 0.0, 5.0, 0.05, 1.0 / 240.0
+    steps = 240
+    reference = _clamped_implicit_drive_trajectory(
+        steps, dt=dt, mass=sum(masses), ke=ke, kd=kd, target=target, limit=limit
+    )
+    for parent_first in (True, False):
+        with test.subTest(parent_first=parent_first):
+            model = _welded_slider(device, masses, ke, kd, target, limit, parent_first=parent_first)
+            test.assertEqual(model._fk_joint_order is None, parent_first)
+            result = _augmented_trajectory(model, steps, dt, saturation="total")
+            np.testing.assert_allclose(result, reference, rtol=1.0e-3, atol=1.0e-5)
+
+
+def test_total_saturation_bounds_the_reaction_to_an_external_load(test, device):
+    """Bound the complete augmented drive reaction by the effort limit under an external load."""
+    dt = 0.01
+    for limit, force in itertools.product((1.0, 2.0), (-10000.0, 10000.0)):
+        with test.subTest(limit=limit, force=force):
+            model = _limited_slider(device, ke=1.0e4, kd=0.0, target=0.0, limit=limit, mass=1.0, armature=0.0)
+            body_force = np.array([[force, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+            total = _augmented_trajectory(model, 1, dt, body_force=body_force, saturation="total")
+            reaction = total[0, 1] / dt - force
+            test.assertAlmostEqual(reaction, -np.sign(force) * limit, delta=1.0e-3 * abs(force))
+            explicit = _augmented_trajectory(model, 1, dt, body_force=body_force)
+            test.assertGreater(abs(explicit[0, 1] / dt - force), 100.0 * limit)
+
+
+def test_total_saturation_keeps_unsaturated_drives_bitwise(test, device):
+    """Leave drives far from their effort limit bit for bit unchanged, here a driven chain under gravity."""
+    model = _build_driven_chain(device, num_links=3, num_worlds=2)
+    results = []
+    for mode in ("explicit", "total"):
+        solver = _saturation_solver(model, mode, enable_joint_limits=False)
+        state_0, state_1 = model.state(), model.state()
+        control = model.control()
+        for _ in range(30):
+            solver.step(state_0, state_1, control, None, DT)
+            state_0, state_1 = state_1, state_0
+        results.append((state_0.joint_q.numpy().copy(), state_0.joint_qd.numpy().copy()))
+    np.testing.assert_array_equal(results[0][0], results[1][0])
+    np.testing.assert_array_equal(results[0][1], results[1][1])
+
+
+def test_total_saturation_releases_a_light_link_without_a_kick(test, device):
+    """End the step on the clamped implicit solution when a saturated drive pushes along the motion.
+
+    An external load just under the limit holds a 4 g slider while the saturated drive pulls it slowly toward
+    its target. When the load goes, the drive still starts saturated along the motion, but the free step leaves
+    saturation. A line through ``(0, f0)`` cannot then keep the force at a stop within ``L``, and a zero slope
+    would push with ``L`` through the whole step: ``dv = dt L / m`` = 2.6 m/s, 5.4 mm in one step.
+    """
+    mass, ke, kd, limit, dt = 0.004, 2.0e4, 300.0, 5.0, 1.0 / 480.0
+    model = _limited_slider(device, ke=ke, kd=kd, target=0.0, limit=limit, mass=mass, armature=0.0)
+    solver = _saturation_solver(model, "total")
+    state_0, state_1 = model.state(), model.state()
+    state_0.joint_q.assign(np.array([0.004], dtype=np.float32))
+    load = np.array([[0.999 * limit, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+    control = model.control()
+    history = []
+    for step in range(65):
+        state_0.body_f.assign(load if step < 25 else np.zeros_like(load))
+        solver.step(state_0, state_1, control, None, dt)
+        state_0, state_1 = state_1, state_0
+        history.append((float(state_0.joint_q.numpy()[0]), float(state_0.joint_qd.numpy()[0])))
+    history = np.asarray(history)
+    q0, qd0 = history[24]
+    c = dt * ke + kd
+    u = -(ke * (q0 + dt * qd0) + kd * qd0)
+    # The drive starts saturated along the motion and the free step leaves saturation.
+    test.assertLess(qd0, 0.0)
+    test.assertLess(u, -limit)
+    f_free = mass * u / (mass + dt * c)
+    test.assertLess(abs(f_free), limit)
+    np.testing.assert_allclose(history[25, 1], qd0 + dt * f_free / mass, rtol=1.0e-3)
+    # No release step moves the link by more than half a millimetre (a kick moves it by 5.4 mm).
+    test.assertLess(np.max(np.abs(np.diff(history[24:, 0]))), 5.0e-4)
+    test.assertLess(np.max(np.abs(history[25:, 1])), 0.25)
+
+
+def test_total_saturation_options_are_validated(test, device):
+    """Reject an unknown saturation mode and the total mode with a reused mass factorization."""
+    model = _limited_slider(device, ke=100.0, kd=1.0, target=0.0, limit=1.0)
+    with test.assertRaisesRegex(ValueError, "drive_effort_saturation must be"):
+        _saturation_solver(model, "bounded")
+    with test.assertRaisesRegex(ValueError, "requires update_mass_matrix_interval=1"):
+        _saturation_solver(model, "total", update_mass_matrix_interval=2)
+    test.assertNotIn("drive_effort_saturation", inspect.signature(SolverSteel.__init__).parameters)
+
+
+def test_total_saturation_is_read_once_at_construction(test, device):
+    """Keep the saturation mode the solver was constructed with after the override context ends."""
+    limit, ke, dt = 5.0, 1.0e5, 1.0 / 240.0
+    model = _limited_slider(device, ke=ke, kd=0.0, target=100.0, limit=limit)
+    with kernel_overrides({"drive_effort_saturation": "total"}):
+        solver_total = SolverSteel(model)
+    solver_default = SolverSteel(model)
+    total = _augmented_trajectory(model, 3, dt, solver=solver_total)
+    np.testing.assert_allclose(total[:, 1] / (dt * np.arange(1, 4)), limit / (MASS + ARMATURE), rtol=1.0e-4)
+    default = _augmented_trajectory(model, 1, dt, solver=solver_default)
+    # The solver constructed outside the context keeps the explicit clamp and its implicit mass.
+    test.assertAlmostEqual(
+        default[0, 1], dt * limit / (MASS + ARMATURE + dt * dt * ke), delta=1.0e-6 * dt * limit / MASS
+    )
+
+
+def test_total_saturation_captured_steps_match_eager_steps(test, device):
+    """Decide saturation on the device, so captured steps reproduce eager steps."""
+    model = _limited_slider(device, ke=1.0e6, kd=100.0, target=0.05, limit=5.0)
+    solver_eager = _saturation_solver(model, "total")
+    solver_graph = _saturation_solver(model, "total")
+    eager = [model.state(), model.state()]
+    graph_states = [model.state(), model.state()]
+    control = model.control()
+    with wp.ScopedCapture(device=device) as capture:
+        solver_graph.step(graph_states[0], graph_states[1], control, None, DT)
+        solver_graph.step(graph_states[1], graph_states[0], control, None, DT)
+    for _ in range(20):
+        solver_eager.step(eager[0], eager[1], control, None, DT)
+        solver_eager.step(eager[1], eager[0], control, None, DT)
+        wp.capture_launch(capture.graph)
+    np.testing.assert_allclose(graph_states[0].joint_q.numpy(), eager[0].joint_q.numpy(), rtol=1.0e-6, atol=1.0e-8)
+    np.testing.assert_allclose(graph_states[0].joint_qd.numpy(), eager[0].joint_qd.numpy(), rtol=1.0e-6, atol=1.0e-7)
+
+
+class TestSteelDriveSaturation(unittest.TestCase):
+    pass
+
+
+for _func in (
+    test_total_saturation_accelerates_at_limit_over_mass,
+    test_total_saturation_matches_the_clamped_implicit_reference,
+    test_total_saturation_uses_the_subtree_mass_in_any_joint_order,
+    test_total_saturation_bounds_the_reaction_to_an_external_load,
+    test_total_saturation_keeps_unsaturated_drives_bitwise,
+    test_total_saturation_releases_a_light_link_without_a_kick,
+    test_total_saturation_options_are_validated,
+    test_total_saturation_is_read_once_at_construction,
+):
+    add_function_test(TestSteelDriveSaturation, _func.__name__, _func, devices=all_devices)
+add_function_test(
+    TestSteelDriveSaturation,
+    "test_total_saturation_captured_steps_match_eager_steps",
+    test_total_saturation_captured_steps_match_eager_steps,
+    devices=devices,
+)
+
+
 _HAS_DRIVE_ROWS = "drive_mode" in inspect.signature(SolverSteel.__init__).parameters
 
 
@@ -2848,6 +3239,48 @@ class TestSteelJointFriction(unittest.TestCase):
                 else:
                     self.assertAlmostEqual(z, 0.0, delta=1.0e-5)
                 self.assertLess(abs(float(states[0].joint_qd.numpy()[0])), 1.0e-3)
+
+    def test_pinched_parent_holds_its_slider(self):
+        """Hold a slider whose parent two regularized contacts pinch, and slide it above breakaway at its speed."""
+        # Worlds: friction far above the load (two of them), and an effort past the friction against damping.
+        frictions, efforts, damping = (0.5, 5.0, 0.5), (0.0, 0.0, 0.6), 0.5
+        # Position-driven jaws engage the pinch blocks, which solve the grasp's contacts after each sweep.
+        cases = [
+            ("fixed", {}),
+            ("fixed", {"row_schedule": "phased"}),
+            ("fixed", {"articulated_contact_response": "propagation"}),
+            ("driven", {"pinch_blocks": True}),
+            ("driven", {"pinch_blocks": True, "row_schedule": "phased"}),
+            ("driven", {"pinch_blocks": True, "articulated_contact_response": "propagation"}),
+        ]
+        for jaws, route in cases:
+            with self.subTest(jaws=jaws, **route):
+                model = _pinched_slider_model(frictions, damping=damping, driven_jaws=jaws == "driven")
+                slides = np.arange(len(frictions)) * (model.joint_dof_count // len(frictions)) + 6
+                coords = np.arange(len(frictions)) * (model.joint_coord_count // len(frictions)) + 7
+                pipeline = newton.CollisionPipeline(model, broad_phase="nxn", include_static_kinematic_pairs=False)
+                contacts = pipeline.contacts()
+                solver = _friction_solver(model, contact_regularization=0.01, **route)
+                states, control = [model.state(), model.state()], model.control()
+                joint_f = control.joint_f.numpy()
+                joint_f[slides] = efforts
+                control.joint_f.assign(joint_f)
+                newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+                q = [states[0].joint_q.numpy()[coords]]
+                for step in range(200):
+                    pipeline.collide(states[0], contacts)
+                    solver.step(states[0], states[1], control, contacts, 0.001)
+                    states.reverse()
+                    if step in (99, 199):
+                        q.append(states[0].joint_q.numpy()[coords])
+                if route.get("pinch_blocks"):
+                    block = solver._immediate_block or solver._propagation_block
+                    self.assertEqual(int(block.any_block.numpy()[0]), 1)
+                np.testing.assert_allclose(q[2][:2] - q[0][:2], 0.0, atol=1.0e-7)
+                np.testing.assert_allclose(states[0].joint_qd.numpy()[slides[:2]], 0.0, atol=1.0e-5)
+                # The jittering sleeve moves the slider's speed by about 1 %; its mean over the last 100 ms is steadier.
+                speed = float(q[2][2] - q[1][2]) / 0.1
+                self.assertAlmostEqual(speed, (efforts[2] - frictions[2]) / damping, delta=4.0e-3)
 
     def test_heterogeneous_worlds_match_isolated_worlds(self):
         """Solve per-world friction rows in worlds with different DOF counts and coefficients."""
@@ -3657,6 +4090,55 @@ def _vertical_slider_model(*, mass, half, friction):
     return builder.finalize()
 
 
+def _pinched_slider_model(frictions, *, damping, driven_jaws=False):
+    """A free sleeve held up by two jaws that overlap it, with a contact-free tray on a slider along +x.
+
+    The jaws are kinematic bodies, or with ``driven_jaws`` 1 kg links that position drives push into the sleeve."""
+    builder = newton.ModelBuilder()
+    massless = newton.ModelBuilder.ShapeConfig(density=0.0)
+    for friction in frictions:
+        world = newton.ModelBuilder()
+        sleeve = world.add_link(mass=0.004, inertia=wp.mat33(np.diag([8.0e-7, 1.0e-6, 1.4e-6])))
+        tray = world.add_link(
+            com=wp.vec3(0.0007, 0.0, 0.0047), mass=0.008, inertia=wp.mat33(np.diag([9.0e-7, 1.9e-6, 2.6e-6]))
+        )
+        root = world.add_joint_free(sleeve)
+        start = world.joint_q_start[root]
+        world.joint_q[start : start + 7] = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+        world.add_shape_box(sleeve, hx=0.026, hy=0.018, hz=0.008, cfg=massless)
+        slide = world.add_joint_prismatic(
+            sleeve,
+            tray,
+            axis=(1.0, 0.0, 0.0),
+            friction=friction,
+            armature=0.0,
+            target_kd=damping,
+            actuator_mode=newton.JointTargetMode.VELOCITY,
+        )
+        world.add_articulation([root, slide])
+        for side in (-1.0, 1.0):
+            # Each jaw overlaps the sleeve by 0.3 mm (a driven jaw starts at contact).
+            if driven_jaws:
+                jaw = world.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 1.0e-3))
+                joint = world.add_joint_prismatic(
+                    -1,
+                    jaw,
+                    parent_xform=wp.transform((0.0, side * 0.022, 1.0), wp.quat_identity()),
+                    axis=(0.0, 1.0, 0.0),
+                    target_q=-side * 3.0e-4,
+                    target_ke=2.0e4,
+                    target_kd=200.0,
+                    actuator_mode=newton.JointTargetMode.POSITION_VELOCITY,
+                )
+                world.add_articulation([joint])
+            else:
+                pose = wp.transform((0.0, side * 0.0217, 1.0), wp.quat_identity())
+                jaw = world.add_body(xform=pose, mass=1.0, inertia=wp.mat33(np.eye(3) * 1.0e-3), is_kinematic=True)
+            world.add_shape_box(jaw, hx=0.008, hy=0.004, hz=0.006, cfg=massless)
+        builder.add_world(world)
+    return builder.finalize()
+
+
 def _pendulum_model(*, friction, mass=1.0, offset=0.3, inertia=0.01, fixed_base=False):
     """Hinge about +y with the center of mass on the link's +x axis, optionally below a fixed base link."""
     builder = newton.ModelBuilder()
@@ -3911,7 +4393,32 @@ def test_distance_joint_max_holds_a_falling_weight(test, device):
             test.assertLess(distances.max(), 0.4 + 1.0e-3)
             test.assertGreater(distances.max(), 0.4 - 1.0e-3)
     # Joint limits are opt-in for DISTANCE joints as for every other joint.
-    test.assertGreater(_tether_distances(model, body, 240)[-1], 1.0)
+    with test.assertWarnsRegex(newton.NewtonWarning, IGNORED_JOINT_LIMITS_WARNING):
+        test.assertGreater(_tether_distances(model, body, 240)[-1], 1.0)
+
+
+def test_ignored_limits_warning_counts_root_distance_bounds(test, device):
+    """Count a root DISTANCE joint whose bounds ``enable_joint_limits=True`` enforces in the ignored-limits warning."""
+    for lower, upper, kinematic, count in (
+        (0.1, 1.0, False, 1),
+        (-1.0, 0.0, False, 1),
+        (0.1, -1.0, False, 1),
+        (-1.0, -1.0, False, 0),
+        (0.0, MAXVAL, False, 0),
+        (0.1, 1.0, True, 0),
+    ):
+        with test.subTest(lower=lower, upper=upper, kinematic=kinematic):
+            builder = _tether_builder(start=(0.3, 0.0, 1.0), lower=lower, upper=upper, gravity=False)
+            if kinematic:
+                builder.body_flags[0] = int(BodyFlags.KINEMATIC)
+            model = builder.finalize(device=device)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                SolverSteel(model)
+            ignored = [str(w.message) for w in caught if IGNORED_JOINT_LIMITS_WARNING in str(w.message)]
+            test.assertEqual(len(ignored), min(count, 1), ignored)
+            if count:
+                test.assertIn(f"of {count} joint DOF(s)", ignored[0])
 
 
 def test_distance_joint_min_holds_an_approaching_weight(test, device):
@@ -4479,6 +4986,10 @@ class TestSteelDistanceJointLimits(unittest.TestCase):
 
 for _name, _func in (
     ("test_distance_joint_max_holds_a_falling_weight", test_distance_joint_max_holds_a_falling_weight),
+    (
+        "test_ignored_limits_warning_counts_root_distance_bounds",
+        test_ignored_limits_warning_counts_root_distance_bounds,
+    ),
     ("test_distance_joint_min_holds_an_approaching_weight", test_distance_joint_min_holds_an_approaching_weight),
     ("test_taut_distance_joint_swings_like_a_pendulum", test_taut_distance_joint_swings_like_a_pendulum),
     ("test_distance_joint_below_a_link_is_rejected", test_distance_joint_below_a_link_is_rejected),

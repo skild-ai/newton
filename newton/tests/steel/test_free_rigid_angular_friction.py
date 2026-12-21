@@ -3039,7 +3039,7 @@ def test_parent_wrench_reads_only_the_contact_row_family(test, device):
                 *dense,
                 2.0,
             ],
-            outputs=[wrench],
+            outputs=[wrench, None],
             device=device,
         )
         np.testing.assert_allclose(
