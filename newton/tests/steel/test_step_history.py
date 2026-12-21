@@ -4,6 +4,7 @@
 import hashlib
 import itertools
 import unittest
+import warnings
 
 import numpy as np
 import warp as wp
@@ -148,7 +149,12 @@ class _Sim:
             if pipeline_options is not None
             else None
         )
-        with kernel_overrides(overrides or {}):
+        # Scenes that leave joint limits unset ignore them, and colored on CPU replays the serial sweep.
+        solver_options = {"enable_joint_limits": False, **solver_options}
+        with kernel_overrides(overrides or {}), warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore", message="SolverSteel: solve_mode='colored' runs", category=newton.NewtonWarning
+            )
             self.solver = SolverSteel(model, deterministic=RUN_TO_RUN, **solver_options)
         self.contacts = self.pipeline.contacts() if self.pipeline is not None else None
         self.states = [model.state(), model.state()]
@@ -563,7 +569,10 @@ def test_masked_restore_maps_global_closures(test, device):
     model = _four_bars(device, global_four_bar=True)
     # Swing every mechanism so its closure impulses change from step to step.
     model.joint_qd.assign(np.full(model.joint_dof_count, 1.5, dtype=np.float32))
-    sim = _Sim(model, {"articulated_contact_response": "propagation", "friction_anchor_beta": 0.0}, None)
+    with warnings.catch_warnings():
+        # The scene has no collision pipeline, so no cross-world contact reaches the global four-bar.
+        warnings.filterwarnings("ignore", message=r"SolverSteel: global \(world -1\)", category=newton.NewtonWarning)
+        sim = _Sim(model, {"articulated_contact_response": "propagation", "friction_anchor_beta": 0.0}, None)
     sim.run(10)
     history = sim.solver.step_history()
     sim.solver.save_step_history(history)
