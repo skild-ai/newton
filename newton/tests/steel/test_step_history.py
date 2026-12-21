@@ -416,7 +416,10 @@ def test_restore_replays_virtual_memory_patches(test, device):
         "virtual_memory_row_block": 32,
     }
     options = {**WARM, "free_body_constraint_max": 512, "virtual_memory_buffers": True, "virtual_memory_growth": "sync"}
-    sim = _Sim(model, options, {"contact_matching": "latest", "rigid_contact_max": 400000}, overrides=overrides)
+    with warnings.catch_warnings():
+        # Patch virtual memory is the subject; the matrix-free rows of this small scene stay dense.
+        warnings.filterwarnings("ignore", message="SolverSteel matrix-free VMM buffers", category=newton.NewtonWarning)
+        sim = _Sim(model, options, {"contact_matching": "latest", "rigid_contact_max": 400000}, overrides=overrides)
     patches = sim.solver._friction_patches
     test.assertTrue(sim.solver.virtual_memory_stats()["patch_vmm_enabled"])
     test.assertLess(patches._active_capacity, patches.capacity)
