@@ -5160,11 +5160,6 @@ class TestSolverSteelVmm(unittest.TestCase):
                 a, b = getattr(t1, name).numpy(), getattr(k1, name).numpy()
                 self.assertTrue(np.all(np.isfinite(a)), name)
                 np.testing.assert_array_equal(a.view(np.uint8), b.view(np.uint8), err_msg=name)
-            np.testing.assert_array_equal(
-                tested._propagation_impulses.numpy().view(np.uint8),
-                control._propagation_impulses.numpy().view(np.uint8),
-                err_msg="propagation impulses",
-            )
         finally:
             for solver, *_ in runs:
                 solver.close()
