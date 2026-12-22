@@ -73,6 +73,46 @@ def _assert_no_mf_fallback_warning(test: unittest.TestCase):
     test.assertEqual(messages, [])
 
 
+def _build_prop_only_scene(worlds: int, device):
+    """Build one prismatic link and six free boxes per world on a ground plane."""
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.5)
+    tmpl = newton.ModelBuilder()
+    SolverSteel.register_custom_attributes(tmpl)
+    l0 = tmpl.add_link(xform=wp.transform((0.0, 0.0, 0.05), wp.quat_identity()))
+    tmpl.add_shape_box(l0, hx=0.05, hy=0.05, hz=0.05, cfg=cfg)
+    j0 = tmpl.add_joint_prismatic(-1, l0, axis=(0.0, 0.0, 1.0))
+    tmpl.add_articulation([j0])
+    for i in range(6):
+        fb = tmpl.add_body(xform=wp.transform((0.25 * (i + 1), 0.0, 0.049), wp.quat_identity()))
+        tmpl.add_shape_box(fb, hx=0.05, hy=0.05, hz=0.05, cfg=cfg)
+    tmpl.add_ground_plane(cfg=cfg)
+    b = newton.ModelBuilder()
+    SolverSteel.register_custom_attributes(b)
+    b.replicate(tmpl, copy_count=worlds, spacing=(3.0, 3.0, 0.0))
+    return b.finalize(device=device)
+
+
+@wp.kernel(enable_backward=False)
+def _count_nonzero_rows_past_count(
+    count: wp.array[int],
+    impulses: wp.array2d[float],
+    J_a: wp.array3d[float],
+    J_b: wp.array3d[float],
+    MiJt_a: wp.array3d[float],
+    MiJt_b: wp.array3d[float],
+    nonzero_rows: wp.array[int],
+):
+    world, row = wp.tid()
+    if row < count[world]:
+        return
+    total = wp.abs(impulses[world, row])
+    for k in range(6):
+        total += wp.abs(J_a[world, row, k]) + wp.abs(J_b[world, row, k])
+        total += wp.abs(MiJt_a[world, row, k]) + wp.abs(MiJt_b[world, row, k])
+    if total != 0.0:
+        wp.atomic_add(nonzero_rows, 0, 1)
+
+
 def _build_box_stack_scene(
     worlds: int,
     *,
@@ -4815,22 +4855,7 @@ class TestSolverSteelVmm(unittest.TestCase):
 
         # Single articulation + 16 free boxes on ground -> _J_world is aliased (dense VMM off), patches off,
         # MF off (propagation active), leaving propagation as the SOLE active VMM pool.
-        worlds = 128
-        cfg = newton.ModelBuilder.ShapeConfig(mu=0.5)
-        tmpl = newton.ModelBuilder()
-        SolverSteel.register_custom_attributes(tmpl)
-        l0 = tmpl.add_link(xform=wp.transform((0.0, 0.0, 0.05), wp.quat_identity()))
-        tmpl.add_shape_box(l0, hx=0.05, hy=0.05, hz=0.05, cfg=cfg)
-        j0 = tmpl.add_joint_prismatic(-1, l0, axis=(0.0, 0.0, 1.0))
-        tmpl.add_articulation([j0])
-        for i in range(6):
-            fb = tmpl.add_body(xform=wp.transform((0.25 * (i + 1), 0.0, 0.049), wp.quat_identity()))
-            tmpl.add_shape_box(fb, hx=0.05, hy=0.05, hz=0.05, cfg=cfg)
-        tmpl.add_ground_plane(cfg=cfg)
-        b = newton.ModelBuilder()
-        SolverSteel.register_custom_attributes(b)
-        b.replicate(tmpl, copy_count=worlds, spacing=(3.0, 3.0, 0.0))
-        model = b.finalize(device=self.device)
+        model = _build_prop_only_scene(128, self.device)
         pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
         contacts = pipe.contacts()
 
@@ -5017,6 +5042,132 @@ class TestSolverSteelVmm(unittest.TestCase):
                     )
         self.assertEqual(len(created), 2)
         self.assertTrue(all(buf._closed for buf in created))
+
+    def test_vmm_prop_replay_after_growth_clears_grown_rows(self):
+        """4B-P2: a graph captured before propagation VMM growth clears every row a grown eager step filled."""
+        model = _build_prop_only_scene(128, self.device)
+        pipe = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
+        ctrl = model.control()
+        dt = 1.0 / 240.0
+        common = {
+            "articulated_contact_response": "propagation",
+            "solve_mode": "colored",
+            "articulation_constraint_max": 32,
+            "free_body_constraint_max": 1504,
+            "friction_anchor_beta": 0.0,
+            "iterations": 4,
+            "velocity_iterations": 0,
+            "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+            "warn_constraint_overflow": False,
+            "virtual_memory_buffers": True,
+            "virtual_memory_growth": "auto",
+            "virtual_memory_initial_rows": 32,
+            "virtual_memory_min_worlds": 0,
+        }
+
+        def _clear_rows(solver):
+            wp.launch(
+                steel_kernels.clear_propagation_rows,
+                dim=(solver._world_count, solver._propagation_max_constraints),
+                inputs=[solver._propagation_constraint_count, solver._propagation_max_constraints],
+                outputs=[
+                    solver._propagation_impulses,
+                    solver._propagation_J_a,
+                    solver._propagation_J_b,
+                    solver._propagation_MiJt_a,
+                    solver._propagation_MiJt_b,
+                    solver._propagation_row_contact,
+                ],
+                device=self.device,
+            )
+
+        def _nonzero_rows_past_count(solver) -> int:
+            nonzero_rows = wp.zeros(1, dtype=wp.int32, device=self.device)
+            wp.launch(
+                _count_nonzero_rows_past_count,
+                dim=(solver._world_count, solver._vmm_mapped_prop_rows),
+                inputs=[
+                    solver._propagation_constraint_count,
+                    solver._propagation_impulses,
+                    solver._propagation_J_a,
+                    solver._propagation_J_b,
+                    solver._propagation_MiJt_a,
+                    solver._propagation_MiJt_b,
+                ],
+                outputs=[nonzero_rows],
+                device=self.device,
+            )
+            return int(nonzero_rows.numpy()[0])
+
+        # Load every kernel of this configuration before capturing on fresh solvers.
+        with _assert_no_mf_fallback_warning(self):
+            warm = _make_vmm_solver(model, **common)
+        try:
+            s0, s1 = model.state(), model.state()
+            newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+            c_warm = pipe.contacts()
+            pipe.collide(s0, c_warm)
+            warm.step(s0, s1, ctrl, c_warm, dt)
+            wp.synchronize()
+        finally:
+            warm.close()
+
+        # The tested solver keeps whatever the replay leaves; the control solver clears the grown rows first.
+        runs = []
+        try:
+            for _ in range(2):
+                with _assert_no_mf_fallback_warning(self):
+                    solver = _make_vmm_solver(model, **common)
+                s0, s1 = model.state(), model.state()
+                newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+                contacts = pipe.contacts()
+                pipe.collide(s0, contacts)
+                runs.append((solver, s0, s1, contacts))
+            graphs = []
+            for solver, s0, s1, contacts in runs:
+                self.assertTrue(solver.virtual_memory_stats()["prop_vmm_enabled"])
+                with wp.ScopedCapture() as cap:
+                    solver.step(s0, s1, ctrl, contacts, dt)
+                graphs.append(cap.graph)
+                wp.capture_launch(cap.graph)
+                wp.synchronize()
+                self.assertEqual(solver._vmm_mapped_prop_rows, 32)
+                solver.step(s0, s1, ctrl, contacts, dt)
+                wp.synchronize()
+                self.assertGreater(solver._vmm_mapped_prop_rows, 32)
+                self.assertGreater(int(np.max(solver._propagation_constraint_count.numpy())), 32)
+            (tested, t0, t1, c_tested), (control, k0, k1, c_control) = runs
+            _clear_rows(control)
+            for graph in graphs:
+                wp.capture_launch(graph)
+            wp.synchronize()
+            for solver, *_ in runs:
+                self.assertLessEqual(int(np.max(solver._propagation_constraint_count.numpy())), 32)
+            self.assertEqual(_nonzero_rows_past_count(control), 0)
+            stale_rows = _nonzero_rows_past_count(tested)
+
+            tested.step(t0, t1, ctrl, c_tested, dt)
+            control.step(k0, k1, ctrl, c_control, dt)
+            wp.synchronize()
+            next_step_matches = all(
+                np.array_equal(getattr(t1, name).numpy().view(np.uint8), getattr(k1, name).numpy().view(np.uint8))
+                for name in ("body_q", "body_qd")
+            )
+            self.assertEqual(
+                stale_rows, 0, f"replay left nonzero rows past the count; next step matches: {next_step_matches}"
+            )
+            for name in ("body_q", "body_qd"):
+                a, b = getattr(t1, name).numpy(), getattr(k1, name).numpy()
+                self.assertTrue(np.all(np.isfinite(a)), name)
+                np.testing.assert_array_equal(a.view(np.uint8), b.view(np.uint8), err_msg=name)
+            np.testing.assert_array_equal(
+                tested._propagation_impulses.numpy().view(np.uint8),
+                control._propagation_impulses.numpy().view(np.uint8),
+                err_msg="propagation impulses",
+            )
+        finally:
+            for solver, *_ in runs:
+                solver.close()
 
     def test_vmm_prop_whole_group_rejection_connects_and_status(self):
         """4B-P2: 0-row/3-row/overflowing worlds, connect-only eager & overflow, unit_max<rows exclusion, and hard vs mapping status."""

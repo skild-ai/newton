@@ -20069,12 +20069,12 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._contact_response_count.zero_()
         self._propagation_first_rejected_slot.fill_(_ROW_SLOT_UNBOUNDED)
         if self._propagation_active:
-            # Only the previous step's rows can hold values: zero those instead of the whole capacity.
-            clear_rows = self._vmm_mapped_prop_rows if self._vmm_prop_enabled else self._propagation_max_constraints
+            # Only the previous step's rows can hold values: zero those instead of the whole capacity. The launch
+            # spans the full capacity so a graph captured before VMM growth still clears rows mapped after it.
             wp.launch(
                 clear_propagation_rows,
-                dim=(self._world_count, clear_rows),
-                inputs=[self._propagation_constraint_count, clear_rows],
+                dim=(self._world_count, self._propagation_max_constraints),
+                inputs=[self._propagation_constraint_count, self._propagation_max_constraints],
                 outputs=[
                     self._propagation_impulses,
                     self._propagation_J_a,
