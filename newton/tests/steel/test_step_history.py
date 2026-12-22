@@ -759,7 +759,11 @@ def test_history_holds_every_carried_buffer(test, device):
         )
     kernel_options = {
         "sparse_mass_interval": {"sparse_mass_matrix": True},
-        "sparse_closure_mass_interval": {"closure_direct_factor": "sparse", "closure_direct_eps": 1.0e-3},
+        "sparse_closure_mass_interval": {
+            "closure_direct_factor": "sparse",
+            "closure_direct_contacts": "elim",
+            "closure_direct_eps": 1.0e-3,
+        },
     }
     for name, (model, options, pipeline_options, sentinel) in configs.items():
         with test.subTest(name):
