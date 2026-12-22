@@ -3321,10 +3321,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 unless ``iterations`` and ``velocity_iterations`` are both 0.
             free_body_constraint_max: Capacity of free-body rows per world: free-body contact rows
                 and free-body velocity-limit rows. Under the ``"propagation"`` response free-body
-                contacts use the propagation rows, so
-                it sizes only the velocity-limit rows. Rows beyond it are dropped and reported, see
-                :attr:`constraint_overflow`. ``None`` (default) sizes it at construction for the busiest
-                world: three rows (six with free-body rolling and spin friction) per contact of the
+                contacts use the propagation rows, so it sizes only the velocity-limit rows, and the solver
+                allocates at most twelve of them per free body of the busiest world, the most the limits can
+                take. Rows beyond it are dropped and reported, see :attr:`constraint_overflow`. ``None``
+                (default) sizes it at construction for the busiest world: three rows (six with free-body
+                rolling and spin friction) per contact of the
                 collision pipeline's per-world estimate over the shape pairs whose bodies are free, static
                 or without response DOFs, at most the pipeline's contact capacity, plus twelve rows per
                 free body with velocity limits. The result is at least 512 and at most 1024: every world
@@ -5226,12 +5227,20 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._mf_rows_possible = bool(
             self._has_free_rigid_bodies and (not self._propagation_active or self._has_rigid_body_velocity_limits)
         )
+        # The propagation response leaves the free-body rows to velocity limits, at most two per axis of a free body.
+        self._mf_row_capacity = self._free_body_constraint_max
+        if (
+            self._mf_rows_possible
+            and not self._mf_contact_rows_possible
+            and self._kernel_overrides.get("exact_free_body_rows", True)
+        ):
+            self._mf_row_capacity = min(self._mf_row_capacity, 12 * self._max_free_rigid_bodies_per_world)
         # The response setups below allocate sparse rows; the free-body rows must fit before they do.
         _check_int32_index_range(
             worlds=self._world_count,
             dense_rows=0,
             world_dofs=0,
-            free_body_rows=self._free_body_constraint_max if self._mf_rows_possible else 1,
+            free_body_rows=self._mf_row_capacity if self._mf_rows_possible else 1,
         )
         self._articulation_constraint_max = self._requested_dense_max_constraints
         if self._response_provider is not None and self._connect_count:
@@ -9750,7 +9759,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         """
         self._local_solve_max_rows = min(_LOCAL_SOLVE_MAX_ROWS, self._articulation_constraint_max)
         self._local_residual_max_rows = min(_LOCAL_RESIDUAL_MAX_ROWS, self._articulation_constraint_max)
-        self._local_residual_mf_max_rows = min(_LOCAL_RESIDUAL_MF_MAX_ROWS, self._free_body_constraint_max)
+        self._local_residual_mf_max_rows = min(_LOCAL_RESIDUAL_MF_MAX_ROWS, self._mf_row_capacity)
         local_shared_limit = int(getattr(model.device, "max_shared_memory_per_block", 0))
         sm_count = int(getattr(model.device, "sm_count", 0) or 1)
         local_contact_batch = self._world_count <= _LOCAL_CONTACT_WORLDS_PER_SM * sm_count
@@ -10164,7 +10173,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._world_count * self._articulation_constraint_max * max_support > _INT32_INDEX_MAX:
             return
 
-        mf_capacity = self._free_body_constraint_max if self._has_free_rigid_bodies else 0
+        mf_capacity = self._mf_row_capacity if self._has_free_rigid_bodies else 0
         free_count_bytes = self._articulation_constraint_max if self._has_free_rigid_bodies else 0
         per_world_solve_bytes = (
             4 * self._max_world_dofs + 13 * self._articulation_constraint_max + free_count_bytes + 8 * mf_capacity
@@ -10659,7 +10668,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             ),
             dense_gather_dofs=max((n * size for size, n in self._n_arts_by_size.items()), default=0) if gather else 0,
             sparse_diagonal=self._sparse_diagonal_contact_solve,
-            free_body_rows=self._free_body_constraint_max if self._mf_rows_possible else 1,
+            free_body_rows=self._mf_row_capacity if self._mf_rows_possible else 1,
             free_body_warmstart_bodies=(
                 max(self._max_free_rigid_bodies_per_world, 1)
                 if (self._contact_warmstart and self._mf_rows_possible)
@@ -11290,7 +11299,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         """
         device = model.device
         worlds = self._world_count
-        rows = self._free_body_constraint_max if self._mf_rows_possible else 1
+        rows = self._mf_row_capacity if self._mf_rows_possible else 1
         self._mf_constraint_count = wp.zeros((worlds,), dtype=wp.int32, device=device)
         self._mf_slot_counter = wp.zeros((worlds,), dtype=wp.int32, device=device)
         self._mf_first_rejected_slot = wp.full((worlds,), _ROW_SLOT_UNBOUNDED, dtype=wp.int32, device=device)
@@ -11502,7 +11511,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             "mf_virtual_bytes": mf_virt,
             "mf_resident_bytes": mf_res,
             "mapped_mf_rows": int(self._vmm_mapped_mf_rows),
-            "max_mf_rows": int(self._free_body_constraint_max),
+            "max_mf_rows": int(self._mf_row_capacity),
             "dense_vmm_enabled": bool(self._vmm_dense_enabled),
             "dense_virtual_bytes": d_virt,
             "dense_resident_bytes": d_res,
@@ -11572,11 +11581,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._vmm_mapping_generation = getattr(self, "_vmm_mapping_generation", 0) + 1
         if not self._vmm_mf_enabled or self._vmm_mf_group is None:
             return delta
-        target = self._free_body_constraint_max if full else int(mf_rows or 0)
-        target = min(self._free_body_constraint_max, target)
+        target = self._mf_row_capacity if full else int(mf_rows or 0)
+        target = min(self._mf_row_capacity, target)
         if target <= self._vmm_mapped_mf_rows:
             return delta
-        aligned = min(self._free_body_constraint_max, ((target + block - 1) // block) * block)
+        aligned = min(self._mf_row_capacity, ((target + block - 1) // block) * block)
         delta += self._vmm_mf_group.ensure_mapped_elements(
             self._world_count * aligned, stream=stream, consumer_streams=consumers
         )
@@ -11607,15 +11616,15 @@ class SolverSteel(SolverBase, CouplingInterface):
                 )
             if sticky > self._vmm_mf_peak_demand:
                 self._vmm_mf_peak_demand = int(sticky)
-            if self._vmm_mapped_mf_rows < self._free_body_constraint_max:
+            if self._vmm_mapped_mf_rows < self._mf_row_capacity:
                 basis = self._vmm_mf_peak_demand if apply_margin_to_peak else sticky
                 if apply_margin_to_peak:
-                    desired = min(self._free_body_constraint_max, int(math.ceil(basis * margin_factor)))
+                    desired = min(self._mf_row_capacity, int(math.ceil(basis * margin_factor)))
                     if desired > self._vmm_mapped_mf_rows:
                         mf_target = desired
                         mf_had_sticky = sticky > 0
                 elif sticky > self._vmm_mapped_mf_rows:
-                    mf_target = min(self._free_body_constraint_max, int(math.ceil(sticky * margin_factor)))
+                    mf_target = min(self._mf_row_capacity, int(math.ceil(sticky * margin_factor)))
                     mf_had_sticky = True
 
         if self._vmm_dense_enabled:
@@ -11695,7 +11704,7 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         fp = self._friction_patches
         return {
-            "mf": _entry(self._vmm_mapped_mf_rows, self._vmm_mf_peak_demand, self._free_body_constraint_max),
+            "mf": _entry(self._vmm_mapped_mf_rows, self._vmm_mf_peak_demand, self._mf_row_capacity),
             "dense": _entry(
                 self._vmm_mapped_dense_rows, self._vmm_dense_peak_demand, self._articulation_constraint_max
             ),
@@ -11763,7 +11772,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         """Eager sync growth: reduce exact MF and dense row demand in one batched readback and grow synchronously."""
         if self._vmm_step_clamped or self._virtual_memory_growth == "next_step":
             return
-        need_mf = self._vmm_mf_enabled and self._vmm_mapped_mf_rows < self._free_body_constraint_max
+        need_mf = self._vmm_mf_enabled and self._vmm_mapped_mf_rows < self._mf_row_capacity
         need_dense = self._vmm_dense_enabled and self._vmm_mapped_dense_rows < self._articulation_constraint_max
         if not need_mf and not need_dense:
             return
@@ -11775,7 +11784,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 inputs=[
                     mf_slot_counter if need_mf else self._slot_counter,
                     self._vmm_mf_vlim_extra if need_mf else self._slot_counter,
-                    self._free_body_constraint_max if need_mf else 0,
+                    self._mf_row_capacity if need_mf else 0,
                     self._slot_counter,
                     self._articulation_constraint_max,
                 ],
@@ -11798,7 +11807,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             wp.launch(
                 vmm_reduce_mf_demand,
                 dim=self._world_count,
-                inputs=[mf_slot_counter, self._vmm_mf_vlim_extra, self._free_body_constraint_max],
+                inputs=[mf_slot_counter, self._vmm_mf_vlim_extra, self._mf_row_capacity],
                 outputs=[self._vmm_mf_demand],
                 device=self.model.device,
             )
@@ -13375,7 +13384,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._vmm_step_capturing = capturing
         if capturing and self._virtual_memory_growth == "sync":
             if (
-                (self._vmm_mf_enabled and self._vmm_mapped_mf_rows < self._free_body_constraint_max)
+                (self._vmm_mf_enabled and self._vmm_mapped_mf_rows < self._mf_row_capacity)
                 or (self._vmm_dense_enabled and self._vmm_mapped_dense_rows < self._articulation_constraint_max)
                 or fp_vmm_partial
             ):
@@ -13914,7 +13923,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._mf_constraint_count,
                 self._mf_slot_counter,
                 self._row_dropped_mf,
-                self._free_body_constraint_max if self._mf_rows_possible else 0,
+                self._mf_row_capacity if self._mf_rows_possible else 0,
             ),
         ]
         if self._propagation_active:
@@ -14244,7 +14253,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._mf_rows_possible:
             wp.launch(
                 compute_mf_velocity_rhs,
-                dim=self._world_count * self._free_body_constraint_max,
+                dim=self._world_count * self._mf_row_capacity,
                 inputs=[
                     self._mf_constraint_count,
                     self._mf_dof_a,
@@ -14260,7 +14269,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     dt,
                     self._v_out_snap,
                     self._v_hat,
-                    self._free_body_constraint_max,
+                    self._mf_row_capacity,
                 ],
                 outputs=[self._mf_rhs_unbiased],
                 device=model.device,
@@ -14511,14 +14520,14 @@ class SolverSteel(SolverBase, CouplingInterface):
             if self._mf_rows_possible:
                 wp.launch(
                     compute_mf_world_dof_offsets,
-                    dim=self._world_count * self._free_body_constraint_max,
+                    dim=self._world_count * self._mf_row_capacity,
                     inputs=[
                         self._mf_constraint_count,
                         self._mf_body_a,
                         self._mf_body_b,
                         self._body_to_articulation,
                         self._articulation_world_dof_offset,
-                        self._free_body_constraint_max,
+                        self._mf_row_capacity,
                     ],
                     outputs=[self._mf_dof_a, self._mf_dof_b],
                     device=model.device,
@@ -17062,7 +17071,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._mf_row_type,
                 self._mf_row_parent,
                 self._mf_row_mu,
-                self._free_body_constraint_max,
+                self._mf_row_capacity,
                 self._mf_impulses,
             )
         prev_slot, prev_impulses, prev_type, prev_parent, count, row_type, row_parent, row_mu, capacity, impulses = (
@@ -17268,7 +17277,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._contact_slots_needed,
                 segment_count,
                 self._articulation_constraint_max if dense_cap is None else dense_cap,
-                self._free_body_constraint_max if mf_cap is None else mf_cap,
+                self._mf_row_capacity if mf_cap is None else mf_cap,
                 self._propagation_max_constraints,
                 self._slot_counter,
                 mf_slot_counter,
@@ -17774,9 +17783,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._sparse_diagonal_row_dof.fill_(-1)
 
         mf_cap = (
-            self._vmm_mapped_mf_rows
-            if (self._vmm_mf_enabled and self._vmm_step_clamped)
-            else self._free_body_constraint_max
+            self._vmm_mapped_mf_rows if (self._vmm_mf_enabled and self._vmm_step_clamped) else self._mf_row_capacity
         )
         if contacts is not None and contacts.rigid_contact_max > 0:
             recovery = contacts._mesh_recovery_contacts
@@ -18241,7 +18248,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if (
             mf_active
             and self._vmm_mf_enabled
-            and (self._vmm_step_clamped or self._vmm_mapped_mf_rows >= self._free_body_constraint_max)
+            and (self._vmm_step_clamped or self._vmm_mapped_mf_rows >= self._mf_row_capacity)
         ):
             wp.launch(
                 vmm_record_mf_overflow,
@@ -18250,7 +18257,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._mf_slot_counter,
                     self._row_dropped_mf,
                     mf_cap,
-                    self._free_body_constraint_max,
+                    self._mf_row_capacity,
                 ],
                 outputs=[self._vmm_mf_sticky_demand, self._vmm_mf_sticky_overflow],
                 device=model.device,
@@ -18310,7 +18317,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 contacts._reduction_overflow if contacts is not None else self._dummy_contact_count,
                 self._articulation_constraint_max,
                 max_constraints,
-                self._free_body_constraint_max,
+                self._mf_row_capacity,
                 mf_cap,
                 self._propagation_max_constraints,
                 contacts.rigid_contact_max if contacts is not None else 0,
@@ -18334,7 +18341,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._articulation_constraint_max,
                     mf_slot_counter,
                     self._row_dropped_mf,
-                    self._free_body_constraint_max,
+                    self._mf_row_capacity,
                     int(mf_active),
                     self._propagation_slot_counter,
                     self._row_dropped_propagation,
@@ -18673,10 +18680,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Rows are built in world axes; express them in each free body's FREE-joint anchor frame.
         wp.launch(
             rotate_mf_rows_to_free_root_anchor,
-            dim=self._world_count * self._free_body_constraint_max,
+            dim=self._world_count * self._mf_row_capacity,
             inputs=[
                 self._mf_constraint_count,
-                self._free_body_constraint_max,
+                self._mf_row_capacity,
                 self._body_to_articulation,
                 self._free_root_anchor,
                 self._mf_body_a,
@@ -18689,7 +18696,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._mf_eff_mass_inv.zero_()
         wp.launch(
             compute_mf_effective_mass_and_rhs,
-            dim=self._world_count * self._free_body_constraint_max,
+            dim=self._world_count * self._mf_row_capacity,
             inputs=[
                 self._mf_constraint_count,
                 self._mf_body_a,
@@ -18711,7 +18718,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._contact_w,
                 dt,
                 self._contact_speculative_scale,
-                self._free_body_constraint_max,
+                self._mf_row_capacity,
             ],
             outputs=[self._mf_eff_mass_inv, self._mf_MiJt_a, self._mf_MiJt_b, self._mf_rhs, self._mf_row_w],
             device=model.device,
