@@ -20,6 +20,7 @@ import warp as wp
 from ...core import vmm as _vmm
 from .contact_torsion import _NORMAL_COSINE, _SUPPORTED_TYPES, _TORSION_WARNING, _TOUCH_TOLERANCE
 from .kernels import (
+    _OVERFLOW_CAUSE_COUNT,
     _OVERFLOW_CAUSE_DENSE,
     _OVERFLOW_CAUSE_VMM_DENSE,
     PGS_CONSTRAINT_TYPE_CONTACT,
@@ -1166,8 +1167,11 @@ class DeviceTorsionPreparation:
         self._vmm_torsion_overflow = (
             wp.zeros_like(solver.constraint_overflow) if getattr(solver, "_vmm_dense_enabled", False) else None
         )
+        # The solver allocates _overflow_causes after this preparation, so size the scratch from the flags.
         self._vmm_torsion_overflow_causes = (
-            wp.zeros_like(solver._overflow_causes) if getattr(solver, "_vmm_dense_enabled", False) else None
+            wp.zeros((solver.constraint_overflow.shape[0], _OVERFLOW_CAUSE_COUNT), dtype=wp.int32, device=device)
+            if getattr(solver, "_vmm_dense_enabled", False)
+            else None
         )
         self._vmm_step_max = (
             wp.zeros(1, dtype=wp.int32, device=device) if getattr(solver, "_vmm_dense_enabled", False) else None
