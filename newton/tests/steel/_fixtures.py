@@ -20,7 +20,10 @@ from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_FRICTION,
 )
-from newton._src.solvers.steel.solver_steel import _get_pgs_solve_propagation_colored_block_kernel
+from newton._src.solvers.steel.solver_steel import (
+    _OVERFLOW_CAUSE_COUNT,
+    _get_pgs_solve_propagation_colored_block_kernel,
+)
 from newton.solvers import SolverBase, SolverSteel
 
 CONTACT_MAX = 8192
@@ -1499,6 +1502,7 @@ def synthetic_fixture(*, worlds=3, witnesses=5, patches=True, seed=4, device="cp
         _row_mu=arr(mu, float),
         _row_dropped_dense=zero(worlds, int),
         constraint_overflow=zero(worlds + 1, wp.bool),
+        _overflow_causes=zero((worlds + 1, _OVERFLOW_CAUSE_COUNT), wp.int32),
         _has_responding_global=False,
         _warn_constraint_overflow=False,
         _row_overflow_warning_emitted=zero(5, wp.int32),

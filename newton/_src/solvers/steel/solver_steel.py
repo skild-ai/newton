@@ -109,6 +109,17 @@ from .implicit_velocity import (
     store_velocity_derivative_correction,
 )
 from .kernels import (
+    _OVERFLOW_CAUSE_CONTACT_VIEW,
+    _OVERFLOW_CAUSE_CONTACTS,
+    _OVERFLOW_CAUSE_COUNT,
+    _OVERFLOW_CAUSE_CROSS_WORLD,
+    _OVERFLOW_CAUSE_DENSE,
+    _OVERFLOW_CAUSE_FREE_BODY,
+    _OVERFLOW_CAUSE_PROPAGATION,
+    _OVERFLOW_CAUSE_REDUCTION,
+    _OVERFLOW_CAUSE_VMM_DENSE,
+    _OVERFLOW_CAUSE_VMM_MF,
+    _OVERFLOW_CAUSE_VMM_PATCH,
     CONNECT_BASIS_EIG,
     CONNECT_BASIS_WORLD,
     CONNECT_MAX_ROWS,
@@ -883,20 +894,6 @@ def _clear_dense_row_state(
     dense_contact_world_flag[world] = 0
     for family in range(dropped.shape[0]):
         dropped[family, world] = 0
-
-
-# Columns of SolverSteel._overflow_causes, one per kind of loss.
-_OVERFLOW_CAUSE_DENSE = wp.constant(0)
-_OVERFLOW_CAUSE_FREE_BODY = wp.constant(1)
-_OVERFLOW_CAUSE_PROPAGATION = wp.constant(2)
-_OVERFLOW_CAUSE_CONTACTS = wp.constant(3)
-_OVERFLOW_CAUSE_CROSS_WORLD = wp.constant(4)
-_OVERFLOW_CAUSE_REDUCTION = wp.constant(5)
-_OVERFLOW_CAUSE_VMM_PATCH = wp.constant(6)
-_OVERFLOW_CAUSE_VMM_MF = wp.constant(7)
-_OVERFLOW_CAUSE_VMM_DENSE = wp.constant(8)
-_OVERFLOW_CAUSE_CONTACT_VIEW = wp.constant(9)
-_OVERFLOW_CAUSE_COUNT = 10
 
 
 @wp.kernel(enable_backward=False)

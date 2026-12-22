@@ -45,6 +45,9 @@ from newton._src.solvers.steel.kernels import (
     add_torsion_couples_to_contact_f,
 )
 from newton._src.solvers.steel.solver_steel import (
+    _OVERFLOW_CAUSE_CONTACTS,
+    _OVERFLOW_CAUSE_DENSE,
+    _OVERFLOW_CAUSE_VMM_DENSE,
     _get_pgs_solve_mf_gs_kernel,
     _use_mfgs_pair_cache,
     _use_mfgs_torsion_links,
@@ -1872,6 +1875,71 @@ def test_capacity_losses_drop_rows_of_their_world_only(test, device):
                 np.testing.assert_array_equal(values[others], expected[others], err_msg=f"J{size}")
 
 
+def _drop_torsion_row(solver, world, shares_global, rows=None):
+    """Fill ``world`` to ``rows`` dense rows, by default leaving one row for its two torsion groups."""
+    solver._has_responding_global = shares_global
+    counts = solver._constraint_count.numpy()
+    counts[world] = solver._articulation_constraint_max - 1 if rows is None else rows
+    solver._constraint_count.assign(counts)
+    solver._slot_counter.assign(counts)
+
+
+def test_torsion_row_loss_sets_the_dense_cause(test, device):
+    """Record the dense cause of a torsion row loss on both preparations, keeping the other causes of every world."""
+    for preparation, shares_global, mixed in itertools.product(("host", "device"), (False, True), (False, True)):
+        world = 0 if shares_global else 1
+        with test.subTest(preparation=preparation, shares_global=shares_global, mixed=mixed):
+            solver, state, augmented, contacts = synthetic_fixture(device=device)
+            _drop_torsion_row(solver, world, shares_global)
+            causes = np.zeros(solver._overflow_causes.shape, np.int32)
+            overflow = np.zeros(solver.constraint_overflow.shape, bool)
+            if mixed:
+                # A contact loss in the torsion world, and one in a world whose torsion rows all fit.
+                causes[[world, 2], _OVERFLOW_CAUSE_CONTACTS] = 1
+                overflow[[world, 2]] = True
+                solver._overflow_causes.assign(causes)
+                solver.constraint_overflow.assign(overflow)
+            if preparation == "host":
+                run_oracle(solver, state, augmented, contacts)
+            else:
+                DeviceTorsionPreparation(solver).prepare(state, augmented, contacts)
+            slots = [world, -1] if shares_global else [world]
+            causes[slots, _OVERFLOW_CAUSE_DENSE] = 1
+            overflow[slots] = True
+            np.testing.assert_array_equal(solver._overflow_causes.numpy(), causes)
+            np.testing.assert_array_equal(solver.constraint_overflow.numpy(), overflow)
+
+
+def test_cuda_mapped_torsion_row_loss_names_the_mapped_limit(test, device):
+    """Name the virtual-memory limit for rows dropped below articulation_constraint_max, and both above it."""
+    for beyond_hard, shares_global in itertools.product((False, True), (False, True)):
+        world = 0 if shares_global else 1
+        with test.subTest(beyond_hard=beyond_hard, shares_global=shares_global):
+            solver, state, augmented, contacts = synthetic_fixture(device=device)
+            preparer = DeviceTorsionPreparation(solver)
+            hard = solver._articulation_constraint_max
+            # The world's two torsion rows end past the mapped rows, and with ``beyond_hard`` past both limits;
+            # the other worlds' rows fit.
+            rows = hard - 1 if beyond_hard else int(solver._constraint_count.numpy()[world]) + 1
+            _drop_torsion_row(solver, world, shares_global, rows)
+            mapped = rows if beyond_hard else rows + 1
+            # A replay-style emission against a partially mapped dense range.
+            solver._vmm_dense_enabled = True
+            solver._vmm_mapped_dense_rows = mapped
+            solver._virtual_memory_growth = "next_step"
+            solver._vmm_dense_sticky_demand = wp.zeros(1, dtype=wp.int32, device=device)
+            solver._vmm_dense_sticky_overflow = wp.zeros(1, dtype=wp.int32, device=device)
+            preparer._vmm_step_max = wp.zeros(1, dtype=wp.int32, device=device)
+            preparer.prepare(state, augmented, contacts)
+            slots = [world, -1] if shares_global else [world]
+            expected = np.zeros(solver._overflow_causes.shape, np.int32)
+            expected[slots, _OVERFLOW_CAUSE_VMM_DENSE] = 1
+            if beyond_hard:
+                expected[slots, _OVERFLOW_CAUSE_DENSE] = 1
+            np.testing.assert_array_equal(solver._overflow_causes.numpy(), expected)
+            test.assertEqual(int(solver._vmm_dense_sticky_overflow.numpy()[0]), 1)
+
+
 def test_deferred_failure_is_not_partial_success(test, device):
     """Latch failure, suppress row solves and restore public dynamic state."""
     solver, state, augmented, contacts = synthetic_fixture(device=device)
@@ -2251,6 +2319,7 @@ for _fn in (
     test_empty_and_larger_preallocated_buffer,
     test_ring_and_input_errors_are_latched,
     test_capacity_losses_drop_rows_of_their_world_only,
+    test_torsion_row_loss_sets_the_dense_cause,
     test_patch_segments_match_world_scan,
     test_patch_eligibility_and_point_cluster_edges,
     test_hydroelastic_groups_match_host,
@@ -2269,6 +2338,7 @@ for _fn in (
     test_cuda_solver_profiles,
     test_cuda_preparation_graph_changes_and_failure,
     test_cuda_captured_capacity_errors,
+    test_cuda_mapped_torsion_row_loss_names_the_mapped_limit,
     test_public_api_noop_and_fail_stop,
     test_cuda_cold_capture_reports_errors_until_reset,
     test_cuda_status_snapshot_reports_a_replay_error,
@@ -2383,7 +2453,14 @@ def test_overflowing_world_is_flagged_and_others_are_unchanged(test, device):
             torsion = (solver._row_type.numpy() == PGS_CONSTRAINT_TYPE_TORSION).sum(axis=1)
             np.testing.assert_array_equal(torsion, [1, 1, 1])
             test.assertEqual(int(solver._constraint_count.numpy()[2]), capacity)
-            with test.assertRaisesRegex(RuntimeError, r"Steel dropped contacts or constraint rows in worlds \[2\]"):
+            causes = np.zeros(solver._overflow_causes.shape, np.int32)
+            causes[2, _OVERFLOW_CAUSE_DENSE] = 1
+            np.testing.assert_array_equal(solver._overflow_causes.numpy(), causes)
+            with test.assertRaisesRegex(
+                RuntimeError,
+                r"Steel dropped contacts or constraint rows in worlds \[2\] .*"
+                r"For the flagged worlds: raise articulation_constraint_max\.$",
+            ):
                 solver.check_constraint_capacity()
             # The watermarks count the torsion rows the world requested, beyond the ones it kept.
             marks = solver.constraint_row_watermarks()

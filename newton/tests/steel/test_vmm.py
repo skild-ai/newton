@@ -3796,6 +3796,8 @@ class TestSolverSteelVmm(unittest.TestCase):
                     self.assertEqual(obs["group_launches"], 1, "Expected exactly one _group_world pass across retry")
                 self.assertGreater(vmm._vmm_mapped_dense_rows, 32)
                 self.assertFalse(bool(np.any(vmm.constraint_overflow.numpy())))
+                # The emission before growth records its causes apart, so a retry that fits leaves none.
+                self.assertFalse(bool(np.any(vmm._overflow_causes.numpy())))
                 self.assertFalse(vmm.virtual_memory_stats()["sticky_overflow_dense"])
                 self.assertFalse(bool(np.any(vmm._row_overflow_warning_emitted.numpy())))
 
@@ -3935,6 +3937,12 @@ class TestSolverSteelVmm(unittest.TestCase):
                 expected_nz = [0, 1, m_glob.world_count] if inject_w1 else [0, m_glob.world_count]
                 self.assertEqual(np.flatnonzero(ovf).tolist(), expected_nz)
                 self.assertFalse(bool(ovf[m_glob.world_count - 1]))
+                # Fully mapped after growth, the loss is past articulation_constraint_max only.
+                causes = s_glob._overflow_causes.numpy()
+                self.assertEqual(
+                    np.flatnonzero(causes[:, int(_OVERFLOW_CAUSE_DENSE)]).tolist(), [0, m_glob.world_count]
+                )
+                self.assertFalse(bool(np.any(causes[:, int(_OVERFLOW_CAUSE_VMM_DENSE)])))
             finally:
                 s_glob.close()
 
@@ -4043,6 +4051,12 @@ class TestSolverSteelVmm(unittest.TestCase):
             ovf_arr = vmm.constraint_overflow.numpy()
             self.assertTrue(bool(ovf_arr[0]))
             self.assertFalse(bool(ovf_arr[1]))
+            # Rows dropped below articulation_constraint_max name the mapped limit.
+            causes = vmm._overflow_causes.numpy()
+            self.assertEqual(np.flatnonzero(causes[:, int(_OVERFLOW_CAUSE_VMM_DENSE)]).tolist(), [0])
+            self.assertFalse(bool(np.any(causes[:, int(_OVERFLOW_CAUSE_DENSE)])))
+            with self.assertRaisesRegex(RuntimeError, r"For the flagged worlds: outside capture .* grow dense virtual"):
+                vmm.check_constraint_capacity()
             cnt_ovf0 = int(vmm._constraint_count.numpy()[0])
             self.assertLessEqual(cnt_ovf0, 32)
             rt_ovf0 = vmm._row_type.numpy()[0, :cnt_ovf0]

@@ -334,6 +334,20 @@ MF_META_ROW_TYPE_MASK = (1 << MF_META_ROW_TYPE_BITS) - 1
 # rows that land exactly at contact.
 _CONTACT_END_GAP_SLOP = wp.constant(1.0e-6)
 
+# Columns of SolverSteel._overflow_causes, one per kind of loss.
+_OVERFLOW_CAUSE_DENSE = wp.constant(0)
+_OVERFLOW_CAUSE_FREE_BODY = wp.constant(1)
+_OVERFLOW_CAUSE_PROPAGATION = wp.constant(2)
+_OVERFLOW_CAUSE_CONTACTS = wp.constant(3)
+_OVERFLOW_CAUSE_CROSS_WORLD = wp.constant(4)
+_OVERFLOW_CAUSE_REDUCTION = wp.constant(5)
+_OVERFLOW_CAUSE_VMM_PATCH = wp.constant(6)
+_OVERFLOW_CAUSE_VMM_MF = wp.constant(7)
+_OVERFLOW_CAUSE_VMM_DENSE = wp.constant(8)
+_OVERFLOW_CAUSE_CONTACT_VIEW = wp.constant(9)
+_OVERFLOW_CAUSE_COUNT = 10
+
+
 # How a contact pair combines its two shapes' friction or restitution coefficients; PhysX's combine modes.
 MATERIAL_COMBINE_AVERAGE = wp.constant(0)
 MATERIAL_COMBINE_MIN = wp.constant(1)
