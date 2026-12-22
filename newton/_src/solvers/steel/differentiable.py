@@ -287,7 +287,10 @@ class DifferentiableOptions:
     dense solve per world, so its cost does not grow with the iteration count; it assumes a converged solve, treats
     friction coefficients as constant, and requires no PhysX drive rows. Friction patches pool each region's normal
     load in the friction cone; with ``friction_patch_limit_surface="ellipsoid"`` a region's two anchors are held on
-    its ellipsoid, with the shares and the span ratio constant. Mimic rows are held as equalities, and joint and
+    its ellipsoid, with the shares and the span ratio constant. The implicit adjoint includes the change in the
+    ellipsoid's twist direction in the velocity equations but omits the matching rotation of the applied impulse
+    couple, which can bias gradients when the two anchors differ in height along the contact normal. Mimic rows are
+    held as equalities, and joint and
     rigid-body velocity-limit rows while their impulse is positive. Under ``velocity_limit_mode="stateless"`` a
     velocity-limit impulse only grows during the solve, so on coupled DOFs it can stay positive with the row's velocity
     inside the limit; that value depends on the sweep history. The production forward holds such an impulse constant
