@@ -5279,6 +5279,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._packed_rod_size = None
         if (
             self._rod_material is not None
+            and not self._rod_tree_mask.any()
             and model.device.is_cuda
             and self._world_count == 1
             and len(self._size_groups) == 1
@@ -5315,7 +5316,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         ):
             # Rod trees take their unconstrained velocity from the propagation factorization, which already
             # holds each joint's material block: no dense mass matrix is factored for them.
-            spatial = self._propagation_rod_trees()
+            spatial = self._rod_tree_mask
             for size in self._propagation_tree_sizes:
                 if size in self._sparse_mass_matrix_sizes or size == self._sparse_diagonal_response_size:
                     continue
@@ -5429,6 +5430,9 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         self._allocate_common_buffers(model)
         self._allocate_buffers(model)
+        omitted_sizes = set(self._model_plan.response_dof_count[self._rod_tree_mask].tolist())
+        if not omitted_sizes <= (self._tree_dynamics_sizes & self._row_free_sizes):
+            raise RuntimeError(f"SolverSteel: rod-tree sizes {sorted(omitted_sizes)} reach the dense solve.")
         self._allocate_articulated_body_buffers(model)
         self._allocate_paired_response_buffers(model)
         self._allocate_world_buffers(model)
@@ -9456,10 +9460,12 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._response_provider is not None:
             # Paired solves cache inverse factors before prepare replaces L.
             return
+        tree_sizes = set(self._model_plan.response_dof_count[self._rod_tree_mask].tolist())
         candidate_sizes = frozenset(
             size
             for size in self._size_groups
             if model.device.is_cuda
+            and size not in tree_sizes
             and not model.requires_grad
             and not self._preelim_active
             and not self._sparse_mass_matrix_active
@@ -10553,6 +10559,12 @@ class SolverSteel(SolverBase, CouplingInterface):
         ):
             return mask
         mask[:] = self._rod_material.tree_mask
+        # A response-size group is solved as a whole: one that also holds an articulation outside the rod trees
+        # keeps its dense mass matrix and rows, so its rod trees stay in the dense world solve too. Size 6 is the
+        # free-body and paired-secondary group, which keeps its dense rows.
+        sizes = self._model_plan.response_dof_count
+        dense_sizes = np.unique(np.append(sizes[~mask & (sizes > 0)], 6))
+        mask &= ~np.isin(sizes, dense_sizes)
         return mask
 
     def _compute_world_response_dof_mapping(self, model):
@@ -10569,6 +10581,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Rod trees of the propagation response carry no generalized rows: their contacts and closures are body
         # rows and their dynamics come from the tree factorization, so the dense world solve leaves them out.
         tree_only = self._propagation_rod_trees()
+        self._rod_tree_mask = tree_only
         arts = np.flatnonzero(
             (response_dof_count > 0) & ~tree_only & (articulation_world >= 0) & (articulation_world < world_count)
         )
@@ -10777,19 +10790,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         """Tree-dynamics groups no dense row reaches, which need no dense mass-matrix, factor or row buffers.
 
         Tree-dynamics groups take their unconstrained velocity and their contact responses from the propagation
-        factorization, so their dense H and L are never assembled or factored. Without joint-limit, drive,
-        velocity-limit, mimic or pre-eliminated bilateral rows on them, and with same-articulation contacts on the
-        propagation rows, no dense row reaches them either, so their J and Y stay empty. Each such group would
-        otherwise hold two ``size x size`` matrices and two ``rows x size`` blocks per articulation, most of the
-        solver's memory with many worlds. The dense row stages walk ``_dense_row_sizes``, which leaves them out.
+        factorization, so their dense H and L are never assembled or factored, and the dense world solve holds no
+        coordinates for them. Their articulations have only rod and free joints, which take no joint-limit, drive,
+        velocity-limit, friction or mimic rows, and with same-articulation contacts on the propagation rows no dense
+        row reaches them, so their J and Y stay empty. The dense row stages walk ``_dense_row_sizes``, which leaves
+        them out.
         """
-        if (
-            not self._tree_dynamics_sizes
-            or not self._propagation_same_articulation_rows
-            or self._has_drive_rows
-            or self._enable_joint_velocity_limits
-            or self._preelim_active
-        ):
+        if not self._tree_dynamics_sizes or not self._propagation_same_articulation_rows:
             return frozenset()
         reserved = {
             6,
@@ -12372,7 +12379,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if ordered:
             h.prop_order = self._color_unit_order.reshape((worlds, self._color_order_stride))
         # Rod trees take the step through their pending impulses (latency_fused._rod_inject_row).
-        tree_only = self._propagation_rod_trees() if propagation else np.zeros(0, dtype=bool)
+        tree_only = self._rod_tree_mask if propagation else np.zeros(0, dtype=bool)
         rods = bool(tree_only.any())
         if rods:
             body_art = self._body_to_articulation.numpy()

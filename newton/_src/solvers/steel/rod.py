@@ -842,8 +842,12 @@ class RodMaterial:
         self.spatial_mask = spatial
         # Rod trees the propagation response can step without a dense mass matrix: full-spatial ones (their
         # velocities span each link's COM twist) and inextensible ones, which step from carried body momenta. The
-        # articulated-body factorization solves either from the same joint loads the dense solve would.
-        self.tree_mask = spatial | carried
+        # articulated-body factorization solves either from the same joint loads the dense solve would. Both hold
+        # only rod and free joints: the joint-limit, velocity-limit, friction and mimic rows of any other joint are
+        # dense rows, which need the articulation in the dense solve.
+        rod_only = np.ones(model.articulation_count, dtype=bool)
+        rod_only[joint_art[tree & ~np.isin(kinds, (JointType.FREE, JointType.ROD))]] = False
+        self.tree_mask = spatial | (carried & rod_only)
         if self.world_twists:
             self.integrated = wp.array(spatial, dtype=bool, device=model.device)
             self.integrated_articulations = wp.array(np.flatnonzero(spatial), dtype=int, device=model.device)
