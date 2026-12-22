@@ -5520,6 +5520,7 @@ class TestSolverSteelVmm(unittest.TestCase):
                     mapped_cap,
                     64,
                     64,
+                    64,
                     resp_global,
                     ovf,
                     causes,
