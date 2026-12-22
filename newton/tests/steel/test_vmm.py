@@ -2486,13 +2486,17 @@ class TestSolverSteelVmm(unittest.TestCase):
                     parent = -1 if i == 0 else links[-1]
                     lk = b_big.add_link(xform=wp.transform((ox + 0.08 * i, oy, 0.05), wp.quat_identity()))
                     b_big.add_shape_box(lk, hx=0.04, hy=0.04, hz=0.04)
-                    j = b_big.add_joint_revolute(parent, lk, axis=(0.0, 1.0, 0.0))
+                    # Joint frames match the link layout, so eval_fk keeps the chain flat and box 0 on link 1.
+                    anchor = (ox, oy, 0.05) if i == 0 else (0.08, 0.0, 0.0)
+                    j = b_big.add_joint_revolute(
+                        parent, lk, parent_xform=wp.transform(anchor, wp.quat_identity()), axis=(0.0, 1.0, 0.0)
+                    )
                     links.append(lk)
                     joints.append(j)
                 b_big.add_articulation(joints)
             n_boxes = 3 if (w % 5 == 0) else 2  # total size-6 arts = 564 (564 % 256 != 0!)
             for k in range(n_boxes):
-                pos = (ox + 0.08, oy, 0.12) if (k == 0 and w < 193) else (ox + 0.6 + 0.15 * k, oy + 0.3, 0.05)
+                pos = (ox + 0.08, oy, 0.13) if (k == 0 and w < 193) else (ox + 0.6 + 0.15 * k, oy + 0.3, 0.05)
                 fb = b_big.add_body(xform=wp.transform(pos, wp.quat_identity()))
                 b_big.add_shape_box(fb, hx=0.04, hy=0.04, hz=0.04)
             b_big.add_ground_plane()
