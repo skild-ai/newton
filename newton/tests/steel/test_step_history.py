@@ -751,11 +751,21 @@ def test_history_holds_every_carried_buffer(test, device):
             LATEST,
             "mass_factor.sparse_Linv_flat",
         )
+        configs["sparse_closure_mass_interval"] = (
+            _four_bars(device),
+            {**ARTICULATED, "iterations": 4, "update_mass_matrix_interval": 2},
+            LATEST,
+            "mass_factor.closure_direct_sparse.Ha",
+        )
+    kernel_options = {
+        "sparse_mass_interval": {"sparse_mass_matrix": True},
+        "sparse_closure_mass_interval": {"closure_direct_factor": "sparse", "closure_direct_eps": 1.0e-3},
+    }
     for name, (model, options, pipeline_options, sentinel) in configs.items():
         with test.subTest(name):
-            overrides = {"sparse_mass_matrix": True} if name == "sparse_mass_interval" else None
-            sim = _Sim(model, options, pipeline_options, overrides=overrides)
+            sim = _Sim(model, options, pipeline_options, overrides=kernel_options.get(name))
             test.assertEqual(sim.solver._sparse_mass_matrix_active, name == "sparse_mass_interval")
+            test.assertEqual(sim.solver._closure_direct_sparse is not None, name == "sparse_closure_mass_interval")
             _check_carried_buffers(test, sim, sentinel)
 
 

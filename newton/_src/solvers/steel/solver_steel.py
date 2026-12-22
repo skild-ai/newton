@@ -6875,7 +6875,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         reads, a restore makes the following steps repeat the steps that followed the save bit for bit
         under ``deterministic=RUN_TO_RUN``. Solver observables are not part of the history. A
         virtual-memory step that dropped rows for lack of mapped capacity between the save and the
-        restore does not repeat; map the capacity first (see :meth:`prepare_for_capture`).
+        restore does not repeat; map the capacity first (see :meth:`prepare_for_capture`). The restore
+        also brings back the saved mass factors and pending mass refreshes, so call
+        :meth:`notify_model_changed` again after it for a model change made since the save.
 
         With ``reuse_kinematics``, pass ``state`` to both the save and the restore. The saved contents
         may be written into either ping-pong ``State``: the restored worlds carry the saved kinematics

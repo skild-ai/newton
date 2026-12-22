@@ -481,6 +481,9 @@ def _mass_factor_buffers(solver: SolverSteel):
     if solver._sparse_mass_matrix_active:
         for name in _SPARSE_MASS_FACTOR_ARRAYS:
             yield name.lstrip("_"), attrgetter(name)
+    if solver._closure_direct_sparse is not None:
+        # The sparse closure solve's mass matrix, rebuilt only for articulations due a refresh.
+        yield "closure_direct_sparse.Ha", attrgetter("_closure_direct_sparse.Ha")
 
 
 # Previous-frame buffers of a contact matcher; the options that leave one unused set it to ``None``.
