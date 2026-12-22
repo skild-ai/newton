@@ -8084,7 +8084,9 @@ def _dense_pgs_sweep(
                     if ja < i:
                         impulse_a = impulses_out[world, ja]
                     w_a += C[world, i, ja] * impulse_a
-                w_a += _early_rows(patches, row_type, row_parent, ring, C, impulses_in, impulses_out, world, i, i)
+                w_a += _early_rows(
+                    patches, skip_friction, row_type, row_parent, ring, C, impulses_in, impulses_out, world, i, i
+                )
                 residuals[world, i] = w_a
                 w_b = rhs[world, i + 1]
                 for jb in range(m):
@@ -8092,7 +8094,9 @@ def _dense_pgs_sweep(
                     if jb < i:
                         impulse_b = impulses_out[world, jb]
                     w_b += C[world, i + 1, jb] * impulse_b
-                w_b += _early_rows(patches, row_type, row_parent, ring, C, impulses_in, impulses_out, world, i + 1, i)
+                w_b += _early_rows(
+                    patches, skip_friction, row_type, row_parent, ring, C, impulses_in, impulses_out, world, i + 1, i
+                )
                 residuals[world, i + 1] = w_b
                 w_c = rhs[world, first]
                 for jc in range(m):
@@ -8100,7 +8104,9 @@ def _dense_pgs_sweep(
                     if jc < i:
                         impulse_c = impulses_out[world, jc]
                     w_c += C[world, first, jc] * impulse_c
-                w_c += _early_rows(patches, row_type, row_parent, ring, C, impulses_in, impulses_out, world, first, i)
+                w_c += _early_rows(
+                    patches, skip_friction, row_type, row_parent, ring, C, impulses_in, impulses_out, world, first, i
+                )
                 residuals[world, first] = w_c
                 w_d = rhs[world, first + 1]
                 for jd in range(m):
@@ -8109,7 +8115,17 @@ def _dense_pgs_sweep(
                         impulse_d = impulses_out[world, jd]
                     w_d += C[world, first + 1, jd] * impulse_d
                 w_d += _early_rows(
-                    patches, row_type, row_parent, ring, C, impulses_in, impulses_out, world, first + 1, i
+                    patches,
+                    skip_friction,
+                    row_type,
+                    row_parent,
+                    ring,
+                    C,
+                    impulses_in,
+                    impulses_out,
+                    world,
+                    first + 1,
+                    i,
                 )
                 residuals[world, first + 1] = w_d
                 rows = wp.vec4i(i, i + 1, first, first + 1)
@@ -8148,7 +8164,9 @@ def _dense_pgs_sweep(
                 if j < i:
                     impulse = impulses_out[world, j]
                 w += C[world, i, j] * impulse
-            w += _early_rows(patches, row_type, row_parent, ring, C, impulses_in, impulses_out, world, i, i)
+            w += _early_rows(
+                patches, skip_friction, row_type, row_parent, ring, C, impulses_in, impulses_out, world, i, i
+            )
             residuals[world, i] = w
             residual = residuals[world, i]
             denom = diag[world, i]
@@ -8207,7 +8225,17 @@ def _dense_pgs_sweep(
                             impulse_k = impulses_out[world, k]
                         w_sibling += C[world, sibling, k] * impulse_k
                     w_sibling += _early_rows(
-                        patches, row_type, row_parent, ring, C, impulses_in, impulses_out, world, sibling, i
+                        patches,
+                        skip_friction,
+                        row_type,
+                        row_parent,
+                        ring,
+                        C,
+                        impulses_in,
+                        impulses_out,
+                        world,
+                        sibling,
+                        i,
                     )
                     residuals[world, sibling] = w_sibling
                     trial = _friction_pair(
@@ -8285,7 +8313,17 @@ def _dense_pgs_sweep_tiled(
                             impulse_a = impulses_out[world, ja]
                         partial_a += C[world, rows[block_row], ja] * impulse_a
                     early = _early_rows(
-                        patches, row_type, row_parent, ring, C, impulses_in, impulses_out, world, rows[block_row], i
+                        patches,
+                        skip_friction,
+                        row_type,
+                        row_parent,
+                        ring,
+                        C,
+                        impulses_in,
+                        impulses_out,
+                        world,
+                        rows[block_row],
+                        i,
                     )
                     r[block_row] = rhs[world, rows[block_row]] + wp.tile_extract(wp.tile_sum(wp.tile(partial_a)), 0)
                     r[block_row] = r[block_row] + early
@@ -8320,7 +8358,9 @@ def _dense_pgs_sweep_tiled(
                     impulse = impulses_out[world, j]
                 partial += C[world, i, j] * impulse
             residual = rhs[world, i] + wp.tile_extract(wp.tile_sum(wp.tile(partial)), 0)
-            residual += _early_rows(patches, row_type, row_parent, ring, C, impulses_in, impulses_out, world, i, i)
+            residual += _early_rows(
+                patches, skip_friction, row_type, row_parent, ring, C, impulses_in, impulses_out, world, i, i
+            )
             residuals[world, i] = residual
             denom = diag[world, i]
             if kind == PGS_CONSTRAINT_TYPE_JOINT_TARGET:
@@ -8378,7 +8418,17 @@ def _dense_pgs_sweep_tiled(
                         partial_sibling += C[world, sibling, k] * impulse_k
                     w_sibling = rhs[world, sibling] + wp.tile_extract(wp.tile_sum(wp.tile(partial_sibling)), 0)
                     w_sibling += _early_rows(
-                        patches, row_type, row_parent, ring, C, impulses_in, impulses_out, world, sibling, i
+                        patches,
+                        skip_friction,
+                        row_type,
+                        row_parent,
+                        ring,
+                        C,
+                        impulses_in,
+                        impulses_out,
+                        world,
+                        sibling,
+                        i,
                     )
                     residuals[world, sibling] = w_sibling
                     trial = _friction_pair(
@@ -8635,6 +8685,7 @@ def _coupled_first(
 @wp.func
 def _early_rows(
     patches: int,
+    skip_friction: int,
     row_type: wp.array2d[int],
     row_parent: wp.array2d[int],
     ring: wp.array2d[int],
@@ -8645,9 +8696,11 @@ def _early_rows(
     row: int,
     i: int,
 ):
-    """Residual of ``row`` from upper-anchor rows after ``i`` that a coupled patch before ``i`` already wrote."""
+    """Residual of ``row`` from upper-anchor rows after ``i`` that a coupled patch before ``i`` already wrote.
+
+    A sweep that skips friction writes no upper-anchor rows early, so it reads none."""
     total = float(0.0)
-    if patches == 2:
+    if patches == 2 and skip_friction == 0:
         for lower in range(i):
             upper = _coupled_first(patches, row_type, row_parent, ring, world, lower)
             if upper > i:

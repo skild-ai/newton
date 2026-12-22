@@ -13,7 +13,9 @@ import newton
 from newton._src.core import vmm
 from newton._src.solvers.steel._testing import kernel_overrides
 from newton._src.solvers.steel.differentiable import (
+    TILE_LANES,
     _dense_pgs_sweep,
+    _dense_pgs_sweep_tiled,
     _friction_pair,
     _patch_ellipsoid,
 )
@@ -2815,8 +2817,13 @@ def _patch_box_loss(model, options, force, weights, *, settle=20, steps=4, tape=
 
 def test_friction_patch_ellipsoid_matches_default(test, device):
     """The mirrored sweeps solve a coupled patch's anchors together, as the default step does."""
-    for adjoint in ("unrolled", "truncated"):
-        options = {**_PATCH_OPTIONS, **_ELLIPSOID_OPTIONS}
+    # The last case solves friction in the final iterations only, so the earlier sweeps skip it.
+    for adjoint, friction_iterations in (("unrolled", -1), ("truncated", -1), ("unrolled", 6)):
+        options = {
+            **_PATCH_OPTIONS,
+            **_ELLIPSOID_OPTIONS,
+            "contact_friction_position_iterations": friction_iterations,
+        }
         inputs = _arm_on_box_inputs(_build_arm_on_box_stack(device, stack=False))
         reference, _ = _contact_scene_rollout(
             _build_arm_on_box_stack(device, requires_grad=False, stack=False), options, inputs, 40, differentiable=False
@@ -2836,7 +2843,7 @@ def test_friction_patch_ellipsoid_matches_default(test, device):
             40,
             differentiable=True,
         )
-        with test.subTest(pgs_adjoint=adjoint):
+        with test.subTest(pgs_adjoint=adjoint, contact_friction_position_iterations=friction_iterations):
             test.assertGreaterEqual(
                 int(np.max(result._steel_differentiable_buffers.contacts.ellipsoid_partner.numpy())), 0
             )
@@ -2992,6 +2999,69 @@ def test_friction_patch_ellipsoid_forward_residual(test, device):
         with test.subTest(forward_residual_policy=policy):
             test.assertEqual(int(diagnostics.flags.numpy()[0]) & steel.DifferentiableDiagnostics.FORWARD_UNCONVERGED, 0)
             test.assertLess(float(diagnostics.forward_residual.numpy()[0]), 1.0e-4)
+
+
+def test_friction_patch_ellipsoid_skipped_sweep_reads_no_stale_output(test, device):
+    """A sweep that skips friction reads the upper anchor's rows from its input, whatever its output held.
+
+    It then matches the same sweep with uncoupled anchors, since it solves no friction row."""
+    model = _build_patch_box(device)
+    options = {
+        **_ELLIPSOID_OPTIONS,
+        "iterations": 16,
+        "contact_friction_position_iterations": 4,
+        "differentiable": True,
+        "differentiable_options": steel.DifferentiableOptions(pgs_adjoint="unrolled", forward="mirrored"),
+    }
+    force = np.array([32.0, 8.0, 0.0, 0.0, 0.0, 2.4], np.float32)
+    weights = (np.zeros(model.joint_coord_count), np.zeros(model.joint_dof_count))
+    _, final, _, solver = _patch_box_loss(model, options, force, weights, steps=1)
+    c = final._steel_differentiable_buffers.contacts
+    rows = int(c.row_count.numpy()[0])
+    partner = c.ellipsoid_partner.numpy()[0]
+    lower = int(np.argmax(partner >= 0))
+    upper = int(partner[lower])
+    test.assertGreaterEqual(upper, 0)
+    # The upper anchor's normal row sits between the anchors and couples to the upper anchor's rows.
+    test.assertGreater(float(np.abs(c.C.numpy()[0, upper - 1, upper : upper + 2]).max()), 0.0)
+    impulses_in = wp.array(np.full(c.impulses[0].shape, 0.25, np.float32), dtype=float, device=device)
+    kernels = [_dense_pgs_sweep] + ([_dense_pgs_sweep_tiled] if wp.get_device(device).is_cuda else [])
+    for kernel in kernels:
+        outputs = []
+        for patches, fill in ((2, 0.0), (2, 0.7), (1, 0.7)):
+            out = wp.array(np.full(c.impulses[0].shape, fill, np.float32), dtype=float, device=device)
+            tiled = kernel is _dense_pgs_sweep_tiled
+            wp.launch(
+                kernel,
+                dim=(1, TILE_LANES) if tiled else 1,
+                block_dim=TILE_LANES if tiled else 256,
+                inputs=[
+                    c.row_count,
+                    c.diag,
+                    c.C,
+                    c.rhs,
+                    c.row_type,
+                    c.row_parent,
+                    c.row_mu,
+                    c.row_w,
+                    int(solver._regularization_enabled),
+                    solver._relaxation,
+                    1,
+                    patches,
+                    c.ring,
+                    c.drive_bias,
+                    c.drive_velocity_scale,
+                    c.drive_impulse_scale,
+                    c.drive_max_impulse,
+                    impulses_in,
+                ],
+                outputs=[wp.zeros_like(c.residuals[0]), wp.zeros_like(c.pair_load[0]), out],
+                device=device,
+            )
+            outputs.append(out.numpy()[0, :rows])
+        with test.subTest(kernel=kernel.key):
+            np.testing.assert_array_equal(outputs[1], outputs[0])
+            np.testing.assert_array_equal(outputs[2], outputs[0])
 
 
 def test_friction_patch_island_refinement_matches_compact(test, device):
@@ -3877,6 +3947,7 @@ for _device in get_test_devices():
             test_friction_patch_ellipsoid_gradient_matches_finite_difference,
             test_friction_patch_ellipsoid_twist_axis_gradient,
             test_friction_patch_ellipsoid_forward_residual,
+            test_friction_patch_ellipsoid_skipped_sweep_reads_no_stale_output,
             test_friction_patch_island_refinement_matches_compact,
             test_production_profile_matches_default,
             test_production_profile_gradient_matches_finite_difference,
