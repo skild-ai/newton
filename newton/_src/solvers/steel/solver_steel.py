@@ -5033,7 +5033,15 @@ class SolverSteel(SolverBase, CouplingInterface):
                 (self._propagation_interval != 1, "deferred propagation"),
                 (self._update_mass_matrix_interval != 1, "cached mass factors"),
                 (self._mass_solve != "cholesky", "articulated-body response"),
-                (np.any(self._model_plan.loop_joint_articulation >= 0), "loop joints"),
+                # The sparse direct solve factors its own H + J^T W J and never reads the provider's L.
+                (self._closure_direct_factor == "sparse", "the sparse direct loop-closure solve"),
+                (
+                    np.any(
+                        (self._model_plan.loop_joint_articulation >= 0)
+                        & (model.joint_type.numpy() == int(JointType.ROD))
+                    ),
+                    "loop-closing rods",
+                ),
             ):
                 if condition:
                     raise ValueError(f"response_provider is incompatible with {option}")
@@ -5241,8 +5249,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             free_body_rows=self._mf_row_capacity if self._mf_rows_possible else 1,
         )
         self._articulation_constraint_max = self._requested_dense_max_constraints
-        if self._response_provider is not None and self._connect_count:
-            raise ValueError("response_provider is incompatible with loop closures")
         self._setup_diagonal_mass(model)
         self._setup_sparse_diagonal(model)
         self._setup_sparse_mass_matrix(model)
