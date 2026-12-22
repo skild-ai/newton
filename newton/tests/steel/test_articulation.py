@@ -9637,13 +9637,16 @@ for _name in (
     "test_world_parent_closure_rows_are_translation_invariant",
     "test_second_root_closure_rows_are_translation_invariant",
     "test_closure_rows_do_not_depend_on_the_launch_shape",
-    "test_closure_rows_follow_a_joint_listed_before_its_parent",
     "test_closure_rows_follow_a_root_joint_listed_after_its_child",
-    "test_closure_rows_keep_sub_ulp_offsets_far_from_the_origin",
     "test_sparse_direct_closure_rows_do_not_depend_on_their_packing",
     "test_closure_rebasis_on_the_support_matches_the_full_walk",
 ):
     add_function_test(TestSteelRevoluteLoop, _name, globals()[_name], devices=get_cuda_test_devices())
+for _name in (
+    "test_closure_rows_follow_a_joint_listed_before_its_parent",
+    "test_closure_rows_keep_sub_ulp_offsets_far_from_the_origin",
+):
+    add_function_test(TestSteelRevoluteLoop, _name, globals()[_name], devices=get_test_devices())
 
 
 class TestSteelSparseDirectClosureSolve(unittest.TestCase):
