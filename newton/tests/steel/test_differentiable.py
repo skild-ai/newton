@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import contextlib
+import gc
 import math
 import unittest
 import warnings
+import weakref
 
 import numpy as np
 import warp as wp
@@ -1034,6 +1036,25 @@ def _build_slider_on_plane(device, requires_grad=True):
     builder.add_articulation(joints)
     builder.add_ground_plane(cfg=cfg)
     return builder.finalize(device=device, requires_grad=requires_grad)
+
+
+def test_gradient_view_keeps_pool_alive(test, device):
+    """A step buffer's gradient view keeps its pool's storage alive after the buffer set is released."""
+    model = _build_slider_on_plane(device)
+    solver = SolverSteel(model, differentiable=True, iterations=8, **_CONTACT_OPTIONS)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=16)
+    state_in, state_out = model.state(requires_grad=True), model.state(requires_grad=True)
+    contacts = pipeline.contacts()
+    pipeline.collide(state_in, contacts)
+    solver.step(state_in, state_out, model.control(), contacts, _DT)
+    buffers = state_out._steel_differentiable_buffers
+    storage = weakref.ref(buffers.gradients.buffer)
+    # A tape holds arrays like this one; backward accumulates into its gradient.
+    body_q = buffers.body_q
+    del buffers, state_out, state_in, solver, contacts, pipeline
+    gc.collect()
+    test.assertIsNotNone(storage())
+    body_q.grad.zero_()
 
 
 def test_friction_gradient_matches_finite_difference(test, device):
@@ -3482,6 +3503,7 @@ for _device in get_test_devices():
         test_non_root_free_joint_matches_default,
         test_contact_gradient_matches_finite_difference,
         test_friction_gradient_matches_finite_difference,
+        test_gradient_view_keeps_pool_alive,
         test_sphere_multistep_gradient_flow,
         test_sphere_friction_matches_default_and_finite_difference,
         test_repeated_rollouts_reuse_buffers,

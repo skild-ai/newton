@@ -83,7 +83,8 @@ def _rod(b, start, direction, length, segments, radius=0.008):
 
 def _links_touching(bodies, x, pad, radius=0.008, start=-0.1, length=0.2):
     """The links of a rod built along +x from ``start`` whose capsules reach a pad spanning x +- pad (a capsule extends
-    one radius past its segment's ends, so a pad near a joint touches both links)."""
+    one radius past its segment's ends, so a pad near a joint touches both links). With ``radius=0`` only the links
+    whose segment lies under the pad: those the pads press."""
     seg = length / len(bodies)
     return {
         b
@@ -122,7 +123,12 @@ def scene_two_grasps(b):
     c = _gripper(b, 0.3875, 0.0, 0.1, label="b")
     ta = _links_touching(rod, -0.3875, 0.006, start=-0.4, length=0.8)
     tc = _links_touching(rod, 0.3875, 0.006, start=-0.4, length=0.8)
-    return [{a[0], a[1], *ta}, {c[0], c[1], *tc}]
+    # Under the immediate response only the links under the pads: the long cable sags between the grippers, so the
+    # end caps of the next links, separated inside the contact gap, move away from the pads and are no candidates
+    # (``immediate_block._mark``). Propagation keeps them.
+    pa = _links_touching(rod, -0.3875, 0.006, radius=0.0, start=-0.4, length=0.8)
+    pc = _links_touching(rod, 0.3875, 0.006, radius=0.0, start=-0.4, length=0.8)
+    return ([{a[0], a[1], *ta}, {c[0], c[1], *tc}], [{a[0], a[1], *pa}, {c[0], c[1], *pc}])
 
 
 def scene_free_box(b):
@@ -405,11 +411,13 @@ def _resting_sphere_velocity_iterations(test, device):
     test.assertLess(abs(float(a.body_qd.numpy()[sphere, 2])), 1.0e-3)
 
 
-def _box_on_ground(device, press=0.004):
+def _box_on_ground(device, press=0.004, gap=None):
     """A light free box (4 g) resting on the ground, pinched by fingertips whose hand (0.65 kg) slides on a vertical
-    prismatic joint driven ``press`` below the grasp: the fingers' friction pushes the box into the ground."""
+    prismatic joint driven ``press`` below the grasp: the fingers' friction pushes the box into the ground. ``gap``
+    sets the contact gap of every shape (default: 1 mm on the box and fingers, 2 mm on the ground)."""
     b = newton.ModelBuilder()
-    b.rigid_gap = 0.002
+    b.rigid_gap = 0.002 if gap is None else gap
+    pad_cfg = _PAD if gap is None else newton.ModelBuilder.ShapeConfig(mu=1.0, gap=gap, density=0.0)
     z = 0.01
     hand = b.add_link(
         xform=wp.transform(wp.vec3(0.0, 0.0, z + 0.06), wp.quat_identity()),
@@ -426,7 +434,7 @@ def _box_on_ground(device, press=0.004):
         finger = b.add_link(xform=wp.transform(wp.vec3(0.0, side * (opening - squeeze), z), wp.quat_identity()),
                             mass=0.03, inertia=wp.mat33(np.eye(3) * 1e-5))  # fmt: skip
         b.add_shape_sphere(finger, xform=wp.transform(wp.vec3(0.0, side * 0.006, 0.0), wp.quat_identity()),
-                           radius=0.006, cfg=_PAD)  # fmt: skip
+                           radius=0.006, cfg=pad_cfg)  # fmt: skip
         dof = newton.ModelBuilder.JointDofConfig(axis=(0.0, -side, 0.0), limit_lower=-0.05, limit_upper=0.05,
                                                  target_q=squeeze, target_ke=2500.0, target_kd=30.0, armature=0.01,
                                                  effort_limit=35.0, actuator_mode=newton.JointTargetMode.POSITION)  # fmt: skip
@@ -435,7 +443,7 @@ def _box_on_ground(device, press=0.004):
     b.add_articulation(joints)
     box = b.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, z), wp.quat_identity()), mass=0.004,
                      inertia=wp.mat33(np.eye(3) * 4e-7))  # fmt: skip
-    b.add_shape_box(box, hx=0.01, hy=0.014, hz=z, cfg=_PAD)
+    b.add_shape_box(box, hx=0.01, hy=0.014, hz=z, cfg=pad_cfg)
     b.add_ground_plane()
     return b.finalize(device=device), box, z
 
@@ -463,6 +471,62 @@ def _pinched_box_on_ground(test, device, mode):
     depth_ref = hz - float(q_ref[box, 2])
     test.assertLess(depth, depth_ref + 2.0e-4, (depth, depth_ref))
     np.testing.assert_allclose(q, q_ref, atol=5.0e-4)
+
+
+def _release_stops_box(test, device, mode):
+    """A box released on the ground stops: after the fingers open, their separated contacts, still inside the contact
+    gap, are no pinch candidates, so no block keeps the box's ground rows away from the plain sweep.
+
+    Before, the open pads stayed candidates while inside the gap (here 2 cm), formed a block with the box's ground
+    rows, and the box set down at 5 cm/s slid on at 4-5 cm/s for as long as the pads stayed in the gap (about 14 mm
+    in 0.3 s at 240 Hz). Now it stops within 20 ms.
+    """
+    model, box, _ = _box_on_ground(device, gap=0.02)
+    with kernel_overrides({"sparse_mass_matrix": False}):  # the immediate blocks need the dense factors
+        solver = newton.solvers.SolverSteel(
+            model,
+            iterations=8,
+            pinch_blocks=True,
+            articulated_contact_response="immediate",
+            solve_mode=mode,
+            enable_joint_limits=True,
+            articulation_constraint_max=256,
+        )
+    pipeline = newton.CollisionPipeline(model)
+    a, b, control, contacts = model.state(), model.state(), model.control(), pipeline.contacts()
+    control.joint_target_q.assign(model.joint_target_q)
+    dt = 1.0 / 240.0
+
+    def step(n):
+        nonlocal a, b
+        for _ in range(n):
+            pipeline.collide(a, contacts)
+            solver.step(a, b, control, contacts, dt)
+            a, b = b, a
+
+    step(30)
+    test.assertGreater(int(solver._immediate_block.search.blk_ng.numpy()[0]), 0, "the grasp forms no block")
+    # Release: both fingers open 12 mm (their pads stay inside the gap), and the box moves on at 5 cm/s along x, as a
+    # box set down by a moving hand.
+    target = model.joint_target_q.numpy()
+    q_start = model.joint_q_start.numpy()
+    target[q_start[1]] = target[q_start[2]] = -0.002
+    control.joint_target_q.assign(target)
+    qd = a.joint_qd.numpy()
+    qd[model.joint_qd_start.numpy()[3]] = 0.05
+    a.joint_qd.assign(qd)
+    body_qd = a.body_qd.numpy()
+    body_qd[box, 0] = 0.05
+    a.body_qd.assign(body_qd)
+    x0 = float(a.body_q.numpy()[box, 0])
+    step(12)  # 0.05 s
+    speeds = []
+    for _ in range(12):
+        step(1)
+        speeds.append(float(np.linalg.norm(a.body_qd.numpy()[box, :3])))
+    test.assertLess(max(speeds), 1.0e-3, f"the released box still moves 0.05-0.1 s after the release: {speeds}")
+    test.assertLess(abs(float(a.body_q.numpy()[box, 0]) - x0), 2.0e-3)
+    test.assertEqual(int(solver._immediate_block.search.blk_ng.numpy()[0]), 0, "the open fingers still form a block")
 
 
 def _attach_layout(device, dense_per_block, ground_per_box=4):
@@ -659,6 +723,12 @@ for _mode in ("serial", "colored"):
         TestSteelPinchBlocks,
         f"test_pinched_box_on_ground_immediate_{_mode}",
         lambda test, device, mode=_mode: _pinched_box_on_ground(test, device, mode),
+        devices=get_cuda_test_devices(),
+    )
+    add_function_test(
+        TestSteelPinchBlocks,
+        f"test_release_stops_box_immediate_{_mode}",
+        lambda test, device, mode=_mode: _release_stops_box(test, device, mode),
         devices=get_cuda_test_devices(),
     )
 

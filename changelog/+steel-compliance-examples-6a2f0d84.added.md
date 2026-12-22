@@ -1,1 +1,1 @@
-Add an experimental `--solver steel` option, using compliant hydroelastic contacts, to the Panda hydroelastic and nut/bolt hydroelastic examples; their default solvers are unchanged.
+Add an experimental `--solver steel` option, using compliant hydroelastic contacts, to the Panda hydroelastic and nut/bolt hydroelastic examples; with Steel, the nut/bolt example uses `HydroelasticSDF.SpeculativeStiffness.PATCH` and refreshes contacts every substep. Their default solvers are unchanged.

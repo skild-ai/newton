@@ -377,9 +377,6 @@ _SMALL_DOF_THRESHOLD_DEFAULT = 12
 _MFGS_RESIDENT_METADATA_MAX_BYTES = 4096
 # Most velocity-limit rows per world whose unit DOF the MF-GS kernel stages, so their J*v is one shared read.
 _MFGS_VELOCITY_LIMIT_UNIT_CAPACITY = 256
-# The tile allocator's per-thread offsets in the sweep's 32-thread blocks. Warp before 1.20 declares them in every
-# CUDA kernel; later releases only in kernels that allocate tiles, which the sweep does not.
-_MFGS_TILE_SHARED_STORAGE_BYTES = 128 if tuple(int(part) for part in wp.config.version.split(".")[:2]) < (1, 20) else 0
 # Threads per block of the tiled Cholesky, triangular-solve and H^-1 J^T kernels.
 _TILE_THREADS = 64
 # Block-size range of the serial kernels, whose threads each walk one articulation (or one row of it).
@@ -898,7 +895,8 @@ _OVERFLOW_CAUSE_REDUCTION = wp.constant(5)
 _OVERFLOW_CAUSE_VMM_PATCH = wp.constant(6)
 _OVERFLOW_CAUSE_VMM_MF = wp.constant(7)
 _OVERFLOW_CAUSE_VMM_DENSE = wp.constant(8)
-_OVERFLOW_CAUSE_COUNT = 9
+_OVERFLOW_CAUSE_CONTACT_VIEW = wp.constant(9)
+_OVERFLOW_CAUSE_COUNT = 10
 
 
 @wp.kernel(enable_backward=False)
@@ -922,6 +920,46 @@ def _vmm_clamp_contact_count(
     effective_count[0] = wp.min(n, limit)
 
 
+@wp.kernel(enable_backward=False)
+def _validate_contact_view_count(
+    raw_count: wp.array[int],
+    view_capacity: int,
+    contact_capacity: int,
+    patch_count: wp.array[int],
+    patch_veto: wp.array[int],
+    patch_clamped: int,
+    warn: int,
+    warning_emitted: wp.array[wp.int32],
+    view_count: wp.array[int],
+    step_count: wp.array[int],
+    step_veto: wp.array[int],
+):
+    """Zero the step's contact counts when the raw count overruns a view shorter than the buffer.
+
+    That happens only when a CUDA graph captured before a VMM Contacts buffer grew replays against a later fill.
+    """
+    n = raw_count[0]
+    if view_capacity < contact_capacity and n > view_capacity:
+        view_count[0] = 0
+        step_count[0] = 0
+        step_veto[0] = 1
+        if warn != 0 and wp.atomic_exch(warning_emitted, 0, 1) == 0:
+            wp.printf(
+                "Warning: Steel read a Contacts buffer holding %d contacts through views of %d and solved none of "
+                "them. Recapture CUDA graphs after the Contacts buffer grows, and discard and restore this step.\n",
+                n,
+                view_capacity,
+            )
+    else:
+        view_count[0] = n
+        if patch_clamped != 0:
+            step_count[0] = patch_count[0]
+            step_veto[0] = patch_veto[0]
+        else:
+            step_count[0] = n
+            step_veto[0] = 0
+
+
 @wp.kernel
 def _finalize_constraint_status(
     dense_count: wp.array[int],
@@ -937,6 +975,7 @@ def _finalize_constraint_status(
     mf_mapped_capacity: int,
     propagation_capacity: int,
     contact_capacity: int,
+    contact_view_capacity: int,
     patch_active_capacity: int,
     has_responding_global: int,
     overflow: wp.array[wp.bool],
@@ -954,6 +993,10 @@ def _finalize_constraint_status(
     lost = False
     if contact_count[0] > contact_capacity:
         overflow_causes[slot, _OVERFLOW_CAUSE_CONTACTS] = 1
+        lost = True
+    # More contacts than the step's views hold: a graph replayed after the Contacts buffer grew.
+    if contact_view_capacity < contact_capacity and contact_count[0] > contact_view_capacity:
+        overflow_causes[slot, _OVERFLOW_CAUSE_CONTACT_VIEW] = 1
         lost = True
     if patch_active_capacity < contact_capacity and contact_count[0] > patch_active_capacity:
         overflow_causes[slot, _OVERFLOW_CAUSE_VMM_PATCH] = 1
@@ -1794,7 +1837,7 @@ def _mfgs_block_shared_bytes(
     Every ``__shared__`` array of :func:`_get_pgs_solve_mf_gs_kernel` is counted here, padded to 4-byte alignment.
     """
     resident_mf_rows = 0 if stream_mf_lambda else free_body_constraint_max
-    total = _MFGS_TILE_SHARED_STORAGE_BYTES + 4 * (max_world_dofs + max_constraints + resident_mf_rows)
+    total = 4 * (max_world_dofs + max_constraints + resident_mf_rows)
     if shared_metadata:
         total += _mfgs_metadata_bytes(max_constraints, max_world_dofs, has_drive_rows, fuse_vel_limits, drive_rows)
     if pair_cache:
@@ -1915,6 +1958,7 @@ class _SteelExecutionPlan:
     hinv_jt_tiled_sizes: frozenset[int]
     hinv_jt_chunk_sizes: tuple[tuple[int, int], ...]
     diagonal_mass_sizes: frozenset[int] = frozenset()
+    trisolve_tiled_sizes: frozenset[int] = frozenset()
 
     @classmethod
     def build(
@@ -1924,18 +1968,20 @@ class _SteelExecutionPlan:
         max_constraints: int,
         max_shared_memory: int,
         cholesky_kernel: str,
+        trisolve_kernel: str,
         hinv_jt_kernel: str,
         small_dof_threshold: int,
         tile_threads: int,
         diagonal_mass_sizes: frozenset[int] = frozenset(),
         compute_diag: bool = False,
     ) -> "_SteelExecutionPlan":
-        """Resolve the factorization and H^-1 J^T implementations from solver shape and device limits.
+        """Resolve the factorization, solve and H^-1 J^T implementations from solver shape and device limits.
 
         Groups in ``diagonal_mass_sizes`` have a structurally diagonal mass matrix and use
         the per-DOF diagonal kernels instead of a factorization, solve or response kernel.
         """
         cholesky_tiled_sizes: set[int] = set()
+        trisolve_tiled_sizes: set[int] = set()
         tiled_sizes: set[int] = set()
         chunk_sizes: list[tuple[int, int]] = []
         diagonal_sizes = frozenset(size for size in size_groups if size in diagonal_mass_sizes)
@@ -1953,6 +1999,19 @@ class _SteelExecutionPlan:
                     raise ValueError(
                         f"cholesky_kernel='tiled' requires {required} bytes of shared memory for DOF size {size}, "
                         f"but the device exposes {max_shared_memory} bytes; use cholesky_kernel='auto' or 'loop'."
+                    )
+
+            trisolve_requested = trisolve_kernel == "tiled" or (
+                trisolve_kernel == "auto" and size > small_dof_threshold
+            )
+            if trisolve_requested:
+                required = _estimate_trisolve_shared_memory(size, tile_threads=tile_threads)
+                if required <= max_shared_memory:
+                    trisolve_tiled_sizes.add(size)
+                elif trisolve_kernel == "tiled":
+                    raise ValueError(
+                        f"trisolve_kernel='tiled' requires {required} bytes of shared memory for DOF size {size}, "
+                        f"but the device exposes {max_shared_memory} bytes; use trisolve_kernel='auto' or 'loop'."
                     )
 
             if max_constraints <= 0:
@@ -1982,11 +2041,16 @@ class _SteelExecutionPlan:
             frozenset(tiled_sizes),
             tuple(chunk_sizes),
             diagonal_sizes,
+            frozenset(trisolve_tiled_sizes),
         )
 
     def use_tiled_cholesky(self, size: int) -> bool:
         """Return whether an articulation group uses tiled Cholesky."""
         return size in self.cholesky_tiled_sizes
+
+    def use_tiled_trisolve(self, size: int) -> bool:
+        """Return whether an articulation group uses the tiled triangular solve."""
+        return size in self.trisolve_tiled_sizes
 
     def hinv_jt_chunk_size(self, size: int) -> int | None:
         """Return the tiled H-inverse chunk size for a response group."""
@@ -3947,7 +4011,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 body that the articulation presses, such as a slender part in a grasp, can leave the held contact
                 system nearly singular, and the default damping then gives gradients of the wrong sign. Under the
                 barrier adjoint it raises with an articulation of four or more links, where the barrier energy gave
-                wrong signs; on shorter ones that energy can still bias such gradients by tens of percent. An eager
+                wrong signs; on shorter ones the default energy biased a three-link grasp's gradients by up to 44%,
+                against 1% with ``barrier_energy=1e-9`` or the implicit adjoint. An eager
                 ``SHAPE_PROPERTIES`` notification repeats these checks, and a captured one raises. A ``response_provider`` kernel override also raises, since the adjoints do not see its
                 changes to the velocity solve. Stepping raises ``NotImplementedError`` with virtual-memory or mesh
                 recovery contacts. The production forward also
@@ -5194,6 +5259,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             max_constraints=self._articulation_constraint_max,
             max_shared_memory=int(getattr(model.device, "max_shared_memory_per_block", 0)),
             cholesky_kernel=self._cholesky_kernel,
+            trisolve_kernel=self._trisolve_kernel,
             hinv_jt_kernel=self._hinv_jt_kernel,
             small_dof_threshold=self._small_dof_threshold,
             tile_threads=self._tile_threads,
@@ -5624,6 +5690,11 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         # Capacity status is allocated before any CUDA graph capture.
         self._row_overflow_warning_emitted = wp.zeros(5, dtype=wp.int32, device=model.device)
+        # Contact counts a step on a VMM Contacts buffer uses after checking them against its views.
+        self._contact_view_count = wp.zeros((1,), dtype=wp.int32, device=model.device)
+        self._contact_view_step_count = wp.zeros((1,), dtype=wp.int32, device=model.device)
+        self._contact_view_veto = wp.zeros((1,), dtype=wp.int32, device=model.device)
+        self._contact_view_warning_emitted = wp.zeros((1,), dtype=wp.int32, device=model.device)
         self.constraint_overflow = wp.zeros(int(model.world_count) + 1, dtype=wp.bool, device=model.device)
         """Capacity failure flags, shape ``[model.world_count + 1]``, dtype ``bool``.
 
@@ -10779,9 +10850,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             and self._virtual_memory_growth in ("auto", "sync", "next_step")
             and _vmm.is_vmm_supported(device)
             and dense_vec_bytes >= (4 * 1024 * 1024)
-            and self._solve_mode == "serial"
+            and (self._solve_mode == "serial" or self._propagation_active)
             and d_dofs > 0
-            and not self._propagation_active
             and not self._sparse_mass_matrix_active
             and not self._sparse_diagonal_contact_solve
             and self._packed_rod_size is None
@@ -11452,9 +11522,15 @@ class SolverSteel(SolverBase, CouplingInterface):
         return int(getattr(self, "_vmm_mapping_generation", 0)) + int(fp_gen)
 
     def _vmm_step_contact_count(self, contacts: Contacts) -> wp.array:
+        if contacts._vmm_enabled:
+            return self._contact_view_step_count
         if getattr(self, "_vmm_patch_clamped_step", False) and self._vmm_effective_contact_count is not None:
             return self._vmm_effective_contact_count
         return contacts.rigid_contact_count
+
+    def _view_checked_contact_count(self, contacts: Contacts) -> wp.array:
+        """The raw contact count, or zero on a VMM Contacts buffer read through views it overruns."""
+        return self._contact_view_count if contacts._vmm_enabled else contacts.rigid_contact_count
 
     def ensure_virtual_memory_rows(
         self,
@@ -12218,7 +12294,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         world_bytes = _mfgs_block_shared_bytes(
             *mfgs_dims, **mfgs_metadata, pair_cache=self._mfgs_pair_cache, torsion_links=self._mfgs_torsion_links
         )
-        world_bytes -= _MFGS_TILE_SHARED_STORAGE_BYTES
         smem = min(
             int(getattr(model.device, "max_shared_memory_per_block", 0)) or _STATIC_SHARED_MEMORY_BYTES,
             _STATIC_SHARED_MEMORY_BYTES,
@@ -12237,10 +12312,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                     f"general_sweep_worlds_per_warp={G}: {needs} need {lanes} lanes per world "
                     f"(at most {max_G} worlds per warp)"
                 )
-            if G > 1 and _MFGS_TILE_SHARED_STORAGE_BYTES + G * world_bytes > smem:
+            if G > 1 and G * world_bytes > smem:
                 raise ValueError(
                     f"general_sweep_worlds_per_warp={G}: the general sweep needs "
-                    f"{_MFGS_TILE_SHARED_STORAGE_BYTES + G * world_bytes} bytes of shared memory, {smem} allowed"
+                    f"{G * world_bytes} bytes of shared memory, {smem} allowed"
                 )
             return G
         if reasons:
@@ -13132,9 +13207,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             "SolverSteel(contact_compliance=True) got hydroelastic contacts with "
             "HydroelasticSDF.SpeculativeStiffness.CONSTANT. Each speculative contact then has the stiffness "
             "of a 0.01 m^2 patch, so a body can rest on the speculative contacts instead of the pressure "
-            "field, and the solver force can exceed the field. Create the CollisionPipeline with "
-            "HydroelasticSDF.Config(speculative_stiffness=HydroelasticSDF.SpeculativeStiffness.PATCH) "
-            "to let the pressure field carry the load.",
+            "field, and the solver force can exceed the field. To let the pressure field carry the load, "
+            "pass sdf_hydroelastic_config=HydroelasticSDF.Config("
+            "speculative_stiffness=HydroelasticSDF.SpeculativeStiffness.PATCH) to CollisionPipeline. "
+            "PATCH requires reduce_contacts=True.",
             NewtonWarning,
             stacklevel=3,
         )
@@ -13337,6 +13413,23 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ],
                 device=self.model.device,
             )
+        if contacts is not None and contacts._vmm_enabled:
+            wp.launch(
+                _validate_contact_view_count,
+                dim=1,
+                inputs=[
+                    contacts.rigid_contact_count,
+                    int(contacts.rigid_contact_shape0.shape[0]),
+                    contacts.rigid_contact_max,
+                    self._vmm_effective_contact_count if self._vmm_patch_clamped_step else self._dummy_contact_count,
+                    self._vmm_patch_step_veto if self._vmm_patch_clamped_step else self._dummy_contact_count,
+                    int(self._vmm_patch_clamped_step),
+                    int(self._warn_constraint_overflow),
+                    self._contact_view_warning_emitted,
+                ],
+                outputs=[self._contact_view_count, self._contact_view_step_count, self._contact_view_veto],
+                device=self.model.device,
+            )
         self._check_rigid_body_velocity_limit_slots()
         if self._coupling_history_restore_pending:
             self._friction_patches.restore_history()
@@ -13425,7 +13518,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 control,
                 contacts,
                 contact_count=self._vmm_step_contact_count(contacts) if contacts is not None else None,
-                vmm_patch_veto=self._vmm_patch_step_veto if self._vmm_patch_clamped_step else None,
+                vmm_patch_veto=(
+                    self._contact_view_veto
+                    if contacts is not None and contacts._vmm_enabled
+                    else (self._vmm_patch_step_veto if self._vmm_patch_clamped_step else None)
+                ),
             )
         if self._double_buffered:
             self._select_double_buffer()
@@ -14847,7 +14944,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         ``steel:rigid_body_max_angular_velocity`` on a solver constructed without velocity-limit rows
         (an edit made without notifying ``BODY_PROPERTIES``, which would have raised); those steps
         ignored the limit, so discard their output and reconstruct the solver, or restore unbounded
-        limits and :meth:`reset`.
+        limits and :meth:`reset`. Also flags every world when a step of a model with articulations read a
+        virtual-memory :class:`~newton.Contacts` buffer holding more contacts than its captured views, as a
+        CUDA graph captured before the buffer grew does when replayed after a larger fill; that step solved
+        no contacts. Recapture graphs that read a Contacts buffer when its
+        :attr:`~newton.Contacts.vmm_mapping_generation` changes, and discard and restore the flagged steps.
 
         Reads the status on the host, so call it outside CUDA graph capture, for example at
         an observation boundary. Kernels can read :attr:`constraint_overflow` directly without
@@ -14940,6 +15041,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                     (_OVERFLOW_CAUSE_FREE_BODY, "raise free_body_constraint_max"),
                     (_OVERFLOW_CAUSE_PROPAGATION, "raise propagation_constraint_max"),
                     (_OVERFLOW_CAUSE_CONTACTS, "raise the collision pipeline's rigid_contact_max"),
+                    (
+                        _OVERFLOW_CAUSE_CONTACT_VIEW,
+                        "recapture CUDA graphs after the Contacts buffer grows (its vmm_mapping_generation changes), then discard and restore the flagged steps",
+                    ),
                     (_OVERFLOW_CAUSE_REDUCTION, "enlarge the collision pipeline's contact-reduction buffers"),
                     (_OVERFLOW_CAUSE_CROSS_WORLD, "add bodies that touch several worlds to every world"),
                     (
@@ -16840,10 +16945,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             if size in self._articulated_body_sizes:
                 self._stage3_solve_articulated_body(size, state_aug)
                 continue
-            use_tiled = self._trisolve_kernel == "tiled" or (
-                self._trisolve_kernel == "auto" and size > self._small_dof_threshold
-            )
-            if use_tiled and self._triangular_solve_kernels_by_size[size] is not None:
+            if self._execution_plan.use_tiled_trisolve(size):
                 self._stage3_trisolve_tiled(size, state_aug)
             else:
                 self._stage3_trisolve_loop(size, state_aug)
@@ -18212,6 +18314,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 mf_cap,
                 self._propagation_max_constraints,
                 contacts.rigid_contact_max if contacts is not None else 0,
+                int(contacts.rigid_contact_shape0.shape[0]) if contacts is not None else 0,
                 int(self._friction_patches._active_capacity)
                 if (self._vmm_patch_clamped_step and self._friction_patches is not None)
                 else (contacts.rigid_contact_max if contacts is not None else 0),
@@ -27399,7 +27502,7 @@ _MFGS_SM_SMEM_GRANULARITY = 128
 
 def _mfgs_resident_worlds(G: int, world_bytes: int) -> int:
     """Worlds one SM holds at once with ``G`` worlds per one-warp block of ``world_bytes`` shared memory per world."""
-    block = _MFGS_TILE_SHARED_STORAGE_BYTES + G * world_bytes
+    block = G * world_bytes
     smem = -(-block // _MFGS_SM_SMEM_GRANULARITY) * _MFGS_SM_SMEM_GRANULARITY
     blocks = min(
         _MFGS_SM_MAX_BLOCKS,
@@ -27435,7 +27538,7 @@ def _auto_mfgs_worlds_per_warp(
         worlds > _mfgs_resident_worlds(G, world_bytes) * sm_count
         and 2 * G <= max_worlds
         and 32 // (2 * G) >= max(_MFGS_AUTO_MIN_LANES, dofs / _MFGS_AUTO_DOFS_PER_LANE)
-        and _MFGS_TILE_SHARED_STORAGE_BYTES + 2 * G * world_bytes <= max_block_bytes
+        and 2 * G * world_bytes <= max_block_bytes
         and _mfgs_resident_worlds(2 * G, world_bytes) >= _MFGS_AUTO_MIN_GAIN * _mfgs_resident_worlds(G, world_bytes)
     ):
         G *= 2

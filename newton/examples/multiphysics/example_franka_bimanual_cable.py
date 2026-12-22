@@ -1174,6 +1174,8 @@ class Example:
                 args.steel_iterations,
                 contact_rows=24 * self.cable_bodies_per_world + 128,
                 enable_joint_limits=True,
+                # The position drives dominate the FR3 URDF's joint friction; enforcing it would slow the solve.
+                enable_joint_friction=False,
                 # The knot's inextensible chain is rigidly coupled: every sweep's impulses must reach the whole tree.
                 propagation_interval=1 if self.task == "knot" else 3,
             )
@@ -1183,7 +1185,12 @@ class Example:
 
             def rigid_solver(v):
                 return SolverSteel(
-                    v, iterations=int(args.steel_iterations), enable_joint_limits=True, articulation_constraint_max=96
+                    v,
+                    iterations=int(args.steel_iterations),
+                    enable_joint_limits=True,
+                    # The position drives dominate the FR3 URDF's joint friction; enforcing it would slow the solve.
+                    enable_joint_friction=False,
+                    articulation_constraint_max=96,
                 )
 
         else:

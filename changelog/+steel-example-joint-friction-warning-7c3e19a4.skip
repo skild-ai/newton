@@ -1,0 +1,1 @@
+Examples pass enable_joint_friction=False where Steel already ignored the joint friction, and the cable cross-slide table drops axle friction that none of its solvers applied; simulated behaviour is unchanged.

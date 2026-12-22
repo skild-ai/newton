@@ -1,0 +1,1 @@
+Fix released bodies sliding on the ground under `SolverSteel(pinch_blocks=True)` with the immediate response: the pads of opening fingers, still inside the contact gap, no longer join a pinch block, so a box set down by a gripper stops instead of sliding on while the fingers stay in the gap.

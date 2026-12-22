@@ -309,8 +309,9 @@ class DifferentiableOptions:
     """Barrier energy ``e`` [J] per shape pair of ``pgs_adjoint="barrier"``, split evenly across the pair's witnesses.
     Each witness's backward normal impulse ``n`` and slack ``s`` satisfy ``n s = e``; larger values smooth more and
     reach farther into positive gaps. The smoothing biases the gradient where ``e`` is not small against a witness's
-    ``n^2 C_nn``: on light contacts, such as the links of a cable lying on the ground, the default is off by tens of
-    percent, and ``1e-9`` matches differences of the forward."""
+    ``n^2 C_nn``, as on light contacts. Against differences of the forward, the default was off by up to 71% on a
+    10-link cable lying on the ground and by up to 44% on a three-link arm holding a part, where ``1e-9`` was within
+    1.3% on both. Lower it where gradient accuracy matters."""
     barrier_iterations: int = 24
     """Maximum interior-point iterations of ``pgs_adjoint="barrier"`` per world and step."""
     barrier_damped_residual: float = 1.0e-4
@@ -1521,6 +1522,7 @@ class DifferentiableStep:
                 solver._free_body_constraint_max,
                 solver._propagation_max_constraints,
                 contacts.rigid_contact_max if has_contacts else 0,
+                int(contacts.rigid_contact_shape0.shape[0]) if has_contacts else 0,
                 contacts.rigid_contact_max if has_contacts else 0,
                 int(solver._has_responding_global),
                 solver.constraint_overflow,
@@ -5741,6 +5743,8 @@ class _GradientPool:
                 capacity=array.capacity,
                 device=self.device,
             )
+            # A tape can hold an array past its buffer set; its gradient view then keeps the pool's storage alive.
+            array.grad._ref = self.buffer
 
     def zero(self) -> None:
         self.buffer.zero_()
