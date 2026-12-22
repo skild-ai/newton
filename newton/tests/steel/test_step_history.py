@@ -751,8 +751,11 @@ def test_history_holds_every_carried_buffer(test, device):
             LATEST,
             "mass_factor.sparse_Linv_flat",
         )
+        # Swinging mechanisms, so the mass matrix changes between refreshes.
+        swinging = _four_bars(device)
+        swinging.joint_qd.assign(np.full(swinging.joint_dof_count, 1.5, dtype=np.float32))
         configs["sparse_closure_mass_interval"] = (
-            _four_bars(device),
+            swinging,
             {**ARTICULATED, "iterations": 4, "update_mass_matrix_interval": 2},
             LATEST,
             "mass_factor.closure_direct_sparse.Ha",
