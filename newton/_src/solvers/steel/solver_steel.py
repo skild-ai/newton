@@ -11562,8 +11562,15 @@ class SolverSteel(SolverBase, CouplingInterface):
                 and self._worlds_can_pinch(model)
             )
         )
-        if self._virtual_memory_buffers and not vmm_eligible:
+        # Without matrix-free rows, propagation solves the free bodies in its own buffers: nothing falls back.
+        if (
+            self._virtual_memory_buffers
+            and not vmm_eligible
+            and not (self._propagation_active and not self._mf_rows_possible)
+        ):
             reasons: list[str] = []
+            if self._propagation_active:
+                reasons.append("propagation response")
             if worlds < self._vmm_row_min_worlds:
                 reasons.append(f"world_count={worlds} < virtual_memory_min_worlds={self._vmm_row_min_worlds}")
             if not _vmm.is_vmm_supported(device):

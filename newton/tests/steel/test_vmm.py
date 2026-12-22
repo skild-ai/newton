@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import unittest
 import warnings
@@ -60,6 +61,16 @@ def _make_vmm_solver(model, **kwargs):
         with kernel_overrides(overrides):
             return SolverSteel(model, **kwargs)
     return SolverSteel(model, **kwargs)
+
+
+@contextlib.contextmanager
+def _assert_no_mf_fallback_warning(test: unittest.TestCase):
+    """Assert the block emits no matrix-free VMM fallback warning."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        yield
+    messages = [str(w.message) for w in caught if "matrix-free VMM buffers falling back" in str(w.message)]
+    test.assertEqual(messages, [])
 
 
 def _build_box_stack_scene(
@@ -4427,7 +4438,7 @@ class TestSolverSteelVmm(unittest.TestCase):
                 "warn_constraint_overflow": False,
             }
             ref = SolverSteel(m_run, **common, virtual_memory_buffers=False)
-            with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+            with _assert_no_mf_fallback_warning(self):
                 vmm = _make_vmm_solver(
                     m_run,
                     **common,
@@ -4561,7 +4572,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             "warn_constraint_overflow": False,
         }
         ref_a = SolverSteel(m_asym, **common_a, virtual_memory_buffers=False)
-        with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+        with _assert_no_mf_fallback_warning(self):
             vmm_a = _make_vmm_solver(
                 m_asym,
                 **common_a,
@@ -4695,7 +4706,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             ov = {"propagation_latency_fused": want_fused}
             with kernel_overrides(ov):
                 ref = SolverSteel(model, **common, virtual_memory_buffers=False)
-            with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+            with _assert_no_mf_fallback_warning(self):
                 with kernel_overrides(ov):
                     vmm = _make_vmm_solver(
                         model,
@@ -4770,7 +4781,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         SolverSteel.register_custom_attributes(b_fl)
         b_fl.replicate(tmpl_fl, copy_count=64, spacing=(2.5, 2.5, 0.0))
         m_fl = b_fl.finalize(device=self.device)
-        with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+        with _assert_no_mf_fallback_warning(self):
             vmm_fl = _make_vmm_solver(
                 m_fl,
                 articulated_contact_response="propagation",
@@ -4846,7 +4857,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         self.assertGreater(ref_p_cnt, 32, f"Expected >32 prop rows to force growth, got {ref_p_cnt}")
 
         # 1. Prop-only eager auto growth.
-        with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+        with _assert_no_mf_fallback_warning(self):
             vmm_auto = _make_vmm_solver(
                 model,
                 **common,
@@ -4878,7 +4889,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             vmm_auto.close()
 
         # 2. Prop-only next_step: clamped step -> overflow/VMM_PROP cause -> reset preserves demand -> grow -> ack -> parity.
-        with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+        with _assert_no_mf_fallback_warning(self):
             vmm_ns = _make_vmm_solver(
                 model,
                 **common,
@@ -4923,7 +4934,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             vmm_ns.close()
 
         # 3. Prop-only partial auto capture -> replay overflow -> grow -> ack -> recapture -> parity.
-        with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+        with _assert_no_mf_fallback_warning(self):
             vmm_cap = _make_vmm_solver(
                 model,
                 **common,
@@ -4957,7 +4968,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             vmm_cap.close()
 
         # 4. Prop-only sync capture refusal while partial, then full-mapping capture succeeds.
-        with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+        with _assert_no_mf_fallback_warning(self):
             vmm_sync = _make_vmm_solver(
                 model,
                 **common,
@@ -4995,7 +5006,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             return buf
 
         with mock.patch.object(_vmm, "CudaVmmBuffer", side_effect=_failing_buf):
-            with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+            with _assert_no_mf_fallback_warning(self):
                 with self.assertRaisesRegex(RuntimeError, "injected prop init failure"):
                     _make_vmm_solver(
                         model,
@@ -5041,7 +5052,7 @@ class TestSolverSteelVmm(unittest.TestCase):
 
         # 1. Exact finalization min(raw, first_rejected, cap) across 0-row, 3-row, and overflowing worlds (unordered & ordered).
         for det in (None, wp.DeterministicMode.RUN_TO_RUN):
-            with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+            with _assert_no_mf_fallback_warning(self):
                 vmm = _make_vmm_solver(
                     model,
                     articulated_contact_response="propagation",
@@ -5086,7 +5097,7 @@ class TestSolverSteelVmm(unittest.TestCase):
                 vmm.close()
 
         # 2. Colored tight unit_max < rows exclusion (propagation_contact_max=16 < 1536).
-        with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+        with _assert_no_mf_fallback_warning(self):
             vmm_tight = _make_vmm_solver(
                 model,
                 articulated_contact_response="propagation",
@@ -5130,7 +5141,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         sc0, sc1, ctrl_c = m_c.state(), m_c.state(), m_c.control()
         newton.eval_fk(m_c, sc0.joint_q, sc0.joint_qd, sc0)
         # Eager auto with contacts=None must grow before connect rows are written.
-        with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+        with _assert_no_mf_fallback_warning(self):
             vmm_ce = _make_vmm_solver(
                 m_c,
                 articulated_contact_response="propagation",
@@ -5156,7 +5167,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         finally:
             vmm_ce.close()
         # next_step with contacts=None must clamp at 32 and record full dropped connect width (> 1).
-        with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+        with _assert_no_mf_fallback_warning(self):
             vmm_cn = _make_vmm_solver(
                 m_c,
                 articulated_contact_response="propagation",
@@ -5247,7 +5258,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         newton.eval_fk(m_mc, smc0.joint_q, smc0.joint_qd, smc0)
         p_mc.collide(smc0, c_mc)
         for det in (None, wp.DeterministicMode.RUN_TO_RUN):
-            with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+            with _assert_no_mf_fallback_warning(self):
                 vmm_mc = _make_vmm_solver(
                     m_mc,
                     articulated_contact_response="propagation",
@@ -5475,7 +5486,7 @@ class TestSolverSteelVmm(unittest.TestCase):
                 with kernel_overrides(ov):
                     ref = SolverSteel(model, **common, virtual_memory_buffers=False)
                 with kernel_overrides(ov):
-                    with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+                    with _assert_no_mf_fallback_warning(self):
                         vmm = _make_vmm_solver(
                             model,
                             **common,
@@ -5537,7 +5548,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         with kernel_overrides(ov_stg):
             ref_stg = SolverSteel(m_stg, **common_stg, virtual_memory_buffers=False)
         with kernel_overrides(ov_stg):
-            with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+            with _assert_no_mf_fallback_warning(self):
                 vmm_stg = _make_vmm_solver(
                     m_stg,
                     **common_stg,
@@ -5602,7 +5613,7 @@ class TestSolverSteelVmm(unittest.TestCase):
         with kernel_overrides(ov_blk):
             ref_blk = SolverSteel(m_blk, **common_blk, virtual_memory_buffers=False)
         with kernel_overrides(ov_blk):
-            with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+            with _assert_no_mf_fallback_warning(self):
                 vmm_blk = _make_vmm_solver(
                     m_blk,
                     **common_blk,
@@ -5721,7 +5732,7 @@ class TestSolverSteelVmm(unittest.TestCase):
                 "warn_constraint_overflow": False,
             }
             ref_a = SolverSteel(m_ang, **common_ang, virtual_memory_buffers=False)
-            with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+            with _assert_no_mf_fallback_warning(self):
                 vmm_a = _make_vmm_solver(
                     m_ang,
                     **common_ang,
@@ -5812,7 +5823,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             "warn_constraint_overflow": False,
         }
         ref_lf = SolverSteel(m_bnd, **common_lf, virtual_memory_buffers=False)
-        with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+        with _assert_no_mf_fallback_warning(self):
             vmm_lf = _make_vmm_solver(
                 m_bnd,
                 **common_lf,
@@ -5928,7 +5939,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             "deterministic": wp.DeterministicMode.RUN_TO_RUN,
             "warn_constraint_overflow": False,
         }
-        with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back"):
+        with _assert_no_mf_fallback_warning(self):
             vmm_res = _make_vmm_solver(
                 m_res,
                 **common_res,
@@ -5970,6 +5981,17 @@ class TestSolverSteelVmm(unittest.TestCase):
             self.assertEqual(int(vmm_res._vmm_prop_sticky_demand.numpy()[0]), 0)
         finally:
             vmm_res.close()
+
+
+class TestSolverSteelVmmFallbackWarning(unittest.TestCase):
+    def test_propagation_warns_only_with_matrix_free_rows(self) -> None:
+        """A propagation solver warns about the matrix-free VMM fallback only when it has matrix-free rows."""
+        model = _build_box_stack_scene(4, boxes_per_world=1, device="cpu")
+        with _assert_no_mf_fallback_warning(self):
+            SolverSteel(model, articulated_contact_response="propagation", virtual_memory_buffers=True)
+        model_vl = _build_box_stack_scene(4, boxes_per_world=1, device="cpu", velocity_limit=5.0)
+        with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back .*propagation response"):
+            SolverSteel(model_vl, articulated_contact_response="propagation", virtual_memory_buffers=True)
 
 
 if __name__ == "__main__":
