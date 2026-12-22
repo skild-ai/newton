@@ -5337,7 +5337,9 @@ def test_propagation_exact_mf_rows_match_full_capacity(test, device):
             test.assertGreater(exact_rows, 0)
             test.assertEqual(exact_rows, full_rows)
             for a, b in zip(exact, full, strict=True):
-                np.testing.assert_array_equal(a, b)
+                test.assertTrue(np.isfinite(a).all())
+                # Compare the bits: a value comparison accepts opposite signed zeros.
+                np.testing.assert_array_equal(a.view(np.uint32), b.view(np.uint32))
 
 
 class TestSteelPropagationResourceElision(unittest.TestCase):
