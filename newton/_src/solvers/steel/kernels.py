@@ -8000,6 +8000,7 @@ def _allocate_world_contact_slot(
     has_free_rigid: int,
     propagation_articulated: int,
     propagation_same_articulation: int,
+    propagation_same_articulation_mask: wp.array[int],
     propagation_free_free: int,
     max_constraints: int,
     mf_max_constraints: int,
@@ -8058,7 +8059,7 @@ def _allocate_world_contact_slot(
     With a propagation response (``propagation_articulated``), contacts touching an
     articulation that is not a free body go to the body-space propagation rows
     (``contact_path == 2``) instead, except contacts between two links of the same
-    articulation unless ``propagation_same_articulation`` is set.
+    articulation unless ``propagation_same_articulation`` is set or ``propagation_same_articulation_mask`` marks it.
     ``propagation_free_free`` also moves the free-body contacts to the propagation
     rows. ``dense_contact_world_flag`` marks the worlds that keep dense contact rows.
 
@@ -8164,8 +8165,10 @@ def _allocate_world_contact_slot(
     if propagation_articulated != 0 and not is_mf and not is_propagation:
         a_non_free = art_a >= 0 and is_free_rigid[art_a] == 0
         b_non_free = art_b >= 0 and is_free_rigid[art_b] == 0
-        same_articulation = a_non_free and b_non_free and art_a == art_b
-        if (a_non_free or b_non_free) and (propagation_same_articulation != 0 or not same_articulation):
+        dense_same = a_non_free and b_non_free and art_a == art_b and propagation_same_articulation == 0
+        if dense_same and propagation_same_articulation_mask:
+            dense_same = propagation_same_articulation_mask[art_a] == 0
+        if (a_non_free or b_non_free) and not dense_same:
             is_propagation = True
 
     # Every normal row survives; only the selected patch anchors receive friction rows.
@@ -8287,6 +8290,7 @@ def allocate_world_contact_slots(
     has_free_rigid: int,
     propagation_articulated: int,
     propagation_same_articulation: int,
+    propagation_same_articulation_mask: wp.array[int],
     propagation_free_free: int,
     max_constraints: int,
     mf_max_constraints: int,
@@ -8364,6 +8368,7 @@ def allocate_world_contact_slots(
             has_free_rigid,
             propagation_articulated,
             propagation_same_articulation,
+            propagation_same_articulation_mask,
             propagation_free_free,
             max_constraints,
             mf_max_constraints,

@@ -3309,7 +3309,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 the ``"immediate"`` response the pairs that touch an articulated body other than a free
                 body. With ``"propagation"`` only pairs of two links of one articulation stay dense,
                 and the estimate counts every pair of two such articulated bodies as an upper bound
-                (none when ``propagation_same_articulation_rows`` is set). A pair counts toward the
+                (none when ``propagation_same_articulation_rows`` is set, and none on an articulation
+                with rod joints, whose self contacts are propagation rows). A pair counts toward the
                 world that solves it, its articulation's world (world 0 for a global articulation),
                 whatever the worlds of its shapes. With ``differentiable=True`` the free-body contacts
                 also count (three rows each, six with free-body angular rows), since the differentiable
@@ -3343,8 +3344,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 raises :class:`ValueError` on CUDA.
             propagation_constraint_max: Capacity of the propagation row family per world in the
                 ``"propagation"`` response, which holds every contact
-                row except those between two links of one articulation; these stay dense unless
-                ``propagation_same_articulation_rows`` is set. ``None`` (default) uses
+                row except those between two links of one articulation without rod joints; these stay
+                dense unless ``propagation_same_articulation_rows`` is set. ``None`` (default) uses
                 ``free_body_constraint_max + articulation_constraint_max``. Setting it lets
                 ``free_body_constraint_max`` shrink to the free-body velocity-limit rows. At least
                 1; rejected with ``articulated_contact_response="immediate"``.
@@ -3354,8 +3355,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 (default) keeps one unit per row. A step whose contacts exceed it leaves them unsolved and is
                 reported like a row overflow (:meth:`check_constraint_capacity`). At least 1; only with
                 ``articulated_contact_response="propagation"``.
-            propagation_same_articulation_contact_max: Contacts between two links of one articulation one world
-                holds with contact units (the colored propagation sweep's per-contact records): such a contact stores its rows' exact responses, while a contact between two
+            propagation_same_articulation_contact_max: Contacts between two links of one articulation, routed to
+                the propagation rows (see ``propagation_same_articulation_rows``), one world holds with contact units (the colored propagation sweep's per-contact records): such a contact stores its rows' exact responses, while a contact between two
                 articulations rebuilds them from its bodies' responses. ``None`` (default) reserves storage for
                 every contact. A step with more is reported like a row overflow
                 (:meth:`check_constraint_capacity`) and solves the excess with their bodies' responses. At least 1.
@@ -3697,7 +3698,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 contact torsion. With ``articulated_contact_response="propagation"``, every
                 positive-radius contact on an articulated body that is routed to propagation
                 reserves one more propagation row for torsion (same-articulation contacts stay
-                dense unless ``propagation_same_articulation_rows`` is set), so size
+                dense as ``propagation_same_articulation_rows`` describes), so size
                 ``propagation_constraint_max``, or ``articulation_constraint_max`` and
                 ``free_body_constraint_max`` when it is unset, for it. A group's torsion row takes
                 that row of its last member. The serial sweep solves the torsion rows after the
@@ -3806,7 +3807,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 the cost of tree passes over every articulation in each iteration; which
                 response is faster depends on the model. They keep joint-limit and
                 velocity-limit rows dense, and contacts between two links of the same
-                articulation dense unless ``propagation_same_articulation_rows`` is set. The
+                articulation dense as ``propagation_same_articulation_rows`` describes. The
                 tree factorization is rebuilt every step, independently of
                 ``update_mass_matrix_interval``.
 
@@ -3831,8 +3832,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 links, instead of dense rows. Requires
                 ``articulated_contact_response="propagation"`` (either ``solve_mode``). ``None``
                 (default) enables it for models with rod joints under that response, whose links
-                touch each other along the rod, and leaves it off otherwise; rod models reject
-                ``False`` there (their dense same-articulation rows are not supported).
+                touch each other along the rod, and leaves it off otherwise. An articulation with rod
+                joints (in its tree or closing a loop on it) always solves its own contacts as
+                propagation rows under that response, so ``False`` keeps only the other articulations'
+                self contacts dense.
             propagation_cached_response: With ``articulated_contact_response="propagation"``
                 (either ``solve_mode``), replace the per-iteration tree walk by cached
                 responses: the setup extracts, for each contact-active body, its joint-space
@@ -4821,12 +4824,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         rod_propagation = articulated_contact_response == "propagation" and getattr(model, "_has_rod_joints", False)
         if propagation_same_articulation_rows is None:
             propagation_same_articulation_rows = rod_propagation
-        elif not propagation_same_articulation_rows and rod_propagation:
-            raise ValueError(
-                "rod models under articulated_contact_response='propagation' require "
-                "propagation_same_articulation_rows (None or True): their dense same-articulation rows are not supported"
-            )
         self._propagation_same_articulation_rows = bool(propagation_same_articulation_rows)
+        # Articulations with rod joints solve their same-articulation contacts as propagation rows whatever the option,
+        # since a rod tree carries no dense rows; the option routes those of the other articulations.
+        self._propagation_same_articulation_any = self._propagation_same_articulation_rows or rod_propagation
+        self._propagation_same_articulation_mask = None
         if self._propagation_same_articulation_rows and articulated_contact_response != "propagation":
             raise ValueError(
                 "propagation_same_articulation_rows requires articulated_contact_response='propagation', "
@@ -4877,7 +4879,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         and (
                             response_provider is None
                             or self._contact_torsion_enabled
-                            or self._propagation_same_articulation_rows
+                            or self._propagation_same_articulation_any
                         ),
                     ),
                     (f"friction_mode={self._friction_mode!r}", self._friction_mode != "fixed_normal" and not colored),
@@ -5037,7 +5039,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._enable_sleeping and not callable(getattr(response_provider, "mark_awake", None)),
                     "sleeping without mark_awake",
                 ),
-                (self._propagation_same_articulation_rows, "tree path refinement"),
+                (self._propagation_same_articulation_any, "tree path refinement"),
                 (self._propagation_interval != 1, "deferred propagation"),
                 (self._update_mass_matrix_interval != 1, "cached mass factors"),
                 (self._mass_solve != "cholesky", "articulated-body response"),
@@ -5102,6 +5104,13 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._rod_material = RodMaterial(
                     model, rods, self._model_plan, loops_as_rows=articulated_contact_response != "immediate"
                 )
+                if self._propagation_same_articulation_any and not self._propagation_same_articulation_rows:
+                    rod_arts = np.concatenate(
+                        (model.joint_articulation.numpy()[rods], self._model_plan.loop_joint_articulation[rods])
+                    )
+                    mask = np.zeros(max(model.articulation_count, 1), dtype=np.int32)
+                    mask[rod_arts[rod_arts >= 0]] = 1
+                    self._propagation_same_articulation_mask = wp.array(mask, dtype=int, device=model.device)
                 if self._rod_material.has_history:
                     self.joint_sigma_prev = self._rod_material.history.stress
                     self.joint_kappa_prev = self._rod_material.history.strain
@@ -7467,7 +7476,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         # The immediate response keeps every contact of an articulated body dense; the propagation response keeps only
         # contacts between two of its links, unless propagation_same_articulation_rows moves them too.
         immediate = self._articulated_contact_response == "immediate"
-        if (immediate or not self._propagation_same_articulation_rows) and model.shape_count and np.any(dense):
+        contact_dense = dense
+        if self._propagation_same_articulation_mask is not None:
+            contact_dense = dense & (self._propagation_same_articulation_mask.numpy()[: len(dense)] == 0)
+        if (immediate or not self._propagation_same_articulation_rows) and model.shape_count and np.any(contact_dense):
             # Shared with the collision pipeline's capacity estimate and SolverMuJoCo's njmax.
             from ...sim.collide import (  # noqa: PLC0415
                 _estimate_rigid_contact_max,
@@ -7478,7 +7490,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             body_articulation = self._body_to_articulation.numpy()
             shape_body = model.shape_body.numpy()
             shape_articulation = np.where(shape_body >= 0, body_articulation[np.maximum(shape_body, 0)], -1)
-            dense_shape = (shape_articulation >= 0) & dense[np.maximum(shape_articulation, 0)]
+            dense_shape = (shape_articulation >= 0) & contact_dense[np.maximum(shape_articulation, 0)]
             contact_max = model.rigid_contact_max
             if contact_max is None:
                 contact_max = _estimate_rigid_contact_max(model)
@@ -10764,7 +10776,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._propagation_tree_Ia = wp.zeros((1, 6, 6), dtype=wp.float32, device=device)
         self._propagation_tree_D_chol = wp.zeros((1, 6, 6), dtype=wp.float32, device=device)
         self._propagation_tree_u_basis = wp.zeros((1, 6), dtype=wp.float32, device=device)
-        refined_by_articulation = self._propagation_same_articulation_rows and self._propagation_path_joint is None
+        refined_by_articulation = self._propagation_same_articulation_any and self._propagation_path_joint is None
         if refined_by_articulation:
             return
         self._propagation_tree_pA = wp.zeros((1, 6), dtype=wp.float32, device=device)
@@ -10785,7 +10797,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         """
         if (
             not self._tree_dynamics_sizes
-            or not self._propagation_same_articulation_rows
+            or not self._propagation_same_articulation_any
             or self._has_drive_rows
             or self._enable_joint_velocity_limits
             or self._preelim_active
@@ -17857,6 +17869,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     int(self._has_free_rigid_bodies),
                     int(self._propagation_active),
                     int(self._propagation_same_articulation_rows),
+                    self._propagation_same_articulation_mask,
                     int(self._propagation_active),
                     max_constraints,
                     mf_cap,
@@ -19268,7 +19281,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Same-articulation rows walk their two bodies' paths to the root, one thread per row.
         self._propagation_path_joint = None
         if (
-            self._propagation_same_articulation_rows
+            self._propagation_same_articulation_any
             and device.is_cuda
             and self._kernel_overrides.get("propagation_refine_paths", True)
         ):
@@ -19579,7 +19592,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._ordered_rows
             and not self._has_free_rigid_bodies
             and not self._enable_sleeping
-            and (not self._propagation_same_articulation_rows or bool(overrides.get("propagation_refine_paths", True)))
+            and (not self._propagation_same_articulation_any or bool(overrides.get("propagation_refine_paths", True)))
         )
 
     def _init_colored_kernels(self, model) -> None:
@@ -20658,7 +20671,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             ],
             device=model.device,
         )
-        if self._propagation_same_articulation_rows and self._propagation_path_joint is not None:
+        if self._propagation_same_articulation_any and self._propagation_path_joint is not None:
             self._propagation_same_row_count.zero_()
             wp.launch(
                 collect_same_articulation_propagation_rows,
@@ -20726,7 +20739,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ],
                 device=model.device,
             )
-        elif self._propagation_same_articulation_rows:
+        elif self._propagation_same_articulation_any:
             wp.launch(
                 refine_same_articulation_propagation_rows,
                 dim=model.articulation_count,

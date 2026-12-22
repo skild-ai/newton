@@ -1426,6 +1426,7 @@ class DifferentiableStep:
                 free_rows,
                 0,
                 0,
+                None,
                 0,
                 max_rows,
                 solver._free_body_constraint_max,
