@@ -2113,9 +2113,15 @@ def test_propagation_rod_trees_skip_packed_and_paired_solves(test, device):
     packed = builder.finalize(device=device)
     size = newton.solvers.SolverSteel(packed, articulation_constraint_max=192)._packed_rod_size
     test.assertIsNotNone(size)
-    solver = newton.solvers.SolverSteel(packed, articulation_constraint_max=192, **_PROPAGATION)
-    test.assertIsNone(solver._packed_rod_size)
-    test.assertEqual(solver._row_free_sizes, frozenset({size}))
+    for same_rows in (True, False):
+        solver = newton.solvers.SolverSteel(
+            packed,
+            articulation_constraint_max=192,
+            articulated_contact_response="propagation",
+            propagation_same_articulation_rows=same_rows,
+        )
+        test.assertIsNone(solver._packed_rod_size)
+        test.assertEqual(solver._row_free_sizes, frozenset({size}))
 
     template = newton.ModelBuilder()
     _add_cable_plug(template, 0.0, 6)
