@@ -17,6 +17,7 @@ from newton._src.solvers.steel._testing import kernel_overrides
 from newton.solvers import SolverBase, SolverSteel
 from newton.tests.steel._fixtures import CONTACT_MAX, _build_four_bar, _heap
 from newton.tests.steel.test_determinism import _build_contact_scene as _ant_scene
+from newton.tests.steel.test_tendon import _HEAD, _NO_GRAVITY, _arm, _ball, _base, _frame, _slider
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
 
 RUN_TO_RUN = wp.DeterministicMode.RUN_TO_RUN
@@ -404,6 +405,28 @@ def test_restore_replays_articulated_scenes(test, device):
                 dt=dt,
             )
             _check_replay(test, sim, 20, 6)
+
+
+def test_restore_replays_tendons(test, device):
+    """Replay the spatial-tendon armature's Jacobian history and the tendon factors kept between mass refreshes."""
+    spatial = f"""<mujoco>{_HEAD}<worldbody><site name="w" pos="0 0 2.5"/>{_frame(_slider("m", "1 0 1", axis="1 0 0"))}
+      </worldbody><tendon><spatial armature="1"><site site="w"/><site site="m_s"/></spatial></tendon></mujoco>"""
+    finger = f"""<mujoco>{_NO_GRAVITY}<worldbody>{_base(_arm("h1", "0 0 0", inner=_arm("h2", "0.5 0 0")))}
+      {_ball("0.8 0.075 0")}</worldbody>
+      <tendon><fixed armature="0.05"><joint joint="h1" coef="1"/><joint joint="h2" coef="-1"/></fixed></tendon>
+    </mujoco>"""
+    propagation = {"articulated_contact_response": "propagation", "update_mass_matrix_interval": 2}
+    # The finger replays from just before the ball hits it, so the kept tendon factor meets contact rows.
+    configs = {
+        "spatial_armature": (spatial, {"m": (1.0,)}, {}, "tendon.mass_J_prev", 21),
+        "fixed_armature_kept_factor": (finger, {"ball": (0.0, -2.0)}, propagation, "mass_factor.tendon_Hinv[2]", 1),
+    }
+    for name, (mjcf, qd, options, sentinel, warmup) in configs.items():
+        with test.subTest(name):
+            sim = _Sim(_tendon_model(device, mjcf, qd), {"iterations": 16, **options}, {}, dt=2.0e-3)
+            _check_replay(test, sim, warmup, 6)
+            sim = _Sim(_tendon_model(device, mjcf, qd), {"iterations": 16, **options}, {}, dt=2.0e-3)
+            _check_carried_buffers(test, sim, sentinel, warmup=warmup)
 
 
 def test_restore_replays_virtual_memory_patches(test, device):
@@ -1468,6 +1491,21 @@ def _rod(device, inextensible):
     return model
 
 
+def _tendon_model(device, mjcf, qd):
+    """One world from MJCF with its joint armature zeroed and ``qd`` set by joint label suffix."""
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.add_mjcf(mjcf)
+    builder.joint_armature = [0.0] * len(builder.joint_armature)
+    model = builder.finalize(device=device)
+    joint_qd, starts = model.joint_qd.numpy(), model.joint_qd_start.numpy()
+    for joint, label in enumerate(model.joint_label):
+        for suffix, value in qd.items():
+            if label.endswith(suffix):
+                joint_qd[starts[joint] : starts[joint] + len(value)] = value
+    model.joint_qd.assign(joint_qd)
+    return model
+
+
 class TestSteelStepHistory(unittest.TestCase):
     pass
 
@@ -1487,6 +1525,7 @@ for _fn in (
 for _fn in (
     test_restore_replays_contact_scenes,
     test_restore_replays_sleeping_islands,
+    test_restore_replays_tendons,
     test_restore_membership_and_bindings,
     test_owned_matcher_history,
     test_masked_restore_selects_worlds,
