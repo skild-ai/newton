@@ -334,6 +334,21 @@ MF_META_ROW_TYPE_MASK = (1 << MF_META_ROW_TYPE_BITS) - 1
 # rows that land exactly at contact.
 _CONTACT_END_GAP_SLOP = wp.constant(1.0e-6)
 
+# Columns of SolverSteel._overflow_causes, one per kind of loss.
+_OVERFLOW_CAUSE_DENSE = wp.constant(0)
+_OVERFLOW_CAUSE_FREE_BODY = wp.constant(1)
+_OVERFLOW_CAUSE_PROPAGATION = wp.constant(2)
+_OVERFLOW_CAUSE_CONTACTS = wp.constant(3)
+_OVERFLOW_CAUSE_CROSS_WORLD = wp.constant(4)
+_OVERFLOW_CAUSE_REDUCTION = wp.constant(5)
+_OVERFLOW_CAUSE_VMM_PATCH = wp.constant(6)
+_OVERFLOW_CAUSE_VMM_MF = wp.constant(7)
+_OVERFLOW_CAUSE_VMM_DENSE = wp.constant(8)
+_OVERFLOW_CAUSE_CONTACT_VIEW = wp.constant(9)
+_OVERFLOW_CAUSE_VMM_PROP = wp.constant(10)
+_OVERFLOW_CAUSE_COUNT = 11
+
+
 # How a contact pair combines its two shapes' friction or restitution coefficients; PhysX's combine modes.
 MATERIAL_COMBINE_AVERAGE = wp.constant(0)
 MATERIAL_COMBINE_MIN = wp.constant(1)
@@ -2141,6 +2156,7 @@ def eval_body_relative_poses_shared(
     # outputs
     body_rel_t: wp.array[wp.vec3],
     articulation_ref_t: wp.array[wp.vec3],
+    joint_pivot_rel_t: wp.array[wp.vec3],
 ):
     """:func:`eval_body_relative_poses` for articulations that all share one layout.
 
@@ -2167,14 +2183,17 @@ def eval_body_relative_poses_shared(
     )
     X_pj = joint_X_p[joint_base]
     X_cinv = wp.transform_inverse(joint_X_c[source_joint])
-    ref_t = wp.transform_get_translation(X_pj) + wp.quat_rotate(
-        wp.transform_get_rotation(X_pj), wp.transform_get_translation(X_j)
-    )
-    root_rel = wp.quat_rotate(
+    frame_t = wp.transform_get_translation(X_pj)
+    move_t = wp.quat_rotate(wp.transform_get_rotation(X_pj), wp.transform_get_translation(X_j))
+    ref_t = frame_t + move_t
+    move_rounded = ref_t - frame_t
+    residual = (frame_t - (ref_t - move_rounded)) + (move_t - move_rounded)
+    root_rel = residual + wp.quat_rotate(
         wp.transform_get_rotation(X_pj) * wp.transform_get_rotation(X_j), wp.transform_get_translation(X_cinv)
     )
     articulation_ref_t[art] = ref_t
     body_rel_t[t_joint_child[0] + body_base] = root_rel
+    joint_pivot_rel_t[joint_base] = residual
     for k in range(1, template_joint_count):
         p = t_joint_parent[k]
         X_wpj = joint_X_p[shared_joint_frame_index(k, joint_base, source_joint)]
@@ -2192,6 +2211,7 @@ def eval_body_relative_poses_shared(
             joint_q,
             t_joint_q_start[k] + q_base,
         )
+        joint_pivot_rel_t[joint_base + k] = wp.transform_point(X_wpj, wp.transform_get_translation(X_j))
         body_rel_t[t_joint_child[k] + body_base] = wp.transform_get_translation(
             X_wpj * X_j * wp.transform_inverse(joint_X_c[source_joint + k])
         )
@@ -2213,9 +2233,11 @@ def eval_body_relative_poses(
     joint_axis: wp.array[wp.vec3],
     joint_dof_dim: wp.array2d[int],
     body_q: wp.array[wp.transform],
+    joint_order: wp.array[int],
     # outputs
     body_rel_t: wp.array[wp.vec3],
     articulation_ref_t: wp.array[wp.vec3],
+    joint_pivot_rel_t: wp.array[wp.vec3],
 ):
     """Compose each articulation's body positions relative to a reference point of its root joint.
 
@@ -2224,49 +2246,61 @@ def eval_body_relative_poses(
     carries the float32 rounding of its world position (about ``|x| * 6e-8`` per composition), and
     the difference of two nearby points, such as a loop closure's gap, inherits it in full.
     Composing from the reference keeps those differences at the precision of the articulation's
-    own size. The reference is a point the model or state holds exactly: for a root joint to the
-    world, its parent frame origin moved by the joint's own translation (``joint_X_p`` for a fixed
-    or hinged base, the free joint's position for a floating base); for a root joint to a body
-    outside the tree, that body's position. World anchors and other articulations' bodies then
-    subtract it without rounding a far-away position. Rotations do not depend on the world
-    position, so the chain takes them from ``body_q`` and only the translations are stored. Joints
-    run in articulation order, parents before children, as in :func:`eval_rigid_fk_kinematics`.
-    One thread per articulation.
+    own size. The reference is near a point the model or state holds exactly: for a root joint to
+    the world, its parent frame origin moved by the joint's own translation (``joint_X_p`` for a
+    fixed or hinged base, the free joint's position for a floating base), rounded once, with the
+    rounding residual kept in the offsets; for a root joint to a body outside the tree, that
+    body's position. World anchors and other articulations' bodies then subtract it without
+    rounding a far-away position. Rotations do not depend on the world position, so the chain
+    takes them from ``body_q`` and only the translations are stored. ``joint_pivot_rel_t[j]`` is
+    the point joint ``j``'s rotation axes pass through, after its own translation, measured the
+    same way. Joints run in ``joint_order``, which puts each articulation's root joint first and a
+    parent's joint before its children's. One thread per articulation.
     """
     art = wp.tid()
     start = articulation_start[art]
     end = articulation_joint_end[art]
     if start >= end:
         return
-    root_parent = joint_parent[start]
+    # The articulation's root joint in the parent-first order: usually its first joint.
+    seed = joint_order[start]
+    root_parent = joint_parent[seed]
     X_j = jcalc_transform(
-        joint_type[start],
+        joint_type[seed],
         joint_axis,
-        joint_qd_start[start],
-        joint_dof_dim[start, 0],
-        joint_dof_dim[start, 1],
+        joint_qd_start[seed],
+        joint_dof_dim[seed, 0],
+        joint_dof_dim[seed, 1],
         joint_q,
-        joint_q_start[start],
+        joint_q_start[seed],
     )
-    X_pj = joint_X_p[start]
-    X_cinv = wp.transform_inverse(joint_X_c[start])
+    X_pj = joint_X_p[seed]
+    X_cinv = wp.transform_inverse(joint_X_c[seed])
     if root_parent < 0:
-        ref_t = wp.transform_get_translation(X_pj) + wp.quat_rotate(
-            wp.transform_get_rotation(X_pj), wp.transform_get_translation(X_j)
-        )
-        # The root body's offset from the reference: only the child-frame lever, rotated by the parent frame and joint.
-        root_rel = wp.quat_rotate(
+        frame_t = wp.transform_get_translation(X_pj)
+        move_t = wp.quat_rotate(wp.transform_get_rotation(X_pj), wp.transform_get_translation(X_j))
+        ref_t = frame_t + move_t
+        # Two-sum: frame_t + move_t == ref_t + residual exactly, so a small joint translation that the
+        # rounded reference loses far from the origin stays in the offsets.
+        move_rounded = ref_t - frame_t
+        residual = (frame_t - (ref_t - move_rounded)) + (move_t - move_rounded)
+        pivot_rel = residual
+        # The root body's offset from the reference: the residual plus the child-frame lever, rotated by the
+        # parent frame and joint.
+        root_rel = residual + wp.quat_rotate(
             wp.transform_get_rotation(X_pj) * wp.transform_get_rotation(X_j), wp.transform_get_translation(X_cinv)
         )
     else:
         X_parent = body_q[root_parent]
         ref_t = wp.transform_get_translation(X_parent)
-        root_rel = wp.quat_rotate(
-            wp.transform_get_rotation(X_parent), wp.transform_get_translation(X_pj * X_j * X_cinv)
-        )
+        R_parent = wp.transform_get_rotation(X_parent)
+        pivot_rel = wp.quat_rotate(R_parent, wp.transform_point(X_pj, wp.transform_get_translation(X_j)))
+        root_rel = wp.quat_rotate(R_parent, wp.transform_get_translation(X_pj * X_j * X_cinv))
     articulation_ref_t[art] = ref_t
-    body_rel_t[joint_child[start]] = root_rel
-    for i in range(start + 1, end):
+    body_rel_t[joint_child[seed]] = root_rel
+    joint_pivot_rel_t[seed] = pivot_rel
+    for slot in range(start + 1, end):
+        i = joint_order[slot]
         parent = joint_parent[i]
         X_wpj = joint_X_p[i]
         in_tree = False
@@ -2274,10 +2308,16 @@ def eval_body_relative_poses(
             in_tree = body_to_articulation[parent] == art
         if in_tree:
             X_wpj = wp.transform(body_rel_t[parent], wp.transform_get_rotation(body_q[parent])) * X_wpj
+        elif parent >= 0:
+            # Another root joint under a body outside the tree: take that body's position from the reference
+            # before composing, so the joint offset is not rounded at the body's world position.
+            X_parent = body_q[parent]
+            X_wpj = (
+                wp.transform(wp.transform_get_translation(X_parent) - ref_t, wp.transform_get_rotation(X_parent))
+                * X_wpj
+            )
         else:
-            # Another root joint: its parent (the world or a body outside the tree) is in world coordinates.
-            if parent >= 0:
-                X_wpj = body_q[parent] * X_wpj
+            # Another root joint to the world: its parent frame is held exactly in world coordinates.
             X_wpj = wp.transform(wp.transform_get_translation(X_wpj) - ref_t, wp.transform_get_rotation(X_wpj))
         X_j = jcalc_transform(
             joint_type[i],
@@ -2288,6 +2328,7 @@ def eval_body_relative_poses(
             joint_q,
             joint_q_start[i],
         )
+        joint_pivot_rel_t[i] = wp.transform_point(X_wpj, wp.transform_get_translation(X_j))
         body_rel_t[joint_child[i]] = wp.transform_get_translation(X_wpj * X_j * wp.transform_inverse(joint_X_c[i]))
 
 
@@ -4063,7 +4104,8 @@ def _get_tree_body_relative_poses_kernel(lanes: int):
     """Build :func:`eval_body_relative_poses` over independent tree branches.
 
     A joint needs only its parent's relative position, so the levels of the tree plan run in
-    order and the results match the serial kernel bit for bit. Launch complete warps.
+    order and the results match the serial kernel bit for bit. The root joint is
+    ``joint_order[start]``, as in the serial kernel. Launch complete warps.
     """
     if lanes not in (1, 2, 4, 8, 16, 32):
         raise ValueError("Tree traversal lanes must be a power of two between 1 and 32")
@@ -4091,9 +4133,11 @@ def _get_tree_body_relative_poses_kernel(lanes: int):
         joint_axis: wp.array[wp.vec3],
         joint_dof_dim: wp.array2d[int],
         body_q: wp.array[wp.transform],
+        joint_order: wp.array[int],
         # outputs
         body_rel_t: wp.array[wp.vec3],
         articulation_ref_t: wp.array[wp.vec3],
+        joint_pivot_rel_t: wp.array[wp.vec3],
     ):
         block, lane = wp.tid()
         group = block * (32 // lanes) + lane // lanes
@@ -4101,40 +4145,45 @@ def _get_tree_body_relative_poses_kernel(lanes: int):
         active = group < group_count
         art = int(0)
         start = int(0)
+        seed = int(0)
         if active:
             art = art_indices[group]
             start = articulation_start[art]
             active = start < articulation_joint_end[art]
+            seed = joint_order[start]
         # Every lane forms the reference point and the root body's offset itself, composed as in
         # the serial kernel.
         ref_t = wp.vec3()
         root_rel = wp.vec3()
+        root_pivot = wp.vec3()
         if active:
             X_j0 = jcalc_transform(
-                joint_type[start],
+                joint_type[seed],
                 joint_axis,
-                joint_qd_start[start],
-                joint_dof_dim[start, 0],
-                joint_dof_dim[start, 1],
+                joint_qd_start[seed],
+                joint_dof_dim[seed, 0],
+                joint_dof_dim[seed, 1],
                 joint_q,
-                joint_q_start[start],
+                joint_q_start[seed],
             )
-            X_pj0 = joint_X_p[start]
-            X_cinv0 = wp.transform_inverse(joint_X_c[start])
-            if joint_parent[start] < 0:
-                ref_t = wp.transform_get_translation(X_pj0) + wp.quat_rotate(
-                    wp.transform_get_rotation(X_pj0), wp.transform_get_translation(X_j0)
-                )
-                root_rel = wp.quat_rotate(
+            X_pj0 = joint_X_p[seed]
+            X_cinv0 = wp.transform_inverse(joint_X_c[seed])
+            if joint_parent[seed] < 0:
+                frame_t = wp.transform_get_translation(X_pj0)
+                move_t = wp.quat_rotate(wp.transform_get_rotation(X_pj0), wp.transform_get_translation(X_j0))
+                ref_t = frame_t + move_t
+                move_rounded = ref_t - frame_t
+                root_pivot = (frame_t - (ref_t - move_rounded)) + (move_t - move_rounded)
+                root_rel = root_pivot + wp.quat_rotate(
                     wp.transform_get_rotation(X_pj0) * wp.transform_get_rotation(X_j0),
                     wp.transform_get_translation(X_cinv0),
                 )
             else:
-                X_parent = body_q[joint_parent[start]]
+                X_parent = body_q[joint_parent[seed]]
                 ref_t = wp.transform_get_translation(X_parent)
-                root_rel = wp.quat_rotate(
-                    wp.transform_get_rotation(X_parent), wp.transform_get_translation(X_pj0 * X_j0 * X_cinv0)
-                )
+                R_parent = wp.transform_get_rotation(X_parent)
+                root_pivot = wp.quat_rotate(R_parent, wp.transform_point(X_pj0, wp.transform_get_translation(X_j0)))
+                root_rel = wp.quat_rotate(R_parent, wp.transform_get_translation(X_pj0 * X_j0 * X_cinv0))
             if local == 0:
                 articulation_ref_t[art] = ref_t
         for level in range(max_levels):
@@ -4151,9 +4200,15 @@ def _get_tree_body_relative_poses_kernel(lanes: int):
                             in_tree = body_to_articulation[parent] == art
                         if in_tree:
                             X_wpj = wp.transform(body_rel_t[parent], wp.transform_get_rotation(body_q[parent])) * X_wpj
+                        elif parent >= 0:
+                            X_parent = body_q[parent]
+                            X_wpj = (
+                                wp.transform(
+                                    wp.transform_get_translation(X_parent) - ref_t, wp.transform_get_rotation(X_parent)
+                                )
+                                * X_wpj
+                            )
                         else:
-                            if parent >= 0:
-                                X_wpj = body_q[parent] * X_wpj
                             X_wpj = wp.transform(
                                 wp.transform_get_translation(X_wpj) - ref_t, wp.transform_get_rotation(X_wpj)
                             )
@@ -4166,12 +4221,14 @@ def _get_tree_body_relative_poses_kernel(lanes: int):
                             joint_q,
                             joint_q_start[i],
                         )
-                        if i == start:
+                        if i == seed:
                             body_rel_t[joint_child[i]] = root_rel
+                            joint_pivot_rel_t[i] = root_pivot
                         else:
                             body_rel_t[joint_child[i]] = wp.transform_get_translation(
                                 X_wpj * X_j * wp.transform_inverse(joint_X_c[i])
                             )
+                            joint_pivot_rel_t[i] = wp.transform_point(X_wpj, wp.transform_get_translation(X_j))
                     segment += lanes
             if wp.static(lanes > 1):
                 _tree_warp_sync()
@@ -4485,6 +4542,7 @@ def _get_tree_body_relative_poses_shared_kernel(lanes: int):
         # outputs
         body_rel_t: wp.array[wp.vec3],
         articulation_ref_t: wp.array[wp.vec3],
+        joint_pivot_rel_t: wp.array[wp.vec3],
     ):
         block, lane = wp.tid()
         group = block * (32 // lanes) + lane // lanes
@@ -4505,6 +4563,7 @@ def _get_tree_body_relative_poses_shared_kernel(lanes: int):
             source_joint = source_joint_base[art]
         ref_t = wp.vec3()
         root_rel = wp.vec3()
+        root_pivot = wp.vec3()
         if active:
             X_j0 = jcalc_transform(
                 t_joint_type[0],
@@ -4517,10 +4576,12 @@ def _get_tree_body_relative_poses_shared_kernel(lanes: int):
             )
             X_pj0 = joint_X_p[joint_base]
             X_cinv0 = wp.transform_inverse(joint_X_c[source_joint])
-            ref_t = wp.transform_get_translation(X_pj0) + wp.quat_rotate(
-                wp.transform_get_rotation(X_pj0), wp.transform_get_translation(X_j0)
-            )
-            root_rel = wp.quat_rotate(
+            frame_t = wp.transform_get_translation(X_pj0)
+            move_t = wp.quat_rotate(wp.transform_get_rotation(X_pj0), wp.transform_get_translation(X_j0))
+            ref_t = frame_t + move_t
+            move_rounded = ref_t - frame_t
+            root_pivot = (frame_t - (ref_t - move_rounded)) + (move_t - move_rounded)
+            root_rel = root_pivot + wp.quat_rotate(
                 wp.transform_get_rotation(X_pj0) * wp.transform_get_rotation(X_j0),
                 wp.transform_get_translation(X_cinv0),
             )
@@ -4553,9 +4614,13 @@ def _get_tree_body_relative_poses_shared_kernel(lanes: int):
                         )
                         if k == 0:
                             body_rel_t[t_joint_child[k] + body_base] = root_rel
+                            joint_pivot_rel_t[joint_base] = root_pivot
                         else:
                             body_rel_t[t_joint_child[k] + body_base] = wp.transform_get_translation(
                                 X_wpj * X_j * wp.transform_inverse(joint_X_c[source_joint + k])
+                            )
+                            joint_pivot_rel_t[joint_base + k] = wp.transform_point(
+                                X_wpj, wp.transform_get_translation(X_j)
                             )
                     segment += lanes
             if wp.static(lanes > 1):
@@ -5434,10 +5499,12 @@ def accumulate_connect_wrenches_from_impulses(
     joint_X_p: wp.array[wp.transform],
     joint_X_c: wp.array[wp.transform],
     connect_at_midpoint: wp.array[int],
+    connect_lever: wp.array2d[wp.vec3],
     connect_row_inv_norm: wp.array2d[float],
     connect_row_dir: wp.array2d[wp.vec3],
     art_to_world: wp.array[int],
     body_q: wp.array[wp.transform],
+    body_com: wp.array[wp.vec3],
     body_to_articulation: wp.array[int],
     articulation_origin: wp.array[wp.vec3],
     world_constraint_count: wp.array[wp.int32],
@@ -5454,8 +5521,13 @@ def accumulate_connect_wrenches_from_impulses(
     The row builder stores each row's world direction ``e`` (``connect_row_dir``) and the normalization factor it
     applied, so a row impulse maps back to the force ``e * lambda * inv_norm / dt``: ``+`` on the parent and ``-`` on
     the child, at the points the row's Jacobian uses (the anchors' midpoint where the row builder set
-    ``connect_at_midpoint``, otherwise each body's own anchor). A REVOLUTE closure's two hinge rows
-    and a FIXED closure's three rotation rows map back to the couple ``e_i * lambda * inv_norm / dt`` the same way.
+    ``connect_at_midpoint``, otherwise each body's own anchor). A body of the closure's
+    articulation takes the row builder's anchor offset from its COM, ``connect_lever``, placed at
+    its COM about the articulation origin as the report's other terms are, so the reported torque
+    about the COM is the one the solved row applied. At a midpoint both reactions take the
+    parent's arm, so they add no couple. A prescribed parent outside the articulation takes its
+    world anchor. A REVOLUTE closure's two hinge rows and a FIXED closure's three rotation rows
+    map back to the couple ``e_i * lambda * inv_norm / dt`` the same way.
     Given ``side_wrench``, sides ``connect_side_start + 2 * k`` (parent) and ``+ 1`` (child) hold the wrenches instead.
     """
     k = wp.tid()
@@ -5470,13 +5542,19 @@ def accumulate_connect_wrenches_from_impulses(
     body_p = connect_body_p[k]
     body_c = connect_body_c[k]
     joint = connect_joint[k]
+    parent_in_articulation = body_p >= 0 and body_to_articulation[body_p] == connect_art[k]
+    # A parent outside the articulation is prescribed, so its rows keep its own world anchor.
     p_a = wp.transform_get_translation(joint_X_p[joint])
-    if body_p >= 0:
+    if body_p >= 0 and not parent_in_articulation:
         p_a = wp.transform_point(body_q[body_p], p_a)
-    p_b = wp.transform_point(body_q[body_c], wp.transform_get_translation(joint_X_c[joint]))
+    origin = articulation_origin[connect_art[k]]
+    arm_a = wp.vec3(0.0)
+    if parent_in_articulation:
+        arm_a = wp.transform_point(body_q[body_p], body_com[body_p]) - origin + connect_lever[k, 0]
+    arm_b = wp.transform_point(body_q[body_c], body_com[body_c]) - origin + connect_lever[k, 1]
     if connect_at_midpoint[k] != 0:
-        p_a = 0.5 * (p_a + p_b)
-        p_b = p_a
+        # Both reactions act at the midpoint: one arm keeps their couple at zero.
+        arm_b = arm_a
     for axis in range(3):
         slot = base_slot + axis
         if slot >= world_constraint_count[world] or world_row_type[world, slot] != PGS_CONSTRAINT_TYPE_CONNECT:
@@ -5485,16 +5563,17 @@ def accumulate_connect_wrenches_from_impulses(
         if inv_norm == 0.0:
             continue
         force = connect_row_dir[k, axis] * (world_impulses[world, slot] * inv_dt * inv_norm)
+        wrench_p = wp.spatial_vector(force, wp.cross(arm_a, force))
+        if not parent_in_articulation:
+            wrench_p = _point_wrench(body_p, force, p_a, body_to_articulation, articulation_origin)
+        wrench_c = wp.spatial_vector(-force, wp.cross(arm_b, -force))
         if side_wrench:
-            side_wrench[side_p] = side_wrench[side_p] + _point_wrench(
-                body_p, force, p_a, body_to_articulation, articulation_origin
-            )
-            side_wrench[side_p + 1] = side_wrench[side_p + 1] + _point_wrench(
-                body_c, -force, p_b, body_to_articulation, articulation_origin
-            )
+            side_wrench[side_p] = side_wrench[side_p] + wrench_p
+            side_wrench[side_p + 1] = side_wrench[side_p + 1] + wrench_c
             continue
-        _add_point_force(body_p, force, p_a, body_to_articulation, articulation_origin, body_contact_wrench)
-        _add_point_force(body_c, -force, p_b, body_to_articulation, articulation_origin, body_contact_wrench)
+        if body_p >= 0:
+            wp.atomic_add(body_contact_wrench, body_p, wrench_p)
+        wp.atomic_add(body_contact_wrench, body_c, wrench_c)
     rows = connect_rows[k]
     if rows < 5:
         return
@@ -6565,9 +6644,9 @@ def rebasis_connect_rows_for_size(
     and the relative floor use only the DOFs that respond (not kinematic): a direction the closure can move only
     through a kinematic DOF is a null row too. A row is inert when ``|J|^2 <= 1e-8``, when its norm is NaN, or when
     the norm of its responding part is at most ``rel_tol`` times the largest of its group. Rows are normalized by their full norm,
-    as :func:`populate_connect_J_for_size` normalizes them, and a live row's finite normalized ``phi`` is clamped to
-    ``CONNECT_PHI_MAX`` (a non-finite one passes through). ``phi`` and the target rotate by :func:`_rotate_rows`, so a
-    NaN along a direction a row does not weigh stays out of it. ``connect_row_dir`` keeps each row's direction for the
+    as :func:`populate_connect_J_for_size` normalizes them, and :func:`saturate_connect_phi` then saturates each
+    closure's normalized errors. ``phi`` and the target rotate by :func:`_rotate_rows`, so a NaN along a direction a
+    row does not weigh stays out of it. ``connect_row_dir`` keeps each row's direction for the
     force report.
 
     The rows are read and written only on the closure's support: the sorted local DOFs of the two bodies' ancestor
@@ -6673,8 +6752,6 @@ def rebasis_connect_rows_for_size(
             t_i = float(0.0)
             if inv[i] > 0.0:
                 p_i = phi[i] * inv[i]
-                if wp.isfinite(p_i):
-                    p_i = wp.clamp(p_i, -CONNECT_PHI_MAX, CONNECT_PHI_MAX)
                 t_i = tgt[i] * inv[i]
             world_phi[world, s0 + i] = p_i
             world_target_velocity[world, s0 + i] = t_i
@@ -6764,8 +6841,6 @@ def rebasis_connect_rows_for_size(
             t_i = float(0.0)
             if hinv[i] > 0.0:
                 p_i = hphi[i] * hinv[i]
-                if wp.isfinite(p_i):
-                    p_i = wp.clamp(p_i, -CONNECT_PHI_MAX, CONNECT_PHI_MAX)
                 t_i = htgt[i] * hinv[i]
             world_phi[world, s3 + i] = p_i
             world_target_velocity[world, s3 + i] = t_i
@@ -6790,8 +6865,7 @@ def _finish_connect_row(
 ) -> float:
     """Normalize a connect row's Jacobian, ``phi`` and target, write its metadata, and return the factor applied.
 
-    A finite normalized ``phi`` is clamped to ``CONNECT_PHI_MAX``. A row with ``|J|^2 <= 1e-8`` or a NaN norm is left
-    inert and returns zero.
+    A row with ``|J|^2 <= 1e-8`` or a NaN norm is left inert and returns zero.
     """
     norm_sq = float(0.0)
     for d in range(n_dofs):
@@ -6804,9 +6878,6 @@ def _finish_connect_row(
         for d in range(n_dofs):
             J_group[group_idx, slot, d] *= inv_norm
         row_phi *= inv_norm
-        # A non-finite error passes through so a bad anchor reaches the state's finiteness checks.
-        if wp.isfinite(row_phi):
-            row_phi = wp.clamp(row_phi, -CONNECT_PHI_MAX, CONNECT_PHI_MAX)
         row_target *= inv_norm
     else:
         for d in range(n_dofs):
@@ -6819,6 +6890,18 @@ def _finish_connect_row(
     world_phi[world, slot] = row_phi
     world_target_velocity[world, slot] = row_target
     return inv_norm
+
+
+@wp.func
+def _saturate_closure_phi(world: int, base_slot: int, rows: int, peak: float, world_phi: wp.array2d[float]):
+    """Scale a closure's finite normalized errors together when the largest, ``peak``, exceeds ``CONNECT_PHI_MAX``."""
+    if peak > CONNECT_PHI_MAX:
+        scale = CONNECT_PHI_MAX / peak
+        # A non-finite error passes through so a bad anchor reaches the state's finiteness checks.
+        for i in range(rows):
+            phi = world_phi[world, base_slot + i]
+            if wp.isfinite(phi):
+                world_phi[world, base_slot + i] = phi * scale
 
 
 @wp.func
@@ -6841,27 +6924,69 @@ def _walk_has_free_dof(
 
 @wp.func
 def _closure_anchor_parts(
-    art: int,
     body: int,
-    in_articulation: bool,
     anchor: wp.vec3,
     body_q: wp.array[wp.transform],
+    body_to_articulation: wp.array[int],
     body_rel_t: wp.array[wp.vec3],
     articulation_ref_t: wp.array[wp.vec3],
 ):
     """Split a closure anchor's world position [m] into a reference point and a small offset.
 
-    A body of articulation ``art`` (``in_articulation``) takes the articulation's reference and
-    its root-relative position (:func:`eval_body_relative_poses`); the world (``body < 0``) takes
-    the anchor itself; any other body takes its ``body_q`` position. The offset is the rest.
+    A body of an articulation takes that articulation's reference and its root-relative position
+    (:func:`eval_body_relative_poses`); the world (``body < 0``) takes the anchor itself; a body
+    outside every articulation takes its ``body_q`` position. The offset is the rest.
     """
     if body < 0:
         return anchor, wp.vec3(0.0, 0.0, 0.0)
     X = body_q[body]
     offset = wp.quat_rotate(wp.transform_get_rotation(X), anchor)
-    if in_articulation:
+    art = body_to_articulation[body]
+    if art >= 0:
         return articulation_ref_t[art], body_rel_t[body] + offset
     return wp.transform_get_translation(X), offset
+
+
+@wp.func
+def _closure_dof_point_velocity(S: wp.spatial_vector, joint_type: int, pivot: wp.vec3, point: wp.vec3) -> wp.vec3:
+    """Velocity [m/s per unit qd] of ``point`` from one DOF with motion subspace ``S``.
+
+    ``point`` and ``pivot`` (the joint's rotation center: the child COM for FREE and DISTANCE) are
+    relative to the articulation origin. A rotation DOF turns ``point`` about ``pivot`` taken from
+    root-relative poses: ``S`` places its axis at the world position rounded to float32, which far
+    from the origin would not match a root-relative ``point``.
+    """
+    lin = wp.vec3(S[0], S[1], S[2])
+    ang = wp.vec3(S[3], S[4], S[5])
+    if (
+        joint_type == JointType.REVOLUTE
+        or joint_type == JointType.BALL
+        or joint_type == JointType.D6
+        or joint_type == JointType.FREE
+        or joint_type == JointType.DISTANCE
+    ) and wp.length_sq(ang) > 0.0:
+        return wp.cross(ang, point - pivot)
+    return lin + wp.cross(ang, point)
+
+
+@wp.func
+def _closure_dof_pivot(
+    joint: int,
+    joint_type: wp.array[int],
+    joint_child: wp.array[int],
+    joint_pivot_rel_t: wp.array[wp.vec3],
+    body_rel_t: wp.array[wp.vec3],
+    body_q: wp.array[wp.transform],
+    body_com: wp.array[wp.vec3],
+    origin: wp.vec3,
+) -> wp.vec3:
+    """Rotation center [m] of ``joint``'s DOFs relative to the articulation origin, from root-relative poses."""
+    type = joint_type[joint]
+    if type == JointType.FREE or type == JointType.DISTANCE:
+        # A FREE/DISTANCE twist turns about the child COM (see ``compute_link_kinematics``).
+        child = joint_child[joint]
+        return body_rel_t[child] + wp.quat_rotate(wp.transform_get_rotation(body_q[child]), body_com[child]) - origin
+    return joint_pivot_rel_t[joint] - origin
 
 
 CONNECT_MAX_ROWS = 6
@@ -6895,8 +7020,11 @@ def populate_connect_J_for_size(
     joint_S_s: wp.array[wp.spatial_vector],
     body_rel_t: wp.array[wp.vec3],
     articulation_ref_t: wp.array[wp.vec3],
+    joint_pivot_rel_t: wp.array[wp.vec3],
+    joint_type: wp.array[int],
     articulation_start: wp.array[int],
     joint_child: wp.array[int],
+    body_to_articulation: wp.array[int],
     defer: int,
     # outputs
     J_group: wp.array3d[float],
@@ -6908,6 +7036,7 @@ def populate_connect_J_for_size(
     connect_row_inv_norm: wp.array2d[float],
     connect_at_midpoint: wp.array[int],
     connect_row_dir: wp.array2d[wp.vec3],
+    connect_lever: wp.array2d[wp.vec3],
 ):
     """Fill the Jacobian and metadata of the connect rows of one size group.
 
@@ -6942,21 +7071,27 @@ def populate_connect_J_for_size(
     ``phi`` and target). ``connect_row_inv_norm`` keeps each row's factor (zero when
     inert) so a solved impulse maps back to a force. The normalized error is ``phi / |J|``;
     near a singular configuration ``|J|`` is small, and an open gap along that row asks for a
-    joint-space speed of ``baumgarte * phi / (dt |J|)``. ``CONNECT_PHI_MAX`` saturates the
-    finite normalized error of every closure row (point, hinge and weld rows alike), which bounds
-    the row's position correction (the Baumgarte bias, or the spring term of the implicit direct
-    bias); ``J``, the target velocity and the force mapping are unchanged. On a row that is not
-    degenerate, a non-finite normalized error passes through the clamp unchanged.
+    joint-space speed of ``baumgarte * phi / (dt |J|)``. :func:`saturate_connect_phi` then
+    saturates each closure's finite normalized errors together at ``CONNECT_PHI_MAX``: all of its
+    rows (point, hinge and weld rows alike) are scaled by one factor so the largest is at most that
+    bound, which bounds the closure's position correction (the Baumgarte bias, or the spring term
+    of the implicit direct bias) and keeps its direction; ``J``, the target velocity and the force
+    mapping are unchanged. On a row that is not degenerate, a non-finite normalized error passes
+    through unscaled.
 
     The gap and lever arms are measured from the articulation's reference point
     ``articulation_ref_t`` (see :func:`eval_body_relative_poses`), not from world positions.
-    Each anchor is a reference plus a small offset: a body of the closure's articulation takes
-    the articulation reference and its root-relative position ``body_rel_t``; the world anchor
-    of a world-parent closure is its own reference; a body outside the articulation takes its
-    ``body_q`` position. The large parts are subtracted first, which is exact for nearby points,
-    and only then the offsets are added. The world poses of an articulation far from the origin
-    carry the float32 rounding of its position, which the gap of two nearby anchors would
-    inherit and the normalization above would amplify.
+    Each anchor is a reference plus a small offset: a body of an articulation (the closure's, or
+    a kinematic parent's) takes that articulation's reference and its root-relative position
+    ``body_rel_t``; the world anchor of a world-parent closure is its own reference; a body
+    outside every articulation takes its ``body_q`` position. The large parts are subtracted
+    first, which is exact for nearby points, and only then the offsets are added. The world poses
+    of an articulation far from the origin carry the float32 rounding of its position, which the
+    gap of two nearby anchors would inherit and the normalization above would amplify. A rotation
+    DOF turns the anchors about its joint's pivot from the same relative poses
+    (``joint_pivot_rel_t``, or the child COM for FREE and DISTANCE joints), so an anchor on a hinge
+    axis stays inert there too. ``connect_lever`` keeps the parent and child anchors relative to
+    each body's COM, for the force report.
     With ``defer`` nonzero every row is written unnormalized (the point rows and a FIXED
     closure's rotation rows along the world axes), and :func:`rebasis_connect_rows_for_size`
     rotates each row group into its eigenbasis and normalizes it. ``connect_row_dir`` keeps each
@@ -6991,16 +7126,20 @@ def populate_connect_J_for_size(
         lever = wp.quat_rotate(wp.transform_get_rotation(body_q[body_p]), anchor_p - body_com[body_p])
         v_a = wp.spatial_top(twist) + wp.cross(wp.spatial_bottom(twist), lever)
     # Each anchor as a large reference part plus a small offset, measured in the frame of the
-    # articulation's reference point. The child is always in the articulation, the parent
-    # unless it is prescribed (see ``SolverSteel._build_connect_plan``).
+    # articulation's reference point.
     frame_t = articulation_ref_t[art]
     root = joint_child[articulation_start[art]]
     origin = body_rel_t[root] + wp.quat_rotate(wp.transform_get_rotation(body_q[root]), body_com[root])
     big_a, small_a = _closure_anchor_parts(
-        art, body_p, not prescribed, anchor_p, body_q, body_rel_t, articulation_ref_t
+        body_p, anchor_p, body_q, body_to_articulation, body_rel_t, articulation_ref_t
     )
     big_b, small_b = _closure_anchor_parts(
-        art, body_c, True, wp.transform_get_translation(joint_X_c[joint]), body_q, body_rel_t, articulation_ref_t
+        body_c,
+        wp.transform_get_translation(joint_X_c[joint]),
+        body_q,
+        body_to_articulation,
+        body_rel_t,
+        articulation_ref_t,
     )
     rel_a = (big_a - frame_t) + small_a - origin
     rel_b = (big_b - frame_t) + small_b - origin
@@ -7010,13 +7149,19 @@ def populate_connect_J_for_size(
         and _walk_has_free_dof(body_p, body_to_joint, joint_ancestor, joint_qd_start, kinematic_dof_mask)
         and _walk_has_free_dof(body_c, body_to_joint, joint_ancestor, joint_qd_start, kinematic_dof_mask)
     )
-    if r == 0:
-        connect_at_midpoint[k] = int(at_midpoint)
     if at_midpoint:
         # Both walks take their lever arm from the anchors' midpoint, so the impulse pair
         # is not a couple across an open closure.
         rel_a = rel_a - 0.5 * delta
         rel_b = rel_a
+    if r == 0:
+        connect_at_midpoint[k] = int(at_midpoint)
+        # The force report places each lever at its body's COM, in the frame of its other terms.
+        if body_p >= 0 and not prescribed:
+            com_a = body_rel_t[body_p] + wp.quat_rotate(wp.transform_get_rotation(body_q[body_p]), body_com[body_p])
+            connect_lever[k, 0] = rel_a - (com_a - origin)
+        com_b = body_rel_t[body_c] + wp.quat_rotate(wp.transform_get_rotation(body_q[body_c]), body_com[body_c])
+        connect_lever[k, 1] = rel_b - (com_b - origin)
 
     if r < 3:
         axis = r
@@ -7031,19 +7176,21 @@ def populate_connect_J_for_size(
         else:
             curr = body_to_joint[body_p]
             while curr != -1:
+                pivot = _closure_dof_pivot(
+                    curr, joint_type, joint_child, joint_pivot_rel_t, body_rel_t, body_q, body_com, origin
+                )
                 for d in range(joint_qd_start[curr], joint_qd_start[curr + 1]):
-                    S = joint_S_s[d]
-                    lin = wp.vec3(S[0], S[1], S[2])
-                    ang = wp.vec3(S[3], S[4], S[5])
-                    J_group[group_idx, slot, d - dof_start] += wp.dot(e, lin + wp.cross(ang, rel_a))
+                    v = _closure_dof_point_velocity(joint_S_s[d], joint_type[curr], pivot, rel_a)
+                    J_group[group_idx, slot, d - dof_start] += wp.dot(e, v)
                 curr = joint_ancestor[curr]
         curr = body_to_joint[body_c]
         while curr != -1:
+            pivot = _closure_dof_pivot(
+                curr, joint_type, joint_child, joint_pivot_rel_t, body_rel_t, body_q, body_com, origin
+            )
             for d in range(joint_qd_start[curr], joint_qd_start[curr + 1]):
-                S = joint_S_s[d]
-                lin = wp.vec3(S[0], S[1], S[2])
-                ang = wp.vec3(S[3], S[4], S[5])
-                J_group[group_idx, slot, d - dof_start] -= wp.dot(e, lin + wp.cross(ang, rel_b))
+                v = _closure_dof_point_velocity(joint_S_s[d], joint_type[curr], pivot, rel_b)
+                J_group[group_idx, slot, d - dof_start] -= wp.dot(e, v)
             curr = joint_ancestor[curr]
 
         connect_row_dir[k, axis] = e
@@ -7145,6 +7292,38 @@ def populate_connect_J_for_size(
         world_phi,
         world_target_velocity,
     )
+
+
+@wp.kernel
+def saturate_connect_phi(
+    connect_slot: wp.array[int],
+    connect_art: wp.array[int],
+    connect_rows: wp.array[int],
+    art_group_idx: wp.array[int],
+    art_to_world: wp.array[int],
+    # outputs
+    world_phi: wp.array2d[float],
+):
+    """Scale each closure's finite normalized errors together so the largest is at most ``CONNECT_PHI_MAX``.
+
+    Runs after the row builder (and :func:`rebasis_connect_rows_for_size`) has written and normalized every row of the
+    closure; the sparse direct row builder applies the same scaling itself. One thread per closure.
+    """
+    k = wp.tid()
+    base_slot = connect_slot[k]
+    if base_slot < 0:
+        return
+    art = connect_art[k]
+    if art_group_idx[art] < 0:
+        return
+    world = art_to_world[art]
+    rows = connect_rows[k]
+    peak = float(0.0)
+    for i in range(rows):
+        a = wp.abs(world_phi[world, base_slot + i])
+        if wp.isfinite(a) and a > peak:
+            peak = a
+    _saturate_closure_phi(world, base_slot, rows, peak, world_phi)
 
 
 # =============================================================================
@@ -8000,6 +8179,7 @@ def _allocate_world_contact_slot(
     has_free_rigid: int,
     propagation_articulated: int,
     propagation_same_articulation: int,
+    propagation_same_articulation_mask: wp.array[int],
     propagation_free_free: int,
     max_constraints: int,
     mf_max_constraints: int,
@@ -8058,7 +8238,7 @@ def _allocate_world_contact_slot(
     With a propagation response (``propagation_articulated``), contacts touching an
     articulation that is not a free body go to the body-space propagation rows
     (``contact_path == 2``) instead, except contacts between two links of the same
-    articulation unless ``propagation_same_articulation`` is set.
+    articulation unless ``propagation_same_articulation`` is set or ``propagation_same_articulation_mask`` marks it.
     ``propagation_free_free`` also moves the free-body contacts to the propagation
     rows. ``dense_contact_world_flag`` marks the worlds that keep dense contact rows.
 
@@ -8164,8 +8344,10 @@ def _allocate_world_contact_slot(
     if propagation_articulated != 0 and not is_mf and not is_propagation:
         a_non_free = art_a >= 0 and is_free_rigid[art_a] == 0
         b_non_free = art_b >= 0 and is_free_rigid[art_b] == 0
-        same_articulation = a_non_free and b_non_free and art_a == art_b
-        if (a_non_free or b_non_free) and (propagation_same_articulation != 0 or not same_articulation):
+        dense_same = a_non_free and b_non_free and art_a == art_b and propagation_same_articulation == 0
+        if dense_same and propagation_same_articulation_mask:
+            dense_same = propagation_same_articulation_mask[art_a] == 0
+        if (a_non_free or b_non_free) and not dense_same:
             is_propagation = True
 
     # Every normal row survives; only the selected patch anchors receive friction rows.
@@ -8287,6 +8469,7 @@ def allocate_world_contact_slots(
     has_free_rigid: int,
     propagation_articulated: int,
     propagation_same_articulation: int,
+    propagation_same_articulation_mask: wp.array[int],
     propagation_free_free: int,
     max_constraints: int,
     mf_max_constraints: int,
@@ -8364,6 +8547,7 @@ def allocate_world_contact_slots(
             has_free_rigid,
             propagation_articulated,
             propagation_same_articulation,
+            propagation_same_articulation_mask,
             propagation_free_free,
             max_constraints,
             mf_max_constraints,
@@ -13645,12 +13829,17 @@ def reserve_propagation_connect_rows(
     propagation_slot_counter: wp.array[int],
     # outputs
     contact_slot: wp.array[int],
+    first_rejected_slot: wp.array[int],
+    row_dropped: wp.array[int],
 ):
     """Reserve each closure's rows on its world's propagation slot counter."""
     k = wp.tid()
+    world = connect_world[k]
     rows = connect_rows[k]
-    slot = wp.atomic_add(propagation_slot_counter, connect_world[k], rows)
+    slot = wp.atomic_add(propagation_slot_counter, world, rows)
     if slot + rows > propagation_max_constraints:
+        wp.atomic_min(first_rejected_slot, world, slot)
+        wp.atomic_add(row_dropped, world, rows)
         slot = -1
     contact_slot[virtual_base + k] = slot
 
@@ -13715,6 +13904,8 @@ def reserve_propagation_connect_rows_ordered(
     propagation_slot_counter: wp.array[int],
     # outputs
     contact_slot: wp.array[int],
+    first_rejected_slot: wp.array[int],
+    row_dropped: wp.array[int],
 ):
     """Reserve each closure's rows at a fixed offset after its world's earlier closures, in closure order.
 
@@ -13722,9 +13913,12 @@ def reserve_propagation_connect_rows_ordered(
     world's counter first. :func:`advance_propagation_connect_counter` then moves the counters past the closures.
     """
     k = wp.tid()
+    world = connect_world[k]
     rows = connect_rows[k]
-    slot = propagation_slot_counter[connect_world[k]] + connect_row_offset[k]
+    slot = propagation_slot_counter[world] + connect_row_offset[k]
     if slot + rows > propagation_max_constraints:
+        wp.atomic_min(first_rejected_slot, world, slot)
+        wp.atomic_add(row_dropped, world, rows)
         slot = -1
     contact_slot[virtual_base + k] = slot
 

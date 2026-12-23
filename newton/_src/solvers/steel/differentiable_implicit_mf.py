@@ -43,7 +43,7 @@ from .differentiable_implicit import (
     spin_slide_entry,
     spin_sticks,
 )
-from .friction import friction_pair_candidate
+from .friction import friction_pair_candidate, patch_ellipsoid_solve
 from .kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
@@ -431,13 +431,15 @@ def mf_classify_rows(
     regularization: float,
     slide_tolerance: float,
     freeze_stuck: int,
+    ell_class: wp.array2d[int],
+    ell_alpha: wp.array2d[float],
     # outputs
     row_class: wp.array2d[int],
     alpha_buf: wp.array2d[float],
     row_to_active: wp.array2d[int],
     unsupported_flag: wp.array[int],
 ):
-    """Classify each (world, row) independently in parallel."""
+    """Classify each (world, row) independently in parallel; ``ell_class`` rows take their class and shift from it."""
     world, i = wp.tid()
     m = row_count[world]
     if i >= m:
@@ -446,6 +448,14 @@ def mf_classify_rows(
     cls = ROW_FROZEN
     alpha_buf[world, i] = 0.0
     row_to_active[world, i] = -1
+    if ell_class:
+        if ell_class[world, i] >= 0:
+            cls = ell_class[world, i]
+            alpha_buf[world, i] = ell_alpha[world, i]
+            if _immobile_held(cls, diag_raw[world, i]):
+                cls = ROW_FROZEN
+            row_class[world, i] = cls
+            return
 
     kind = row_type[world, i]
     if _is_equality_kind(kind):
@@ -2449,8 +2459,398 @@ def mf_rank1_scatter(
 
 
 # ---------------------------------------------------------------------------
+# Coupled patches (friction_patch_limit_surface="ellipsoid")
+# ---------------------------------------------------------------------------
+#
+# A coupled patch's four tangent rows are solved on the ball |y| <= mu N of y = (F, kappa e.g) (see
+# friction.patch_ellipsoid_solve). The adjoint rewrites those rows in the basis lambda = T lambda'' whose columns are
+# M Q U[:, 0], M Q U[:, 1], the null couple M (0, e_perp) and M Q U[:, 2], with U = I while the patch sticks and an
+# orthonormal U = (y_hat, p1, p2) while it slides. There the rows are a sticking triple and a null row, or two
+# sliding pairs: (y_hat, p1) with radius mu N, and (null, p2) with radius zero, at lambda'' = (|y|, 0, |y|, 0).
+# Gradients return through T; the twist axis e follows the operator, which adds a term the basis change omits.
+
+
+@wp.func
+def _ellipsoid_rows(i: int, first: int) -> wp.vec4i:
+    return wp.vec4i(i, i + 1, first, first + 1)
+
+
+@wp.func
+def _mat16(block: wp.array3d[float], world: int, i: int) -> wp.mat44:
+    return wp.mat44(
+        block[world, i, 0], block[world, i, 1], block[world, i, 2], block[world, i, 3],
+        block[world, i, 4], block[world, i, 5], block[world, i, 6], block[world, i, 7],
+        block[world, i, 8], block[world, i, 9], block[world, i, 10], block[world, i, 11],
+        block[world, i, 12], block[world, i, 13], block[world, i, 14], block[world, i, 15],
+    )  # fmt: skip
+
+
+@wp.func
+def _store16(block: wp.array3d[float], world: int, i: int, value: wp.mat44):
+    for a in range(4):
+        for b in range(4):
+            block[world, i, 4 * a + b] = value[a, b]
+
+
+@wp.kernel
+def mf_ellipsoid_accum_block(
+    J: wp.array3d[float],
+    Y: wp.array3d[float],
+    world_group_start: wp.array[int],
+    world_groups: wp.array[int],
+    row_count: wp.array[int],
+    ellipsoid_partner: wp.array2d[int],
+    n_dofs: int,
+    first_group: int,
+    block: wp.array3d[float],
+):
+    """``block[world, i] = C`` on the four rows of the coupled patch whose lower anchor's first tangent row is i."""
+    world, i = wp.tid()
+    if i >= row_count[world] or ellipsoid_partner[world, i] < 0:
+        return
+    rows = _ellipsoid_rows(i, ellipsoid_partner[world, i])
+    for a in range(4):
+        for b in range(4):
+            total = float(0.0)
+            if first_group == 0:
+                total = block[world, i, 4 * a + b]
+            for e in range(world_group_start[world], world_group_start[world + 1]):
+                g = world_groups[e]
+                for d in range(n_dofs):
+                    total += J[g, rows[a], d] * Y[g, rows[b], d]
+            block[world, i, 4 * a + b] = total
+
+
+@wp.kernel
+def mf_ellipsoid_basis(
+    row_count: wp.array[int],
+    row_type: wp.array2d[int],
+    row_mu: wp.array2d[float],
+    ring: wp.array2d[int],
+    ellipsoid_partner: wp.array2d[int],
+    block: wp.array3d[float],
+    lam: wp.array2d[float],
+    lam_bar: wp.array2d[float],
+    regularization: float,
+    slide_tolerance: float,
+    # outputs: the basis, the twist axis term, and the rewritten rows (the arrays hold copies of every other row)
+    basis: wp.array3d[float],
+    axis_term: wp.array3d[float],
+    twist_row: wp.array2d[wp.vec3],
+    w: wp.array2d[float],
+    lam_t: wp.array2d[float],
+    lam_bar_t: wp.array2d[float],
+    mu_t: wp.array2d[float],
+    diag_raw_t: wp.array2d[float],
+    ell_class: wp.array2d[int],
+    ell_alpha: wp.array2d[float],
+):
+    """Classify each coupled patch at the solved impulses and rewrite its four rows in the basis ``T``."""
+    world, i = wp.tid()
+    m = row_count[world]
+    if i >= m or ellipsoid_partner[world, i] < 0:
+        return
+    first = ellipsoid_partner[world, i]
+    rows = _ellipsoid_rows(i, first)
+    # The operator from its upper triangle, as the forward solve forms it.
+    C = _mat16(block, world, i)
+    for a in range(4):
+        for b in range(a):
+            C[a, b] = C[b, a]
+    x = wp.vec4(lam[world, rows[0]], lam[world, rows[1]], lam[world, rows[2]], lam[world, rows[3]])
+    wx = wp.vec4(w[world, rows[0]], w[world, rows[1]], w[world, rows[2]], w[world, rows[3]])
+    total = row_mu[world, rows[0]] + row_mu[world, rows[2]]
+    s1 = float(0.5)
+    if total > 0.0:
+        s1 = row_mu[world, rows[0]] / total
+    s2 = 1.0 - s1
+    kappa = -row_mu[world, rows[1]]
+    load = float(0.0)
+    label = ring[world, i - 1]
+    for j in range(m):
+        if row_type[world, j] == PGS_CONSTRAINT_TYPE_CONTACT and ring[world, j] == label:
+            load += lam[world, j]
+    bound = total * load
+    T = wp.identity(4, dtype=float)
+    classes = wp.vec4i(ROW_FROZEN, ROW_FROZEN, ROW_FROZEN, ROW_FROZEN)
+    alpha = wp.vec4(0.0)
+    lam_new = x
+    D_theta = wp.mat44(0.0)
+    u2 = wp.vec3(0.0)
+    if bound > 0.0 and kappa > 0.0:
+        M = wp.mat44(s1, 0.0, -1.0, 0.0, 0.0, s1, 0.0, -1.0, s2, 0.0, 1.0, 0.0, 0.0, s2, 0.0, 1.0)
+        Az = wp.transpose(M) * C * M
+        ga = Az[2, 2]
+        gc = Az[2, 3]
+        gd = Az[3, 3]
+        gap = wp.sqrt((ga - gd) * (ga - gd) + 4.0 * gc * gc)
+        largest = 0.5 * (ga + gd + gap)
+        e = wp.vec2(gc, largest - ga)
+        if ga >= gd:
+            e = wp.vec2(largest - gd, gc)
+        if wp.length(e) > 0.0:
+            e = wp.normalize(e)
+        else:
+            e = wp.vec2(1.0, 0.0)
+        perp = wp.vec2(-e[1], e[0])
+        q = 1.0 / kappa
+        Q = wp.matrix(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, q * e[0], 0.0, 0.0, q * e[1], shape=(4, 3), dtype=float)
+        g = wp.vec2(s1 * x[2] - s2 * x[0], s1 * x[3] - s2 * x[1])
+        y = wp.vec3(x[0] + x[2], x[1] + x[3], kappa * wp.dot(e, g))
+        MQ = M * Q
+        wy = wp.transpose(MQ) * wx
+        Ay = wp.transpose(Q) * Az * Q
+        norm = wp.length(y)
+        # The Jacobi trial, as pair_sticks takes it: a zero impulse has no slip direction and sticks.
+        trial = y
+        for k in range(3):
+            if Ay[k, k] > 0.0:
+                trial[k] = trial[k] - wy[k] / Ay[k, k]
+        sticks = norm == 0.0 or wp.length(trial) < bound * (1.0 - slide_tolerance)
+        U = wp.identity(3, dtype=float)
+        if not sticks:
+            unit = y / norm
+            helper = wp.vec3(1.0, 0.0, 0.0)
+            if wp.abs(unit[0]) > 0.6:
+                helper = wp.vec3(0.0, 1.0, 0.0)
+            p1 = wp.normalize(wp.cross(unit, helper))
+            p2 = wp.cross(unit, p1)
+            U = wp.matrix_from_cols(unit, p1, p2)
+        MQU = MQ * U
+        null = M * wp.vec4(0.0, 0.0, perp[0], perp[1])
+        T = wp.matrix_from_cols(
+            wp.vec4(MQU[0, 0], MQU[1, 0], MQU[2, 0], MQU[3, 0]),
+            wp.vec4(MQU[0, 1], MQU[1, 1], MQU[2, 1], MQU[3, 1]),
+            null,
+            wp.vec4(MQU[0, 2], MQU[1, 2], MQU[2, 2], MQU[3, 2]),
+        )
+        y_t = wp.transpose(U) * y
+        lam_new = wp.vec4(y_t[0], y_t[1], wp.dot(perp, g), y_t[2])
+        Ct = wp.transpose(T) * C * T
+        if sticks:
+            classes = wp.vec4i(ROW_STICK, ROW_STICK, ROW_FROZEN, ROW_STICK)
+        else:
+            classes = wp.vec4i(ROW_SLIDE_RADIAL, ROW_SLIDE_TANGENT, ROW_SLIDE_RADIAL, ROW_SLIDE_TANGENT)
+            lam_new = wp.vec4(norm, 0.0, norm, 0.0)
+            nu = wp.max(-wp.dot(y, wy) / norm, 0.0) / norm
+            alpha[1] = nu + regularization * 0.5 * (Ct[0, 0] + Ct[1, 1])
+            alpha[3] = nu + regularization * 0.5 * (Ct[2, 2] + Ct[3, 3])
+        for k in range(4):
+            diag_raw_t[world, rows[k]] = Ct[k, k]
+        # Twist-axis term: the twist row's velocity q e.(w_2 - w_1) turns with e, de = e_perp (e_perp^T dG e) / gap.
+        if gap > 0.0:
+            gv = wp.vec2(wx[2] - wx[0], wx[3] - wx[1])
+            n0 = wp.vec4(-1.0, 0.0, 1.0, 0.0)
+            n1 = wp.vec4(0.0, -1.0, 0.0, 1.0)
+            D_theta = (q * wp.dot(perp, gv) / gap) * (
+                perp[0] * e[0] * wp.outer(n0, n0)
+                + (perp[0] * e[1] + perp[1] * e[0]) * wp.outer(n0, n1)
+                + perp[1] * e[1] * wp.outer(n1, n1)
+            )
+        u2 = wp.vec3(U[2, 0], U[2, 1], U[2, 2])
+    xb = wp.vec4(lam_bar[world, rows[0]], lam_bar[world, rows[1]], lam_bar[world, rows[2]], lam_bar[world, rows[3]])
+    w_t = wp.transpose(T) * wx
+    xb_t = wp.transpose(T) * xb
+    for k in range(4):
+        r = rows[k]
+        w[world, r] = w_t[k]
+        lam_t[world, r] = lam_new[k]
+        lam_bar_t[world, r] = xb_t[k]
+        ell_class[world, r] = classes[k]
+        ell_alpha[world, r] = alpha[k]
+    if bound <= 0.0 or kappa <= 0.0:
+        for k in range(4):
+            diag_raw_t[world, rows[k]] = C[k, k]
+    mu_t[world, rows[0]] = total
+    mu_t[world, rows[1]] = total
+    mu_t[world, rows[2]] = 0.0
+    mu_t[world, rows[3]] = total
+    _store16(basis, world, i, T)
+    _store16(axis_term, world, i, D_theta)
+    twist_row[world, i] = u2
+
+
+@wp.kernel
+def mf_ellipsoid_rotate_rows(
+    J: wp.array3d[float],
+    Y: wp.array3d[float],
+    group_to_art: wp.array[int],
+    art_to_world: wp.array[int],
+    row_count: wp.array[int],
+    ellipsoid_partner: wp.array2d[int],
+    basis: wp.array3d[float],
+    n_dofs: int,
+    J_t: wp.array3d[float],
+    Y_t: wp.array3d[float],
+):
+    """``J_t = T^T J`` and ``Y_t = T^T Y`` on each coupled patch's rows; the arrays hold copies of every other row."""
+    g, i, d = wp.tid()
+    if d >= n_dofs:
+        return
+    world = art_to_world[group_to_art[g]]
+    if i >= row_count[world] or ellipsoid_partner[world, i] < 0:
+        return
+    rows = _ellipsoid_rows(i, ellipsoid_partner[world, i])
+    T = _mat16(basis, world, i)
+    j = wp.vec4(J[g, rows[0], d], J[g, rows[1], d], J[g, rows[2], d], J[g, rows[3], d])
+    y = wp.vec4(Y[g, rows[0], d], Y[g, rows[1], d], Y[g, rows[2], d], Y[g, rows[3], d])
+    j_t = wp.transpose(T) * j
+    y_t = wp.transpose(T) * y
+    for k in range(4):
+        J_t[g, rows[k], d] = j_t[k]
+        Y_t[g, rows[k], d] = y_t[k]
+
+
+@wp.kernel
+def mf_ellipsoid_restore(
+    row_count: wp.array[int],
+    ellipsoid_partner: wp.array2d[int],
+    basis: wp.array3d[float],
+    axis_term: wp.array3d[float],
+    twist_row: wp.array2d[wp.vec3],
+    # outputs
+    b_bar: wp.array2d[float],
+    rhs_bar: wp.array2d[float],
+    block_bar: wp.array3d[float],
+):
+    """Return a coupled patch's ``b_bar`` to its own rows, ``b = T b''``, and form the twist axis's ``C_bar`` block."""
+    world, i = wp.tid()
+    if i >= row_count[world] or ellipsoid_partner[world, i] < 0:
+        return
+    rows = _ellipsoid_rows(i, ellipsoid_partner[world, i])
+    b_t = wp.vec4(b_bar[world, rows[0]], b_bar[world, rows[1]], b_bar[world, rows[2]], b_bar[world, rows[3]])
+    b = _mat16(basis, world, i) * b_t
+    for k in range(4):
+        r = rows[k]
+        b_bar[world, r] = b[k]
+        rhs_bar[world, r] = rhs_bar[world, r] + (b[k] - b_t[k])
+    # The twist row's equations, (U^T w_y)_k for the y columns, see q (e_perp . g_v) d theta in w_y[2].
+    u2 = twist_row[world, i]
+    gamma = u2[0] * b_t[0] + u2[1] * b_t[1] + u2[2] * b_t[3]
+    _store16(block_bar, world, i, gamma * _mat16(axis_term, world, i))
+
+
+@wp.kernel
+def mf_ellipsoid_block_scatter(
+    J: wp.array3d[float],
+    Y: wp.array3d[float],
+    group_to_art: wp.array[int],
+    art_to_world: wp.array[int],
+    row_count: wp.array[int],
+    ellipsoid_partner: wp.array2d[int],
+    block_bar: wp.array3d[float],
+    n_dofs: int,
+    J_bar: wp.array3d[float],
+    Y_bar: wp.array3d[float],
+):
+    """Scatter each coupled patch's 4x4 ``C_bar`` block into ``J_bar`` and ``Y_bar`` (``C = J Y^T``)."""
+    g, i, d = wp.tid()
+    if d >= n_dofs:
+        return
+    world = art_to_world[group_to_art[g]]
+    if i >= row_count[world] or ellipsoid_partner[world, i] < 0:
+        return
+    rows = _ellipsoid_rows(i, ellipsoid_partner[world, i])
+    K = _mat16(block_bar, world, i)
+    j = wp.vec4(J[g, rows[0], d], J[g, rows[1], d], J[g, rows[2], d], J[g, rows[3], d])
+    y = wp.vec4(Y[g, rows[0], d], Y[g, rows[1], d], Y[g, rows[2], d], Y[g, rows[3], d])
+    j_bar = K * y
+    y_bar = wp.transpose(K) * j
+    for k in range(4):
+        J_bar[g, rows[k], d] = J_bar[g, rows[k], d] + j_bar[k]
+        Y_bar[g, rows[k], d] = Y_bar[g, rows[k], d] + y_bar[k]
+
+
+# ---------------------------------------------------------------------------
 # Matrix-free forward residual & velocity-limit helpers (no dense C)
 # ---------------------------------------------------------------------------
+
+
+@wp.func
+def _mf_row_dot_dv(
+    J0: wp.array3d[float],
+    wg_start0: wp.array[int],
+    wg_groups0: wp.array[int],
+    n_dofs0: int,
+    dv0: wp.array2d[float],
+    J1: wp.array3d[float],
+    wg_start1: wp.array[int],
+    wg_groups1: wp.array[int],
+    n_dofs1: int,
+    dv1: wp.array2d[float],
+    world: int,
+    row: int,
+) -> float:
+    """``J_row . dv`` over the world's articulations of both size groups."""
+    total = float(0.0)
+    for e in range(wg_start0[world], wg_start0[world + 1]):
+        g = wg_groups0[e]
+        for k in range(n_dofs0):
+            total += J0[g, row, k] * dv0[g, k]
+    if n_dofs1 > 0:
+        for e in range(wg_start1[world], wg_start1[world + 1]):
+            g = wg_groups1[e]
+            for k in range(n_dofs1):
+                total += J1[g, row, k] * dv1[g, k]
+    return total
+
+
+@wp.func
+def _mf_row_dot_row(
+    J0: wp.array3d[float],
+    Y0: wp.array3d[float],
+    wg_start0: wp.array[int],
+    wg_groups0: wp.array[int],
+    n_dofs0: int,
+    J1: wp.array3d[float],
+    Y1: wp.array3d[float],
+    wg_start1: wp.array[int],
+    wg_groups1: wp.array[int],
+    n_dofs1: int,
+    world: int,
+    row_a: int,
+    row_b: int,
+) -> float:
+    """``C[row_a, row_b] = J_a . Y_b`` over the world's articulations of both size groups."""
+    total = float(0.0)
+    for e in range(wg_start0[world], wg_start0[world + 1]):
+        g = wg_groups0[e]
+        for k in range(n_dofs0):
+            total += J0[g, row_a, k] * Y0[g, row_b, k]
+    if n_dofs1 > 0:
+        for e in range(wg_start1[world], wg_start1[world + 1]):
+            g = wg_groups1[e]
+            for k in range(n_dofs1):
+                total += J1[g, row_a, k] * Y1[g, row_b, k]
+    return total
+
+
+@wp.func
+def _mf_apply_row(
+    Y0: wp.array3d[float],
+    wg_start0: wp.array[int],
+    wg_groups0: wp.array[int],
+    n_dofs0: int,
+    dv0: wp.array2d[float],
+    Y1: wp.array3d[float],
+    wg_start1: wp.array[int],
+    wg_groups1: wp.array[int],
+    n_dofs1: int,
+    dv1: wp.array2d[float],
+    world: int,
+    row: int,
+    delta: float,
+):
+    """``dv += Y_row delta`` over the world's articulations of both size groups."""
+    for e in range(wg_start0[world], wg_start0[world + 1]):
+        g = wg_groups0[e]
+        for k in range(n_dofs0):
+            dv0[g, k] = dv0[g, k] + Y0[g, row, k] * delta
+    if n_dofs1 > 0:
+        for e in range(wg_start1[world], wg_start1[world + 1]):
+            g = wg_groups1[e]
+            for k in range(n_dofs1):
+                dv1[g, k] = dv1[g, k] + Y1[g, row, k] * delta
 
 
 @wp.kernel
@@ -2465,6 +2865,8 @@ def mf_forward_residual_gs_sweep(
     regularize: int,
     patches: int,
     ring: wp.array2d[int],
+    ellipsoid: int,
+    ellipsoid_partner: wp.array2d[int],
     lam_in: wp.array2d[float],
     # Up to 2 articulation size groups (covers single-robot and robot+free-body scenes).
     J0: wp.array3d[float],
@@ -2498,6 +2900,82 @@ def mf_forward_residual_gs_sweep(
         if kind == PGS_CONSTRAINT_TYPE_FRICTION or kind == PGS_CONSTRAINT_TYPE_CONTACT_ROLLING:
             parent = row_parent[world, i]
             if i == pair_first_row(kind, parent) and i + 1 < m:
+                first = -1
+                if ellipsoid != 0:
+                    first = ellipsoid_partner[world, i]
+                if first != -1:
+                    # A coupled patch: the lower anchor solves both anchors' rows on the patch ellipsoid.
+                    if first >= 0:
+                        rows = wp.vec4i(i, i + 1, first, first + 1)
+                        r = wp.vec4(0.0)
+                        x = wp.vec4(0.0)
+                        A = wp.mat44(0.0)
+                        for a in range(4):
+                            r[a] = rhs[world, rows[a]] + _mf_row_dot_dv(
+                                J0,
+                                wg_start0,
+                                wg_groups0,
+                                n_dofs0,
+                                dv0,
+                                J1,
+                                wg_start1,
+                                wg_groups1,
+                                n_dofs1,
+                                dv1,
+                                world,
+                                rows[a],
+                            )
+                            x[a] = lam_out[world, rows[a]]
+                            for b in range(a, 4):
+                                A[a, b] = _mf_row_dot_row(
+                                    J0,
+                                    Y0,
+                                    wg_start0,
+                                    wg_groups0,
+                                    n_dofs0,
+                                    J1,
+                                    Y1,
+                                    wg_start1,
+                                    wg_groups1,
+                                    n_dofs1,
+                                    world,
+                                    rows[a],
+                                    rows[b],
+                                )
+                                A[b, a] = A[a, b]
+                        load = float(0.0)
+                        for j in range(m):
+                            if _in_ring(row_type, ring, patches, world, parent, j):
+                                load += lam_out[world, j]
+                        total = row_mu[world, i] + row_mu[world, first]
+                        share = float(0.5)
+                        if total > 0.0:
+                            share = row_mu[world, i] / total
+                        solved = patch_ellipsoid_solve(
+                            A, r, x, share, 1.0 - share, -row_mu[world, i + 1], wp.max(total * load, 0.0), 1.0
+                        )
+                        for a in range(4):
+                            row = rows[a]
+                            delta = solved[a] - lam_out[world, row]
+                            lam_out[world, row] = solved[a]
+                            dlam_out[world, row] = solved[a] - lam_in[world, row]
+                            if delta != 0.0:
+                                _mf_apply_row(
+                                    Y0,
+                                    wg_start0,
+                                    wg_groups0,
+                                    n_dofs0,
+                                    dv0,
+                                    Y1,
+                                    wg_start1,
+                                    wg_groups1,
+                                    n_dofs1,
+                                    dv1,
+                                    world,
+                                    row,
+                                    delta,
+                                )
+                    continue
                 sib = i + 1
                 ds = diag[world, sib]
                 if d <= 0.0 and ds <= 0.0:
@@ -3324,7 +3802,8 @@ def _apply_damping_transposed_island(
             rho = wp.sqrt(t0 * t0 + t1 * t1)
             p0 = -t1 / rho
             p1 = t0 / rho
-            s = regularization * diag_raw[world, i] * r_small[world, a + 1]
+            # The pair's damping, as the classifier assembles it into its tangent row.
+            s = regularization * 0.5 * (diag_raw[world, i] + diag_raw[world, i + 1]) * r_small[world, a + 1]
             r_small[world, a] = s * p0
             r_small[world, a + 1] = s * p1
         elif cls == ROW_SPIN_SLIDE:

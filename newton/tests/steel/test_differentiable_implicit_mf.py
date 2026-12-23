@@ -238,6 +238,7 @@ def test_matrix_free_gmres_unconverged_poisons_gradients(test, device):
         _iterations=0,
         _regularization_enabled=False,
         _contact_torsion_enabled=False,
+        _friction_patch_ellipsoid=False,
         _friction_anchors_enabled=False,
     )
     diff = object.__new__(DifferentiableStep)
@@ -516,6 +517,7 @@ def test_matrix_free_gmres_unconverged_correction_poisons_gradients(test, device
         _iterations=1,
         _regularization_enabled=False,
         _contact_torsion_enabled=False,
+        _friction_patch_ellipsoid=False,
         _friction_anchors_enabled=False,
     )
     step.world_groups_by_size = {n: (_arr([0, 1], wp.int32), _arr([0], wp.int32))}
@@ -838,6 +840,7 @@ def test_matrix_free_qr_redundant_rows_min_norm_no_damping(test, device):
         _iterations=1,
         _regularization_enabled=False,
         _contact_torsion_enabled=False,
+        _friction_patch_ellipsoid=False,
         _friction_anchors_enabled=False,
     )
     step.world_groups_by_size = {n: (_arr([0, 1], wp.int32), _arr([0], wp.int32))}
@@ -1847,6 +1850,7 @@ def test_matrix_free_qr_incompatible_rhs_and_near_threshold(test, device):
             _iterations=1,
             _regularization_enabled=False,
             _contact_torsion_enabled=False,
+            _friction_patch_ellipsoid=False,
             _friction_anchors_enabled=False,
         )
         step.world_groups_by_size = {n: (_arr([0, 1], wp.int32), _arr([0], wp.int32))}
@@ -2141,6 +2145,7 @@ def test_implicit_least_squares_diagnostic_flag(test, device):
             _iterations=1,
             _regularization_enabled=False,
             _contact_torsion_enabled=False,
+            _friction_patch_ellipsoid=False,
             _friction_anchors_enabled=False,
         )
         step.world_groups_by_size = {n: (_arr([0, 1], wp.int32), _arr([0], wp.int32))}

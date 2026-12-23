@@ -10,7 +10,6 @@ import warp as wp
 
 import newton
 from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_TORSION
-from newton._src.solvers.steel.solver_steel import SteelStepHistory
 from newton.solvers import SolverSteel, steel
 from newton.tests.steel._fixtures import set_torsion_radius
 from newton.tests.steel.test_differentiable import (
@@ -431,7 +430,8 @@ def _patch_rollout(device, options, *, differentiable, recompute_at=None, steps=
         control.joint_f.assign((joint_f if k >= 8 else 0.0 * joint_f).reshape(-1))
         pipeline.collide(states[k], contacts)
         if k == recompute_at:
-            history = solver.save_step_history()
+            history = solver.step_history()
+            solver.save_step_history(history)
             solver.step(states[k], states[k + 1], control, contacts, _PATCH_DT)
             first = states[k + 1].joint_qd.numpy().copy()
             solver.restore_step_history(history)
@@ -485,16 +485,6 @@ def test_step_history_restore_repeats_a_step(test, device):
             np.testing.assert_array_equal(taped[-1].joint_qd.numpy(), reference[-1].joint_qd.numpy())
 
 
-def test_step_history_rejects_mass_matrix_interval(test, device):
-    """The history omits the mass-matrix refresh cadence, so a solver that reuses factors cannot save or restore it."""
-    model = _build_box_chain_on_plane(device, requires_grad=False)
-    solver = _solver(model, {**_CONTACT_OPTIONS, "nesterov_momentum": False, "update_mass_matrix_interval": 2})
-    with test.assertRaisesRegex(ValueError, "update_mass_matrix_interval=1"):
-        solver.save_step_history()
-    with test.assertRaisesRegex(ValueError, "update_mass_matrix_interval=1"):
-        solver.restore_step_history(SteelStepHistory(solver))
-
-
 def test_step_history_rejects_another_solver(test, device):
     """Saving into or restoring from another solver's history raises and leaves the history unchanged."""
     model = _build_box_chain_on_plane(device, requires_grad=False)
@@ -503,17 +493,19 @@ def test_step_history_rejects_another_solver(test, device):
     inputs = _contact_inputs(model)
     _rollout(model, a, inputs, 3)
     _rollout(model, b, {**inputs, "joint_qd": 0.0 * inputs["joint_qd"]}, 1)
-    history = a.save_step_history()
-    saved = {name: array.numpy().copy() for name, array in history.warmstart.items()}
-    test.assertTrue(any(not np.array_equal(value, getattr(b, name).numpy()) for name, value in saved.items()))
-    with test.assertRaisesRegex(ValueError, "another solver"):
+    history, other = a.step_history(), b.step_history()
+    a.save_step_history(history)
+    b.save_step_history(other)
+    saved = {name: array.numpy().copy() for name, array in history.buffers.items()}
+    test.assertTrue(any(not np.array_equal(value, other.buffers[name].numpy()) for name, value in saved.items()))
+    with test.assertRaisesRegex(ValueError, "another SolverSteel"):
         b.save_step_history(history)
-    with test.assertRaisesRegex(ValueError, "another solver"):
+    with test.assertRaisesRegex(ValueError, "another SolverSteel"):
         b.restore_step_history(history)
     for name, value in saved.items():
         with test.subTest(buffer=name):
-            np.testing.assert_array_equal(history.warmstart[name].numpy(), value)
-    a.restore_step_history(a.save_step_history(history))
+            np.testing.assert_array_equal(history.buffers[name].numpy(), value)
+    a.restore_step_history(history)
 
 
 def test_production_patch_gradient_matches_finite_difference(test, device):
@@ -881,7 +873,6 @@ for _device in get_test_devices():
         test_backward_keeps_barrier_flags,
         test_production_patch_forward_matches_default_bitwise,
         test_step_history_restore_repeats_a_step,
-        test_step_history_rejects_mass_matrix_interval,
         test_step_history_rejects_another_solver,
         test_production_patch_gradient_matches_finite_difference,
         test_production_velocity_limit_impulses_reproduce_forward,

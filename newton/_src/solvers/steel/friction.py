@@ -588,6 +588,37 @@ def _ellipsoid_reduce(A: wp.mat44, r: wp.vec4, x: wp.vec4, s1: float, s2: float,
 
 
 @wp.func
+def patch_ellipsoid_root(A: wp.mat44, r: wp.vec4, x: wp.vec4, s1: float, s2: float, kappa: float, bound: float):
+    """Return patch_ellipsoid_solve's unrelaxed root ``y``, its shift ``nu``, whether it slides, and its reduction.
+
+    The reduction is the twist direction, the scaled operator ``S``, its scale and the old impulse ``y_old``.
+    """
+    Ay, ry, y_old, e = _ellipsoid_reduce(A, r, x, s1, s2, kappa)
+    scale = wp.max(wp.max(Ay[0, 0], Ay[1, 1]), wp.max(Ay[2, 2], 1.0e-20))
+    # A direction without a response (a footprint without twist, a joint that blocks a tangent) adds 1e-6 of the
+    # largest diagonal to every diagonal entry: it keeps the impulse there and leaves the others nearly unchanged.
+    Ay = Ay / scale + 1.0e-6 * wp.identity(3, dtype=float)
+    c = Ay * y_old - ry / scale
+    y = wp.inverse(Ay) * c
+    nu = float(0.0)
+    slides = wp.length(y) > bound
+    if slides:
+        trial = float(0.0)
+        for _ in range(16):
+            inv = wp.inverse(Ay + trial * wp.identity(3, dtype=float))
+            y = inv * c
+            nu = trial
+            norm = wp.length(y)
+            if wp.abs(norm - bound) <= 1.0e-6 * bound:
+                break
+            slope = wp.dot(y, inv * y)
+            if slope <= 0.0:
+                break
+            trial = wp.max(trial + (norm / bound - 1.0) * norm * norm / slope, 0.0)
+    return y, nu, slides, e, Ay, scale, y_old
+
+
+@wp.func
 def patch_ellipsoid_solve(
     A: wp.mat44, r: wp.vec4, x: wp.vec4, s1: float, s2: float, kappa: float, bound: float, omega: float
 ) -> wp.vec4:
@@ -599,26 +630,7 @@ def patch_ellipsoid_solve(
     """
     if bound <= 0.0 or kappa <= 0.0:
         return wp.vec4(0.0)
-    Ay, ry, y_old, e = _ellipsoid_reduce(A, r, x, s1, s2, kappa)
-    scale = wp.max(wp.max(Ay[0, 0], Ay[1, 1]), wp.max(Ay[2, 2], 1.0e-20))
-    # A direction without a response (a footprint without twist, a joint that blocks a tangent) adds 1e-6 of the
-    # largest diagonal to every diagonal entry: it keeps the impulse there and leaves the others nearly unchanged.
-    Ay = Ay / scale + 1.0e-6 * wp.identity(3, dtype=float)
-    c = Ay * y_old - ry / scale
-    y = wp.inverse(Ay) * c
-    norm = wp.length(y)
-    if norm > bound:
-        nu = float(0.0)
-        for _ in range(16):
-            inv = wp.inverse(Ay + nu * wp.identity(3, dtype=float))
-            y = inv * c
-            norm = wp.length(y)
-            if wp.abs(norm - bound) <= 1.0e-6 * bound:
-                break
-            slope = wp.dot(y, inv * y)
-            if slope <= 0.0:
-                break
-            nu = wp.max(nu + (norm / bound - 1.0) * norm * norm / slope, 0.0)
+    y, _nu, _slides, e, _shifted, _scale, y_old = patch_ellipsoid_root(A, r, x, s1, s2, kappa, bound)
     y = y_old + omega * (y - y_old)
     norm = wp.length(y)
     if norm > bound:

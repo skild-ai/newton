@@ -708,7 +708,6 @@ def parse_usd(
     from ..usd._collision_filters import (  # noqa: PLC0415
         _apply_collision_groups,
         _apply_filtered_pairs,
-        _collect_filtered_pairs,
     )
     from ..usd._mass_properties import (  # noqa: PLC0415
         _is_enabled_collider,
@@ -2050,11 +2049,27 @@ def parse_usd(
             return
         _deformable_import_cable(_deformable_ctx, set(), roots, cable_prims=cable_prims)
 
-    authored_articulation_root_paths = [
-        str(prim.GetPath())
-        for prim in Usd.PrimRange(stage.GetPrimAtPath(root_path), Usd.TraverseInstanceProxies())
-        if prim.HasAPI(UsdPhysics.ArticulationRootAPI)
-    ]
+    authored_articulation_root_paths = []
+    # physics:filteredPairs targets of each source prim, kept directed so every source's skipped
+    # targets are reported; applied once all shape-backed endpoints exist. Sources are the prims
+    # under root_path plus the deformable prims the scout found, whose governing body prim can sit
+    # above root_path.
+    authored_filtered_targets: dict[str, list[str]] = {}
+    for prim in Usd.PrimRange(stage.GetPrimAtPath(root_path), Usd.TraverseInstanceProxies()):
+        if prim.HasAPI(UsdPhysics.ArticulationRootAPI):
+            authored_articulation_root_paths.append(str(prim.GetPath()))
+        if prim.HasRelationship("physics:filteredPairs"):
+            targets = prim.GetRelationship("physics:filteredPairs").GetTargets()
+            if targets:
+                authored_filtered_targets[str(prim.GetPath())] = [str(target) for target in targets]
+    for deformable_path in (*_deformable_prims.body_owner, *_deformable_prims.native_physics_exclude_paths):
+        if deformable_path in authored_filtered_targets:
+            continue
+        deformable_prim = stage.GetPrimAtPath(deformable_path)
+        if deformable_prim and deformable_prim.HasRelationship("physics:filteredPairs"):
+            targets = deformable_prim.GetRelationship("physics:filteredPairs").GetTargets()
+            if targets:
+                authored_filtered_targets[deformable_path] = [str(target) for target in targets]
     authored_articulation_root_paths.sort(key=len, reverse=True)
 
     if articulation_entries:
@@ -2235,11 +2250,6 @@ def parse_usd(
         articulated_bodies.add(child)
 
     # parse shapes attached to the rigid bodies
-    # Canonicalized (sorted) USD path pairs from physics:filteredPairs. Collected from native
-    # colliders and deformable participants, applied only after deformable lowering so every
-    # endpoint's Newton shapes exist (a cable maps to several capsule shapes created late).
-    authored_filtered_path_pairs: set[tuple[str, str]] = set()
-
     # The import scout collected supported visual leaf candidates during its existing
     # instance-proxy walk. Body visuals were already loaded by add_body(), so only untouched
     # static candidates need geometry/material work here.
@@ -2297,7 +2307,6 @@ def parse_usd(
         legacy_margin_gap=legacy_margin_gap,
         verbose=verbose,
         warn_invalid_desc=warn_invalid_desc,
-        authored_filtered_path_pairs=authored_filtered_path_pairs,
         _is_uniform_scale=_is_uniform_scale,
         _UNMATERIALED_VISUAL_COLOR=_UNMATERIALED_VISUAL_COLOR,
     )
@@ -2474,17 +2483,6 @@ def parse_usd(
         if _deformable_prims.element_filters:
             _deformable_import_element_collision_filters(_deformable_ctx)
 
-        # physics:filteredPairs may be authored on the deformable side: simulation geometry,
-        # a deformable body prim, or a deformable-owned collider. Those prims are excluded
-        # from the native collider loop, so collect their relationships here (the set
-        # deduplicates prims reachable through more than one route).
-        for _filter_prim in (*_deformable_prims.cables, *_deformable_prims.cloth, *_deformable_prims.tetmeshes):
-            _collect_filtered_pairs(_filter_prim, authored_filtered_path_pairs)
-        for _filter_path in (*_deformable_prims.body_owner, *_deformable_prims.native_physics_exclude_paths):
-            _filter_prim = stage.GetPrimAtPath(_filter_path)
-            if _filter_prim and _filter_prim.IsValid():
-                _collect_filtered_pairs(_filter_prim, authored_filtered_path_pairs)
-
     for joint_path, root_xform in excluded_articulation_joints.items():
         joint_desc = joint_descriptions[joint_path]
         parent_id, _ = resolve_joint_parent_child(joint_desc, path_body_map, get_transforms=False)
@@ -2517,18 +2515,22 @@ def parse_usd(
 
     _apply_collision_groups(builder, stage, imported_rigid_collider_groups, path_shape_map)
 
-    # physics:filteredPairs may also be authored on a rigid-body prim (UsdPhysics allows
-    # collider, body, or articulation endpoints); the collider loop never visits body prims.
-    # path_body_map covers every imported body regardless of which creation path added it.
-    for body_prim_path in path_body_map:
-        body_prim = stage.GetPrimAtPath(body_prim_path)
-        if body_prim and body_prim.IsValid():
-            _collect_filtered_pairs(body_prim, authored_filtered_path_pairs)
+    # An articulation endpoint is the prim of a valid imported articulation descriptor; it covers every link.
+    path_articulation_bodies: dict[str, set[str]] = {}
+    for articulation_path, articulation_desc in articulation_entries:
+        if not articulation_desc.isValid or any(re.match(p, str(articulation_path)) for p in ignore_paths):
+            continue
+        path_articulation_bodies.setdefault(str(articulation_path), set()).update(
+            str(body) for body in articulation_desc.articulatedBodies if str(body) in path_body_map
+        )
 
     _apply_filtered_pairs(
         builder,
         stage,
-        authored_filtered_path_pairs,
+        authored_filtered_targets,
+        path_articulation_bodies=path_articulation_bodies,
+        root_path=root_path,
+        ignore_paths=ignore_paths,
         path_shape_map=path_shape_map,
         path_body_map=path_body_map,
         path_cable_map=path_cable_map,

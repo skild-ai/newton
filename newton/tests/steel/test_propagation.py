@@ -5255,6 +5255,93 @@ def test_prepare_world_dense_rows_and_drive_desc_match_spec(test, device):
         np.testing.assert_allclose(actual.numpy(), expected, rtol=1.0e-5, atol=1.0e-6)
 
 
+def test_propagation_sizes_mf_rows_for_velocity_limits(test, device):
+    """Allocate twelve free-body rows per free body of the busiest world when they hold only velocity limits."""
+    model = _build_elision_robot_and_boxes(device, body_max_lin_vel=1.5)
+    # The CPU runs the serial propagation sweep for either solve mode.
+    solve_modes = ("serial", "colored") if wp.get_device(device).is_cuda else ("serial",)
+    for solve_mode, capacity in itertools.product(solve_modes, (None, 4096)):
+        with test.subTest(solve_mode=solve_mode, free_body_constraint_max=capacity):
+            solver = SolverSteel(
+                model,
+                solve_mode=solve_mode,
+                articulated_contact_response="propagation",
+                free_body_constraint_max=capacity,
+                iterations=10,
+            )
+            requested = 512 if capacity is None else capacity
+            # Two boxes per world, a lower and an upper row on each of their six velocity axes.
+            test.assertEqual(solver._mf_J_a.shape, (2, 24, 6))
+            test.assertEqual(solver._mf_impulses.shape, (2, 24))
+            test.assertEqual(solver._mf_meta_packed.shape, (2, 96))
+            test.assertEqual(solver.free_body_constraint_max, requested)
+            test.assertEqual(solver._propagation_max_constraints, requested + solver.articulation_constraint_max)
+    capped = SolverSteel(model, articulated_contact_response="propagation", free_body_constraint_max=16)
+    test.assertEqual(capped._mf_J_a.shape[1], 16)
+    immediate = SolverSteel(model, free_body_constraint_max=64)
+    test.assertEqual(immediate._mf_J_a.shape[1], 64)
+
+
+def test_propagation_exact_mf_rows_match_full_capacity(test, device):
+    """Step velocity-limited boxes bitwise identically with exact free-body rows and with the full capacity."""
+    run_to_run = wp.DeterministicMode.RUN_TO_RUN
+    model = _build_elision_robot_and_boxes(device, body_max_lin_vel=1.5)
+    cuda = wp.get_device(device).is_cuda
+    solve_modes = ("serial", "colored") if cuda else ("serial",)
+    graphs = (False, True) if cuda else (False,)
+
+    def rollout(solve_mode, graph, exact):
+        with kernel_overrides({"exact_free_body_rows": exact}):
+            solver = SolverSteel(
+                model,
+                solve_mode=solve_mode,
+                articulated_contact_response="propagation",
+                free_body_constraint_max=4096,
+                iterations=10,
+                deterministic=run_to_run,
+            )
+        test.assertEqual(solver._mf_J_a.shape[1], 24 if exact else 4096)
+        pipeline = newton.CollisionPipeline(model, deterministic=run_to_run)
+        contacts = pipeline.contacts()
+        state, output, control = model.state(), model.state(), model.control()
+        # Two boxes per world above the 1.5 m/s limit, so the velocity-limit rows bind.
+        qd = state.joint_qd.numpy()
+        for w in range(2):
+            qd[w * 26 + 14] = 5.0
+            qd[w * 26 + 20] = -5.0
+        state.joint_qd.assign(qd)
+        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+
+        def step_pair():
+            for source, target in ((state, output), (output, state)):
+                pipeline.collide(source, contacts)
+                solver.step(source, target, control, contacts, 1.0 / 240.0)
+
+        step_pair()
+        mf_rows = int(solver._mf_constraint_count.numpy().sum())
+        if graph:
+            with wp.ScopedCapture(device=model.device) as capture:
+                step_pair()
+            for _ in range(6):
+                wp.capture_launch(capture.graph)
+        else:
+            for _ in range(6):
+                step_pair()
+        solver.check_constraint_capacity()
+        return mf_rows, [a.numpy() for a in (state.body_q, state.body_qd, state.joint_q, state.joint_qd)]
+
+    for solve_mode, graph in itertools.product(solve_modes, graphs):
+        with test.subTest(solve_mode=solve_mode, graph=graph):
+            exact_rows, exact = rollout(solve_mode, graph, True)
+            full_rows, full = rollout(solve_mode, graph, False)
+            test.assertGreater(exact_rows, 0)
+            test.assertEqual(exact_rows, full_rows)
+            for a, b in zip(exact, full, strict=True):
+                test.assertTrue(np.isfinite(a).all())
+                # Compare the bits: a value comparison accepts opposite signed zeros.
+                np.testing.assert_array_equal(a.view(np.uint32), b.view(np.uint32))
+
+
 class TestSteelPropagationResourceElision(unittest.TestCase):
     pass
 
@@ -5262,6 +5349,8 @@ class TestSteelPropagationResourceElision(unittest.TestCase):
 for _fn in (
     test_propagation_elides_dead_mf_and_size6_dense_buffers,
     test_propagation_retains_mf_buffers_for_rigid_body_velocity_limits,
+    test_propagation_sizes_mf_rows_for_velocity_limits,
+    test_propagation_exact_mf_rows_match_full_capacity,
     test_prepare_world_dense_rows_and_drive_desc_match_spec,
 ):
     add_function_test(TestSteelPropagationResourceElision, _fn.__name__, _fn, devices=get_test_devices())

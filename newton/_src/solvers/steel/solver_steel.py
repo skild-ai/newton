@@ -10,7 +10,7 @@ import weakref
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from functools import cache
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 import warp as wp
@@ -109,6 +109,18 @@ from .implicit_velocity import (
     store_velocity_derivative_correction,
 )
 from .kernels import (
+    _OVERFLOW_CAUSE_CONTACT_VIEW,
+    _OVERFLOW_CAUSE_CONTACTS,
+    _OVERFLOW_CAUSE_COUNT,
+    _OVERFLOW_CAUSE_CROSS_WORLD,
+    _OVERFLOW_CAUSE_DENSE,
+    _OVERFLOW_CAUSE_FREE_BODY,
+    _OVERFLOW_CAUSE_PROPAGATION,
+    _OVERFLOW_CAUSE_REDUCTION,
+    _OVERFLOW_CAUSE_VMM_DENSE,
+    _OVERFLOW_CAUSE_VMM_MF,
+    _OVERFLOW_CAUSE_VMM_PATCH,
+    _OVERFLOW_CAUSE_VMM_PROP,
     CONNECT_BASIS_EIG,
     CONNECT_BASIS_WORLD,
     CONNECT_MAX_ROWS,
@@ -325,6 +337,7 @@ from .kernels import (
     rotate_mf_rows_to_free_root_anchor,
     rotate_propagation_rows_to_free_root_anchor,
     saturate_augmented_drives,
+    saturate_connect_phi,
     scale_propagation_split_response,
     scale_shape_friction,
     scatter_augmented_drive_dof_K,
@@ -369,6 +382,10 @@ from .sparse_mass_matrix import (
     solve_sparse_mass_matrix,
 )
 from .sparse_pgs import _get_pgs_solve_sparse_kernel
+from .step_history import StepHistory
+
+if TYPE_CHECKING:
+    from ...sim.collide import CollisionPipeline
 
 # Only the differentiable step needs adjoints, and it rebuilds the kernels it records with them.
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
@@ -885,20 +902,6 @@ def _clear_dense_row_state(
         dropped[family, world] = 0
 
 
-# Columns of SolverSteel._overflow_causes, one per kind of loss.
-_OVERFLOW_CAUSE_DENSE = wp.constant(0)
-_OVERFLOW_CAUSE_FREE_BODY = wp.constant(1)
-_OVERFLOW_CAUSE_PROPAGATION = wp.constant(2)
-_OVERFLOW_CAUSE_CONTACTS = wp.constant(3)
-_OVERFLOW_CAUSE_CROSS_WORLD = wp.constant(4)
-_OVERFLOW_CAUSE_REDUCTION = wp.constant(5)
-_OVERFLOW_CAUSE_VMM_PATCH = wp.constant(6)
-_OVERFLOW_CAUSE_VMM_MF = wp.constant(7)
-_OVERFLOW_CAUSE_VMM_DENSE = wp.constant(8)
-_OVERFLOW_CAUSE_CONTACT_VIEW = wp.constant(9)
-_OVERFLOW_CAUSE_COUNT = 10
-
-
 @wp.kernel(enable_backward=False)
 def _vmm_clamp_contact_count(
     raw_count: wp.array[int],
@@ -974,6 +977,7 @@ def _finalize_constraint_status(
     mf_capacity: int,
     mf_mapped_capacity: int,
     propagation_capacity: int,
+    propagation_mapped_capacity: int,
     contact_capacity: int,
     contact_view_capacity: int,
     patch_active_capacity: int,
@@ -1027,8 +1031,15 @@ def _finalize_constraint_status(
         if mf_mapped_capacity < mf_capacity and (mf_count[world] > mf_mapped_capacity or dropped[1, world] > 0):
             overflow_causes[slot, _OVERFLOW_CAUSE_VMM_MF] = 1
             lost = True
-        if propagation_count[world] > propagation_capacity or dropped[2, world] > 0:
+        if propagation_count[world] > propagation_capacity or (
+            dropped[2, world] > 0 and propagation_mapped_capacity >= propagation_capacity
+        ):
             overflow_causes[slot, _OVERFLOW_CAUSE_PROPAGATION] = 1
+            lost = True
+        if propagation_mapped_capacity < propagation_capacity and (
+            propagation_count[world] > propagation_mapped_capacity or dropped[2, world] > 0
+        ):
+            overflow_causes[slot, _OVERFLOW_CAUSE_VMM_PROP] = 1
             lost = True
     if lost:
         overflow[slot] = True
@@ -1329,7 +1340,7 @@ def _warn_constraint_row_overflow(
         if propagation_requested > propagation_capacity and wp.atomic_exch(warning_emitted, 3, 1) == 0:
             wp.printf(
                 "Warning: Steel propagation constraint-row overflow in world %d: requested %d rows, "
-                "limit %d; dropped %d contact, friction or torsion rows. Increase propagation_constraint_max or, "
+                "limit %d; dropped %d contact, friction, torsion or connect rows. Increase propagation_constraint_max or, "
                 "when it is unset, free_body_constraint_max or articulation_constraint_max.\n",
                 world,
                 propagation_requested,
@@ -2273,20 +2284,6 @@ class _FrictionGapOption(_StepOption):
         super().__set__(instance, value)
 
 
-class SteelStepHistory:
-    """Buffers of :meth:`SolverSteel.save_step_history`: the carried patch anchors and warm-start impulses."""
-
-    def __init__(self, solver: "SolverSteel"):
-        self.solver = solver
-        self.warmstart = {
-            name: wp.empty_like(value)
-            for name, value in vars(solver).items()
-            if name.startswith("_ws_") and isinstance(value, wp.array)
-        }
-        patches = solver._friction_patches
-        self.patches = patches.history_buffers() if solver._friction_anchors_enabled and patches.view.enabled else None
-
-
 class SolverSteel(SolverBase, CouplingInterface):
     """Reduced-coordinate articulated dynamics with a projected Gauss-Seidel constraint solve.
 
@@ -2689,6 +2686,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             frequency=Model.AttributeFrequency.BODY,
         )
         """Per-body awake flags, shape ``(body_count,)``; see :ref:`steel_sleep_observable`."""
+
+    StepHistory = StepHistory
 
     SUPPORTED_OBSERVABLES = frozenset(
         {
@@ -3309,7 +3308,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 the ``"immediate"`` response the pairs that touch an articulated body other than a free
                 body. With ``"propagation"`` only pairs of two links of one articulation stay dense,
                 and the estimate counts every pair of two such articulated bodies as an upper bound
-                (none when ``propagation_same_articulation_rows`` is set). A pair counts toward the
+                (none when ``propagation_same_articulation_rows`` is set, and none on an articulation
+                with rod joints, whose self contacts are propagation rows). A pair counts toward the
                 world that solves it, its articulation's world (world 0 for a global articulation),
                 whatever the worlds of its shapes. With ``differentiable=True`` the free-body contacts
                 also count (three rows each, six with free-body angular rows), since the differentiable
@@ -3321,10 +3321,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 unless ``iterations`` and ``velocity_iterations`` are both 0.
             free_body_constraint_max: Capacity of free-body rows per world: free-body contact rows
                 and free-body velocity-limit rows. Under the ``"propagation"`` response free-body
-                contacts use the propagation rows, so
-                it sizes only the velocity-limit rows. Rows beyond it are dropped and reported, see
-                :attr:`constraint_overflow`. ``None`` (default) sizes it at construction for the busiest
-                world: three rows (six with free-body rolling and spin friction) per contact of the
+                contacts use the propagation rows, so it sizes only the velocity-limit rows, and the solver
+                allocates at most twelve of them per free body of the busiest world, the most the limits can
+                take. Rows beyond it are dropped and reported, see :attr:`constraint_overflow`. ``None``
+                (default) sizes it at construction for the busiest world: three rows (six with free-body
+                rolling and spin friction) per contact of the
                 collision pipeline's per-world estimate over the shape pairs whose bodies are free, static
                 or without response DOFs, at most the pipeline's contact capacity, plus twelve rows per
                 free body with velocity limits. The result is at least 512 and at most 1024: every world
@@ -3343,8 +3344,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 raises :class:`ValueError` on CUDA.
             propagation_constraint_max: Capacity of the propagation row family per world in the
                 ``"propagation"`` response, which holds every contact
-                row except those between two links of one articulation; these stay dense unless
-                ``propagation_same_articulation_rows`` is set. ``None`` (default) uses
+                row except those between two links of one articulation without rod joints; these stay
+                dense unless ``propagation_same_articulation_rows`` is set. ``None`` (default) uses
                 ``free_body_constraint_max + articulation_constraint_max``. Setting it lets
                 ``free_body_constraint_max`` shrink to the free-body velocity-limit rows. At least
                 1; rejected with ``articulated_contact_response="immediate"``.
@@ -3354,8 +3355,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 (default) keeps one unit per row. A step whose contacts exceed it leaves them unsolved and is
                 reported like a row overflow (:meth:`check_constraint_capacity`). At least 1; only with
                 ``articulated_contact_response="propagation"``.
-            propagation_same_articulation_contact_max: Contacts between two links of one articulation one world
-                holds with contact units (the colored propagation sweep's per-contact records): such a contact stores its rows' exact responses, while a contact between two
+            propagation_same_articulation_contact_max: Contacts between two links of one articulation, routed to
+                the propagation rows (see ``propagation_same_articulation_rows``), one world holds with contact units (the colored propagation sweep's per-contact records): such a contact stores its rows' exact responses, while a contact between two
                 articulations rebuilds them from its bodies' responses. ``None`` (default) reserves storage for
                 every contact. A step with more is reported like a row overflow
                 (:meth:`check_constraint_capacity`) and solves the excess with their bodies' responses. At least 1.
@@ -3697,7 +3698,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 contact torsion. With ``articulated_contact_response="propagation"``, every
                 positive-radius contact on an articulated body that is routed to propagation
                 reserves one more propagation row for torsion (same-articulation contacts stay
-                dense unless ``propagation_same_articulation_rows`` is set), so size
+                dense as ``propagation_same_articulation_rows`` describes), so size
                 ``propagation_constraint_max``, or ``articulation_constraint_max`` and
                 ``free_body_constraint_max`` when it is unset, for it. A group's torsion row takes
                 that row of its last member. The serial sweep solves the torsion rows after the
@@ -3806,7 +3807,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 the cost of tree passes over every articulation in each iteration; which
                 response is faster depends on the model. They keep joint-limit and
                 velocity-limit rows dense, and contacts between two links of the same
-                articulation dense unless ``propagation_same_articulation_rows`` is set. The
+                articulation dense as ``propagation_same_articulation_rows`` describes. The
                 tree factorization is rebuilt every step, independently of
                 ``update_mass_matrix_interval``.
 
@@ -3831,8 +3832,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 links, instead of dense rows. Requires
                 ``articulated_contact_response="propagation"`` (either ``solve_mode``). ``None``
                 (default) enables it for models with rod joints under that response, whose links
-                touch each other along the rod, and leaves it off otherwise; rod models reject
-                ``False`` there (their dense same-articulation rows are not supported).
+                touch each other along the rod, and leaves it off otherwise. An articulation with rod
+                joints (in its tree or closing a loop on it) always solves its own contacts as
+                propagation rows under that response, so ``False`` keeps only the other articulations'
+                self contacts dense.
             propagation_cached_response: With ``articulated_contact_response="propagation"``
                 (either ``solve_mode``), replace the per-iteration tree walk by cached
                 responses: the setup extracts, for each contact-active body, its joint-space
@@ -4001,11 +4004,11 @@ class SolverSteel(SolverBase, CouplingInterface):
 
                 Construction raises ``ValueError`` unless the model has ``requires_grad=True`` and no
                 particles, rod joints, loop-closing joints or DISTANCE joint limits, and the solver uses
-                ``row_schedule="interleaved"``, ``friction_mode="fixed_normal"``,
-                ``friction_patch_limit_surface="anchors"``, ``velocity_terms_theta=0``,
+                ``row_schedule="interleaved"``, ``friction_mode="fixed_normal"``, ``velocity_terms_theta=0``,
                 ``virtual_memory_buffers=False``, no joint friction, compliance, adhesion, velocity iterations,
                 fused drive velocity limits, bilateral pre-elimination, articulated rolling friction or
-                hydroelastic shapes with contact torsion. Free-body rolling friction in a model with an
+                hydroelastic shapes with contact torsion. ``friction_patch_limit_surface="ellipsoid"`` also raises
+                with the barrier adjoint or contact torsion. Free-body rolling friction in a model with an
                 articulated body raises under the implicit adjoint unless
                 ``DifferentiableOptions.implicit_regularization`` is at most ``1e-4``: held rolling rows of a free
                 body that the articulation presses, such as a slender part in a grasp, can leave the held contact
@@ -4577,6 +4580,15 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._vmm_mf_sticky_demand: wp.array | None = None
         self._vmm_mf_sticky_overflow: wp.array | None = None
         self._vmm_mf_vlim_extra: wp.array | None = None
+        self._vmm_prop_enabled = False
+        self._vmm_prop_group: _vmm.CudaVmmBufferGroup | None = None
+        self._vmm_mapped_prop_rows = 0
+        self._vmm_prop_peak_demand = 0
+        self._vmm_prop_demand: wp.array | None = None
+        self._vmm_prop_pinned_demand: _vmm.CudaPinnedInt32 | None = None
+        self._vmm_prop_sticky_demand: wp.array | None = None
+        self._vmm_prop_sticky_overflow: wp.array | None = None
+        self._vmm_prop_connect_extra: wp.array | None = None
         self._vmm_closed = False
         self._ivt_buffers = None
         # D x kernel (override): "serial" (one thread per articulation), "levels" (one block per articulation,
@@ -4821,12 +4833,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         rod_propagation = articulated_contact_response == "propagation" and getattr(model, "_has_rod_joints", False)
         if propagation_same_articulation_rows is None:
             propagation_same_articulation_rows = rod_propagation
-        elif not propagation_same_articulation_rows and rod_propagation:
-            raise ValueError(
-                "rod models under articulated_contact_response='propagation' require "
-                "propagation_same_articulation_rows (None or True): their dense same-articulation rows are not supported"
-            )
         self._propagation_same_articulation_rows = bool(propagation_same_articulation_rows)
+        # Articulations with rod joints solve their same-articulation contacts as propagation rows whatever the option,
+        # since a rod tree carries no dense rows; the option routes those of the other articulations.
+        self._propagation_same_articulation_any = self._propagation_same_articulation_rows or rod_propagation
+        self._propagation_same_articulation_mask = None
         if self._propagation_same_articulation_rows and articulated_contact_response != "propagation":
             raise ValueError(
                 "propagation_same_articulation_rows requires articulated_contact_response='propagation', "
@@ -4877,7 +4888,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         and (
                             response_provider is None
                             or self._contact_torsion_enabled
-                            or self._propagation_same_articulation_rows
+                            or self._propagation_same_articulation_any
                         ),
                     ),
                     (f"friction_mode={self._friction_mode!r}", self._friction_mode != "fixed_normal" and not colored),
@@ -5037,7 +5048,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._enable_sleeping and not callable(getattr(response_provider, "mark_awake", None)),
                     "sleeping without mark_awake",
                 ),
-                (self._propagation_same_articulation_rows, "tree path refinement"),
+                (self._propagation_same_articulation_any, "tree path refinement"),
                 (self._propagation_interval != 1, "deferred propagation"),
                 (self._update_mass_matrix_interval != 1, "cached mass factors"),
                 (self._mass_solve != "cholesky", "articulated-body response"),
@@ -5102,6 +5113,13 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._rod_material = RodMaterial(
                     model, rods, self._model_plan, loops_as_rows=articulated_contact_response != "immediate"
                 )
+                if self._propagation_same_articulation_any and not self._propagation_same_articulation_rows:
+                    rod_arts = np.concatenate(
+                        (model.joint_articulation.numpy()[rods], self._model_plan.loop_joint_articulation[rods])
+                    )
+                    mask = np.zeros(max(model.articulation_count, 1), dtype=np.int32)
+                    mask[rod_arts[rod_arts >= 0]] = 1
+                    self._propagation_same_articulation_mask = wp.array(mask, dtype=int, device=model.device)
                 if self._rod_material.has_history:
                     self.joint_sigma_prev = self._rod_material.history.stress
                     self.joint_kappa_prev = self._rod_material.history.strain
@@ -5145,9 +5163,18 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Root-relative body positions for the loop-closure geometry (see _launch_body_relative_poses).
         self._body_rel_t = None
         self._articulation_ref_t = None
+        self._joint_pivot_rel_t = None
+        self._body_rel_joint_order = None
+        self._body_rel_order_is_identity = True
         if self._connect_count > 0:
             self._body_rel_t = wp.zeros(model.body_count, dtype=wp.vec3, device=model.device)
             self._articulation_ref_t = wp.zeros(model.articulation_count, dtype=wp.vec3, device=model.device)
+            self._joint_pivot_rel_t = wp.zeros(model.joint_count, dtype=wp.vec3, device=model.device)
+            order = _parent_first_joint_order(
+                model.articulation_start.numpy(), self._articulation_joint_end.numpy(), model.joint_ancestor.numpy()
+            )
+            self._body_rel_order_is_identity = bool(np.array_equal(order, np.arange(len(order))))
+            self._body_rel_joint_order = wp.array(order, dtype=wp.int32, device=model.device)
         self._build_joint_limit_gap(model)
         if enable_joint_limits is None:
             self._warn_ignored_joint_limits(model)
@@ -5226,12 +5253,20 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._mf_rows_possible = bool(
             self._has_free_rigid_bodies and (not self._propagation_active or self._has_rigid_body_velocity_limits)
         )
+        # The propagation response leaves the free-body rows to velocity limits, at most two per axis of a free body.
+        self._mf_row_capacity = self._free_body_constraint_max
+        if (
+            self._mf_rows_possible
+            and not self._mf_contact_rows_possible
+            and self._kernel_overrides.get("exact_free_body_rows", True)
+        ):
+            self._mf_row_capacity = min(self._mf_row_capacity, 12 * self._max_free_rigid_bodies_per_world)
         # The response setups below allocate sparse rows; the free-body rows must fit before they do.
         _check_int32_index_range(
             worlds=self._world_count,
             dense_rows=0,
             world_dofs=0,
-            free_body_rows=self._free_body_constraint_max if self._mf_rows_possible else 1,
+            free_body_rows=self._mf_row_capacity if self._mf_rows_possible else 1,
         )
         self._articulation_constraint_max = self._requested_dense_max_constraints
         if self._response_provider is not None and self._connect_count:
@@ -6900,6 +6935,135 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._clear_warmstart_history(world_mask)
         self._retake_status_snapshot()
 
+    def step_history(self, collision_pipeline: "CollisionPipeline | None" = None) -> StepHistory:
+        """Allocate a :class:`~newton.solvers.SolverSteel.StepHistory` that holds this solver's cross-step state.
+
+        The history covers everything a step carries into the next one: warm-start impulses and the
+        contact slots they map to, friction-patch anchors, sleep state and latched contact forces,
+        mass-matrix factors kept between refreshes, carried kinematics and delayed velocity terms,
+        loop-closure anchors and rod material history. With ``collision_pipeline``, it also covers the
+        previous frame of the pipeline's contact matcher. Constraint status flags, row watermarks and
+        virtual-memory demand are reports of past steps and are not part of it.
+
+        Allocate outside CUDA graph capture. A virtual-memory friction-patch buffer is saved at its full
+        capacity, so the history stays valid as the buffer grows.
+
+        Args:
+            collision_pipeline: The pipeline whose contacts this solver steps, to also save its
+                contact matching history. Pass it whenever the pipeline matches contacts.
+
+        Returns:
+            A history to fill with :meth:`save_step_history`.
+
+        .. experimental::
+        """
+        if self._vmm_closed:
+            raise RuntimeError("Cannot allocate a step history for a closed SolverSteel.")
+        return StepHistory(self, collision_pipeline)
+
+    def save_step_history(self, history: StepHistory, state: State | None = None) -> None:
+        """Copy this solver's cross-step state into ``history``.
+
+        Call it between steps, at the point the history should be restored to. The copies are launched
+        on the device without host synchronization and can be captured in a CUDA graph, except with
+        ``double_buffer`` and ``update_mass_matrix_interval > 1``, where the host chooses the buffer set.
+
+        Args:
+            history: A history allocated by :meth:`step_history` of this solver.
+            state: The ``State`` the next step reads, whose contents the caller saves with the history.
+                Required with ``reuse_kinematics``: the history carries the kinematics published into
+                that ``State``. Ignored otherwise.
+
+        .. experimental::
+        """
+        if self._vmm_closed:
+            raise RuntimeError("Cannot save the step history of a closed SolverSteel.")
+        history._save(self, state)
+
+    def restore_step_history(
+        self,
+        history: StepHistory,
+        world_mask: wp.array[wp.bool] | None = None,
+        contacts: Contacts | None = None,
+        state: State | None = None,
+    ) -> None:
+        """Write the cross-step state saved in ``history`` back into this solver.
+
+        Together with the simulation state, written by the caller into the ``State`` the next step
+        reads, a restore makes the following steps repeat the steps that followed the save bit for bit
+        under ``deterministic=RUN_TO_RUN``. Solver observables are not part of the history. A
+        virtual-memory step that dropped rows for lack of mapped capacity between the save and the
+        restore does not repeat; map the capacity first (see :meth:`prepare_for_capture`). The restore
+        also brings back the saved mass factors and pending mass refreshes, so call
+        :meth:`notify_model_changed` again after it for a model change made since the save.
+
+        With ``reuse_kinematics``, pass ``state`` to both the save and the restore. The saved contents
+        may be written into either ping-pong ``State``: the restored worlds carry the saved kinematics
+        into the ``State`` given here, and the other worlds keep theirs when it is the ``State`` the last
+        step wrote. Any other world recomputes its kinematics on the next step. A full restore and a
+        restore whose mask selects every world do the same.
+
+        The tags in :attr:`StepHistory.tag_names <newton.solvers.SolverSteel.StepHistory.tag_names>` are
+        restored as saved and compared for equality only; contact generations only grow until they wrap
+        after 2**31 collisions, so before that a restored tag cannot alias a later frame. The solver uses the restored contact history on the saved contact
+        set itself or on a new set the contact matcher matched against it, so collide into the
+        ``Contacts`` the history was saved with before the next step. A step on any other contact set,
+        such as a later frame of the same buffer or another ``Contacts`` buffer, starts that history cold
+        without an error. Pass ``contacts`` to check the buffer.
+
+        A restore copies into the solver's existing arrays and never replaces them, so CUDA graphs
+        captured before it stay valid. The copies are launched on the device without host
+        synchronization and can be captured, with the same exception as :meth:`save_step_history`.
+        With ``differentiable=True``, a recomputed forward can restore the history before it replays its
+        steps under a :class:`warp.Tape`; the restored friction-patch history is a constant of the tape,
+        as after an untaped step. With friction anchors, that restore runs eagerly, outside graph capture.
+
+        Args:
+            history: A history filled by :meth:`save_step_history` of this solver.
+            world_mask: Optional boolean mask of shape ``(world_count + 1,)`` in the :meth:`reset`
+                layout. Only the selected worlds take the saved state; the others keep theirs. Contact
+                history, sleep state, mass factors kept between refreshes and solver-wide counters are
+                shared by every world, so a scene with contact history restores all worlds or none: a
+                masked restore requires a history without them (see
+                :attr:`StepHistory.world_maskable <newton.solvers.SolverSteel.StepHistory.world_maskable>`).
+            contacts: The contact buffer the next steps will use. When given, raise :class:`ValueError`
+                if the saved warm-start, sleep or matching history refers to another buffer; a history
+                saved before any contact pass refers to none. Reads the history back from the device, so
+                leave it ``None`` under CUDA graph capture.
+            state: The ``State`` the next step reads, into which the caller wrote the saved contents.
+                Required with ``reuse_kinematics``; ignored otherwise.
+
+        .. experimental::
+        """
+        if self._vmm_closed:
+            raise RuntimeError("Cannot restore a closed SolverSteel.")
+        if contacts is not None:
+            history._check_contacts(self, contacts)
+        history._restore(self, self._normalize_reset_world_mask(world_mask), state)
+
+    def step_history_mismatches(self, history: StepHistory) -> dict[str, StepHistory.Mismatch]:
+        """Compare the live buffers with ``history`` and return how each differing buffer differs.
+
+        Synchronizes with the device; call it outside CUDA graph capture. Right after
+        :meth:`save_step_history` or a full :meth:`restore_step_history` the result is empty, except
+        that with ``reuse_kinematics`` a restore tags the carried kinematics for the ``State`` it was
+        given (``kinematics.published_token``) and clears ``kinematics.valid`` where it drops them. Tags
+        (:attr:`StepHistory.tag_names <newton.solvers.SolverSteel.StepHistory.tag_names>`) are compared
+        like every other buffer.
+
+        Args:
+            history: A history filled by :meth:`save_step_history` of this solver.
+
+        Returns:
+            The differing buffers by name, each with its differing component count and largest
+            absolute difference.
+
+        .. experimental::
+        """
+        if self._vmm_closed:
+            raise RuntimeError("Cannot read the step history of a closed SolverSteel.")
+        return history._mismatches(self)
+
     def _retake_status_snapshot(self) -> None:
         """Replace a checked status snapshot taken before a reset, so it does not report what the reset cleared."""
         if self._status_snapshot_checked and not self.model.device.is_capturing:
@@ -7471,7 +7635,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         # The immediate response keeps every contact of an articulated body dense; the propagation response keeps only
         # contacts between two of its links, unless propagation_same_articulation_rows moves them too.
         immediate = self._articulated_contact_response == "immediate"
-        if (immediate or not self._propagation_same_articulation_rows) and model.shape_count and np.any(dense):
+        contact_dense = dense
+        if self._propagation_same_articulation_mask is not None:
+            contact_dense = dense & (self._propagation_same_articulation_mask.numpy()[: len(dense)] == 0)
+        if (immediate or not self._propagation_same_articulation_rows) and model.shape_count and np.any(contact_dense):
             # Shared with the collision pipeline's capacity estimate and SolverMuJoCo's njmax.
             from ...sim.collide import (  # noqa: PLC0415
                 _estimate_rigid_contact_max,
@@ -7482,7 +7649,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             body_articulation = self._body_to_articulation.numpy()
             shape_body = model.shape_body.numpy()
             shape_articulation = np.where(shape_body >= 0, body_articulation[np.maximum(shape_body, 0)], -1)
-            dense_shape = (shape_articulation >= 0) & dense[np.maximum(shape_articulation, 0)]
+            dense_shape = (shape_articulation >= 0) & contact_dense[np.maximum(shape_articulation, 0)]
             contact_max = model.rigid_contact_max
             if contact_max is None:
                 contact_max = _estimate_rigid_contact_max(model)
@@ -8176,6 +8343,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._connect_slot = None
         self._connect_row_inv_norm = None
         self._connect_at_midpoint = None
+        self._connect_lever = None
         loop_joint_articulation = self._model_plan.loop_joint_articulation
         loop_joints = np.flatnonzero(loop_joint_articulation >= 0)
         self._revolute_loop_joints = np.zeros(0, dtype=np.int32)
@@ -8288,6 +8456,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         # World direction of each row, written by the row builder, for the force report.
         self._connect_row_dir = wp.zeros((n, 6), dtype=wp.vec3, device=device)
         self._connect_at_midpoint = wp.zeros(n, dtype=wp.int32, device=device)
+        self._connect_lever = wp.zeros((n, 2), dtype=wp.vec3, device=device)
         self._connect_count = n
         # Closure kind: 0 a rigid BALL/REVOLUTE/FIXED joint, 1 a rod (soft rows of its material).
         self._connect_kind = wp.array(
@@ -8725,8 +8894,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                         state_aug._joint_S_s,
                         self._body_rel_t,
                         self._articulation_ref_t,
+                        self._joint_pivot_rel_t,
+                        model.joint_type,
                         model.articulation_start,
                         model.joint_child,
+                        self._body_to_articulation,
                         int(basis != CONNECT_BASIS_WORLD),
                     ],
                     outputs=[
@@ -8739,6 +8911,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._connect_row_inv_norm,
                         self._connect_at_midpoint,
                         self._connect_row_dir,
+                        self._connect_lever,
                     ],
                     device=model.device,
                     block_dim=self._serial_block_dim(self._connect_count * CONNECT_MAX_ROWS),
@@ -8771,6 +8944,19 @@ class SolverSteel(SolverBase, CouplingInterface):
                         ],
                         device=model.device,
                     )
+            wp.launch(
+                saturate_connect_phi,
+                dim=self._connect_count,
+                inputs=[
+                    self._connect_slot,
+                    self._connect_art,
+                    self._connect_rows,
+                    self._art_group_idx,
+                    self._art_to_world,
+                ],
+                outputs=[self._phi],
+                device=model.device,
+            )
 
     def _setup_shared_articulation_model(self) -> None:
         """Detect articulations that share one layout and gather the layout of the first.
@@ -8946,6 +9132,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             model.joint_axis,
             model.joint_dof_dim,
             state_in.body_q,
+            self._body_rel_joint_order,
         ]
         shared = self._shared_model_inputs()
         if self._tree_plan is not None and shared is not None and shared["tree"] is not None:
@@ -8978,7 +9165,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     shared["joint_dof_dim"],
                     state_in.body_q,
                 ],
-                outputs=[self._body_rel_t, self._articulation_ref_t],
+                outputs=[self._body_rel_t, self._articulation_ref_t, self._joint_pivot_rel_t],
                 block_dim=32,
                 device=model.device,
             )
@@ -8998,12 +9185,13 @@ class SolverSteel(SolverBase, CouplingInterface):
                         group.segment_joints,
                         *inputs,
                     ],
-                    outputs=[self._body_rel_t, self._articulation_ref_t],
+                    outputs=[self._body_rel_t, self._articulation_ref_t, self._joint_pivot_rel_t],
                     block_dim=32,
                     device=model.device,
                 )
             return
-        if shared is not None:
+        # The shared serial kernel walks the template in stored order, so it needs parents stored first.
+        if shared is not None and self._body_rel_order_is_identity:
             wp.launch(
                 eval_body_relative_poses_shared,
                 dim=model.articulation_count,
@@ -9026,7 +9214,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     shared["joint_dof_dim"],
                     state_in.body_q,
                 ],
-                outputs=[self._body_rel_t, self._articulation_ref_t],
+                outputs=[self._body_rel_t, self._articulation_ref_t, self._joint_pivot_rel_t],
                 device=model.device,
                 block_dim=self._serial_block_dim(model.articulation_count),
             )
@@ -9035,7 +9223,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             eval_body_relative_poses,
             dim=model.articulation_count,
             inputs=inputs,
-            outputs=[self._body_rel_t, self._articulation_ref_t],
+            outputs=[self._body_rel_t, self._articulation_ref_t, self._joint_pivot_rel_t],
             device=model.device,
             block_dim=self._serial_block_dim(model.articulation_count),
         )
@@ -9756,7 +9944,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         """
         self._local_solve_max_rows = min(_LOCAL_SOLVE_MAX_ROWS, self._articulation_constraint_max)
         self._local_residual_max_rows = min(_LOCAL_RESIDUAL_MAX_ROWS, self._articulation_constraint_max)
-        self._local_residual_mf_max_rows = min(_LOCAL_RESIDUAL_MF_MAX_ROWS, self._free_body_constraint_max)
+        self._local_residual_mf_max_rows = min(_LOCAL_RESIDUAL_MF_MAX_ROWS, self._mf_row_capacity)
         local_shared_limit = int(getattr(model.device, "max_shared_memory_per_block", 0))
         sm_count = int(getattr(model.device, "sm_count", 0) or 1)
         local_contact_batch = self._world_count <= _LOCAL_CONTACT_WORLDS_PER_SM * sm_count
@@ -10170,7 +10358,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._world_count * self._articulation_constraint_max * max_support > _INT32_INDEX_MAX:
             return
 
-        mf_capacity = self._free_body_constraint_max if self._has_free_rigid_bodies else 0
+        mf_capacity = self._mf_row_capacity if self._has_free_rigid_bodies else 0
         free_count_bytes = self._articulation_constraint_max if self._has_free_rigid_bodies else 0
         per_world_solve_bytes = (
             4 * self._max_world_dofs + 13 * self._articulation_constraint_max + free_count_bytes + 8 * mf_capacity
@@ -10672,7 +10860,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             ),
             dense_gather_dofs=max((n * size for size, n in self._n_arts_by_size.items()), default=0) if gather else 0,
             sparse_diagonal=self._sparse_diagonal_contact_solve,
-            free_body_rows=self._free_body_constraint_max if self._mf_rows_possible else 1,
+            free_body_rows=self._mf_row_capacity if self._mf_rows_possible else 1,
             free_body_warmstart_bodies=(
                 max(self._max_free_rigid_bodies_per_world, 1)
                 if (self._contact_warmstart and self._mf_rows_possible)
@@ -10777,7 +10965,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._propagation_tree_Ia = wp.zeros((1, 6, 6), dtype=wp.float32, device=device)
         self._propagation_tree_D_chol = wp.zeros((1, 6, 6), dtype=wp.float32, device=device)
         self._propagation_tree_u_basis = wp.zeros((1, 6), dtype=wp.float32, device=device)
-        refined_by_articulation = self._propagation_same_articulation_rows and self._propagation_path_joint is None
+        refined_by_articulation = self._propagation_same_articulation_any and self._propagation_path_joint is None
         if refined_by_articulation:
             return
         self._propagation_tree_pA = wp.zeros((1, 6), dtype=wp.float32, device=device)
@@ -10796,7 +10984,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         row reaches them, so their J and Y stay empty. The dense row stages walk ``_dense_row_sizes``, which leaves
         them out.
         """
-        if not self._tree_dynamics_sizes or not self._propagation_same_articulation_rows:
+        if not self._tree_dynamics_sizes or not self._propagation_same_articulation_any:
             return frozenset()
         reserved = {
             6,
@@ -10967,6 +11155,94 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._vmm_pinned_pair = _vmm.CudaPinnedInt32(2, device)
         self._vmm_dense_sticky_demand = wp.zeros((1,), dtype=wp.int32, device=device)
         self._vmm_dense_sticky_overflow = wp.zeros((1,), dtype=wp.int32, device=device)
+
+    def _plan_and_alloc_prop_vmm(
+        self,
+        model,
+        worlds: int,
+        rows: int,
+        unit_rows_only: bool,
+        resolved_unit_max: int,
+        resolved_color_order_stride: int,
+    ) -> bool:
+        """Reserve and initially map row-major CUDA VMM storage for the 4 propagation 6-vector buffers."""
+        self._vmm_prop_enabled = False
+        self._vmm_prop_group = None
+        self._vmm_mapped_prop_rows = rows
+        self._vmm_prop_peak_demand = 0
+        device = model.device
+        prop_vec_bytes = worlds * rows * 6 * 4
+        if not (
+            self._virtual_memory_buffers
+            and device.is_cuda
+            and self._propagation_active
+            and not unit_rows_only
+            and rows > 0
+            and worlds >= self._vmm_row_min_worlds
+            and self._virtual_memory_growth in ("auto", "sync", "next_step")
+            and prop_vec_bytes >= (4 * 1024 * 1024)
+            and self._rod_material is None
+            and self._packed_rod_size is None
+            and not self._contact_units_on
+            and not self._sparse_mass_matrix_active
+            and not self._closure_ds_active
+            and not self._paired_factor_coordinates
+            and not (self._contact_torsion_enabled and not self._contact_torsion_device)
+            and not (self._propagation_colored and resolved_unit_max < rows)
+            and not (
+                self._propagation_colored
+                and self._ordered_rows
+                and self._nesterov_momentum
+                and resolved_color_order_stride < rows
+            )
+            and _vmm.is_vmm_supported(device)
+        ):
+            return False
+
+        connect_extra = np.zeros(worlds, dtype=np.int32)
+        if self._connect_count:
+            np.add.at(connect_extra, self._connect_world.numpy(), self._connect_rows.numpy())
+        max_connect_rows = int(np.max(connect_extra)) if self._connect_count else 0
+        raw_init = (
+            int(self._virtual_memory_initial_rows)
+            if self._virtual_memory_initial_rows is not None
+            else max(64, max_connect_rows)
+        )
+        if rows < 32:
+            init_p = rows
+        else:
+            init_p = min(rows, ((max(32, raw_init) + 31) // 32) * 32)
+
+        row_bytes = worlds * 6 * 4
+        p_bufs: list[_vmm.CudaVmmBuffer] = []
+        pinned: _vmm.CudaPinnedInt32 | None = None
+        try:
+            for _ in range(4):
+                p_bufs.append(_vmm.CudaVmmBuffer(prop_vec_bytes, device, init_byte=0))
+            prop_group = _vmm.CudaVmmBufferGroup(device, [(b, row_bytes) for b in p_bufs])
+            prop_group.ensure_mapped_elements(init_p)
+            pinned = _vmm.CudaPinnedInt32(1, device)
+        except Exception:
+            if pinned is not None:
+                pinned.close()
+            for b in p_bufs:
+                b.close(best_effort=True)
+            raise
+
+        self._vmm_prop_enabled = True
+        self._vmm_prop_group = prop_group
+        self._vmm_mapped_prop_rows = init_p
+        p_strides = (6 * 4, worlds * 6 * 4, 4)
+        self._propagation_J_a = p_bufs[0].view((worlds, rows, 6), wp.float32, strides=p_strides)
+        self._propagation_J_b = p_bufs[1].view((worlds, rows, 6), wp.float32, strides=p_strides)
+        self._propagation_MiJt_a = p_bufs[2].view((worlds, rows, 6), wp.float32, strides=p_strides)
+        self._propagation_MiJt_b = p_bufs[3].view((worlds, rows, 6), wp.float32, strides=p_strides)
+        self._vmm_prop_demand = wp.zeros((1,), dtype=wp.int32, device=device)
+        self._vmm_prop_pinned_demand = pinned
+        self._vmm_prop_sticky_demand = wp.zeros((1,), dtype=wp.int32, device=device)
+        self._vmm_prop_sticky_overflow = wp.zeros((1,), dtype=wp.int32, device=device)
+        self._vmm_prop_connect_extra = wp.array(connect_extra, dtype=wp.int32, device=device)
+        return True
 
     def _allocate_buffers(self, model):
         """Allocate per-group mass-matrix and response buffers and per-contact row bookkeeping."""
@@ -11297,7 +11573,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         """
         device = model.device
         worlds = self._world_count
-        rows = self._free_body_constraint_max if self._mf_rows_possible else 1
+        rows = self._mf_row_capacity if self._mf_rows_possible else 1
         self._mf_constraint_count = wp.zeros((worlds,), dtype=wp.int32, device=device)
         self._mf_slot_counter = wp.zeros((worlds,), dtype=wp.int32, device=device)
         self._mf_first_rejected_slot = wp.full((worlds,), _ROW_SLOT_UNBOUNDED, dtype=wp.int32, device=device)
@@ -11324,8 +11600,15 @@ class SolverSteel(SolverBase, CouplingInterface):
                 and self._worlds_can_pinch(model)
             )
         )
-        if self._virtual_memory_buffers and not vmm_eligible:
+        # Without matrix-free rows, propagation solves the free bodies in its own buffers: nothing falls back.
+        if (
+            self._virtual_memory_buffers
+            and not vmm_eligible
+            and not (self._propagation_active and not self._mf_rows_possible)
+        ):
             reasons: list[str] = []
+            if self._propagation_active:
+                reasons.append("propagation response")
             if worlds < self._vmm_row_min_worlds:
                 reasons.append(f"world_count={worlds} < virtual_memory_min_worlds={self._vmm_row_min_worlds}")
             if not _vmm.is_vmm_supported(device):
@@ -11468,11 +11751,14 @@ class SolverSteel(SolverBase, CouplingInterface):
         """Return virtual/physical memory statistics (Policy B ``sticky_demand_mf`` records actual slot demand)."""
         group = self._vmm_mf_group
         d_group = self._vmm_dense_group
+        p_group = getattr(self, "_vmm_prop_group", None)
         patch_stats = self._friction_patches.vmm_stats() if self._friction_patches is not None else {}
         mf_virt = int(group.virtual_bytes) if group is not None else 0
         mf_res = int(group.resident_bytes) if group is not None else 0
         d_virt = int(d_group.virtual_bytes) if d_group is not None else 0
         d_res = int(d_group.resident_bytes) if d_group is not None else 0
+        prop_virt = int(p_group.virtual_bytes) if p_group is not None else 0
+        prop_res = int(p_group.resident_bytes) if p_group is not None else 0
         patch_virt = int(patch_stats.get("patch_virtual_bytes", 0))
         patch_res = int(patch_stats.get("patch_resident_bytes", 0))
         sticky_demand = int(self._vmm_mf_sticky_demand.numpy()[0]) if self._vmm_mf_sticky_demand is not None else 0
@@ -11483,33 +11769,43 @@ class SolverSteel(SolverBase, CouplingInterface):
         d_overflow_arr = getattr(self, "_vmm_dense_sticky_overflow", None)
         sticky_demand_dense = int(d_demand_arr.numpy()[0]) if d_demand_arr is not None else 0
         sticky_overflow_dense = bool(d_overflow_arr.numpy()[0]) if d_overflow_arr is not None else False
+        prop_demand_arr = getattr(self, "_vmm_prop_sticky_demand", None)
+        prop_overflow_arr = getattr(self, "_vmm_prop_sticky_overflow", None)
+        sticky_demand_prop = int(prop_demand_arr.numpy()[0]) if prop_demand_arr is not None else 0
+        sticky_overflow_prop = bool(prop_overflow_arr.numpy()[0]) if prop_overflow_arr is not None else False
         p_demand_arr = getattr(self, "_vmm_patch_sticky_demand", None)
         p_overflow_arr = getattr(self, "_vmm_patch_sticky_overflow", None)
         sticky_demand_patch = int(p_demand_arr.numpy()[0]) if p_demand_arr is not None else 0
         sticky_overflow_patch = bool(p_overflow_arr.numpy()[0]) if p_overflow_arr is not None else False
         return {
             "enabled": bool(
-                self._vmm_mf_enabled or self._vmm_dense_enabled or patch_stats.get("patch_vmm_enabled", False)
+                self._vmm_mf_enabled
+                or self._vmm_dense_enabled
+                or getattr(self, "_vmm_prop_enabled", False)
+                or patch_stats.get("patch_vmm_enabled", False)
             ),
             "vmm_mapping_generation": self.vmm_mapping_generation,
             "sticky_demand_patch": sticky_demand_patch,
             "sticky_overflow_patch": sticky_overflow_patch,
             "sticky_demand_dense": sticky_demand_dense,
             "sticky_overflow_dense": sticky_overflow_dense,
+            "sticky_demand_prop": sticky_demand_prop,
+            "sticky_overflow_prop": sticky_overflow_prop,
             "peak_demand_mf": int(max(self._vmm_mf_peak_demand, sticky_demand)),
             "peak_demand_dense": int(max(self._vmm_dense_peak_demand, sticky_demand_dense)),
+            "peak_demand_prop": int(max(getattr(self, "_vmm_prop_peak_demand", 0), sticky_demand_prop)),
             "peak_demand_patch": int(
                 max(getattr(self._friction_patches, "_vmm_peak_demand", 0), sticky_demand_patch)
                 if self._friction_patches is not None
                 else sticky_demand_patch
             ),
             "growth_policy": self._virtual_memory_growth,
-            "virtual_bytes": mf_virt + d_virt + patch_virt,
-            "resident_bytes": mf_res + d_res + patch_res,
+            "virtual_bytes": mf_virt + d_virt + prop_virt + patch_virt,
+            "resident_bytes": mf_res + d_res + prop_res + patch_res,
             "mf_virtual_bytes": mf_virt,
             "mf_resident_bytes": mf_res,
             "mapped_mf_rows": int(self._vmm_mapped_mf_rows),
-            "max_mf_rows": int(self._free_body_constraint_max),
+            "max_mf_rows": int(self._mf_row_capacity),
             "dense_vmm_enabled": bool(self._vmm_dense_enabled),
             "dense_virtual_bytes": d_virt,
             "dense_resident_bytes": d_res,
@@ -11517,6 +11813,11 @@ class SolverSteel(SolverBase, CouplingInterface):
             "max_dense_rows": int(self._articulation_constraint_max),
             "dense_j_group_sizes": sorted(self._vmm_j_group_bufs.keys()),
             "dense_y_group_sizes": sorted(self._vmm_y_group_bufs.keys()),
+            "prop_vmm_enabled": bool(getattr(self, "_vmm_prop_enabled", False)),
+            "prop_virtual_bytes": prop_virt,
+            "prop_vmm_resident_bytes": prop_res,
+            "mapped_prop_rows": int(getattr(self, "_vmm_mapped_prop_rows", 0)),
+            "max_prop_rows": int(self._propagation_max_constraints if self._propagation_active else 0),
             "sticky_demand_mf": sticky_demand,
             "sticky_overflow_mf": sticky_overflow,
             **patch_stats,
@@ -11544,14 +11845,15 @@ class SolverSteel(SolverBase, CouplingInterface):
         *,
         mf_rows: int | None = None,
         dense_rows: int | None = None,
+        prop_rows: int | None = None,
         patch_capacity: int | None = None,
         full: bool = False,
     ) -> int:
-        """Ensure at least ``mf_rows`` / ``dense_rows`` / ``patch_capacity`` (or full capacity when ``full=True``) are mapped."""
+        """Ensure at least ``mf_rows`` / ``dense_rows`` / ``prop_rows`` / ``patch_capacity`` (or full capacity when ``full=True``) are mapped."""
         if self._vmm_closed:
             raise RuntimeError("Cannot grow virtual memory on a closed SolverSteel.")
         fp_vmm = self._friction_patches is not None and self._friction_patches._vmm_enabled
-        if not self._vmm_mf_enabled and not self._vmm_dense_enabled and not fp_vmm:
+        if not self._vmm_mf_enabled and not self._vmm_dense_enabled and not self._vmm_prop_enabled and not fp_vmm:
             return 0
         if self._vmm_is_stream_capturing():
             raise RuntimeError("Cannot mutate CUDA VMM mappings during stream capture.")
@@ -11577,13 +11879,24 @@ class SolverSteel(SolverBase, CouplingInterface):
                 )
                 self._vmm_mapped_dense_rows = d_aligned
                 self._vmm_mapping_generation = getattr(self, "_vmm_mapping_generation", 0) + 1
+        if self._vmm_prop_enabled and self._vmm_prop_group is not None:
+            pr_target = self._propagation_max_constraints if full else int(prop_rows or 0)
+            pr_target = min(self._propagation_max_constraints, pr_target)
+            if pr_target > self._vmm_mapped_prop_rows:
+                pr_aligned = ((pr_target + block - 1) // block) * block
+                pr_aligned = min(self._propagation_max_constraints, ((pr_aligned + 31) // 32) * 32)
+                delta += self._vmm_prop_group.ensure_mapped_elements(
+                    pr_aligned, stream=stream, consumer_streams=consumers
+                )
+                self._vmm_mapped_prop_rows = pr_aligned
+                self._vmm_mapping_generation = getattr(self, "_vmm_mapping_generation", 0) + 1
         if not self._vmm_mf_enabled or self._vmm_mf_group is None:
             return delta
-        target = self._free_body_constraint_max if full else int(mf_rows or 0)
-        target = min(self._free_body_constraint_max, target)
+        target = self._mf_row_capacity if full else int(mf_rows or 0)
+        target = min(self._mf_row_capacity, target)
         if target <= self._vmm_mapped_mf_rows:
             return delta
-        aligned = min(self._free_body_constraint_max, ((target + block - 1) // block) * block)
+        aligned = min(self._mf_row_capacity, ((target + block - 1) // block) * block)
         delta += self._vmm_mf_group.ensure_mapped_elements(
             self._world_count * aligned, stream=stream, consumer_streams=consumers
         )
@@ -11599,9 +11912,11 @@ class SolverSteel(SolverBase, CouplingInterface):
             return False
         mf_target: int | None = None
         dense_target: int | None = None
+        prop_target: int | None = None
         patch_target: int | None = None
         mf_had_sticky = False
         dense_had_sticky = False
+        prop_had_sticky = False
         patch_had_sticky = False
 
         if self._vmm_mf_enabled:
@@ -11614,15 +11929,15 @@ class SolverSteel(SolverBase, CouplingInterface):
                 )
             if sticky > self._vmm_mf_peak_demand:
                 self._vmm_mf_peak_demand = int(sticky)
-            if self._vmm_mapped_mf_rows < self._free_body_constraint_max:
+            if self._vmm_mapped_mf_rows < self._mf_row_capacity:
                 basis = self._vmm_mf_peak_demand if apply_margin_to_peak else sticky
                 if apply_margin_to_peak:
-                    desired = min(self._free_body_constraint_max, int(math.ceil(basis * margin_factor)))
+                    desired = min(self._mf_row_capacity, int(math.ceil(basis * margin_factor)))
                     if desired > self._vmm_mapped_mf_rows:
                         mf_target = desired
                         mf_had_sticky = sticky > 0
                 elif sticky > self._vmm_mapped_mf_rows:
-                    mf_target = min(self._free_body_constraint_max, int(math.ceil(sticky * margin_factor)))
+                    mf_target = min(self._mf_row_capacity, int(math.ceil(sticky * margin_factor)))
                     mf_had_sticky = True
 
         if self._vmm_dense_enabled:
@@ -11639,6 +11954,27 @@ class SolverSteel(SolverBase, CouplingInterface):
                 elif d_sticky > self._vmm_mapped_dense_rows:
                     dense_target = min(self._articulation_constraint_max, int(math.ceil(d_sticky * margin_factor)))
                     dense_had_sticky = True
+
+        if self._vmm_prop_enabled:
+            pr_sticky = 0
+            if self._vmm_prop_sticky_demand is not None:
+                pr_sticky = (
+                    self._vmm_prop_pinned_demand.read_from_device(self._vmm_prop_sticky_demand)[0]
+                    if self._vmm_prop_pinned_demand is not None
+                    else int(self._vmm_prop_sticky_demand.numpy()[0])
+                )
+            if pr_sticky > self._vmm_prop_peak_demand:
+                self._vmm_prop_peak_demand = int(pr_sticky)
+            if self._vmm_mapped_prop_rows < self._propagation_max_constraints:
+                pr_basis = self._vmm_prop_peak_demand if apply_margin_to_peak else pr_sticky
+                if apply_margin_to_peak:
+                    pr_desired = min(self._propagation_max_constraints, int(math.ceil(pr_basis * margin_factor)))
+                    if pr_desired > self._vmm_mapped_prop_rows:
+                        prop_target = pr_desired
+                        prop_had_sticky = pr_sticky > 0
+                elif pr_sticky > self._vmm_mapped_prop_rows:
+                    prop_target = min(self._propagation_max_constraints, int(math.ceil(pr_sticky * margin_factor)))
+                    prop_had_sticky = True
 
         fp = self._friction_patches
         if fp is not None and fp._vmm_enabled:
@@ -11662,7 +11998,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     patch_target = min(fp.capacity, int(math.ceil(p_sticky * margin_factor)))
                     patch_had_sticky = True
 
-        if mf_target is None and dense_target is None and patch_target is None:
+        if mf_target is None and dense_target is None and prop_target is None and patch_target is None:
             return False
         grew = False
         if mf_target is not None:
@@ -11674,6 +12010,11 @@ class SolverSteel(SolverBase, CouplingInterface):
             self.ensure_virtual_memory_rows(dense_rows=dense_target)
             if dense_had_sticky and self._vmm_dense_sticky_demand is not None:
                 self._vmm_dense_sticky_demand.zero_()
+            grew = True
+        if prop_target is not None:
+            self.ensure_virtual_memory_rows(prop_rows=prop_target)
+            if prop_had_sticky and self._vmm_prop_sticky_demand is not None:
+                self._vmm_prop_sticky_demand.zero_()
             grew = True
         if patch_target is not None:
             self.ensure_virtual_memory_rows(patch_capacity=patch_target)
@@ -11702,9 +12043,14 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         fp = self._friction_patches
         return {
-            "mf": _entry(self._vmm_mapped_mf_rows, self._vmm_mf_peak_demand, self._free_body_constraint_max),
+            "mf": _entry(self._vmm_mapped_mf_rows, self._vmm_mf_peak_demand, self._mf_row_capacity),
             "dense": _entry(
                 self._vmm_mapped_dense_rows, self._vmm_dense_peak_demand, self._articulation_constraint_max
+            ),
+            "prop": _entry(
+                self._vmm_mapped_prop_rows,
+                self._vmm_prop_peak_demand,
+                self._propagation_max_constraints if self._propagation_active else 0,
             ),
             "patch": _entry(
                 fp._active_capacity if fp is not None else 0,
@@ -11721,6 +12067,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise RuntimeError("Cannot reset virtual memory peaks during stream capture.")
         self._vmm_mf_peak_demand = 0
         self._vmm_dense_peak_demand = 0
+        self._vmm_prop_peak_demand = 0
         if (
             self._vmm_mf_sticky_demand is not None
             and (self._vmm_mf_sticky_overflow is None or not bool(self._vmm_mf_sticky_overflow.numpy()[0]))
@@ -11736,6 +12083,15 @@ class SolverSteel(SolverBase, CouplingInterface):
             and int(self._vmm_dense_sticky_demand.numpy()[0]) <= self._vmm_mapped_dense_rows
         ):
             self._vmm_dense_sticky_demand.zero_()
+        if (
+            getattr(self, "_vmm_prop_sticky_demand", None) is not None
+            and (
+                getattr(self, "_vmm_prop_sticky_overflow", None) is None
+                or not bool(self._vmm_prop_sticky_overflow.numpy()[0])
+            )
+            and int(self._vmm_prop_sticky_demand.numpy()[0]) <= self._vmm_mapped_prop_rows
+        ):
+            self._vmm_prop_sticky_demand.zero_()
         fp = self._friction_patches
         if fp is not None:
             fp._vmm_peak_demand = 0
@@ -11760,6 +12116,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             if bool(self._vmm_dense_sticky_overflow.numpy()[0]):
                 had = True
             self._vmm_dense_sticky_overflow.zero_()
+        if getattr(self, "_vmm_prop_sticky_overflow", None) is not None:
+            if bool(self._vmm_prop_sticky_overflow.numpy()[0]):
+                had = True
+            self._vmm_prop_sticky_overflow.zero_()
         if getattr(self, "_vmm_patch_sticky_overflow", None) is not None:
             if bool(self._vmm_patch_sticky_overflow.numpy()[0]):
                 had = True
@@ -11767,13 +12127,17 @@ class SolverSteel(SolverBase, CouplingInterface):
         return had
 
     def _vmm_sync_grow_if_needed(self, mf_slot_counter: wp.array) -> None:
-        """Eager sync growth: reduce exact MF and dense row demand in one batched readback and grow synchronously."""
+        """Eager sync growth: reduce exact MF, dense, and propagation row demand and grow synchronously."""
         if self._vmm_step_clamped or self._virtual_memory_growth == "next_step":
             return
-        need_mf = self._vmm_mf_enabled and self._vmm_mapped_mf_rows < self._free_body_constraint_max
+        need_mf = self._vmm_mf_enabled and self._vmm_mapped_mf_rows < self._mf_row_capacity
         need_dense = self._vmm_dense_enabled and self._vmm_mapped_dense_rows < self._articulation_constraint_max
-        if not need_mf and not need_dense:
+        need_prop = self._vmm_prop_enabled and self._vmm_mapped_prop_rows < self._propagation_max_constraints
+        if not need_mf and not need_dense and not need_prop:
             return
+        mf_grow: int | None = None
+        dense_grow: int | None = None
+        prop_grow: int | None = None
         if need_dense and self._vmm_demand_pair is not None and self._vmm_pinned_pair is not None:
             self._vmm_demand_pair.zero_()
             wp.launch(
@@ -11782,7 +12146,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 inputs=[
                     mf_slot_counter if need_mf else self._slot_counter,
                     self._vmm_mf_vlim_extra if need_mf else self._slot_counter,
-                    self._free_body_constraint_max if need_mf else 0,
+                    self._mf_row_capacity if need_mf else 0,
                     self._slot_counter,
                     self._articulation_constraint_max,
                 ],
@@ -11794,18 +12158,16 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._vmm_mf_peak_demand = int(mf_demand)
             if dense_demand > self._vmm_dense_peak_demand:
                 self._vmm_dense_peak_demand = int(dense_demand)
-            if (need_mf and mf_demand > self._vmm_mapped_mf_rows) or (dense_demand > self._vmm_mapped_dense_rows):
-                self.ensure_virtual_memory_rows(
-                    mf_rows=mf_demand if need_mf else None,
-                    dense_rows=dense_demand,
-                )
-            return
-        if need_mf and self._vmm_mf_demand is not None:
+            if need_mf and mf_demand > self._vmm_mapped_mf_rows:
+                mf_grow = int(mf_demand)
+            if dense_demand > self._vmm_mapped_dense_rows:
+                dense_grow = int(dense_demand)
+        elif need_mf and self._vmm_mf_demand is not None:
             self._vmm_mf_demand.zero_()
             wp.launch(
                 vmm_reduce_mf_demand,
                 dim=self._world_count,
-                inputs=[mf_slot_counter, self._vmm_mf_vlim_extra, self._free_body_constraint_max],
+                inputs=[mf_slot_counter, self._vmm_mf_vlim_extra, self._mf_row_capacity],
                 outputs=[self._vmm_mf_demand],
                 device=self.model.device,
             )
@@ -11817,14 +12179,38 @@ class SolverSteel(SolverBase, CouplingInterface):
             if demand > self._vmm_mf_peak_demand:
                 self._vmm_mf_peak_demand = int(demand)
             if demand > self._vmm_mapped_mf_rows:
-                self.ensure_virtual_memory_rows(mf_rows=demand)
+                mf_grow = int(demand)
+        if need_prop and self._vmm_prop_demand is not None and self._vmm_prop_connect_extra is not None:
+            self._vmm_prop_demand.zero_()
+            wp.launch(
+                vmm_reduce_mf_demand,
+                dim=self._world_count,
+                inputs=[
+                    self._propagation_slot_counter,
+                    self._vmm_prop_connect_extra,
+                    self._propagation_max_constraints,
+                ],
+                outputs=[self._vmm_prop_demand],
+                device=self.model.device,
+            )
+            prop_demand = (
+                self._vmm_prop_pinned_demand.read_from_device(self._vmm_prop_demand)[0]
+                if self._vmm_prop_pinned_demand is not None
+                else int(self._vmm_prop_demand.numpy()[0])
+            )
+            if prop_demand > self._vmm_prop_peak_demand:
+                self._vmm_prop_peak_demand = int(prop_demand)
+            if prop_demand > self._vmm_mapped_prop_rows:
+                prop_grow = int(prop_demand)
+        if mf_grow is not None or dense_grow is not None or prop_grow is not None:
+            self.ensure_virtual_memory_rows(mf_rows=mf_grow, dense_rows=dense_grow, prop_rows=prop_grow)
 
     def close(self) -> None:
         """Release any CUDA VMM mappings owned by this solver after quiescing streams."""
         self._vmm_closed = True
         first_err: Exception | None = None
         streams = self._vmm_consumer_streams()
-        for attr in ("_vmm_pinned_demand", "_vmm_pinned_pair", "_vmm_pinned_patch_demand"):
+        for attr in ("_vmm_pinned_demand", "_vmm_pinned_pair", "_vmm_pinned_patch_demand", "_vmm_prop_pinned_demand"):
             pinned = getattr(self, attr, None)
             if pinned is not None:
                 try:
@@ -11843,7 +12229,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 except Exception as exc:
                     if first_err is None:
                         first_err = exc
-        for attr in ("_vmm_mf_group", "_vmm_dense_group"):
+        for attr in ("_vmm_mf_group", "_vmm_dense_group", "_vmm_prop_group"):
             grp = getattr(self, attr, None)
             if grp is not None:
                 try:
@@ -13376,14 +13762,15 @@ class SolverSteel(SolverBase, CouplingInterface):
         fp_vmm_partial = fp_vmm_enabled and self._friction_patches._active_capacity < self._friction_patches.capacity
         capturing = (
             self._vmm_is_stream_capturing()
-            if (self._vmm_mf_enabled or self._vmm_dense_enabled or fp_vmm_enabled)
+            if (self._vmm_mf_enabled or self._vmm_dense_enabled or self._vmm_prop_enabled or fp_vmm_enabled)
             else False
         )
         self._vmm_step_capturing = capturing
         if capturing and self._virtual_memory_growth == "sync":
             if (
-                (self._vmm_mf_enabled and self._vmm_mapped_mf_rows < self._free_body_constraint_max)
+                (self._vmm_mf_enabled and self._vmm_mapped_mf_rows < self._mf_row_capacity)
                 or (self._vmm_dense_enabled and self._vmm_mapped_dense_rows < self._articulation_constraint_max)
+                or (self._vmm_prop_enabled and self._vmm_mapped_prop_rows < self._propagation_max_constraints)
                 or fp_vmm_partial
             ):
                 raise RuntimeError(
@@ -13921,7 +14308,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._mf_constraint_count,
                 self._mf_slot_counter,
                 self._row_dropped_mf,
-                self._free_body_constraint_max if self._mf_rows_possible else 0,
+                self._mf_row_capacity if self._mf_rows_possible else 0,
             ),
         ]
         if self._propagation_active:
@@ -14132,10 +14519,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                     model.joint_X_p,
                     model.joint_X_c,
                     self._connect_at_midpoint,
+                    self._connect_lever,
                     self._connect_row_inv_norm,
                     self._connect_row_dir,
                     self._art_to_world,
                     state_in.body_q,
+                    model.body_com,
                     self._body_to_articulation,
                     self._articulation_origin,
                     self._constraint_count,
@@ -14251,7 +14640,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._mf_rows_possible:
             wp.launch(
                 compute_mf_velocity_rhs,
-                dim=self._world_count * self._free_body_constraint_max,
+                dim=self._world_count * self._mf_row_capacity,
                 inputs=[
                     self._mf_constraint_count,
                     self._mf_dof_a,
@@ -14267,7 +14656,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     dt,
                     self._v_out_snap,
                     self._v_hat,
-                    self._free_body_constraint_max,
+                    self._mf_row_capacity,
                 ],
                 outputs=[self._mf_rhs_unbiased],
                 device=model.device,
@@ -14518,14 +14907,14 @@ class SolverSteel(SolverBase, CouplingInterface):
             if self._mf_rows_possible:
                 wp.launch(
                     compute_mf_world_dof_offsets,
-                    dim=self._world_count * self._free_body_constraint_max,
+                    dim=self._world_count * self._mf_row_capacity,
                     inputs=[
                         self._mf_constraint_count,
                         self._mf_body_a,
                         self._mf_body_b,
                         self._body_to_articulation,
                         self._articulation_world_dof_offset,
-                        self._free_body_constraint_max,
+                        self._mf_row_capacity,
                     ],
                     outputs=[self._mf_dof_a, self._mf_dof_b],
                     device=model.device,
@@ -14864,45 +15253,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             wp.get_stream(device).record_event(self._status_snapshot_event)
         self._status_snapshot_checked = False
 
-    def save_step_history(self, history: SteelStepHistory | None = None) -> SteelStepHistory:
-        """Copy the history a step carries into the next (friction-patch anchors, contact warm start).
-
-        Pass a previous result of this solver to reuse its buffers, as inside a captured graph. Restore it with
-        :meth:`restore_step_history` before replaying a step, e.g. a recomputed forward inside a backward pass.
-        Requires ``update_mass_matrix_interval=1``: the mass-matrix refresh cadence and cached factors are not saved.
-
-        .. experimental::
-
-            The carried state covered may change without prior notice.
-        """
-        self._check_step_history(history)
-        if history is None:
-            history = SteelStepHistory(self)
-        for name, copy in history.warmstart.items():
-            wp.copy(copy, getattr(self, name))
-        if history.patches is not None:
-            self._friction_patches.copy_history(history.patches)
-        return history
-
-    def restore_step_history(self, history: SteelStepHistory) -> None:
-        """Restore the history saved by :meth:`save_step_history` into this solver.
-
-        .. experimental::
-
-            The carried state covered may change without prior notice.
-        """
-        self._check_step_history(history)
-        for name, copy in history.warmstart.items():
-            wp.copy(getattr(self, name), copy)
-        if history.patches is not None:
-            self._friction_patches.copy_history(history.patches, restore=True)
-
-    def _check_step_history(self, history: SteelStepHistory | None) -> None:
-        if self._update_mass_matrix_interval != 1:
-            raise ValueError("step history requires update_mass_matrix_interval=1")
-        if history is not None and history.solver is not self:
-            raise ValueError("history belongs to another solver")
-
     def differentiable_diagnostics(self, state_out: State) -> DifferentiableDiagnostics:
         """Return the per-world backward diagnostics of the step that wrote ``state_out``.
 
@@ -15065,6 +15415,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                     (
                         _OVERFLOW_CAUSE_VMM_DENSE,
                         "outside capture before reset(), grow dense virtual memory via grow_virtual_memory() or prepare_for_capture(margin_factor=...) and recapture CUDA graphs when vmm_mapping_generation changes",
+                    ),
+                    (
+                        _OVERFLOW_CAUSE_VMM_PROP,
+                        "outside capture before reset(), grow propagation virtual memory via grow_virtual_memory() or prepare_for_capture(margin_factor=...) and recapture CUDA graphs when vmm_mapping_generation changes",
                     ),
                 )
                 if causes[cause]
@@ -17069,7 +17423,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._mf_row_type,
                 self._mf_row_parent,
                 self._mf_row_mu,
-                self._free_body_constraint_max,
+                self._mf_row_capacity,
                 self._mf_impulses,
             )
         prev_slot, prev_impulses, prev_type, prev_parent, count, row_type, row_parent, row_mu, capacity, impulses = (
@@ -17218,6 +17572,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         mf_first_rejected_slot: wp.array,
         dense_cap: int | None = None,
         mf_cap: int | None = None,
+        prop_cap: int | None = None,
     ) -> None:
         """Sort the classified contacts by world and row family and reserve their rows in contact order."""
         device = self.model.device
@@ -17275,8 +17630,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._contact_slots_needed,
                 segment_count,
                 self._articulation_constraint_max if dense_cap is None else dense_cap,
-                self._free_body_constraint_max if mf_cap is None else mf_cap,
-                self._propagation_max_constraints,
+                self._mf_row_capacity if mf_cap is None else mf_cap,
+                self._propagation_max_constraints if prop_cap is None else prop_cap,
                 self._slot_counter,
                 mf_slot_counter,
                 self._propagation_slot_counter,
@@ -17781,9 +18136,12 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._sparse_diagonal_row_dof.fill_(-1)
 
         mf_cap = (
-            self._vmm_mapped_mf_rows
-            if (self._vmm_mf_enabled and self._vmm_step_clamped)
-            else self._free_body_constraint_max
+            self._vmm_mapped_mf_rows if (self._vmm_mf_enabled and self._vmm_step_clamped) else self._mf_row_capacity
+        )
+        prop_cap = (
+            self._vmm_mapped_prop_rows
+            if (self._vmm_prop_enabled and self._vmm_step_clamped)
+            else self._propagation_max_constraints
         )
         if contacts is not None and contacts.rigid_contact_max > 0:
             recovery = contacts._mesh_recovery_contacts
@@ -17864,10 +18222,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                     int(self._has_free_rigid_bodies),
                     int(self._propagation_active),
                     int(self._propagation_same_articulation_rows),
+                    self._propagation_same_articulation_mask,
                     int(self._propagation_active),
                     max_constraints,
                     mf_cap,
-                    self._propagation_max_constraints,
+                    prop_cap,
                     self._articulation_model_world,
                     self._contact_gap_limit,
                     self._friction_gap,
@@ -17905,9 +18264,14 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
             if self._ordered_rows:
                 self._assign_contact_slots_by_world(
-                    contacts, mf_slot_counter, mf_first_rejected_slot, dense_cap=max_constraints, mf_cap=mf_cap
+                    contacts,
+                    mf_slot_counter,
+                    mf_first_rejected_slot,
+                    dense_cap=max_constraints,
+                    mf_cap=mf_cap,
+                    prop_cap=prop_cap,
                 )
-            if mf_active or self._vmm_dense_enabled:
+            if mf_active or self._vmm_dense_enabled or self._vmm_prop_enabled:
                 self._vmm_sync_grow_if_needed(mf_slot_counter)
             wp.launch(
                 prepare_world_contact_rows,
@@ -18084,7 +18448,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                     )
 
             if self._propagation_active:
-                self._propagation_build_rows(state_in, state_aug, contacts, contact_build_threads, dt, recovery_phi)
+                self._propagation_build_rows(
+                    state_in, state_aug, contacts, contact_build_threads, dt, recovery_phi, prop_cap=prop_cap
+                )
                 if self._contact_warmstart:
                     self._gather_warmstart(contacts, route=2, dt=dt)
 
@@ -18168,13 +18534,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                         device=model.device,
                     )
 
-        elif self._propagation_active and self._connect_count:
-            # No contacts: the loop closures still fill the propagation rows.
-            self._propagation_build_rows(state_in, state_aug, None, 0, dt, None)
-
-        if mf_active or self._vmm_dense_enabled:
+        if mf_active or self._vmm_dense_enabled or self._vmm_prop_enabled:
             if contacts is None or contacts.rigid_contact_max <= 0:
                 self._vmm_sync_grow_if_needed(mf_slot_counter)
+        if (contacts is None or contacts.rigid_contact_max <= 0) and self._propagation_active and self._connect_count:
+            # No contacts: the loop closures still fill the propagation rows.
+            self._propagation_build_rows(state_in, state_aug, None, 0, dt, None, prop_cap=prop_cap)
         if mf_active:
             # Contact rows precede the free-body velocity-limit rows in each world.
             wp.copy(self._mf_contact_rows_end, self._mf_slot_counter)
@@ -18248,7 +18613,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if (
             mf_active
             and self._vmm_mf_enabled
-            and (self._vmm_step_clamped or self._vmm_mapped_mf_rows >= self._free_body_constraint_max)
+            and (self._vmm_step_clamped or self._vmm_mapped_mf_rows >= self._mf_row_capacity)
         ):
             wp.launch(
                 vmm_record_mf_overflow,
@@ -18257,7 +18622,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._mf_slot_counter,
                     self._row_dropped_mf,
                     mf_cap,
-                    self._free_body_constraint_max,
+                    self._mf_row_capacity,
                 ],
                 outputs=[self._vmm_mf_sticky_demand, self._vmm_mf_sticky_overflow],
                 device=model.device,
@@ -18278,6 +18643,24 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._articulation_constraint_max,
                 ],
                 outputs=[self._vmm_dense_sticky_demand, self._vmm_dense_sticky_overflow],
+                device=model.device,
+            )
+
+        if (
+            self._vmm_prop_enabled
+            and self._vmm_prop_sticky_demand is not None
+            and (self._vmm_step_clamped or self._vmm_mapped_prop_rows >= self._propagation_max_constraints)
+        ):
+            wp.launch(
+                vmm_record_mf_overflow,
+                dim=self._world_count,
+                inputs=[
+                    self._propagation_slot_counter,
+                    self._row_dropped_propagation,
+                    prop_cap,
+                    self._propagation_max_constraints,
+                ],
+                outputs=[self._vmm_prop_sticky_demand, self._vmm_prop_sticky_overflow],
                 device=model.device,
             )
 
@@ -18317,9 +18700,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 contacts._reduction_overflow if contacts is not None else self._dummy_contact_count,
                 self._articulation_constraint_max,
                 max_constraints,
-                self._free_body_constraint_max,
+                self._mf_row_capacity,
                 mf_cap,
                 self._propagation_max_constraints,
+                prop_cap,
                 contacts.rigid_contact_max if contacts is not None else 0,
                 int(contacts.rigid_contact_shape0.shape[0]) if contacts is not None else 0,
                 int(self._friction_patches._active_capacity)
@@ -18341,7 +18725,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._articulation_constraint_max,
                     mf_slot_counter,
                     self._row_dropped_mf,
-                    self._free_body_constraint_max,
+                    self._mf_row_capacity,
                     int(mf_active),
                     self._propagation_slot_counter,
                     self._row_dropped_propagation,
@@ -18680,10 +19064,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Rows are built in world axes; express them in each free body's FREE-joint anchor frame.
         wp.launch(
             rotate_mf_rows_to_free_root_anchor,
-            dim=self._world_count * self._free_body_constraint_max,
+            dim=self._world_count * self._mf_row_capacity,
             inputs=[
                 self._mf_constraint_count,
-                self._free_body_constraint_max,
+                self._mf_row_capacity,
                 self._body_to_articulation,
                 self._free_root_anchor,
                 self._mf_body_a,
@@ -18696,7 +19080,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._mf_eff_mass_inv.zero_()
         wp.launch(
             compute_mf_effective_mass_and_rhs,
-            dim=self._world_count * self._free_body_constraint_max,
+            dim=self._world_count * self._mf_row_capacity,
             inputs=[
                 self._mf_constraint_count,
                 self._mf_body_a,
@@ -18718,7 +19102,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._contact_w,
                 dt,
                 self._contact_speculative_scale,
-                self._free_body_constraint_max,
+                self._mf_row_capacity,
             ],
             outputs=[self._mf_eff_mass_inv, self._mf_MiJt_a, self._mf_MiJt_b, self._mf_rhs, self._mf_row_w],
             device=model.device,
@@ -19138,11 +19522,23 @@ class SolverSteel(SolverBase, CouplingInterface):
         # limit), every row is a contact unit's, which keeps them in the unit: placeholders.
         unit_rows_only = self._contact_units_on and not self._connect_count and self._contact_friction_gap_max is None
         self._unit_rows_only = unit_rows_only
-        jacobian_shape = (1, 1, 6) if unit_rows_only else (worlds, rows, 6)
-        self._propagation_J_a = wp.zeros(jacobian_shape, dtype=wp.float32, device=device)
-        self._propagation_J_b = wp.zeros(jacobian_shape, dtype=wp.float32, device=device)
-        self._propagation_MiJt_a = wp.zeros(jacobian_shape, dtype=wp.float32, device=device)
-        self._propagation_MiJt_b = wp.zeros(jacobian_shape, dtype=wp.float32, device=device)
+        resolved_unit_max = rows
+        if self._propagation_colored and self._propagation_contact_max is not None:
+            closures = (
+                int(np.max(np.bincount(self._connect_world.numpy(), minlength=worlds))) if self._connect_count else 0
+            )
+            resolved_unit_max = max(1, min(rows, self._propagation_contact_max + closures))
+        resolved_color_order_stride = 1 << max(resolved_unit_max - 1, 0).bit_length()
+        self._resolved_prop_unit_max = resolved_unit_max
+        self._resolved_color_order_stride = resolved_color_order_stride
+        if not self._plan_and_alloc_prop_vmm(
+            model, worlds, rows, unit_rows_only, resolved_unit_max, resolved_color_order_stride
+        ):
+            jacobian_shape = (1, 1, 6) if unit_rows_only else (worlds, rows, 6)
+            self._propagation_J_a = wp.zeros(jacobian_shape, dtype=wp.float32, device=device)
+            self._propagation_J_b = wp.zeros(jacobian_shape, dtype=wp.float32, device=device)
+            self._propagation_MiJt_a = wp.zeros(jacobian_shape, dtype=wp.float32, device=device)
+            self._propagation_MiJt_b = wp.zeros(jacobian_shape, dtype=wp.float32, device=device)
         self._propagation_rhs = wp.zeros((worlds, rows), dtype=wp.float32, device=device)
         self._propagation_eff_mass_inv = wp.zeros((worlds, rows), dtype=wp.float32, device=device)
         # Every row a contact unit's: its type and parent are implied and its unit holds the friction coefficient
@@ -19275,7 +19671,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Same-articulation rows walk their two bodies' paths to the root, one thread per row.
         self._propagation_path_joint = None
         if (
-            self._propagation_same_articulation_rows
+            self._propagation_same_articulation_any
             and device.is_cuda
             and self._kernel_overrides.get("propagation_refine_paths", True)
         ):
@@ -19358,14 +19754,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         """Allocate the unit lists, the coloring scratch and the unit records of the colored sweep."""
         device = model.device
         worlds = max(self._world_count, 1)
-        # A unit is a propagation contact (one row, three with its friction pair) or a loop closure, so a world
-        # holds at most its contact capacity plus its closures; without propagation_contact_max, one unit per row.
-        unit_max = rows
-        if self._propagation_contact_max is not None:
-            closures = 0
-            if self._connect_count:
-                closures = int(np.max(np.bincount(self._connect_world.numpy(), minlength=worlds)))
-            unit_max = max(1, min(rows, self._propagation_contact_max + closures))
+        # Reuse the unit_max and color_order_stride resolved in _allocate_propagation_buffers before VMM planning.
+        unit_max = self._resolved_prop_unit_max
         self._propagation_unit_max = unit_max
         units = worlds * unit_max
         if self._contact_units_on:
@@ -19400,8 +19790,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._color_body_used_mask = wp.zeros(
             (max(model.body_count, 1) * ((PROPAGATION_COLOR_TAIL + 31) // 32),), dtype=wp.int32, device=device
         )
-        # The coloring sorts each world's units over a power-of-two stride.
-        self._color_order_stride = 1 << max(unit_max - 1, 0).bit_length()
+        # The coloring sorts each world's units over a power-of-two stride (resolved with unit_max above).
+        self._color_order_stride = self._resolved_color_order_stride
         self._color_unit_order = wp.zeros((worlds * self._color_order_stride,), dtype=wp.int32, device=device)
         # Steps colored so far; with propagation_color_order="rotating" it sets each step's start and direction.
         self._color_step = wp.zeros(1, dtype=wp.int32, device=device)
@@ -19541,10 +19931,13 @@ class SolverSteel(SolverBase, CouplingInterface):
                 worlds_per_block=_PROPAGATION_WORLDS_PER_BLOCK,
                 contact_torsion=self._propagation_torsion_rows,
                 free_rigid_angular=self._free_rigid_angular_rows,
+                prop_row_major=self._vmm_prop_enabled,
             )
             if self._propagation_serial_units:
                 self._pgs_solve_propagation_units_kernel = _serial_units.sweep_kernel(
-                    self._propagation_max_constraints, self._max_propagation_bodies
+                    self._propagation_max_constraints,
+                    self._max_propagation_bodies,
+                    prop_row_major=self._vmm_prop_enabled,
                 )
 
     def _colored_packed(self) -> bool:
@@ -19586,7 +19979,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._ordered_rows
             and not self._has_free_rigid_bodies
             and not self._enable_sleeping
-            and (not self._propagation_same_articulation_rows or bool(overrides.get("propagation_refine_paths", True)))
+            and (not self._propagation_same_articulation_any or bool(overrides.get("propagation_refine_paths", True)))
         )
 
     def _init_colored_kernels(self, model) -> None:
@@ -19638,6 +20031,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             "free_rigid_angular": self._free_rigid_angular_rows,
             "unit_max": self._propagation_unit_max,
             "contact_units": self._contact_units_on,
+            "prop_row_major": self._vmm_prop_enabled,
         }
         if bodies * self._colored_worlds_per_block * 48 <= _COLORED_STAGING_BYTES:
             self._pgs_solve_propagation_colored_warp_kernel = _get_pgs_solve_propagation_colored_warp_kernel(
@@ -19672,6 +20066,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 contact_torsion=self._propagation_torsion_rows,
                 free_rigid_angular=self._free_rigid_angular_rows,
                 unit_max=self._propagation_unit_max,
+                prop_row_major=self._vmm_prop_enabled,
             )
         # The coloring keeps a world's used-color masks in shared memory when its unit bodies
         # span few enough indices: the bodies of one world plus the global ones.
@@ -19714,7 +20109,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._contact_response_count.zero_()
         self._propagation_first_rejected_slot.fill_(_ROW_SLOT_UNBOUNDED)
         if self._propagation_active:
-            # Only the previous step's rows can hold values: zero those instead of the whole capacity.
+            # Only the previous step's rows can hold values: zero those instead of the whole capacity. The launch
+            # spans the full capacity so a graph captured before VMM growth still clears rows mapped after it.
             wp.launch(
                 clear_propagation_rows,
                 dim=(self._world_count, self._propagation_max_constraints),
@@ -19744,9 +20140,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         contact_build_threads: int,
         dt: float,
         recovery_phi: wp.array[float] | None,
+        prop_cap: int | None = None,
     ):
         """Fill the propagation rows of the allocated contacts and count them per world."""
         model = self.model
+        eff_prop_cap = self._propagation_max_constraints if prop_cap is None else prop_cap
         ordered_connects = self._ordered_rows and self._connect_count and self._connect_ordered_ready
         if ordered_connects:
             # Closure rows at fixed offsets in closure order: the atomic counter below hands them out in thread order.
@@ -19758,10 +20156,14 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._connect_rows,
                     self._connect_row_offset,
                     self._max_contacts_alloc,
-                    self._propagation_max_constraints,
+                    eff_prop_cap,
                     self._propagation_slot_counter,
                 ],
-                outputs=[self._contact_slot],
+                outputs=[
+                    self._contact_slot,
+                    self._propagation_first_rejected_slot,
+                    self._row_dropped_propagation,
+                ],
                 device=model.device,
             )
             wp.launch(
@@ -19779,9 +20181,14 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._connect_world,
                     self._connect_rows,
                     self._max_contacts_alloc,
-                    self._propagation_max_constraints,
+                    eff_prop_cap,
                 ],
-                outputs=[self._propagation_slot_counter, self._contact_slot],
+                outputs=[
+                    self._propagation_slot_counter,
+                    self._contact_slot,
+                    self._propagation_first_rejected_slot,
+                    self._row_dropped_propagation,
+                ],
                 device=model.device,
             )
         if self._propagation_colored:
@@ -20102,7 +20509,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             dim=self._world_count,
             inputs=[
                 self._propagation_slot_counter,
-                self._propagation_max_constraints,
+                eff_prop_cap,
                 3,
                 self._propagation_first_rejected_slot,
             ],
@@ -20665,7 +21072,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             ],
             device=model.device,
         )
-        if self._propagation_same_articulation_rows and self._propagation_path_joint is not None:
+        if self._propagation_same_articulation_any and self._propagation_path_joint is not None:
             self._propagation_same_row_count.zero_()
             wp.launch(
                 collect_same_articulation_propagation_rows,
@@ -20733,7 +21140,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ],
                 device=model.device,
             )
-        elif self._propagation_same_articulation_rows:
+        elif self._propagation_same_articulation_any:
             wp.launch(
                 refine_same_articulation_propagation_rows,
                 dim=model.articulation_count,
@@ -22194,7 +22601,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=device,
             )
         wp.launch(
-            _get_colored_friction_setup_kernel(rows, entries, device.arch, units),
+            _get_colored_friction_setup_kernel(
+                rows, entries, device.arch, units, prop_row_major=self._vmm_prop_enabled
+            ),
             dim=self._world_count * units,
             inputs=[
                 self._color_world_offsets,
@@ -22219,7 +22628,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         if self._color_unit_payload is not None:
             wp.launch(
-                _get_colored_payload_pack_kernel(rows, entries, device.arch, units),
+                _get_colored_payload_pack_kernel(
+                    rows, entries, device.arch, units, prop_row_major=self._vmm_prop_enabled
+                ),
                 dim=self._world_count * units,
                 inputs=[
                     self._color_world_offsets,
@@ -28671,9 +29082,33 @@ PROPAGATION_UNIT_FRICTION_SETUP = 5
 """Floats per unit of the precomputed friction-pair setup (see :func:`_get_colored_friction_setup_kernel`)."""
 
 
+_PROP6_INDEX_RE = re.compile(r"(propagation_(?:J|MiJt)_[ab]\.data)\[([^\[\]]+?)\s*\*\s*6\s*\+([^\[\]]+?)\]")
+_PROP6_PTR_RE = re.compile(r"(propagation_(?:J|MiJt)_[ab]\.data)\s*\+\s*\(size_t\)\s*([A-Za-z0-9_]+)\s*\*\s*6\b")
+_PROP6_RAW_RE = re.compile(r"propagation_(?:J|MiJt)_[ab]\.data\b")
+
+
+def _apply_prop_row_major_snippet(snippet: str, *, base_var: str = "world_base") -> str:
+    """Rewrite flattened propagation 6-vector accesses to 64-bit row-major (row, world, 6) offsets."""
+    define = (
+        f"#define _PROP6_OFF(o) "
+        f"(((size_t)((o) - {base_var}) * (size_t)propagation_J_a.shape[0] + (size_t)world) * (size_t)6)\n"
+    )
+    out = _PROP6_INDEX_RE.sub(r"\1[_PROP6_OFF(\2) +\3]", snippet)
+    out = _PROP6_PTR_RE.sub(r"\1 + _PROP6_OFF(\2)", out)
+    for m in _PROP6_RAW_RE.finditer(out):
+        tail = out[m.end() : m.end() + 18]
+        if not (tail.startswith("[_PROP6_OFF(") or tail.startswith(" + _PROP6_OFF(")):
+            raise RuntimeError(f"Unrewritten propagation 6-vector access: {out[m.start() : m.start() + 64]!r}")
+    return out.replace("#if defined(__CUDA_ARCH__)", "#if defined(__CUDA_ARCH__)\n" + define, 1)
+
+
 @cache
 def _get_colored_friction_setup_kernel(
-    propagation_max_constraints: int, n_color_entries: int, device_arch: str, unit_max: int = 0
+    propagation_max_constraints: int,
+    n_color_entries: int,
+    device_arch: str,
+    unit_max: int = 0,
+    prop_row_major: bool = False,
 ) -> "wp.Kernel":
     """Build the kernel computing every colored unit's friction-pair setup once per step.
 
@@ -28765,6 +29200,8 @@ def _get_colored_friction_setup_kernel(
 #endif
 """
     snippet = snippet.replace("#if defined(__CUDA_ARCH__)", "#if defined(__CUDA_ARCH__)\n" + FRICTION_PAIR_CUDA, 1)
+    if prop_row_major:
+        snippet = _apply_prop_row_major_snippet(snippet, base_var="base")
 
     @wp.func_native(snippet)
     def colored_friction_setup_native(
@@ -28829,7 +29266,7 @@ def _get_colored_friction_setup_kernel(
             unit_friction_setup,
         )
 
-    name = f"colored_friction_setup_{M}_u{U}_{NE}"
+    name = f"colored_friction_setup_{M}_u{U}_{NE}{'_prm' if prop_row_major else ''}"
     colored_friction_setup_template.__name__ = name
     colored_friction_setup_template.__qualname__ = name
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(
@@ -28843,7 +29280,11 @@ PROPAGATION_UNIT_PAYLOAD = 96
 
 @cache
 def _get_colored_payload_pack_kernel(
-    propagation_max_constraints: int, n_color_entries: int, device_arch: str, unit_max: int = 0
+    propagation_max_constraints: int,
+    n_color_entries: int,
+    device_arch: str,
+    unit_max: int = 0,
+    prop_row_major: bool = False,
 ) -> "wp.Kernel":
     """Build the kernel packing every colored unit's static row payload once per step.
 
@@ -28889,6 +29330,9 @@ def _get_colored_payload_pack_kernel(
     }}
 #endif
 """
+
+    if prop_row_major:
+        snippet = _apply_prop_row_major_snippet(snippet, base_var="base")
 
     @wp.func_native(snippet)
     def colored_payload_pack_native(
@@ -28950,7 +29394,7 @@ def _get_colored_payload_pack_kernel(
             unit_payload,
         )
 
-    name = f"colored_payload_pack_{M}_u{U}_{NE}"
+    name = f"colored_payload_pack_{M}_u{U}_{NE}{'_prm' if prop_row_major else ''}"
     colored_payload_pack_template.__name__ = name
     colored_payload_pack_template.__qualname__ = name
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(
@@ -30055,6 +30499,7 @@ def _get_pgs_solve_propagation_colored_warp_kernel(
     block_threads: int = 0,
     unit_max: int = 0,
     contact_units: bool = False,
+    prop_row_major: bool = False,
 ) -> "wp.Kernel":
     """Build the warp-per-world colored sweep, one lane per contact unit.
 
@@ -30601,6 +31046,8 @@ def _get_pgs_solve_propagation_colored_warp_kernel(
             if old not in snippet:
                 raise RuntimeError(f"block-wide colored sweep: template text not found: {old[:60]!r}")
             snippet = snippet.replace(old, new)
+    if prop_row_major:
+        snippet = _apply_prop_row_major_snippet(snippet, base_var="world_base")
 
     @wp.func_native(snippet)
     def pgs_solve_propagation_colored_warp_native(
@@ -30732,6 +31179,7 @@ def _get_pgs_solve_propagation_colored_warp_kernel(
         f"{f'_b{block_threads}' if block_threads else ''}"
         f"{'' if friction_mode == 'fixed_normal' else '_' + friction_mode}"
         f"{'_cu' if contact_units else ''}"
+        f"{'_prm' if prop_row_major else ''}"
     )
     pgs_solve_propagation_colored_warp_template.__name__ = name
     pgs_solve_propagation_colored_warp_template.__qualname__ = name
@@ -30755,6 +31203,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
     contact_torsion: bool = False,
     free_rigid_angular: bool = False,
     unit_max: int = 0,
+    prop_row_major: bool = False,
 ) -> "wp.Kernel":
     """Build the block-per-world colored sweep, one thread per contact unit.
 
@@ -31122,6 +31571,8 @@ def _get_pgs_solve_propagation_colored_block_kernel(
     snippet = snippet.replace(
         "#if defined(__CUDA_ARCH__)", "#if defined(__CUDA_ARCH__)\n" + FRICTION_PAIR_CUDA + coupled, 1
     )
+    if prop_row_major:
+        snippet = _apply_prop_row_major_snippet(snippet, base_var="world_base")
 
     @wp.func_native(snippet)
     def pgs_solve_propagation_colored_block_native(
@@ -31230,6 +31681,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
         f"pgs_solve_propagation_colored_units_{M}_u{U}_{NE}_bd{B}_{stag}{MB}{'_cc' if contact_compliance else ''}"
         f"{'_tor' if contact_torsion else ''}{'_fra' if free_rigid_angular else ''}"
         f"{'' if friction_mode == 'fixed_normal' else '_' + friction_mode}"
+        f"{'_prm' if prop_row_major else ''}"
     )
     pgs_solve_propagation_colored_block_template.__name__ = name
     pgs_solve_propagation_colored_block_template.__qualname__ = name
@@ -31248,6 +31700,7 @@ def _get_pgs_solve_propagation_contact_kernel(
     worlds_per_block: int = 1,
     contact_torsion: bool = False,
     free_rigid_angular: bool = False,
+    prop_row_major: bool = False,
 ) -> "wp.Kernel":
     """Build the one-warp-per-world Gauss-Seidel sweep over the propagation rows.
 
@@ -31480,6 +31933,8 @@ def _get_pgs_solve_propagation_contact_kernel(
         snippet = snippet.replace(
             "#if defined(__CUDA_ARCH__)", "#if defined(__CUDA_ARCH__)\n" + _PROPAGATION_APPLY_ROW_CUDA, 1
         )
+    if prop_row_major:
+        snippet = _apply_prop_row_major_snippet(snippet, base_var="world_base")
 
     @wp.func_native(snippet)
     def pgs_solve_propagation_native(
@@ -31571,6 +32026,7 @@ def _get_pgs_solve_propagation_contact_kernel(
     name = (
         f"pgs_solve_propagation_contact_{propagation_max_constraints}_w{W}{'_torsion' if contact_torsion else ''}"
         f"{'_fra' if free_rigid_angular else ''}"
+        f"{'_prm' if prop_row_major else ''}"
     )
     pgs_solve_propagation.__name__ = name
     pgs_solve_propagation.__qualname__ = name
@@ -36235,3 +36691,30 @@ def _int32_words(array: wp.array) -> wp.array:
     """Return a zero-copy view of a contiguous array's memory as 32-bit words."""
     words = array.size * wp.types.type_size_in_bytes(array.dtype) // 4
     return wp.array(ptr=array.ptr, dtype=wp.int32, shape=(words,), device=array.device, copy=False)
+
+
+def _parent_first_joint_order(
+    articulation_start: np.ndarray, articulation_joint_end: np.ndarray, joint_ancestor: np.ndarray
+):
+    """Return all joint indices with each articulation's tree joints reordered parents first, its root joint first."""
+    order = np.arange(len(joint_ancestor), dtype=np.int32)
+    starts = articulation_start[: len(articulation_joint_end)].tolist()
+    for start, end in zip(starts, articulation_joint_end.tolist(), strict=True):
+        joints = range(start, end)
+        if all(joint_ancestor[j] < j for j in joints):
+            continue
+        placed, pending, out = set(), list(joints), []
+        while pending:
+            ready = [
+                j
+                for j in pending
+                if joint_ancestor[j] < start or joint_ancestor[j] >= end or joint_ancestor[j] in placed
+            ]
+            if not ready:  # not a tree: keep the stored order for the rest
+                out += pending
+                break
+            out += ready
+            placed.update(ready)
+            pending = [j for j in pending if j not in placed]
+        order[start:end] = out
+    return order

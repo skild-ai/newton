@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import itertools
 import unittest
 import warnings
 
@@ -440,6 +441,12 @@ add_function_test(
 def _hairpin_rod(device):
     """A rod folded back on itself on the ground, its legs touching, with a kinematic first segment."""
     builder = newton.ModelBuilder()
+    _add_hairpin(builder)
+    builder.add_ground_plane()
+    return builder.finalize(device=device)
+
+
+def _add_hairpin(builder):
     radius, gap, z = 0.02, 0.0405, 0.0205
     points = [wp.vec3(x, 0.0, z) for x in np.linspace(-0.25, 0.15, 9)]
     turn = np.linspace(-0.5 * np.pi, 0.5 * np.pi, 7)[1:-1]
@@ -448,8 +455,48 @@ def _hairpin_rod(device):
     rod = newton.Rod(points, radius=radius)
     bodies, _ = builder.add_rod(rod=rod, bend_stiffness=2, twist_stiffness=1)
     builder.body_flags[bodies[0]] = int(newton.BodyFlags.KINEMATIC)
-    builder.add_ground_plane()
-    return builder.finalize(device=device)
+    return bodies
+
+
+def _add_hinged_hairpin(builder):
+    """A hairpin of capsule links on a world revolute joint, the links joined by rod joints; returns its links."""
+    radius, gap, z = 0.02, 0.0405, 0.0205
+    corners = [(-0.25, 0.0), (-0.15, 0.0), (-0.05, 0.0), (0.05, 0.0), (0.15, 0.0)]
+    corners += [(x, gap) for x, _ in reversed(corners)]
+    links, frames = [], []
+    for (x0, y0), (x1, y1) in itertools.pairwise(corners):
+        tangent = wp.vec3(x1 - x0, y1 - y0, 0.0)
+        half = 0.5 * float(wp.length(tangent))
+        frame = wp.transform(
+            wp.vec3(0.5 * (x0 + x1), 0.5 * (y0 + y1), z),
+            wp.quat_between_vectors(wp.vec3(0.0, 0.0, 1.0), wp.normalize(tangent)),
+        )
+        link = builder.add_link(xform=frame)
+        builder.add_shape_capsule(link, radius=radius, half_height=max(half - radius, 1.0e-3))
+        links.append(link)
+        frames.append((frame, half))
+    joints = [
+        builder.add_joint_revolute(
+            -1,
+            links[0],
+            axis=wp.vec3(0.0, 0.0, 1.0),
+            parent_xform=wp.transform(wp.transform_get_translation(frames[0][0]), wp.quat_identity()),
+            child_xform=wp.transform(wp.vec3(), wp.quat_inverse(wp.transform_get_rotation(frames[0][0]))),
+        )
+    ]
+    for k in range(1, len(links)):
+        joints.append(
+            builder.add_joint_rod(
+                links[k - 1],
+                links[k],
+                parent_xform=wp.transform(wp.vec3(0.0, 0.0, frames[k - 1][1]), wp.quat_identity()),
+                child_xform=wp.transform(wp.vec3(0.0, 0.0, -frames[k][1]), wp.quat_identity()),
+                bend_stiffness=2.0,
+                twist_stiffness=1.0,
+            )
+        )
+    builder.add_articulation(joints)
+    return links
 
 
 def test_propagation_contact_units_self_contact(test, device):
@@ -511,6 +558,202 @@ add_function_test(
     TestSteelRod,
     "test_propagation_contact_units_self_contact",
     test_propagation_contact_units_self_contact,
+    devices=get_cuda_test_devices(),
+)
+
+
+def _add_scissor(builder, y):
+    """Add a hinged base whose two sibling links touch, so the articulation touches itself; returns its links."""
+    origin = wp.transform((0.0, y, 0.5), wp.quat_identity())
+    base = builder.add_link(xform=origin)
+    builder.add_shape_box(base, hx=0.05, hy=0.05, hz=0.05)
+    joints = [builder.add_joint_revolute(-1, base, axis=wp.vec3(0.0, 0.0, 1.0), parent_xform=origin)]
+    links = [base]
+    for side in (1.0, -1.0):
+        link = builder.add_link(xform=wp.transform((0.18, y + side * 0.03, 0.5), wp.quat_identity()))
+        builder.add_shape_box(link, hx=0.12, hy=0.03, hz=0.04)
+        joints.append(
+            builder.add_joint_revolute(
+                parent=base,
+                child=link,
+                axis=wp.vec3(0.0, 0.0, 1.0),
+                parent_xform=wp.transform((0.06, side * 0.03, 0.0), wp.quat_identity()),
+                child_xform=wp.transform((-0.12, 0.0, 0.0), wp.quat_identity()),
+            )
+        )
+        links.append(link)
+    builder.add_articulation(joints)
+    return links
+
+
+def _rod_owner_model(device, owner, arm_count=1):
+    """A self-touching articulation without rods, then a self-touching articulation that owns rod joints.
+
+    ``owner`` selects the rod owner: ``"tree"`` the free hairpin rod, ``"mixed"`` the hairpin on a world revolute joint
+    (outside the rod trees the propagation response steps alone), ``"closure"`` a second scissor whose siblings a
+    loop-closing rod joint ties, its only rod. ``arm_count`` scissors without rods come first; ``arm`` lists their links.
+    """
+    builder = newton.ModelBuilder()
+    arm = [link for k in range(arm_count) for link in _add_scissor(builder, 1.0 + 0.5 * k)]
+    if owner == "closure":
+        rod_owner = _add_scissor(builder, -1.0)
+        a, b = rod_owner[1], rod_owner[2]
+        anchor = wp.transform((0.0, -1.0, 0.5), wp.quat_identity())
+        builder.add_joint_rod(
+            a,
+            b,
+            parent_xform=wp.transform_multiply(wp.transform_inverse(wp.transform(*builder.body_q[a])), anchor),
+            child_xform=wp.transform_multiply(wp.transform_inverse(wp.transform(*builder.body_q[b])), anchor),
+            bend_stiffness=2.0,
+            collision_filter_parent=False,
+        )
+    else:
+        rod_owner = _add_hinged_hairpin(builder) if owner == "mixed" else _add_hairpin(builder)
+    builder.add_ground_plane()
+    return builder.finalize(device=device), arm, rod_owner
+
+
+def _first_step_paths(model, solver):
+    """Contact paths of one step from the model's initial state, with each contact's two bodies."""
+    pipeline = newton.CollisionPipeline(
+        model, include_static_kinematic_pairs=True, deterministic=wp.DeterministicMode.RUN_TO_RUN
+    )
+    a, b, control, contacts = model.state(), model.state(), model.control(), pipeline.contacts()
+    pipeline.collide(a, contacts)
+    solver.step(a, b, control, contacts, 1.0 / 240.0)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    shapes = np.stack((contacts.rigid_contact_shape0.numpy(), contacts.rigid_contact_shape1.numpy()))[:, :count]
+    bodies = np.where(shapes >= 0, model.shape_body.numpy()[np.maximum(shapes, 0)], -1)
+    return solver._contact_path.numpy()[:count], bodies
+
+
+def test_propagation_rod_owners_route_self_contacts_through_propagation(test, device):
+    """Links of an articulation with rod joints touching each other are propagation rows whatever the option.
+
+    ``propagation_same_articulation_rows`` routes the self contacts of the other articulations: dense with ``False``,
+    propagation with ``True``. Every owner kind counts: a rod tree, rods under a revolute root, a loop-closing rod.
+    """
+    from newton._src.solvers.steel._testing import kernel_overrides  # noqa: PLC0415
+
+    cases = [(owner, mode, {}) for owner in ("tree", "mixed", "closure") for mode in ("serial", "colored")]
+    cases.append(("tree", "colored", {"propagation_refine_paths": False}))
+    for owner, mode, overrides in cases:
+        model, arm, rod_owner = _rod_owner_model(device, owner)
+        routed = {}
+        for same_rows in (False, True):
+            with test.subTest(owner=owner, mode=mode, overrides=overrides, same_rows=same_rows):
+                with kernel_overrides(overrides):
+                    solver = newton.solvers.SolverSteel(
+                        model,
+                        solve_mode=mode,
+                        articulated_contact_response="propagation",
+                        propagation_same_articulation_rows=same_rows,
+                        articulation_constraint_max=640,
+                        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+                    )
+                test.assertEqual(solver.propagation_same_articulation_rows, same_rows)
+                path, bodies = _first_step_paths(model, solver)
+                arm_pairs = np.isin(bodies, arm).all(axis=0)
+                rod_pairs = np.isin(bodies, rod_owner).all(axis=0)
+                routed[same_rows] = path >= 0
+                test.assertGreater(int((rod_pairs & routed[same_rows]).sum()), 0)
+                test.assertGreater(int((arm_pairs & routed[same_rows]).sum()), 0)
+                np.testing.assert_array_equal(path[rod_pairs & routed[same_rows]], 2)
+                np.testing.assert_array_equal(path[arm_pairs & routed[same_rows]], 2 if same_rows else 0)
+                solver.check_constraint_capacity()
+        # The option moves contacts between row families; it drops none.
+        with test.subTest(owner=owner, mode=mode, overrides=overrides):
+            np.testing.assert_array_equal(routed[False], routed[True])
+
+
+add_function_test(
+    TestSteelRod,
+    "test_propagation_rod_owners_route_self_contacts_through_propagation",
+    test_propagation_rod_owners_route_self_contacts_through_propagation,
+    devices=get_cuda_test_devices(),
+)
+
+
+def test_propagation_dense_arm_self_contacts_beside_rods_run_captured(test, device):
+    """Dense arm self contacts beside a rod's propagation rows fit the automatic capacity and replay from a graph."""
+    model, arm, rod_owner = _rod_owner_model(device, "tree", arm_count=6)
+    sizes = {}
+    for same_rows in (True, False):
+        solver = newton.solvers.SolverSteel(
+            model,
+            solve_mode="colored",
+            articulated_contact_response="propagation",
+            propagation_same_articulation_rows=same_rows,
+        )
+        sizes[same_rows] = solver.articulation_constraint_max
+    # The automatic dense capacity counts the arm's self pairs only when they stay dense.
+    test.assertGreater(sizes[False], sizes[True])
+    pipeline = newton.CollisionPipeline(model, include_static_kinematic_pairs=True)
+    a, b, control, contacts = model.state(), model.state(), model.control(), pipeline.contacts()
+    pipeline.collide(a, contacts)
+    solver.step(a, b, control, contacts, 1.0 / 240.0)
+    with wp.ScopedCapture(device) as capture:
+        pipeline.collide(a, contacts)
+        solver.step(a, b, control, contacts, 1.0 / 240.0)
+        pipeline.collide(b, contacts)
+        solver.step(b, a, control, contacts, 1.0 / 240.0)
+    for _ in range(30):
+        wp.capture_launch(capture.graph)
+    solver.check_constraint_capacity()
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    shapes = np.stack((contacts.rigid_contact_shape0.numpy(), contacts.rigid_contact_shape1.numpy()))[:, :count]
+    bodies = np.where(shapes >= 0, model.shape_body.numpy()[np.maximum(shapes, 0)], -1)
+    path = solver._contact_path.numpy()[:count]
+    test.assertGreater(int((np.isin(bodies, arm).all(axis=0) & (path == 0)).sum()), 0)
+    test.assertGreater(int((np.isin(bodies, rod_owner).all(axis=0) & (path == 2)).sum()), 0)
+    for name in ("body_q", "body_qd", "joint_q", "joint_qd"):
+        test.assertTrue(np.all(np.isfinite(getattr(a, name).numpy())), name)
+
+
+add_function_test(
+    TestSteelRod,
+    "test_propagation_dense_arm_self_contacts_beside_rods_run_captured",
+    test_propagation_dense_arm_self_contacts_beside_rods_run_captured,
+    devices=get_cuda_test_devices(),
+)
+
+
+def test_propagation_rod_only_model_ignores_dense_same_articulation_option(test, device):
+    """With rod links as the only self-touching links, ``propagation_same_articulation_rows=False`` steps as the default."""
+    model = _hairpin_rod(device)
+    for mode in ("serial", "colored"):
+        states = []
+        for same_rows in (None, False):
+            pipeline = newton.CollisionPipeline(
+                model, include_static_kinematic_pairs=True, deterministic=wp.DeterministicMode.RUN_TO_RUN
+            )
+            solver = newton.solvers.SolverSteel(
+                model,
+                solve_mode=mode,
+                articulated_contact_response="propagation",
+                propagation_same_articulation_rows=same_rows,
+                deterministic=wp.DeterministicMode.RUN_TO_RUN,
+                articulation_constraint_max=640,
+            )
+            a, b, control, contacts = model.state(), model.state(), model.control(), pipeline.contacts()
+            for _ in range(60):
+                pipeline.collide(a, contacts)
+                solver.step(a, b, control, contacts, 1.0 / 240.0)
+                a, b = b, a
+            solver.check_constraint_capacity()
+            states.append({name: getattr(a, name).numpy() for name in ("body_q", "body_qd", "joint_q", "joint_qd")})
+        for name, value in states[1].items():
+            with test.subTest(mode=mode, field=name):
+                reference = states[0][name]
+                test.assertTrue(np.all(np.isfinite(value)))
+                test.assertEqual((value.shape, value.dtype), (reference.shape, reference.dtype))
+                test.assertEqual(np.ascontiguousarray(value).tobytes(), np.ascontiguousarray(reference).tobytes())
+
+
+add_function_test(
+    TestSteelRod,
+    "test_propagation_rod_only_model_ignores_dense_same_articulation_option",
+    test_propagation_rod_only_model_ignores_dense_same_articulation_option,
     devices=get_cuda_test_devices(),
 )
 
