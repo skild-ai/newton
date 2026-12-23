@@ -244,6 +244,12 @@ def test_pressure_faces_off_by_default(test, device):
         deterministic=deterministic,
         sdf_hydroelastic_config=HydroelasticSDF.Config(output_pressure_faces=True),
     )
+    with_vertices = newton.CollisionPipeline(
+        model,
+        rigid_contact_max=4096,
+        deterministic=deterministic,
+        sdf_hydroelastic_config=HydroelasticSDF.Config(output_pressure_faces=True, output_pressure_face_vertices=True),
+    )
     test.assertIsNone(off.hydroelastic_sdf.get_pressure_faces())
     # Nothing is allocated for the faces with the option off, the counter included.
     for name in ("count", "point", "normal", "area", "pressure", "shape_pair", "shape_transform"):
@@ -263,7 +269,7 @@ def test_pressure_faces_off_by_default(test, device):
     state = model.state()
     _press(model, state, 3.0e-4)
     results = []
-    for pipeline in (off, on):
+    for pipeline in (off, on, with_vertices):
         contacts = pipeline.contacts()
         pipeline.collide(state, contacts)
         count = int(contacts.rigid_contact_count.numpy()[0])
@@ -271,6 +277,7 @@ def test_pressure_faces_off_by_default(test, device):
         results.append({name: getattr(contacts, name).numpy()[:count] for name in names})
     for name, values in results[0].items():
         np.testing.assert_array_equal(values, results[1][name], err_msg=name)
+        np.testing.assert_array_equal(values, results[2][name], err_msg=name)
 
 
 def test_torque_of_a_pressure_spot_narrower_than_a_pixel(test, device):
@@ -284,6 +291,7 @@ def test_torque_of_a_pressure_spot_narrower_than_a_pixel(test, device):
         image[0, 0, 5, 7] = spread
         with wp.ScopedDevice(device):
             normal_force = wp.array(image, dtype=wp.float32)
+            no_moment = wp.zeros((0, 0, 0, 0), dtype=wp.vec2)  # pixel centres, as with footprint="centroid"
             moments = wp.zeros((1, 1), dtype=wp.vec3)
             cop = wp.zeros((1, 1), dtype=wp.vec2)
             w = wp.zeros((1, 1), dtype=wp.float32)
@@ -295,9 +303,13 @@ def test_torque_of_a_pressure_spot_narrower_than_a_pixel(test, device):
             out = [wp.zeros((1, rows, cols), dtype=wp.float32) for _ in range(2)] + [
                 wp.zeros((1, rows, cols), dtype=wp.vec2)
             ]
-            wp.launch(tactile_kernels._slot_moments_kernel, (1, 1, rows, cols), [normal_force, half], [moments])
+            wp.launch(
+                tactile_kernels._slot_moments_kernel, (1, 1, rows, cols), [normal_force, no_moment, half], [moments]
+            )
             wp.launch(tactile_kernels._center_of_pressure_kernel, (1, 1), [moments], [cop, w])
-            wp.launch(tactile_kernels._polar_moment_kernel, (1, 1, rows, cols), [normal_force, cop, half], [j])
+            wp.launch(
+                tactile_kernels._polar_moment_kernel, (1, 1, rows, cols), [normal_force, no_moment, cop, half], [j]
+            )
             field = wp.array([[1.0 + spread]], dtype=wp.float32)
             wp.launch(
                 tactile_kernels._slot_coefficients_kernel,
@@ -306,7 +318,10 @@ def test_torque_of_a_pressure_spot_narrower_than_a_pixel(test, device):
                 [mn, q],
             )
             wp.launch(
-                tactile_kernels._pixels_kernel, (1, rows, cols), [normal_force, cop, q, half, 1.0 / pixel_area], out
+                tactile_kernels._pixels_kernel,
+                (1, rows, cols),
+                [normal_force, no_moment, cop, q, half, 1.0 / pixel_area],
+                out,
             )
         shear = out[2].numpy()[0]
         test.assertTrue(np.all(np.isfinite(shear)))
@@ -460,6 +475,17 @@ def test_pressure_face_buffer_size(test, device):
         test.assertEqual(getattr(off, f"_pressure_face_{name}").size, 0, msg=name)
     test.assertEqual(full.get_pressure_faces().count.size, 1)
     test.assertEqual(full.get_pressure_faces().shape_transform.size, 2)
+    # Face vertices only on request, sized like the faces.
+    test.assertIsNone(default.get_pressure_faces().vertex)
+    test.assertIsNone(default.get_pressure_faces().vertex_separation)
+    for hydro in (off, default):
+        test.assertEqual(hydro._pressure_face_vertex.size, 0)
+        test.assertEqual(hydro._pressure_face_vertex_separation.size, 0)
+    faces = build(output_pressure_faces=True, output_pressure_face_vertices=True).get_pressure_faces()
+    test.assertEqual(faces.vertex.shape, (faces.capacity, 3))
+    test.assertEqual(faces.vertex_separation.shape, (faces.capacity,))
+    with test.assertRaisesRegex(ValueError, "requires output_pressure_faces"):
+        HydroelasticSDF.Config(output_pressure_face_vertices=True)
     for bad in (0.0, 1.5, float("nan")):
         with test.assertRaisesRegex(ValueError, "pressure_face_buffer_fraction"):
             build(output_pressure_faces=True, pressure_face_buffer_fraction=bad)
@@ -694,6 +720,7 @@ def test_scaled_images_need_a_share_of_the_solver_force(test, device):
     for field_force, share, kept in ((0.04, 0.1, False), (0.2, 0.1, True), (0.04, 0.0, True), (0.1, 0.1, True)):
         with wp.ScopedDevice(device):
             normal_force = wp.array(image, dtype=wp.float32)
+            no_moment = wp.zeros((0, 0, 0, 0), dtype=wp.vec2)  # pixel centres, as with footprint="centroid"
             moments = wp.zeros((1, 1), dtype=wp.vec3)
             cop = wp.zeros((1, 1), dtype=wp.vec2)
             w = wp.zeros((1, 1), dtype=wp.float32)
@@ -707,9 +734,13 @@ def test_scaled_images_need_a_share_of_the_solver_force(test, device):
             out = [wp.zeros((1, rows, cols), dtype=wp.float32) for _ in range(2)] + [
                 wp.zeros((1, rows, cols), dtype=wp.vec2)
             ]
-            wp.launch(tactile_kernels._slot_moments_kernel, (1, 1, rows, cols), [normal_force, half], [moments])
+            wp.launch(
+                tactile_kernels._slot_moments_kernel, (1, 1, rows, cols), [normal_force, no_moment, half], [moments]
+            )
             wp.launch(tactile_kernels._center_of_pressure_kernel, (1, 1), [moments], [cop, w])
-            wp.launch(tactile_kernels._polar_moment_kernel, (1, 1, rows, cols), [normal_force, cop, half], [j])
+            wp.launch(
+                tactile_kernels._polar_moment_kernel, (1, 1, rows, cols), [normal_force, no_moment, cop, half], [j]
+            )
             wp.launch(
                 tactile_kernels._slot_coefficients_kernel,
                 (1, 1),
@@ -717,7 +748,10 @@ def test_scaled_images_need_a_share_of_the_solver_force(test, device):
                 [mn, q],
             )
             wp.launch(
-                tactile_kernels._pixels_kernel, (1, rows, cols), [normal_force, cop, q, half, 1.0 / pixel_area], out
+                tactile_kernels._pixels_kernel,
+                (1, rows, cols),
+                [normal_force, no_moment, cop, q, half, 1.0 / pixel_area],
+                out,
             )
         pressure, solver_pressure, shear = (a.numpy()[0] for a in out)
         np.testing.assert_allclose(pressure.sum() * pixel_area, 0.04, rtol=1.0e-5)
@@ -786,6 +820,278 @@ def test_pipeline_must_belong_to_the_model(test, device):
         )
 
 
+def _penetrating_polygon(vertices, separation):
+    """Part of a triangle where the separation, linear over it, is negative (float64)."""
+    out = []
+    for a in range(3):
+        b = (a + 1) % 3
+        if separation[a] < 0.0:
+            out.append(vertices[a])
+        if (separation[a] < 0.0) != (separation[b] < 0.0):
+            t = separation[a] / (separation[a] - separation[b])
+            out.append(vertices[a] + t * (vertices[b] - vertices[a]))
+    return np.array(out)
+
+
+def _clip(polygon, axis, bound, sign):
+    out = []
+    for i in range(len(polygon)):
+        p, q = polygon[i], polygon[(i + 1) % len(polygon)]
+        a, b = sign * (p[axis] - bound), sign * (q[axis] - bound)
+        if a >= 0.0:
+            out.append(p)
+        if (a >= 0.0) != (b >= 0.0):
+            out.append(p + a / (a - b) * (q - p))
+    return np.array(out)
+
+
+def _area_centroid(polygon):
+    if len(polygon) < 3:
+        return 0.0, np.zeros(2)
+    x, y = polygon[:, 0], polygon[:, 1]
+    cross = x * np.roll(y, -1) - np.roll(x, -1) * y
+    area = 0.5 * cross.sum()
+    if area == 0.0:
+        return 0.0, np.zeros(2)
+    centroid = np.array([((x + np.roll(x, -1)) * cross).sum(), ((y + np.roll(y, -1)) * cross).sum()]) / (6.0 * area)
+    return abs(area), centroid
+
+
+def _raster_reference(vertices, separation, fn, half, rows, cols):
+    """Reference area raster of one face in float64: each pixel's force and first moment, and the force outside."""
+    polygon = _penetrating_polygon(vertices, separation)[:, :2]
+    area, _ = _area_centroid(polygon)
+    image = np.zeros((rows, cols))
+    moment = np.zeros((rows, cols, 2))
+    pixel = 2.0 * np.asarray(half) / (cols, rows)
+    for r in range(rows):
+        for c in range(cols):
+            piece = polygon
+            for axis, lo in ((0, -half[0] + c * pixel[0]), (1, -half[1] + r * pixel[1])):
+                piece = _clip(piece, axis, lo, 1.0)
+                if len(piece):
+                    piece = _clip(piece, axis, lo + pixel[axis], -1.0)
+            a, centroid = _area_centroid(piece) if len(piece) >= 3 else (0.0, None)
+            if a > 0.0:
+                image[r, c] = fn * a / area
+                moment[r, c] = fn * a / area * centroid
+    return image, moment, fn - image.sum()
+
+
+def _launch_raster(device, vertices, separation, fn, half, rows, cols):
+    """Rasterize faces pressing pad 0 (shape pair (0, 1), normal +z, so a face's normal force on the pad is +fn)."""
+    n = len(fn)
+    vertices = np.asarray(vertices, np.float32)
+    area = np.array(
+        [
+            _area_centroid(_penetrating_polygon(v.astype(np.float64), np.asarray(s, np.float64))[:, :2])[0]
+            for v, s in zip(vertices, separation, strict=True)
+        ],
+        np.float32,
+    )
+    with wp.ScopedDevice(device):
+        image = wp.zeros((1, 1, rows, cols), dtype=wp.float32)
+        moment = wp.zeros((1, 1, rows, cols), dtype=wp.vec2)
+        outside = wp.zeros(1, dtype=wp.vec3)
+        field = wp.zeros((1, 1), dtype=wp.float32)
+        wp.launch(
+            tactile_kernels._raster_faces_kernel,
+            n,
+            [
+                wp.array([n], dtype=wp.int32),
+                n,
+                wp.array(vertices.mean(axis=1), dtype=wp.vec3f),
+                wp.array([wp.vec3(0.0, 0.0, 1.0)] * n, dtype=wp.vec3f),
+                wp.array(area, dtype=wp.float32),
+                wp.array(np.asarray(fn, np.float32) / area, dtype=wp.float32),
+                wp.array([wp.vec2i(0, 1)] * n, dtype=wp.vec2i),
+                wp.array(vertices, dtype=wp.vec3f),
+                wp.array(np.asarray(separation, np.float32), dtype=wp.vec3f),
+                wp.array([0, -1], dtype=wp.int32),
+                wp.array([[1]], dtype=wp.int32),
+                wp.array([wp.transform_identity()], dtype=wp.transform),
+                wp.vec2(*half),
+                0.005,
+            ],
+            [image, moment, outside, field],
+        )
+    return image.numpy()[0, 0], moment.numpy()[0, 0], -outside.numpy()[0, 2], field.numpy()[0, 0]
+
+
+def test_area_footprint_is_the_exact_pixel_coverage(test, device):
+    """Spread each face's force over the pixels its penetrating part covers, the rest outside the image."""
+    # 1 mm pixels, then 0.125 mm pixels, where each face covers tens to hundreds of pixels. The sliver is only
+    # rasterized on the coarse pixels: in float32 its area is known to about 1e-4 of itself.
+    for rows, cols, face_count in ((6, 8, 5), (48, 64, 4)):
+        _check_area_footprint_coverage(test, device, rows, cols, face_count)
+
+
+def _check_area_footprint_coverage(test, device, rows, cols, face_count):
+    half = (0.004, 0.003)
+    faces = [
+        # (vertices [m], vertex separations [m], normal force [N])
+        ([[-0.0031, -0.0022, 0.0], [0.0004, -0.0017, 0.0], [-0.0012, 0.0013, 0.0]], [-1.0e-4] * 3, 0.5),
+        # partly penetrating: one vertex out, so the penetrating part is a quadrilateral
+        ([[0.0002, 0.0001, 0.0], [0.0031, 0.0006, 0.0], [0.0011, 0.0024, 0.0]], [-2.0e-4, -1.0e-4, 3.0e-4], 0.3),
+        # across the image's +x edge
+        ([[0.0029, -0.0021, 0.0], [0.0052, -0.0016, 0.0], [0.0035, -0.0004, 0.0]], [-1.0e-4] * 3, 0.2),
+        # inside one pixel
+        ([[-0.0007, 0.0012, 0.0], [-0.0002, 0.0014, 0.0], [-0.0005, 0.0019, 0.0]], [-1.0e-4] * 3, 0.1),
+        # a sliver much thinner than a pixel, along a diagonal
+        ([[-0.0035, 0.0026, 0.0], [0.0001, -0.0009, 0.0], [-0.00349, 0.00261, 0.0]], [-1.0e-4] * 3, 0.05),
+    ]
+    faces = faces[:face_count]
+    vertices = np.array([f[0] for f in faces])
+    separation = np.array([f[1] for f in faces])
+    fn = np.array([f[2] for f in faces])
+    image, moment, outside, field = _launch_raster(device, vertices, separation, fn, half, rows, cols)
+    reference = np.zeros((rows, cols))
+    reference_moment = np.zeros((rows, cols, 2))
+    reference_outside = 0.0
+    for v, s, f in zip(vertices, separation, fn, strict=True):
+        im, m, out = _raster_reference(v, s, f, half, rows, cols)
+        reference += im
+        reference_moment += m
+        reference_outside += out
+    np.testing.assert_allclose(image, reference, rtol=1.0e-4, atol=1.0e-5 * np.abs(reference).max())
+    # moments about the image centre cancel near it, so compare them against their scale
+    np.testing.assert_allclose(moment, reference_moment, rtol=1.0e-4, atol=1.0e-4 * np.abs(reference_moment).max())
+    np.testing.assert_allclose(outside, reference_outside, rtol=1.0e-4)
+    # Conservative: the image and the outside part sum to the faces' force, also with a face across the edge.
+    test.assertGreater(outside, 0.05)
+    # float32: about 1e-7 of a face's force per covered pixel
+    np.testing.assert_allclose(image.sum() + outside, fn.sum(), rtol=1.0e-6 if rows < 10 else 1.0e-5)
+    np.testing.assert_allclose(field, fn.sum(), rtol=1.0e-6)
+    if face_count == 5:
+        # The sliver spreads over the pixels along its diagonal instead of landing on one.
+        sliver, _, _ = _raster_reference(vertices[4], separation[4], fn[4], half, rows, cols)
+        test.assertGreater(int((sliver > 0.0).sum()), 3)
+
+
+def test_area_footprint_partial_face_orderings(test, device):
+    """Clip one or two penetrating vertices in each cyclic position and both windings."""
+    half = (0.004, 0.003)
+    vertices = np.array([[0.0002, 0.0001, 0.0], [0.0031, 0.0006, 0.0], [0.0011, 0.0024, 0.0]])
+    for sign in (1, -1):
+        separation = sign * np.array([-2.0e-4, -1.0e-4, 3.0e-4])
+        for winding in (1, -1):
+            for shift in range(3):
+                order = np.roll(np.arange(3)[::winding], shift)
+                v, s = vertices[order], separation[order]
+                with test.subTest(sign=sign, winding=winding, shift=shift):
+                    image, moment, _, _ = _launch_raster(device, v[None], s[None], np.array([0.3]), half, 6, 8)
+                    ref, ref_moment, _ = _raster_reference(v, s, 0.3, half, 6, 8)
+                    np.testing.assert_allclose(image, ref, rtol=1.0e-4, atol=1.0e-5 * np.abs(ref).max())
+                    np.testing.assert_allclose(moment, ref_moment, rtol=1.0e-4, atol=1.0e-4 * np.abs(ref_moment).max())
+
+
+def test_area_footprint_moves_smoothly_across_pixels(test, device):
+    """Move a face across a pixel boundary: the pixel forces change continuously and the centre of pressure is exact."""
+    rows, cols, half = 4, 4, wp.vec2(0.002, 0.002)  # 1 mm pixels
+    triangle = np.array([[-0.0003, -0.0002, 0.0], [0.0004, -0.0001, 0.0], [0.0, 0.0005, 0.0]])
+    shifts = np.linspace(0.0, 0.002, 41)
+    images, cops = [], []
+    for dx in shifts:
+        vertices = [triangle + np.array([dx - 0.001, 0.0003, 0.0])]
+        image, moment, outside, _ = _launch_raster(device, vertices, [[-1.0e-4] * 3], [1.0], (0.002, 0.002), rows, cols)
+        test.assertAlmostEqual(outside, 0.0, delta=1.0e-6)
+        with wp.ScopedDevice(device):
+            moments = wp.zeros((1, 1), dtype=wp.vec3)
+            cop = wp.zeros((1, 1), dtype=wp.vec2)
+            w = wp.zeros((1, 1), dtype=wp.float32)
+            wp.launch(
+                tactile_kernels._slot_moments_kernel,
+                (1, 1, rows, cols),
+                [wp.array(image[None, None], dtype=wp.float32), wp.array(moment[None, None], dtype=wp.vec2), half],
+                [moments],
+            )
+            wp.launch(tactile_kernels._center_of_pressure_kernel, (1, 1), [moments], [cop, w])
+        images.append(image)
+        cops.append(cop.numpy()[0, 0])
+    images, cops = np.array(images), np.array(cops)
+    centroid = triangle.mean(axis=0)[:2] + np.stack([shifts - 0.001, np.full_like(shifts, 0.0003)], axis=1)
+    np.testing.assert_allclose(cops, centroid, atol=1.0e-7)
+    # A pixel's force changes by at most the force of the strip that the 50 um step moves into it.
+    strip = (shifts[1] - shifts[0]) * 0.0007 / _area_centroid(triangle[:, :2])[0]  # the triangle is 0.7 mm tall
+    test.assertLess(np.abs(np.diff(images, axis=0)).max(), 1.01 * strip)
+
+
+def test_area_footprint_needs_face_vertices(test, device):
+    """Reject footprint='area' without face vertices and an unknown footprint; keep the vertices consistent."""
+    model, pads = _sphere_scene(device)
+    plain = _pipeline(model, output_pressure_faces=True)
+    with test.assertRaisesRegex(ValueError, "output_pressure_face_vertices"):
+        SensorHydroelasticTactile(
+            model, plain, pads, image_xform=PAD_TOP, resolution=(8, 8), extent=(0.024, 0.024), footprint="area"
+        )
+    with test.assertRaisesRegex(ValueError, "footprint"):
+        SensorHydroelasticTactile(
+            model, plain, pads, image_xform=PAD_TOP, resolution=(8, 8), extent=(0.024, 0.024), footprint="box"
+        )
+    pipeline = _pipeline(model, output_pressure_faces=True, output_pressure_face_vertices=True)
+    state = model.state()
+    _press(model, state, 5.0e-4)
+    pipeline.collide(state, pipeline.contacts())
+    faces = pipeline.hydroelastic_sdf.get_pressure_faces()
+    n = min(int(faces.count.numpy()[0]), faces.capacity)
+    test.assertGreater(n, 100)
+    vertices = faces.vertex.numpy()[:n].astype(np.float64)
+    separation = faces.vertex_separation.numpy()[:n].astype(np.float64)
+    np.testing.assert_allclose(vertices.mean(axis=1), faces.point.numpy()[:n], atol=1.0e-7)
+    # The penetrating part of each triangle has the face's force area.
+    area = []
+    for v, s in zip(vertices, separation, strict=True):
+        polygon = _penetrating_polygon(v, s)
+        area.append(
+            sum(
+                0.5 * np.linalg.norm(np.cross(polygon[k] - polygon[0], polygon[k + 1] - polygon[0]))
+                for k in range(1, len(polygon) - 1)
+            )
+        )
+    np.testing.assert_allclose(area, faces.area.numpy()[:n], rtol=1.0e-3, atol=1.0e-12)
+
+
+def test_area_footprint_resolves_pixels_finer_than_voxels(test, device):
+    """With pixels finer than the SDF voxels, the area footprint follows the pressure field; centroids do not."""
+    kh, depth, offset = 1.0e10, 5.0e-4, (1.3e-4, -0.7e-4)
+    model, pads = _sphere_scene(device, kh)
+    pipeline = _pipeline(model, output_pressure_faces=True, output_pressure_face_vertices=True)
+    rows = cols = 96  # 0.125 mm pixels; the sphere's SDF voxels, which carry the faces, are about 0.34 mm
+    extent = 0.012
+    sensors = {
+        footprint: SensorHydroelasticTactile(
+            model,
+            pipeline,
+            pads,
+            image_xform=PAD_TOP,
+            resolution=(rows, cols),
+            extent=(extent, extent),
+            footprint=footprint,
+        )
+        for footprint in ("centroid", "area")
+    }
+    state = model.state()
+    _press(model, state, depth, offsets=np.array([offset]))
+    pipeline.collide(state, pipeline.contacts())
+    # Linear law with equal stiffness: p = kh/2 * h, h the overlap depth, integrated over each pixel.
+    sub = 8
+    t = (np.arange(cols * sub) + 0.5) * extent / (cols * sub) - 0.5 * extent
+    x, y = np.meshgrid(t - offset[0], t - offset[1])
+    h = depth - RADIUS + np.sqrt(np.maximum(RADIUS**2 - x**2 - y**2, 0.0))
+    reference = (0.5 * kh * np.maximum(h, 0.0)).reshape(rows, sub, cols, sub).mean(axis=(1, 3))
+    errors = {}
+    for footprint, sensor in sensors.items():
+        sensor.update(state)
+        image = sensor.pressure.numpy()[0]
+        errors[footprint] = np.abs(image - reference).sum() / reference.sum()
+        np.testing.assert_allclose(image.sum() * sensor.pixel_area, _face_force_z(pipeline), rtol=1.0e-3)
+        np.testing.assert_allclose(
+            sensor.counterpart_center_of_pressure.numpy()[0, 0], offset, atol=2.0e-5, err_msg=footprint
+        )
+    test.assertLess(errors["area"], 0.1)
+    test.assertGreater(errors["centroid"], 0.3)
+
+
 class TestSensorHydroelasticTactile(unittest.TestCase):
     pass
 
@@ -800,6 +1106,8 @@ for _fn in (
     test_images_are_empty_without_penetrating_faces,
     test_image_frame_is_the_collision_pose,
     test_moving_body_torque_uses_the_solvers_reference,
+    test_area_footprint_needs_face_vertices,
+    test_area_footprint_resolves_pixels_finer_than_voxels,
 ):
     add_function_test(TestSensorHydroelasticTactile, _fn.__name__, _fn, devices=devices)
 for _fn in (test_contact_torque_convention_of_a_second_solver, test_moving_body_torque_of_mujoco):
@@ -818,6 +1126,9 @@ for _fn in (
     test_scaled_images_need_a_share_of_the_solver_force,
     test_field_force_counts_faces_outside_the_image,
     test_pipeline_must_belong_to_the_model,
+    test_area_footprint_is_the_exact_pixel_coverage,
+    test_area_footprint_partial_face_orderings,
+    test_area_footprint_moves_smoothly_across_pixels,
 ):
     add_function_test(TestSensorHydroelasticTactile, _fn.__name__, _fn, devices=get_test_devices())
 

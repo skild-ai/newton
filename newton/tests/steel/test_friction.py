@@ -247,9 +247,10 @@ class TestSteelFrictionAnchors(unittest.TestCase):
 
     def test_anchors_stop_tangential_drift_of_a_held_box(self):
         """Bound tangential drift in a tilted pinch while leaving flat-jaw behavior unaffected."""
-        for momentum in (False, True):
-            with self.subTest(momentum=momentum):
-                self._check_anchor_drift(momentum)
+        self._check_anchor_drift(momentum=False)
+
+    def test_anchors_stop_tangential_drift_with_momentum(self):
+        self._check_anchor_drift(momentum=True)
 
     def _check_anchor_drift(self, momentum):
         squeeze = functools.partial(_run_squeeze, nesterov_momentum=momentum)
@@ -1074,6 +1075,10 @@ def test_sliding_follows_each_modes_coulomb_update(test, device):
                 test.assertAlmostEqual(float(velocity[0]), expected, delta=0.005 * expected)
                 if articulated or mode != "bisection_desaxce":
                     test.assertAlmostEqual(height, 0.1, delta=1.0e-3)
+    for mode, tolerance in (("bisection", 1.0e-5), ("bisection_desaxce", 1.2e-3)):
+        velocity, _ = results[(False, mode)]
+        test.assertGreater(float(velocity[0]), 0.0)
+        test.assertAlmostEqual(float(velocity[0]), expected, delta=tolerance)
     # The de Saxce bias raises the normal target velocity of a sliding free-body contact.
     test.assertAlmostEqual(results[(False, "bisection")][1], 0.1, delta=1.0e-4)
     test.assertGreater(results[(False, "bisection_desaxce")][1], 0.1 + 1.0e-3)
@@ -1086,6 +1091,8 @@ def test_modes_select_distinct_kernels(test, device):
     kernels = {
         mode: SolverSteel(model, friction_mode=mode, friction_anchor_beta=0.0)._pgs_solve_mf_gs_kernel for mode in MODES
     }
+    for mode, kernel in kernels.items():
+        test.assertEqual(kernel.key.endswith(mode), mode != "fixed_normal", kernel.key)
     test.assertEqual(len(set(kernels.values())), len(MODES))
     test.assertIs(SolverSteel(model, friction_anchor_beta=0.0)._pgs_solve_mf_gs_kernel, kernels["fixed_normal"])
 
@@ -1742,7 +1749,7 @@ add_function_test(
 )
 
 
-def _surface_belt(device, *, articulated=False, box_z=0.05, gap=0.0, restitution=0.0, **solver_kwargs):
+def _surface_belt(device, *, stack=False, articulated=False, box_z=0.05, gap=0.0, restitution=0.0, **solver_kwargs):
     """Place a box on a static mesh belt with surface velocity; return the belt mesh and a stepping closure.
 
     The closure steps ``count`` times at ``dt`` and returns the state after the last step.
@@ -1764,6 +1771,9 @@ def _surface_belt(device, *, articulated=False, box_z=0.05, gap=0.0, restitution
         )
         builder.add_articulation([joint])
     builder.add_shape_box(box, hx=0.1, hy=0.1, hz=0.05, cfg=cfg)
+    if stack:
+        top = builder.add_body(xform=wp.transform((0.0, 0.0, box_z + 0.1), wp.quat_identity()))
+        builder.add_shape_box(top, hx=0.1, hy=0.1, hz=0.05, cfg=cfg)
     model = builder.finalize(device=device)
     solver = SolverSteel(
         model,
@@ -1832,10 +1842,14 @@ def test_surface_velocity_anchor_history_follows_a_timestep_change(test, device)
 
 
 def test_surface_velocity_wakes_a_sleeping_box(test, device):
-    """Verify that a box asleep on a still mesh belt wakes and rides when the belt starts moving."""
-    belt, solver, box, step = _surface_belt(device, enable_sleeping=True, sleep_quiet_time=0.1)
+    """Wake the whole sleeping stack when the belt starts, then check that the lower box rides it."""
+    belt, solver, box, step = _surface_belt(device, stack=True, enable_sleeping=True, sleep_quiet_time=0.1)
     step(240)
-    test.assertEqual(int(solver._sleeping.body_awake.numpy()[box]), 0)
+    np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [0, 0])
+    # Only the bottom box touches the belt. A command below the sleep threshold must wake both immediately.
+    belt.mesh.velocities.fill_(wp.vec3(0.001, 0.0, 0.0))
+    step(1)
+    np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [1, 1])
     belt.mesh.velocities.fill_(wp.vec3(0.5, 0.0, 0.0))
     state = step(120)
     test.assertEqual(int(solver._sleeping.body_awake.numpy()[box]), 1)
@@ -1856,6 +1870,50 @@ def test_surface_velocity_leaves_the_normal_response_alone(test, device):
     test.assertGreater(rebound_static, 0.2)
     test.assertAlmostEqual(rebound, rebound_static, delta=1.0e-3)
     test.assertAlmostEqual(vx, 0.5, delta=5.0e-3)
+
+
+def test_surface_velocity_normal_target(test, device):
+    """Include the belt's normal motion in the impact speed and the separating velocity."""
+    for articulated, response in ((False, "immediate"), (True, "immediate"), (True, "propagation")):
+        with test.subTest(articulated=articulated, response=response):
+            belt, _, box, step = _surface_belt(
+                device,
+                articulated=articulated,
+                gap=0.005,
+                contact_surface_normal_velocity=True,
+                restitution=0.5,
+                restitution_velocity_threshold=0.1,
+                **_response_options(response),
+            )
+            belt.mesh.velocities.fill_(wp.vec3(0.0, 0.0, 0.5))
+            test.assertAlmostEqual(step(1).body_qd.numpy()[box, 2], 0.75, delta=0.02)
+
+
+def test_caller_surface_velocity_normal_target(test, device):
+    """Use a caller-filled normal surface velocity as the contact target on both articulated routes."""
+    for restitution, vz0, expected in ((0.0, 0.0, (0.5, 0.0, 0.0)), (0.5, -2.0, (1.75, 1.0, 0.25))):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        builder.default_shape_cfg.restitution = restitution
+        builder.add_ground_plane()
+        body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.1), wp.quat_identity()))
+        builder.add_shape_sphere(body, radius=0.1)
+        model = builder.finalize(device=device)
+        pipeline = newton.CollisionPipeline(model)
+        contacts = pipeline.contacts()
+        for response in ("immediate", "propagation"):
+            solver = SolverSteel(model, articulated_contact_response=response, contact_surface_normal_velocity=True)
+            for surface, target in zip((-0.5, 0.0, 0.5), expected, strict=True):
+                with test.subTest(restitution=restitution, response=response, surface=surface):
+                    state_0, state_1 = model.state(), model.state()
+                    state_0.body_qd.assign(np.array([[0.0, 0.0, vz0, 0.0, 0.0, 0.0]], dtype=np.float32))
+                    newton.eval_ik(model, state_0, state_0.joint_q, state_0.joint_qd)
+                    pipeline.collide(state_0, contacts)
+                    # The ground is shape 0, so a negative z velocity moves its surface up into the sphere.
+                    contacts.rigid_contact_surface_velocity = wp.full(
+                        contacts.rigid_contact_max, wp.vec3(0.0, 0.0, surface), device=device
+                    )
+                    solver.step(state_0, state_1, None, contacts, DT)
+                    test.assertAlmostEqual(float(state_1.body_qd.numpy()[body, 2]), target, delta=1.0e-3)
 
 
 def test_surface_velocity_of_a_body_variant_mesh_drives_the_body(test, device):
@@ -1900,6 +1958,8 @@ for _fn in (
     test_surface_velocity_anchor_history_follows_a_timestep_change,
     test_surface_velocity_wakes_a_sleeping_box,
     test_surface_velocity_leaves_the_normal_response_alone,
+    test_surface_velocity_normal_target,
+    test_caller_surface_velocity_normal_target,
     test_surface_velocity_of_a_body_variant_mesh_drives_the_body,
 ):
     add_function_test(TestSteelSurfaceVelocity, _fn.__name__, _fn, devices=cuda_devices)
@@ -2398,9 +2458,18 @@ class TestFrictionPatchHistory(unittest.TestCase):
         contacts.rigid_contact_shape0.assign([0, 1])
         contacts.rigid_contact_shape1.assign([1, 0])
         contacts.rigid_contact_normal.assign([[0, 0, -1], [0, 0, 1]])
+        # Translating the pair must not quantize its body-local support witnesses.
+        state.body_q.fill_(wp.transform((73.0, 43.0, 20.0), wp.quat(1.0, 0.0, 0.0, 0.0)))
+        contacts.rigid_contact_margin0.fill_(0.001)
         patches.build(model, state, contacts, shape_material_mu=model.shape_material_mu)
         self.assertEqual(len(np.unique(patches.current.owner.numpy()[:2])), 1)
         np.testing.assert_allclose(patches.view.weight.numpy()[:2], [0.5, 0.5])
+        # The margin belongs to the first input shape, which changes sides on the second contact.
+        expected = contacts.rigid_contact_point0.numpy().copy()
+        expected[0, 2] = 0.001
+        np.testing.assert_array_equal(patches.current.surface_a.numpy()[:2], expected)
+        expected[:, 2] = (0.0, -0.001)
+        np.testing.assert_array_equal(patches.current.surface_b.numpy()[:2], expected)
 
     def test_saturation_only_releases_an_anchor_with_sliding_motion(self):
         """Keep history under impending slip; release it under motion against friction at or just inside the cone."""
@@ -2574,6 +2643,24 @@ class TestFrictionPatchHistory(unittest.TestCase):
         patches.build(model, state, contacts, shape_material_mu=model.shape_material_mu)
         np.testing.assert_allclose(patches.view.phi.numpy()[:2], 0.8 * before, atol=1.0e-7)
         self.assertTrue((patches.current.source.numpy()[:2] >= 0).all())
+
+    def test_short_anchor_span_does_not_extrapolate_twist_to_a_far_contact(self):
+        """Carry translation only to a contact far beyond a short anchor span instead of amplifying its noise."""
+        # Two anchors 0.1 mm apart whose histories differ by 1 um. A new contact 0.2 m away would take
+        # 2000 times that difference as twist; a card-house apex collapsed under the 1 mm such an anchor pulled.
+        model, state, contacts, patches = _patch_fixture([[0.0999, 0, 0], [0.1, 0, 0]])
+        self.assertEqual(int(np.count_nonzero(patches.current.valid.numpy()[:2])), 2)
+        patches.store(state)
+        displacement = patches.previous.displacement.numpy()
+        displacement[:2] = [[0, 1.0e-6, 0], [0, 0, 0]]
+        patches.previous.displacement.assign(displacement)
+        points = np.array([[-0.1, 0, 0], [0.1, 0, 0]], dtype=np.float32)
+        contacts.rigid_contact_point0.assign(points)
+        contacts.rigid_contact_point1.assign(points)
+        patches.build(model, state, contacts, shape_material_mu=model.shape_material_mu)
+        np.testing.assert_array_equal(patches.current.source.numpy()[:2], [0, 1])
+        self.assertEqual(int(patches.current.partner.numpy()[0]), -1)
+        self.assertLessEqual(float(np.abs(patches.current.displacement.numpy()[:2]).max()), 1.0e-6)
 
     def test_coincident_contacts_use_one_anchor(self):
         """Reject duplicate witnesses that would create two coincident friction constraints."""
@@ -3787,6 +3874,66 @@ def test_ellipsoid_sliding_spinning_box_stops_both_motions_together(test, device
     test.assertGreater(math.degrees(abs(_yaw(states[0].body_q.numpy()[0]) - yaw0)), 33.0)
 
 
+def _split_box_spin(device, limit_surface, support_between):
+    """Slide and spin a 10 cm box made of two half boxes on a static box (1 m/s, 6 rad/s, mu 0.5) for 1 s at 60 Hz.
+
+    The support is added before both halves or between them; between them, the box's two anchors list the bodies in
+    opposite orders. Returns the final yaw [rad] and the peak velocity component.
+    """
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.rigid_gap = 0.005
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.5, mu_torsional=0.0, mu_rolling=0.0, density=1000.0)
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.05), wp.quat_identity()))
+
+    def add_half(x):
+        xform = wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity())
+        builder.add_shape_box(body, xform=xform, hx=0.025, hy=0.05, hz=0.05, cfg=cfg)
+
+    def add_support():
+        xform = wp.transform(wp.vec3(0.0, 0.0, -0.1), wp.quat_identity())
+        builder.add_shape_box(-1, xform=xform, hx=1.0, hy=1.0, hz=0.1, cfg=cfg)
+
+    if not support_between:
+        add_support()
+    add_half(-0.025)
+    if support_between:
+        add_support()
+    add_half(0.025)
+    model = builder.finalize(device=device)
+    solver = SolverSteel(model, friction_patch_limit_surface=limit_surface, iterations=12)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    states = [model.state(), model.state()]
+    control = model.control()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, states[0])
+    qd = np.array([[1.0, 0.0, 0.0, 0.0, 0.0, 6.0]], dtype=np.float32)
+    states[0].body_qd.assign(qd)
+    states[0].joint_qd.assign(qd[0])
+    peak = 0.0
+    for _ in range(60):
+        pipeline.collide(states[0], contacts)
+        states[0].clear_forces()
+        solver.step(states[0], states[1], control, contacts, 1.0 / 60.0)
+        states.reverse()
+        peak = max(peak, float(np.abs(states[0].body_qd.numpy()[0]).max()))
+    return _yaw(states[0].body_q.numpy()[0]), peak
+
+
+def test_ellipsoid_anchors_in_opposite_body_orders(test, device):
+    """A box of two shapes whose support's shape index lies between them moves as with the support added first.
+
+    Its two anchors then list the bodies in opposite orders. The coupled solve must act on each anchor's own side and
+    read the partner's tangents in the patch frame; otherwise the box spun up past its initial 6 rad/s.
+    """
+    for limit_surface in ("anchors", "ellipsoid"):
+        with test.subTest(limit_surface=limit_surface):
+            yaw_first, peak_first = _split_box_spin(device, limit_surface, False)
+            yaw_between, peak_between = _split_box_spin(device, limit_surface, True)
+            test.assertLessEqual(peak_first, 6.0 + 1.0e-3)
+            test.assertLessEqual(peak_between, 6.0 + 1.0e-3)
+            test.assertAlmostEqual(yaw_between, yaw_first, delta=1.0e-2)
+
+
 def _jointed_box(device, axes):
     """A 0.16 x 0.08 x 0.1 m box on a D6 joint with the linear ``axes`` free, resting on the ground (mu 0.5)."""
     builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
@@ -3975,6 +4122,7 @@ for _fn in (
     test_ellipsoid_holds_and_slips_at_the_exact_limit_surface,
     test_ellipsoid_sliding_spinning_box_stops_both_motions_together,
     test_ellipsoid_holds_a_box_jointed_without_a_tangent,
+    test_ellipsoid_anchors_in_opposite_body_orders,
     test_ellipsoid_without_anchors_warns,
     test_patch_ellipsoid_solve_bounds_friction_with_a_null_direction,
     test_patch_ellipsoid_solve_matches_a_reference,

@@ -1,0 +1,1 @@
+Add `HydroelasticSDF.Config.output_pressure_face_vertices` to keep each pressure face's triangle and the pair separation at its vertices in `PressureFaceData.vertex` and `PressureFaceData.vertex_separation`.

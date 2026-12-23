@@ -1434,6 +1434,27 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
         model.shape_material_mu_rolling.fill_(1.0e30)
         SolverSteel(model)
 
+    def test_eager_shape_notify_reads_one_status_on_the_host(self):
+        """Check an eager shape notification's friction inputs on the device and read back one small status."""
+        model, _ = _scene("sphere", count=64)
+        numpy = wp.array.numpy
+        for mode, rows in ((_ROLLING_MODE, True), (_SLIDING, False)):
+            model.shape_material_friction_mode.fill_(int(mode))
+            model.shape_material_mu_torsional.fill_(1.0e-3)
+            model.shape_material_mu_rolling.fill_(1.0e-3)
+            solver = SolverSteel(model)
+            self.assertEqual(solver._free_rigid_angular_rows, rows)
+            sizes = []
+
+            def counting_numpy(array, *args, sizes=sizes, **kwargs):
+                sizes.append(int(array.size))
+                return numpy(array, *args, **kwargs)
+
+            with self.subTest(mode=mode.name), mock.patch.object(wp.array, "numpy", counting_numpy):
+                solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+            # The angular rows add the mode and coefficient checks to the status; neither copies a shape array.
+            self.assertEqual(sizes, [2] if rows else [1])
+
     def test_articulated_rolling_warns_whatever_the_free_body_shapes(self):
         """Warn about rolling friction on an articulated sphere's contact, which keeps three rows, with or without a free sphere.
 
@@ -2156,6 +2177,8 @@ class TestFreeRigidAngularFrictionPropagation(unittest.TestCase):
             with self.subTest(rolling=rolling):
                 _, twist, travel = _simulate("sphere", 0.8, **_rows(rolling=rolling), **_ROLLING, **_PROPAGATION)
                 self.assertLess(np.linalg.norm(twist[3:6]), 1.0e-3)
+                _, _, immediate = _simulate("sphere", 0.8, **_rows(rolling=rolling), **_ROLLING)
+                self.assertAlmostEqual(travel, immediate, delta=0.05 * immediate)
                 expected = _coulomb_stopping_distance(0.3, rolling)
                 self.assertAlmostEqual(travel, expected, delta=0.05 * expected)
 
@@ -2929,6 +2952,7 @@ def test_linear_row_builder_leaves_the_angular_rows(test, device):
             floats(0.0, dtype=wp.transform),
             floats(0.0, dtype=wp.spatial_vector),
             None,
+            False,  # contact_surface_normal_velocity
             ints(0),
             0,
             floats(0.5),

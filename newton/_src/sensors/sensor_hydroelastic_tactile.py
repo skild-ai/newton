@@ -144,6 +144,276 @@ def _splat_faces_kernel(
             wp.atomic_add(slot_normal_force, s, k, r1, c1, fn * fu * fv)
 
 
+# Threads of the area rasterizer: a face costs more than a splat, and more threads hide its memory latency.
+_RASTER_GRID = wp.constant(4194304)
+
+
+@wp.func
+def _edge_in_unit_pixel(p: wp.vec2, q: wp.vec2) -> wp.vec3:
+    """Moments ``(area, int x, int y)`` that the edge ``p -> q`` contributes to the part of its polygon inside the
+    unit square ``[0, 1]^2``.
+
+    By Green's theorem that part has area ``closed integral of g(x) [0 <= y <= 1] dy`` with ``g = clamp(x, 0, 1)``,
+    and first moments ``closed integral of g^2 / 2 [..] dy`` and ``y g [..] dy`` over the polygon's boundary,
+    positive for a counter-clockwise boundary. Each edge's part is integrated in closed form; every term is
+    bounded by the pixel, so nothing cancels at the scale of the face.
+    """
+    dy = q[1] - p[1]
+    if dy == 0.0:
+        return wp.vec3(0.0)
+    inv_dy = 1.0 / dy
+    # parameter range of the edge inside the band 0 <= y <= 1
+    ta = (0.0 - p[1]) * inv_dy
+    tb = (1.0 - p[1]) * inv_dy
+    t0 = wp.max(wp.min(ta, tb), 0.0)
+    t1 = wp.min(wp.max(ta, tb), 1.0)
+    if t1 <= t0:
+        return wp.vec3(0.0)
+    dx = q[0] - p[0]
+    # split where the edge crosses x = 0 and x = 1
+    u0 = t0
+    u1 = t1
+    if dx != 0.0:
+        inv_dx = 1.0 / dx
+        c0 = wp.clamp((0.0 - p[0]) * inv_dx, t0, t1)
+        c1 = wp.clamp((1.0 - p[0]) * inv_dx, t0, t1)
+        u0 = wp.min(c0, c1)
+        u1 = wp.max(c0, c1)
+    out = wp.vec3(0.0)
+    for part in range(3):
+        s0 = t0
+        s1 = u0
+        if part == 1:
+            s0 = u0
+            s1 = u1
+        elif part == 2:
+            s0 = u1
+            s1 = t1
+        if s1 > s0:
+            g0 = p[0] + s0 * dx
+            g1 = p[0] + s1 * dx
+            mid = 0.5 * (g0 + g1)
+            if mid <= 0.0:
+                continue  # g = 0
+            if mid >= 1.0:
+                g0 = 1.0
+                g1 = 1.0
+            y0 = p[1] + s0 * dy
+            y1 = p[1] + s1 * dy
+            h = (s1 - s0) * dy
+            out += h * wp.vec3(
+                0.5 * (g0 + g1),
+                (g0 * g0 + g0 * g1 + g1 * g1) / 6.0,
+                (2.0 * g0 * y0 + g0 * y1 + g1 * y0 + 2.0 * g1 * y1) / 6.0,
+            )
+    return out
+
+
+@wp.func
+def _quad_in_pixel(p0: wp.vec2, p1: wp.vec2, p2: wp.vec2, p3: wp.vec2, corner: wp.vec2) -> wp.vec3:
+    """Signed moments ``(area, int x, int y)``, about ``corner``, of the part of the quadrilateral ``p0 p1 p2 p3``
+    (repeated vertices allowed) in the unit pixel whose lower corner is ``corner``."""
+    return (
+        _edge_in_unit_pixel(p0 - corner, p1 - corner)
+        + _edge_in_unit_pixel(p1 - corner, p2 - corner)
+        + _edge_in_unit_pixel(p2 - corner, p3 - corner)
+        + _edge_in_unit_pixel(p3 - corner, p0 - corner)
+    )
+
+
+@wp.func
+def _quad_moments(p0: wp.vec2, p1: wp.vec2, p2: wp.vec2, p3: wp.vec2) -> wp.vec3:
+    """Signed moments ``(area, int x, int y)`` of the quadrilateral ``p0 p1 p2 p3`` (repeated vertices allowed)."""
+    out = wp.vec3(0.0)
+    for e in range(4):
+        u = p0
+        v = p1
+        if e == 1:
+            u = p1
+            v = p2
+        elif e == 2:
+            u = p2
+            v = p3
+        elif e == 3:
+            u = p3
+            v = p0
+        w = u[0] * v[1] - v[0] * u[1]
+        out += wp.vec3(0.5 * w, w * (u[0] + v[0]) / 6.0, w * (u[1] + v[1]) / 6.0)
+    return out
+
+
+@wp.func
+def _crossing(p: wp.vec2, q: wp.vec2, sp: float, sq: float) -> wp.vec2:
+    return p + (sp / (sp - sq)) * (q - p)
+
+
+@wp.func
+def _deposit(
+    slot_normal_force: wp.array4d[wp.float32],
+    slot_moment: wp.array4d[wp.vec2],
+    s: int,
+    k: int,
+    r: int,
+    c: int,
+    fn: float,
+    centroid: wp.vec2,
+    origin: wp.vec2,
+    pixel: wp.vec2,
+):
+    """Add a force ``fn`` acting at ``centroid`` (continuous pixel coordinates) to pixel ``(r, c)``."""
+    wp.atomic_add(slot_normal_force, s, k, r, c, fn)
+    wp.atomic_add(slot_moment, s, k, r, c, fn * (origin + wp.cw_mul(centroid, pixel)))
+
+
+@wp.kernel(enable_backward=False)
+def _raster_faces_kernel(
+    face_count: wp.array[wp.int32],
+    face_capacity: int,
+    face_point: wp.array[wp.vec3f],
+    face_normal: wp.array[wp.vec3f],
+    face_area: wp.array[wp.float32],
+    face_pressure: wp.array[wp.float32],
+    face_shape_pair: wp.array[wp.vec2i],
+    face_vertex: wp.array2d[wp.vec3f],
+    face_vertex_separation: wp.array[wp.vec3f],
+    shape_sensor: wp.array[wp.int32],
+    counterparts: wp.array2d[wp.int32],
+    world_to_image: wp.array[wp.transform],
+    half_extent: wp.vec2,
+    max_depth: float,
+    # outputs
+    slot_normal_force: wp.array4d[wp.float32],
+    slot_moment: wp.array4d[wp.vec2],
+    outside_force: wp.array[wp.vec3],
+    slot_field_force: wp.array2d[wp.float32],
+):
+    """Spread each face's compressive normal force [N] on the pad over the pixels its penetrating part covers.
+
+    The penetrating part of the face (pair separation below zero, linear over the triangle) is projected onto
+    the image plane; each pixel it overlaps receives the face's normal force times the share of the projected
+    area inside it, and ``slot_moment`` the first moment of that force about the image origin. The area and
+    moments of the part inside a pixel are boundary integrals over the part's edges (:func:`_edge_in_unit_pixel`),
+    so no polygon is clipped. Shares outside the image go to
+    ``outside_force``; a face's shares sum to one. ``slot_field_force`` is as in :func:`_splat_faces_kernel`.
+    """
+    rows = slot_normal_force.shape[2]
+    cols = slot_normal_force.shape[3]
+    pixel = wp.vec2(2.0 * half_extent[0] / float(cols), 2.0 * half_extent[1] / float(rows))
+    origin = -half_extent
+    n_faces = wp.min(face_count[0], face_capacity)
+    for i in range(wp.tid(), n_faces, _RASTER_GRID):
+        pair = face_shape_pair[i]
+        f_on_b = (face_area[i] * face_pressure[i]) * face_normal[i]
+        sep = face_vertex_separation[i]
+        for side in range(2):
+            s = shape_sensor[pair[side]]
+            if s < 0:
+                continue
+            k = _counterpart_slot(counterparts, s, pair[1 - side])
+            if k < 0:
+                continue
+            f = f_on_b
+            if side == 0:
+                f = -f_on_b
+            x = world_to_image[s]
+            f = wp.transform_vector(x, f)
+            wp.atomic_add(slot_field_force, s, k, -f[2])
+            p = wp.transform_point(x, face_point[i])
+            if wp.abs(p[2]) > max_depth:
+                wp.atomic_add(outside_force, s, f)
+                continue
+            fn = -f[2]
+            # vertices in continuous pixel coordinates: pixel (r, c) is the unit square at (c, r)
+            w0 = wp.transform_point(x, face_vertex[i, 0])
+            w1 = wp.transform_point(x, face_vertex[i, 1])
+            w2 = wp.transform_point(x, face_vertex[i, 2])
+            v0 = wp.cw_div(wp.vec2(w0[0], w0[1]) - origin, pixel)
+            v1 = wp.cw_div(wp.vec2(w1[0], w1[1]) - origin, pixel)
+            v2 = wp.cw_div(wp.vec2(w2[0], w2[1]) - origin, pixel)
+            s0 = sep[0]
+            s1 = sep[1]
+            s2 = sep[2]
+            # Rotate so the odd vertex out (the only one inside, or the only one outside) comes first.
+            inside_count = int(s0 < 0.0) + int(s1 < 0.0) + int(s2 < 0.0)
+            if inside_count == 2:
+                if s1 >= 0.0:
+                    v0, v1, v2 = v1, v2, v0
+                    s0, s1, s2 = s1, s2, s0
+                elif s2 >= 0.0:
+                    v0, v1, v2 = v2, v0, v1
+                    s0, s1, s2 = s2, s0, s1
+            elif inside_count == 1:
+                if s1 < 0.0:
+                    v0, v1, v2 = v1, v2, v0
+                    s0, s1, s2 = s1, s2, s0
+                elif s2 < 0.0:
+                    v0, v1, v2 = v2, v0, v1
+                    s0, s1, s2 = s2, s0, s1
+            # penetrating part as a quadrilateral, in the triangle's winding (a triangle repeats a vertex)
+            q0 = v0
+            q1 = v1
+            q2 = v2
+            q3 = v2
+            if inside_count == 2:  # v0 outside: v1, v2, crossing on v2-v0, crossing on v0-v1
+                q0 = _crossing(v0, v1, s0, s1)
+                q1 = v1
+                q2 = v2
+                q3 = _crossing(v2, v0, s2, s0)
+            elif inside_count == 1:  # v0 inside: v0, crossing on v0-v1, crossing on v2-v0
+                q1 = _crossing(v0, v1, s0, s1)
+                q2 = _crossing(v2, v0, s2, s0)
+                q3 = q2
+            lo = wp.vec2(
+                wp.min(wp.min(q0[0], q1[0]), wp.min(q2[0], q3[0])), wp.min(wp.min(q0[1], q1[1]), wp.min(q2[1], q3[1]))
+            )
+            hi = wp.vec2(
+                wp.max(wp.max(q0[0], q1[0]), wp.max(q2[0], q3[0])), wp.max(wp.max(q0[1], q1[1]), wp.max(q2[1], q3[1]))
+            )
+            c0 = int(wp.floor(lo[0]))
+            r0 = int(wp.floor(lo[1]))
+            c1 = int(wp.ceil(hi[0])) - 1
+            r1 = int(wp.ceil(hi[1])) - 1
+            # work relative to the bounding box's lower pixel corner, for precision
+            corner = wp.vec2(float(c0), float(r0))
+            q0 = q0 - corner
+            q1 = q1 - corner
+            q2 = q2 - corner
+            q3 = q3 - corner
+            total = _quad_moments(q0, q1, q2, q3)
+            area = total[0]
+            span = (hi[0] - lo[0]) + (hi[1] - lo[1])
+            if inside_count == 0 or wp.abs(area) <= 1.0e-6 * span * span:
+                # Edge-on or degenerate: the whole force at the vertex mean's pixel.
+                centroid = 0.25 * (q0 + q1 + q2 + q3) + corner
+                c = int(wp.floor(centroid[0]))
+                r = int(wp.floor(centroid[1]))
+                if c < 0 or c >= cols or r < 0 or r >= rows:
+                    wp.atomic_add(outside_force, s, f)
+                else:
+                    _deposit(slot_normal_force, slot_moment, s, k, r, c, fn, centroid, origin, pixel)
+                continue
+            inv_area = 1.0 / area
+            if c0 >= 0 and r0 >= 0 and c1 < cols and r1 < rows and c0 >= c1 and r0 >= r1:
+                # Inside one pixel of the image: no clipping.
+                centroid = wp.vec2(total[1], total[2]) * inv_area + corner
+                _deposit(slot_normal_force, slot_moment, s, k, r0, c0, fn, centroid, origin, pixel)
+                continue
+            inside = float(0.0)
+            for c in range(wp.max(c0, 0), wp.min(c1, cols - 1) + 1):
+                for r in range(wp.max(r0, 0), wp.min(r1, rows - 1) + 1):
+                    cell = wp.vec2(float(c - c0), float(r - r0))
+                    piece = _quad_in_pixel(q0, q1, q2, q3, cell)
+                    share = piece[0] * inv_area
+                    if share > 0.0:
+                        inside += share
+                        centroid = wp.vec2(piece[1], piece[2]) / piece[0] + cell + corner
+                        _deposit(slot_normal_force, slot_moment, s, k, r, c, fn * share, centroid, origin, pixel)
+            if c0 < 0 or r0 < 0 or c1 >= cols or r1 >= rows:
+                outside = 1.0 - inside
+                if outside > 0.0:
+                    wp.atomic_add(outside_force, s, outside * f)
+
+
 @wp.kernel(enable_backward=False)
 def _solver_wrench_kernel(
     contact_count: wp.array[wp.int32],
@@ -228,9 +498,34 @@ def _pixel_center(r: int, c: int, rows: int, cols: int, half_extent: wp.vec2) ->
     )
 
 
+@wp.func
+def _pixel_point(
+    slot_normal_force: wp.array4d[wp.float32],
+    slot_moment: wp.array4d[wp.vec2],
+    s: int,
+    k: int,
+    r: int,
+    c: int,
+    half_extent: wp.vec2,
+) -> wp.vec2:
+    """Where a pixel's normal force acts: its centre, or with ``slot_moment`` the force's centroid in the pixel."""
+    rows = slot_normal_force.shape[2]
+    cols = slot_normal_force.shape[3]
+    x = _pixel_center(r, c, rows, cols, half_extent)
+    if slot_moment.shape[0] > 0:
+        fn = slot_normal_force[s, k, r, c]
+        if fn > 0.0:
+            # kept inside the pixel, in case faces of opposite sign nearly cancel in it
+            h = wp.vec2(half_extent[0] / float(cols), half_extent[1] / float(rows))
+            m = slot_moment[s, k, r, c] / fn
+            x = wp.vec2(wp.clamp(m[0], x[0] - h[0], x[0] + h[0]), wp.clamp(m[1], x[1] - h[1], x[1] + h[1]))
+    return x
+
+
 @wp.kernel(enable_backward=False)
 def _slot_moments_kernel(
     slot_normal_force: wp.array4d[wp.float32],
+    slot_moment: wp.array4d[wp.vec2],
     half_extent: wp.vec2,
     # outputs
     moments: wp.array2d[wp.vec3],
@@ -239,7 +534,7 @@ def _slot_moments_kernel(
     s, k, r, c = wp.tid()
     fn = wp.max(slot_normal_force[s, k, r, c], 0.0)
     if fn > 0.0:
-        x = _pixel_center(r, c, slot_normal_force.shape[2], slot_normal_force.shape[3], half_extent)
+        x = _pixel_point(slot_normal_force, slot_moment, s, k, r, c, half_extent)
         wp.atomic_add(moments, s, k, wp.vec3(fn, fn * x[0], fn * x[1]))
 
 
@@ -262,6 +557,7 @@ def _center_of_pressure_kernel(
 @wp.kernel(enable_backward=False)
 def _polar_moment_kernel(
     slot_normal_force: wp.array4d[wp.float32],
+    slot_moment: wp.array4d[wp.vec2],
     center_of_pressure: wp.array2d[wp.vec2],
     half_extent: wp.vec2,
     # outputs
@@ -271,8 +567,7 @@ def _polar_moment_kernel(
     s, k, r, c = wp.tid()
     fn = wp.max(slot_normal_force[s, k, r, c], 0.0)
     if fn > 0.0:
-        d = _pixel_center(r, c, slot_normal_force.shape[2], slot_normal_force.shape[3], half_extent)
-        d = d - center_of_pressure[s, k]
+        d = _pixel_point(slot_normal_force, slot_moment, s, k, r, c, half_extent) - center_of_pressure[s, k]
         wp.atomic_add(polar_moment, s, k, fn * wp.dot(d, d))
 
 
@@ -316,6 +611,7 @@ def _slot_coefficients_kernel(
 @wp.kernel(enable_backward=False)
 def _pixels_kernel(
     slot_normal_force: wp.array4d[wp.float32],
+    slot_moment: wp.array4d[wp.vec2],
     center_of_pressure: wp.array2d[wp.vec2],
     coefficients: wp.array2d[wp.vec4],
     half_extent: wp.vec2,
@@ -326,7 +622,6 @@ def _pixels_kernel(
     shear: wp.array3d[wp.vec2],
 ):
     s, r, c = wp.tid()
-    x = _pixel_center(r, c, pressure.shape[1], pressure.shape[2], half_extent)
     p = float(0.0)
     ps = float(0.0)
     t = wp.vec2(0.0)
@@ -334,7 +629,7 @@ def _pixels_kernel(
         fn = wp.max(slot_normal_force[s, k, r, c], 0.0)
         if fn > 0.0:
             q = coefficients[s, k]
-            d = x - center_of_pressure[s, k]
+            d = _pixel_point(slot_normal_force, slot_moment, s, k, r, c, half_extent) - center_of_pressure[s, k]
             p += fn
             ps += q[3] * fn
             t += fn * wp.vec2(q[0], q[1]) + (fn * q[2]) * wp.vec2(-d[1], d[0])
@@ -355,8 +650,8 @@ class SensorHydroelasticTactile:
     faces of the last collision pass, before contact reduction
     (:meth:`~newton.geometry.HydroelasticSDF.get_pressure_faces`), between the pad
     and each of its counterparts: the normal component of each face's hydroelastic
-    force, ``area * pressure``, is splatted bilinearly onto pixel centres, so the
-    image integrates to the hydroelastic normal force on the pad, apart from faces
+    force, ``area * pressure``, is spread onto the pixels (see ``footprint`` below), so
+    the image integrates to the hydroelastic normal force on the pad, apart from faces
     outside the image (:attr:`outside_force`).
 
     Outputs, for ``S`` sensors and ``H x W`` pixels (``resolution``):
@@ -374,7 +669,8 @@ class SensorHydroelasticTactile:
       counterpart's centre of pressure ``c`` are distributed over that
       counterpart's pressure image, ``t_i A = fn_i / w F_t + fn_i (M_n / J) z x (r_i - c)``
       with ``fn_i`` the pixel's normal force, ``w = sum(fn_i)`` and
-      ``J = sum(fn_i |r_i - c|^2)``; the counterparts' images are summed. Each
+      ``J = sum(fn_i |r_i - c|^2)``, ``r_i`` the pixel's centre (with ``footprint="area"``
+      the centroid of its normal force); the counterparts' images are summed. Each
       counterpart's part integrates to its friction force and normal torque. This
       is a rigid-traction model: it does not resolve stick and slip zones within a
       patch. When a counterpart's pressure spot is narrower than about a tenth of a
@@ -397,8 +693,24 @@ class SensorHydroelasticTactile:
     :attr:`counterpart_solver_force`; a pad with solver force but no field force
     carries load the images cannot show.
 
-    Keep the pixels no smaller than the SDF voxels: each face is splatted at its
-    centroid, so finer pixels make the images spiky, although their totals stay right.
+    How a face reaches the pixels is set by ``footprint``:
+
+    - ``"centroid"`` (default): each face's normal force is splatted bilinearly at its
+      centroid. Keep the pixels no smaller than the SDF voxels, else the images get
+      spiky, although their totals and centres of pressure stay right. A face whose
+      centroid lies outside the image goes wholly to :attr:`outside_force`.
+    - ``"area"``: each face's penetrating part is projected onto the image plane and
+      clipped to every pixel it covers; a pixel receives the face's normal force times
+      the share of the projected area inside it, so the image is the pressure field
+      integrated over each pixel, also for pixels finer than the SDF voxels. The part
+      of a face beyond the image edge goes to :attr:`outside_force`. Each pixel also
+      keeps the centroid of its force, which places the centres of pressure, polar
+      moments and :attr:`shear` below the pixel size. Needs
+      ``HydroelasticSDF.Config(output_pressure_face_vertices=True)``; costs a second
+      per-pixel buffer and one closed-form boundary integral per covered pixel and face.
+
+    In both modes each face's force is the pipeline's ``area * pressure``, so the
+    image (plus :attr:`outside_force`) integrates to the hydroelastic force on the pad.
 
     Only solver contacts between the pad and a counterpart enter the solver
     outputs; contacts with other shapes, or with counterparts whose faces miss the
@@ -443,7 +755,8 @@ class SensorHydroelasticTactile:
     from a state after the step would shift the image. The state passed to
     :meth:`update` does not move the image; it serves only the torque reference above.
 
-    Memory: the per-counterpart images take ``4 * S * C * H * W`` bytes, with ``C`` the
+    Memory: the per-counterpart images take ``4 * S * C * H * W`` bytes (``12 * S * C * H * W``
+    with ``footprint="area"``), with ``C`` the
     largest number of counterparts of one sensor (every hydroelastic shape the
     pipeline can pair with the pad, per world, unless ``counterpart_shapes``
     restricts it); ``max_counterparts`` turns an unexpectedly large ``C`` into an
@@ -502,6 +815,7 @@ class SensorHydroelasticTactile:
         max_counterparts: int | None = None,
         max_depth: float = 0.005,
         min_field_share: float = 0.1,
+        footprint: str = "centroid",
     ):
         """Initialize SensorHydroelasticTactile.
 
@@ -527,12 +841,16 @@ class SensorHydroelasticTactile:
                 counterpart that the pressure field must carry for that counterpart to
                 enter :attr:`solver_pressure` and :attr:`shear`, in [0, 1]. Zero keeps
                 every counterpart with any field force.
+            footprint: ``"centroid"`` splats each face at its centroid; ``"area"``
+                spreads it over the pixels its penetrating part covers (see the class
+                description).
 
         Raises:
             ValueError: If the pipeline belongs to another model or keeps no pressure
                 faces, no or duplicate sensing shapes match, a sensing shape is not
                 hydroelastic, a sensor has more than ``max_counterparts`` counterparts,
-                ``max_depth`` is negative, ``min_field_share`` is outside [0, 1], or
+                ``max_depth`` is negative, ``min_field_share`` is outside [0, 1],
+                ``footprint`` is unknown or is ``"area"`` without face vertices, or
                 ``image_xform``, ``resolution`` or ``extent`` are malformed.
         """
         if getattr(collision_pipeline, "model", None) is not model:
@@ -540,6 +858,10 @@ class SensorHydroelasticTactile:
         hydro = getattr(collision_pipeline, "hydroelastic_sdf", None)
         if hydro is None or hydro.get_pressure_faces() is None:
             raise ValueError("SensorHydroelasticTactile needs HydroelasticSDF.Config(output_pressure_faces=True)")
+        if footprint not in ("centroid", "area"):
+            raise ValueError(f"footprint must be 'centroid' or 'area', got {footprint!r}")
+        if footprint == "area" and hydro.get_pressure_faces().vertex is None:
+            raise ValueError("footprint='area' needs HydroelasticSDF.Config(output_pressure_face_vertices=True)")
         shapes = [int(s) for s in match_labels(model.shape_label, sensing_shapes)]
         if not shapes:
             raise ValueError(f"No sensing shapes matched {sensing_shapes!r}")
@@ -592,6 +914,8 @@ class SensorHydroelasticTactile:
         """Largest distance [m] of a rasterized face from the image plane."""
         self.min_field_share = float(min_field_share)
         """Smallest share of a counterpart's solver normal force the field must carry for the scaled images."""
+        self.footprint = footprint
+        """How faces reach the pixels: ``"centroid"`` or ``"area"``."""
         shape_sensor = np.full(model.shape_count, -1, np.int32)
         shape_sensor[shapes] = np.arange(S, dtype=np.int32)
         C = table.shape[1]
@@ -601,6 +925,9 @@ class SensorHydroelasticTactile:
             self._image_xform = wp.array(xforms, dtype=wp.transform)
             self._world_to_image = wp.zeros(S, dtype=wp.transform)
             self._slot_normal_force = wp.zeros((S, C, rows, cols), dtype=wp.float32)
+            # first moment of each pixel's normal force about the image origin, only with footprint="area"
+            moment_shape = (S, C, rows, cols) if footprint == "area" else (0, 0, 0, 0)
+            self._slot_moment = wp.zeros(moment_shape, dtype=wp.vec2)
             self._moments = wp.zeros((S, C), dtype=wp.vec3)
             self._slot_field_force = wp.zeros((S, C), dtype=wp.float32)
             self._coefficients = wp.zeros((S, C), dtype=wp.vec4)
@@ -707,6 +1034,7 @@ class SensorHydroelasticTactile:
         d = self._device
         for array in (
             self._slot_normal_force,
+            self._slot_moment,
             self._moments,
             self._slot_field_force,
             self.outside_force,
@@ -722,26 +1050,50 @@ class SensorHydroelasticTactile:
             outputs=[self._world_to_image],
             device=d,
         )
-        wp.launch(
-            _splat_faces_kernel,
-            dim=min(faces.capacity, int(_SPLAT_GRID)),
-            inputs=[
-                faces.count,
-                faces.capacity,
-                faces.point,
-                faces.normal,
-                faces.area,
-                faces.pressure,
-                faces.shape_pair,
-                self._shape_sensor,
-                self.counterparts,
-                self._world_to_image,
-                half,
-                self.max_depth,
-            ],
-            outputs=[self._slot_normal_force, self.outside_force, self._slot_field_force],
-            device=d,
-        )
+        if self.footprint == "area":
+            wp.launch(
+                _raster_faces_kernel,
+                dim=min(faces.capacity, int(_RASTER_GRID)),
+                inputs=[
+                    faces.count,
+                    faces.capacity,
+                    faces.point,
+                    faces.normal,
+                    faces.area,
+                    faces.pressure,
+                    faces.shape_pair,
+                    faces.vertex,
+                    faces.vertex_separation,
+                    self._shape_sensor,
+                    self.counterparts,
+                    self._world_to_image,
+                    half,
+                    self.max_depth,
+                ],
+                outputs=[self._slot_normal_force, self._slot_moment, self.outside_force, self._slot_field_force],
+                device=d,
+            )
+        else:
+            wp.launch(
+                _splat_faces_kernel,
+                dim=min(faces.capacity, int(_SPLAT_GRID)),
+                inputs=[
+                    faces.count,
+                    faces.capacity,
+                    faces.point,
+                    faces.normal,
+                    faces.area,
+                    faces.pressure,
+                    faces.shape_pair,
+                    self._shape_sensor,
+                    self.counterparts,
+                    self._world_to_image,
+                    half,
+                    self.max_depth,
+                ],
+                outputs=[self._slot_normal_force, self.outside_force, self._slot_field_force],
+                device=d,
+            )
         if contact_f is not None:
             wp.launch(
                 _solver_wrench_kernel,
@@ -771,7 +1123,7 @@ class SensorHydroelasticTactile:
         wp.launch(
             _slot_moments_kernel,
             dim=(S, C, rows, cols),
-            inputs=[self._slot_normal_force, half],
+            inputs=[self._slot_normal_force, self._slot_moment, half],
             outputs=[self._moments],
             device=d,
         )
@@ -785,7 +1137,7 @@ class SensorHydroelasticTactile:
         wp.launch(
             _polar_moment_kernel,
             dim=(S, C, rows, cols),
-            inputs=[self._slot_normal_force, self.counterpart_center_of_pressure, half],
+            inputs=[self._slot_normal_force, self._slot_moment, self.counterpart_center_of_pressure, half],
             outputs=[self.counterpart_polar_moment],
             device=d,
         )
@@ -810,6 +1162,7 @@ class SensorHydroelasticTactile:
             dim=(S, rows, cols),
             inputs=[
                 self._slot_normal_force,
+                self._slot_moment,
                 self.counterpart_center_of_pressure,
                 self._coefficients,
                 half,

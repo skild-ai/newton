@@ -27,7 +27,11 @@ from newton._src.solvers.steel.kernels import (
     allocate_world_contact_slots,
     finalize_mf_constraint_counts,
 )
-from newton._src.solvers.steel.solver_steel import _STATIC_SHARED_MEMORY_BYTES, _mfgs_block_shared_bytes
+from newton._src.solvers.steel.solver_steel import (
+    _STATIC_SHARED_MEMORY_BYTES,
+    _finalize_constraint_status,
+    _mfgs_block_shared_bytes,
+)
 from newton.solvers import SolverSteel
 from newton.tests.steel._fixtures import printf_capture_is_reliable, steel_mode_options
 from newton.tests.unittest_utils import StdOutCapture, add_function_test, get_cuda_test_devices, get_test_devices
@@ -212,8 +216,143 @@ def test_status_snapshot_is_refused_during_capture(test, device):
             solver.snapshot_constraint_status()
 
 
+def test_overflow_causes_accumulate_until_reset(test, device):
+    """Each loss sets its own remedy and survives subsequent successful allocations."""
+    model = _box_on_ground(device, worlds=2)
+    solver = SolverSteel(model, warn_constraint_overflow=False)
+    state = model.state()
+    dropped = wp.zeros((3, 2), dtype=int, device=device)
+    counters = wp.zeros((6, 3), dtype=int, device=device)
+    dense, free, propagation, cross, contacts, reduction = range(6)
+    world_and_global = [1, 0, 1]
+    all_worlds = [1, 1, 1]
+    cases = (
+        (dense, None, world_and_global, "raise articulation_constraint_max"),
+        (free, None, world_and_global, "raise free_body_constraint_max"),
+        (propagation, None, world_and_global, "raise propagation_constraint_max"),
+        (contacts, None, all_worlds, "raise the collision pipeline's rigid_contact_max"),
+        (cross, None, [1, 0, 0], "add bodies that touch several worlds"),
+        (reduction, None, all_worlds, "enlarge the collision pipeline's contact-reduction buffers"),
+        (contacts, "patch", all_worlds, "grow virtual memory"),
+        (free, "free", world_and_global, "grow MF virtual memory"),
+        (dense, "dense", world_and_global, "grow dense virtual memory"),
+        (contacts, "view", all_worlds, "recapture CUDA graphs after the Contacts buffer grows"),
+        (propagation, "propagation", world_and_global, "grow propagation virtual memory"),
+    )
+    test.assertEqual(len(cases), solver._overflow_causes.shape[1])
+
+    def allocate(counter=None, clamped=None):
+        values = np.zeros(counters.shape, dtype=np.int32)
+        if counter is not None:
+            values[counter, 0] = 1 if clamped else 2
+        counters.assign(values)
+        wp.launch(
+            _finalize_constraint_status,
+            dim=3,
+            inputs=[
+                counters[dense],
+                counters[free],
+                counters[propagation],
+                dropped,
+                counters[cross],
+                counters[contacts],
+                counters[reduction],
+                1,
+                int(clamped != "dense"),
+                1,
+                int(clamped != "free"),
+                1,
+                int(clamped != "propagation"),
+                1,
+                int(clamped != "view"),
+                int(clamped != "patch"),
+                1,
+            ],
+            outputs=[solver.constraint_overflow, solver._overflow_causes],
+            device=device,
+        )
+
+    expected = np.zeros(solver._overflow_causes.shape, dtype=np.int32)
+    for cause, (counter, clamped, flags, remedy) in enumerate(cases):
+        with test.subTest(cause=remedy):
+            solver.reset(state)
+            allocate(counter, clamped)
+            allocate()
+            observed = solver._overflow_causes.numpy()
+            expected[:, cause] = flags
+            single = np.zeros_like(expected)
+            single[:, cause] = expected[:, cause]
+            np.testing.assert_array_equal(observed, single)
+            np.testing.assert_array_equal(solver.constraint_overflow.numpy(), single.any(axis=1))
+            with test.assertRaisesRegex(RuntimeError, re.escape(remedy)):
+                solver.check_constraint_capacity()
+
+    solver.reset(state)
+    for counter, clamped, _, _ in cases:
+        allocate(counter, clamped)
+    allocate()
+    np.testing.assert_array_equal(solver._overflow_causes.numpy(), expected)
+    solver.reset(state, world_mask=wp.array([False, True, False], dtype=wp.bool, device=device))
+    expected[1] = 0
+    np.testing.assert_array_equal(solver._overflow_causes.numpy(), expected)
+    np.testing.assert_array_equal(solver.constraint_overflow.numpy(), [True, False, True])
+    solver.reset(state)
+    solver.check_constraint_capacity()
+    np.testing.assert_array_equal(solver._overflow_causes.numpy(), 0)
+
+
+def test_first_substep_loss_vetoes_sleep(test, device):
+    """A pair of sliders leaves its stops after overflowing the first substep."""
+    scene = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    for _ in range(2):
+        base = scene.add_link()
+        scene.add_shape_sphere(base, radius=0.1)
+        body = scene.add_link()
+        scene.add_shape_sphere(body, radius=0.1)
+        scene.add_articulation(
+            [
+                scene.add_joint_fixed(-1, base),
+                scene.add_joint_prismatic(base, body, axis=newton.Axis.X, limit_lower=-1.0, limit_upper=0.0),
+            ]
+        )
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    builder.replicate(scene, 2)
+    model = builder.finalize(device=device)
+    solver = SolverSteel(
+        model,
+        substeps=3,
+        enable_joint_limits=True,
+        joint_limit_activation_gap=0.001,
+        enable_sleeping=True,
+        sleep_quiet_time=0.001,
+        articulation_constraint_max=1,
+        warn_constraint_overflow=False,
+        row_watermark=True,
+    )
+    a, z = model.state(), model.state()
+    a.joint_q.assign(np.array([0.0, 0.0, -0.5, -0.5], np.float32))
+    a.joint_qd.assign(np.array([-1.0, -1.0, 0.0, 0.0], np.float32))
+    solver.step(a, z, None, None, 0.03)
+    np.testing.assert_array_equal(solver._constraint_count.numpy(), [0, 0])
+    np.testing.assert_array_equal(solver.constraint_overflow.numpy(), [True, False, False])
+    test.assertEqual(solver.constraint_row_watermarks()["articulation_overflow_world_steps"], 1)
+    z.joint_qd.zero_()
+    solver.step(z, a, None, None, 0.03)
+    np.testing.assert_array_equal(solver._sleeping.art_awake.numpy(), [1, 1, 0, 0])
+    with test.assertRaisesRegex(RuntimeError, "raise articulation_constraint_max"):
+        solver.check_constraint_capacity()
+    solver.reset(a)
+    solver.check_constraint_capacity()
+    solver.step(a, z, None, None, 0.03)
+    np.testing.assert_array_equal(solver._sleeping.art_awake.numpy(), 0)
+
+
 class TestSteelCapacityStatus(unittest.TestCase):
     pass
+
+
+for _fn in (test_overflow_causes_accumulate_until_reset, test_first_substep_loss_vetoes_sleep):
+    add_function_test(TestSteelCapacityStatus, _fn.__name__, _fn, devices=get_test_devices())
 
 
 devices = get_cuda_test_devices()
@@ -1284,6 +1423,59 @@ def test_watermarks_accumulate_in_captured_steps(test, device):
     test.assertGreater(results[1]["articulation_high_water"], 0)
 
 
+def test_uneven_limit_budgets(test, device):
+    """Compare automatic, exact and one-short budgets across unequal worlds."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    for count in (128, 3):
+        world = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        for _ in range(count):
+            body = world.add_link()
+            world.add_shape_sphere(body, radius=0.1)
+            joint = world.add_joint_prismatic(-1, body, axis=newton.Axis.X, limit_lower=-1.0, limit_upper=0.0)
+            world.add_articulation([joint])
+        for _ in range(64):
+            world.add_shape_sphere(world.add_body(), radius=0.1)
+        builder.add_world(world)
+    model = builder.finalize(device=device)
+    rows = np.flatnonzero(model.joint_type.numpy() == int(newton.JointType.PRISMATIC))
+    dofs = model.joint_qd_start.numpy()[rows]
+    initial = model.state()
+    velocity = initial.joint_qd.numpy()
+    velocity[dofs] = 1.0
+    initial.joint_qd.assign(velocity)
+    options = {
+        "solve_mode": "colored" if model.device.is_cuda else "serial",
+        "articulated_contact_response": "propagation",
+        "enable_joint_limits": True,
+        "joint_limit_activation_gap": 0.01,
+        "row_watermark": True,
+        "warn_constraint_overflow": False,
+        "cfm": 0.0,
+    }
+    results = []
+    for budget in (None, 128, 127):
+        solver = SolverSteel(model, articulation_constraint_max=budget, **options)
+        out = model.state()
+        solver.step(initial, out, None, None, 0.01)
+        short = int(budget == 127)
+        marks = solver.constraint_row_watermarks()
+        test.assertEqual(marks["articulation_raw_high_water"], 128)
+        test.assertEqual(marks["articulation_high_water"], 128 - short)
+        test.assertEqual(marks["articulation_overflow_excess_high_water"], short)
+        test.assertEqual(marks["articulation_overflow_world_steps"], short)
+        np.testing.assert_array_equal(solver.constraint_overflow.numpy()[:2], [bool(short), False])
+        np.testing.assert_allclose(out.joint_qd.numpy()[dofs[128:]], 0.0, atol=2e-5)
+        results.append((out.joint_q.numpy(), out.joint_qd.numpy()))
+    for auto, exact in zip(results[0], results[1], strict=True):
+        np.testing.assert_array_equal(auto, exact)
+
+    with kernel_overrides({"mass_solve": "articulated_body"}):
+        solver = SolverSteel(model, **options)
+    solver.step(initial, out, None, None, 0.01)
+    solver.check_constraint_capacity()
+    np.testing.assert_allclose(out.joint_qd.numpy(), results[0][1], atol=2e-5)
+
+
 class TestSteelRowWatermark(unittest.TestCase):
     pass
 
@@ -1292,6 +1484,7 @@ cuda_devices = get_cuda_test_devices()
 
 
 for _fn in (
+    test_uneven_limit_budgets,
     test_watermarks_are_zero_when_disabled,
     test_watermarks_track_the_largest_row_counts,
     test_watermarks_record_capacity_overflow,

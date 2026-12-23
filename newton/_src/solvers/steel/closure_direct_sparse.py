@@ -863,12 +863,8 @@ def ds_connect_geometry(
     geom_row[row, 5] = angular
     if r == 0:
         connect_at_midpoint[k] = int(at_midpoint)
-        # The force report places each lever at its body's COM, as populate_connect_J_for_size does.
-        if body_p >= 0 and not prescribed:
-            com_a = body_rel_t[body_p] + wp.quat_rotate(wp.transform_get_rotation(body_q[body_p]), body_com[body_p])
-            connect_lever[k, 0] = rel_a - (com_a - origin)
-        com_b = body_rel_t[body_c] + wp.quat_rotate(wp.transform_get_rotation(body_q[body_c]), body_com[body_c])
-        connect_lever[k, 1] = rel_b - (com_b - origin)
+        connect_lever[k, 0] = rel_a
+        connect_lever[k, 1] = rel_b
         geom_closure[k, 0] = rel_a[0]
         geom_closure[k, 1] = rel_a[1]
         geom_closure[k, 2] = rel_a[2]
