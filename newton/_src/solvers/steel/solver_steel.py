@@ -6293,7 +6293,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         """Rebuild the effective joint armature and its size-grouped copies on the device."""
         model = self.model
         self._compute_effective_armature()
-        for size in self._dense_row_sizes:
+        for size in self._size_groups:
+            if size in self._row_free_sizes:
+                continue
             sparse_topos = self._sparse_topos_by_size.get(size, ())
             if not sparse_topos or any(topo["R"] is self._R_by_size[size] for topo in sparse_topos):
                 wp.launch(

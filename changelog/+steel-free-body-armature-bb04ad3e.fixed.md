@@ -1,0 +1,1 @@
+Fix `SolverSteel` with `articulated_contact_response="propagation"` leaving joint armature out of the velocity predictor of free rigid bodies when every six-DOF articulation is a free body, at construction and after a `JOINT_DOF_INERTIAL_PROPERTIES` notification.
