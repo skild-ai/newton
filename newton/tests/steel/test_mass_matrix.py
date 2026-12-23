@@ -968,7 +968,8 @@ def test_free_propagation_armature(test, device):
     mass = model.body_mass.numpy()
     inertia = model.body_inertia.numpy()[:, 0, 0]
     dt = 0.125
-    for solve_mode in ("serial", "colored"):
+    # The CPU runs the serial propagation sweep for either solve mode.
+    for solve_mode in ("serial", "colored") if wp.get_device(device).is_cuda else ("serial",):
         model.joint_armature.fill_(1.0)
         solver = SolverSteel(model, solve_mode=solve_mode, articulated_contact_response="propagation")
         for armature in (1.0, 3.0):
