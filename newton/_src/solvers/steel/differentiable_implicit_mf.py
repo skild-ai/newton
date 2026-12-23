@@ -2402,6 +2402,55 @@ def mf_compute_b_bar(
 
 
 @wp.kernel
+def mf_row_mu_bar(
+    row_count: wp.array[int],
+    row_type: wp.array2d[int],
+    row_parent: wp.array2d[int],
+    patches: int,
+    ring: wp.array2d[int],
+    torsion: int,
+    torsion_group: wp.array2d[int],
+    torsion_radius: wp.array2d[float],
+    lam: wp.array2d[float],
+    row_class: wp.array2d[int],
+    u_full: wp.array2d[float],
+    unsupported_flag: wp.array[int],
+    singular_flag: wp.array[int],
+    # outputs, accumulated
+    row_mu_bar: wp.array2d[float],
+):
+    """Accumulate the Coulomb coefficient adjoint of each sliding friction pair and sliding contact-torsion row.
+
+    A sliding pair's radial equation ``d^T dlambda_t - mu dload = load dmu`` and a sliding spin row's
+    ``dtau - s r (mu dL - sum d|lambda_t|) = s r L dmu`` (``L`` the group's normal load) are the only held equations
+    in which the coefficient appears: sticking rows and normal rows do not depend on it. So ``mu_bar_i = load * u_i``
+    on the pair's first row, which carries the coefficient, and ``s r L u_i`` on the spin row. Rolling and free-body
+    spin rows keep theirs constant. Poisoned worlds get NaN, as their other input adjoints do.
+    """
+    world, i = wp.tid()
+    m = row_count[world]
+    if i >= m:
+        return
+    cls = row_class[world, i]
+    kind = row_type[world, i]
+    spin = cls == ROW_SPIN_SLIDE and kind == PGS_CONSTRAINT_TYPE_TORSION and torsion != 0
+    if not spin and (cls != ROW_SLIDE_RADIAL or kind != PGS_CONSTRAINT_TYPE_FRICTION):
+        return
+    if unsupported_flag[world] > 0 or singular_flag[world] > 0:
+        row_mu_bar[world, i] = wp.nan
+        return
+    load = float(0.0)
+    if spin:
+        for n in range(m):
+            if row_type[world, n] == PGS_CONSTRAINT_TYPE_CONTACT and torsion_group[world, n] == i:
+                load += wp.max(lam[world, n], 0.0)
+        load = wp.sign(lam[world, i]) * torsion_radius[world, i] * load
+    else:
+        load = ring_load(row_type, ring, patches, world, row_parent[world, i], m, lam)
+    row_mu_bar[world, i] = row_mu_bar[world, i] + load * u_full[world, i]
+
+
+@wp.kernel
 def mf_rank1_reduce(
     J: wp.array3d[float],
     Y: wp.array3d[float],

@@ -3758,6 +3758,177 @@ def test_mixed_arm_and_spinning_bodies(test, device):
             test.assertGreater(float(np.abs(scenes[1][3][0].joint_q.numpy()).max()), 0.01)
 
 
+def _anchored_spinner(device, inertia, omega_body, *, anchored, rotation):
+    """A free body whose FREE joint has rotated parent and child anchors when ``anchored``."""
+    builder = _undamped_builder()
+    body = builder.add_link(mass=1.0, inertia=wp.mat33(inertia), com=wp.vec3(0.03, -0.02, 0.01))
+    if anchored:
+        parent_xform = wp.transform(
+            wp.vec3(0.2, 0.0, 0.1), wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 0.0, 1.0)), 0.9)
+        )
+        child_xform = wp.transform(wp.vec3(0.05, 0.0, 0.0), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.6))
+    else:
+        parent_xform = child_xform = wp.transform_identity()
+    builder.add_articulation([builder.add_joint_free(body, parent_xform=parent_xform, child_xform=child_xform)])
+    model = _finalize_undamped(builder, device)
+    state, output = model.state(), model.state()
+    q = state.joint_q.numpy()
+    q[3:7] = np.asarray(rotation)
+    state.joint_q.assign(q)
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    # Set the body angular velocity through body_qd's world frame, then map it to joint_qd.
+    world_rotation = wp.quat(*state.body_q.numpy()[0, 3:])
+    omega_world = np.asarray(wp.quat_rotate(world_rotation, wp.vec3(*omega_body)))
+    anchor = wp.transform_get_rotation(parent_xform)
+    qd = state.joint_qd.numpy()
+    qd[3:6] = np.asarray(wp.quat_rotate_inv(anchor, wp.vec3(*omega_world)))
+    state.joint_qd.assign(qd)
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    return model, state, output
+
+
+def _world_momentum(state, inertia):
+    rotation = np.asarray(wp.quat_to_matrix(wp.quat(*state.body_q.numpy()[0, 3:])), dtype=np.float64).reshape(3, 3)
+    omega = state.body_qd.numpy()[0, 3:].astype(np.float64)
+    world_inertia = rotation @ inertia @ rotation.T
+    return world_inertia @ omega, 0.5 * omega @ world_inertia @ omega
+
+
+def test_midpoint_rotation_steps_in_place(test, device):
+    """The midpoint correction reads the start of the step even when integration overwrites it."""
+    inertia = np.diag([0.001, 0.02, 0.0205])
+    rotation = wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 2.0, 3.0)), 0.7)
+    for iterations in (0, 2):
+        ends = []
+        for in_place in (False, True):
+            model, state, output = _anchored_spinner(
+                device, inertia, (20.0, 4.0, 10.0), anchored=True, rotation=rotation
+            )
+            solver = newton.solvers.SolverSteel(model, free_rigid_rotation="midpoint", velocity_iterations=iterations)
+            control = model.control()
+            for _ in range(10):
+                solver.step(state, state if in_place else output, control, None, 1.0 / 30.0)
+                if not in_place:
+                    state, output = output, state
+            ends.append(state)
+        with test.subTest(velocity_iterations=iterations):
+            for name in ("body_q", "body_qd", "joint_q", "joint_qd"):
+                np.testing.assert_array_equal(
+                    getattr(ends[1], name).numpy(), getattr(ends[0], name).numpy(), err_msg=name
+                )
+
+
+def test_midpoint_rotation_conserves_world_momentum(test, device):
+    """Keep a torque-free asymmetric body's world angular momentum fixed at a coarse step.
+
+    The default end-of-step rotation keeps the energy and ``|L|`` but moves ``L`` by 46% of its length in
+    these 2 s at 30 Hz; the midpoint rotation must keep it to roundoff, with any FREE anchor frames.
+    """
+    inertia = np.diag([0.001, 0.02, 0.0205])
+    rotation = wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 2.0, 3.0)), 0.7)
+    for anchored in (False, True):
+        drift = {}
+        for mode in ("end", "midpoint"):
+            model, state, output = _anchored_spinner(
+                device, inertia, (20.0, 4.0, 10.0), anchored=anchored, rotation=rotation
+            )
+            solver = newton.solvers.SolverSteel(model, free_rigid_rotation=mode)
+            control = model.control()
+            momentum, energy = _world_momentum(state, inertia)
+            for _ in range(60):
+                solver.step(state, output, control, None, 1.0 / 30.0)
+                state, output = output, state
+            final_momentum, final_energy = _world_momentum(state, inertia)
+            drift[mode] = float(np.linalg.norm(final_momentum - momentum) / np.linalg.norm(momentum))
+            test.assertAlmostEqual(final_energy / energy, 1.0, delta=1.0e-4, msg=f"{mode}, anchored={anchored}")
+        test.assertGreater(drift["end"], 0.1, f"anchored={anchored}")
+        test.assertLess(drift["midpoint"], 1.0e-4, f"anchored={anchored}")
+
+
+def test_midpoint_rotation_follows_applied_torque(test, device):
+    """Change a gyroscope's world angular momentum by exactly the applied torque impulse."""
+    inertia = np.diag([0.01, 0.01, 0.02])
+    model, state, output = _anchored_spinner(
+        device, inertia, (0.0, 0.0, 60.0), anchored=False, rotation=wp.quat_identity()
+    )
+    solver = newton.solvers.SolverSteel(model, free_rigid_rotation="midpoint")
+    control = model.control()
+    momentum, _ = _world_momentum(state, inertia)
+    torque = np.array([0.05, 0.0, 0.0])
+    for _ in range(60):
+        state.body_f.assign(np.array([[0.0, 0.0, 0.0, *torque]], dtype=np.float32))
+        solver.step(state, output, control, None, 1.0 / 30.0)
+        state, output = output, state
+    final_momentum, _ = _world_momentum(state, inertia)
+    error = np.linalg.norm(final_momentum - (momentum + 2.0 * torque)) / np.linalg.norm(momentum)
+    test.assertLess(error, 1.0e-4)
+
+
+def _top_on_smooth_plane(device, mode):
+    """A disc top spinning at 120 rad/s on its tip, tilted 0.25 rad, on a frictionless plane."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    newton.solvers.SolverSteel.register_custom_attributes(builder)
+    builder.default_shape_cfg.mu = 0.0
+    tilt = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.25)
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.0051), tilt))
+    builder.add_shape_cylinder(
+        body, xform=wp.transform(wp.vec3(0.0, 0.0, 0.05), wp.quat_identity()), radius=0.05, half_height=0.004
+    )
+    builder.add_shape_capsule(
+        body, xform=wp.transform(wp.vec3(0.0, 0.0, 0.03), wp.quat_identity()), radius=0.005, half_height=0.025
+    )
+    builder.add_ground_plane()
+    model = _finalize_undamped(builder, device)
+    state, output = model.state(), model.state()
+    qd = state.joint_qd.numpy()
+    qd[3:6] = np.asarray(wp.quat_rotate(tilt, wp.vec3(0.0, 0.0, 120.0)))
+    state.joint_qd.assign(qd)
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    return model, state, output, newton.solvers.SolverSteel(model, free_rigid_rotation=mode)
+
+
+def test_midpoint_rotation_keeps_fast_top_up(test, device):
+    """Check that a fast top on a frictionless plane keeps its tilt and vertical angular momentum.
+
+    The plane's vertical forces cannot change the angular momentum's vertical component about the
+    center of mass. With the end-of-step rotation the contact moment also turns the spin, and the top
+    falls from a tilt of 0.25 rad onto its rim (axis z 0.97 -> 0.72) within 2 s at 120 Hz.
+    """
+    results = {}
+    for mode in ("end", "midpoint"):
+        model, state, output, solver = _top_on_smooth_plane(device, mode)
+        pipeline = newton.CollisionPipeline(model, broad_phase="nxn")
+        contacts = pipeline.contacts()
+        control = model.control()
+        inertia = model.body_inertia.numpy()[0].astype(np.float64)
+        momentum, _ = _world_momentum(state, inertia)
+        lowest = 1.0
+        for _ in range(240):
+            pipeline.collide(state, contacts)
+            solver.step(state, output, control, contacts, 1.0 / 120.0)
+            state, output = output, state
+            rotation = np.asarray(wp.quat_to_matrix(wp.quat(*state.body_q.numpy()[0, 3:]))).reshape(3, 3)
+            lowest = min(lowest, float(rotation[2, 2]))
+        final_momentum, _ = _world_momentum(state, inertia)
+        results[mode] = (lowest, final_momentum[2] / momentum[2])
+    test.assertLess(results["end"][0], 0.8, results)
+    test.assertGreater(results["midpoint"][0], 0.95, results)
+    test.assertAlmostEqual(results["midpoint"][1], 1.0, delta=5.0e-3, msg=results)
+
+
+def test_free_rigid_rotation_option(test, device):
+    """Validate ``free_rigid_rotation`` and keep the end-of-step update the default."""
+    model, _, _ = _model(device, np.diag([0.001, 0.02, 0.0205]), (1.0, 0.0, 0.0))
+    test.assertEqual(newton.solvers.SolverSteel(model).free_rigid_rotation, "end")
+    with test.assertRaises(ValueError):
+        newton.solvers.SolverSteel(model, free_rigid_rotation="start")
+    builder = newton.ModelBuilder()
+    builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    model = builder.finalize(device=device, requires_grad=True)
+    with test.assertRaisesRegex(ValueError, 'free_rigid_rotation="end"'):
+        newton.solvers.SolverSteel(model, free_rigid_rotation="midpoint", differentiable=True)
+
+
 class TestSteelGyroscopic(unittest.TestCase):
     pass
 
@@ -3780,6 +3951,15 @@ for _device in get_cuda_test_devices():
     add_function_test(
         TestSteelGyroscopic, "test_gyro_precession_converges", test_gyro_precession_converges, devices=[_device]
     )
+
+for _name, _func in (
+    ("test_midpoint_rotation_steps_in_place", test_midpoint_rotation_steps_in_place),
+    ("test_midpoint_rotation_conserves_world_momentum", test_midpoint_rotation_conserves_world_momentum),
+    ("test_midpoint_rotation_follows_applied_torque", test_midpoint_rotation_follows_applied_torque),
+    ("test_midpoint_rotation_keeps_fast_top_up", test_midpoint_rotation_keeps_fast_top_up),
+    ("test_free_rigid_rotation_option", test_free_rigid_rotation_option),
+):
+    add_function_test(TestSteelGyroscopic, _name, _func, devices=get_test_devices())
 
 
 # Off-origin center of mass, so the tests distinguish the body COM from the body origin.
@@ -5219,6 +5399,24 @@ def test_world_parent_closure_rows_are_translation_invariant(test, device, overr
         np.testing.assert_allclose(gaps[1], gaps[0], rtol=0.0, atol=1.0e-6)
         state.assign(out)
     test.assertGreater(largest_gap, 1.0e-6)  # the closure opened, so the rows compared real gaps
+
+
+def test_second_free_root_preserves_closure_gap(test, device):
+    """Keep coincident anchors together when a secondary root's joint translation cancels its frame offset."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+
+    def at(x):
+        return wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity())
+
+    a, b = (builder.add_link(xform=at(x), mass=1.0, inertia=wp.mat33(np.eye(3))) for x in (8.03125, 8.0))
+    builder.add_articulation([builder.add_joint_free(a), builder.add_joint_free(b, parent_xform=at(2.0**20))])
+    builder.add_joint_ball(a, b, parent_xform=at(-0.03125))
+    model = builder.finalize(device=device)
+    state, out = model.state(), model.state()
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    solver = SolverSteel(model, substeps=1)
+    solver.step(state, out, model.control(), None, 1.0 / 120.0)
+    np.testing.assert_array_equal(out.joint_qd.numpy(), 0.0)
 
 
 def test_second_root_closure_rows_are_translation_invariant(test, device, overrides=None, iterations=8):
@@ -9635,6 +9833,7 @@ for _name in (
     "test_revolute_loop_from_fixed_root_matches_world_parent",
     "test_closure_rows_are_translation_invariant",
     "test_world_parent_closure_rows_are_translation_invariant",
+    "test_second_free_root_preserves_closure_gap",
     "test_second_root_closure_rows_are_translation_invariant",
     "test_closure_rows_do_not_depend_on_the_launch_shape",
     "test_closure_rows_follow_a_root_joint_listed_after_its_child",

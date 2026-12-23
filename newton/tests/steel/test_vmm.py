@@ -3116,6 +3116,13 @@ class TestSolverSteelVmm(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             created[0].fill_resident_byte(0)
 
+    def _make_colored_patch_solver(self, model, **kwargs):
+        with self.assertWarnsRegex(NewtonWarning, "matrix-free VMM buffers falling back.*requires serial MF-GS route"):
+            solver = _make_vmm_solver(model, **kwargs)
+        self.assertFalse(solver._vmm_mf_enabled)
+        self.assertTrue(solver.virtual_memory_stats()["patch_vmm_enabled"])
+        return solver
+
     def test_vmm_colored_immediate_and_rod_patch_vmm_lifecycle_and_parity(self) -> None:
         """Immediate-coloring and colored-rod routes activate patch VMM and match dense bitwise across empty, growth, and capture."""
         # Case 1: Colored immediate (free boxes, _immediate_colors active, _immediate_block inactive).
@@ -3163,7 +3170,7 @@ class TestSolverSteelVmm(unittest.TestCase):
                     "warn_constraint_overflow": False,
                 }
                 dense = SolverSteel(model, **common)
-                vmm = _make_vmm_solver(
+                vmm = self._make_colored_patch_solver(
                     model,
                     **common,
                     virtual_memory_buffers=True,
@@ -3257,7 +3264,7 @@ class TestSolverSteelVmm(unittest.TestCase):
             virtual_memory_contacts=True,
         )
         c_vc = pipe_vc.contacts()
-        vmm_vc = _make_vmm_solver(
+        vmm_vc = self._make_colored_patch_solver(
             m_rod,
             solve_mode="colored",
             articulation_constraint_max=256,
@@ -3347,7 +3354,7 @@ class TestSolverSteelVmm(unittest.TestCase):
                         "deterministic": det_mode,
                         "warn_constraint_overflow": False,
                     }
-                    vmm_clean = _make_vmm_solver(
+                    vmm_clean = self._make_colored_patch_solver(
                         model,
                         **common,
                         virtual_memory_buffers=True,
@@ -3357,7 +3364,7 @@ class TestSolverSteelVmm(unittest.TestCase):
                         virtual_memory_initial_rows=16,
                         virtual_memory_row_block=32,
                     )
-                    vmm_dirty = _make_vmm_solver(
+                    vmm_dirty = self._make_colored_patch_solver(
                         model,
                         **common,
                         virtual_memory_buffers=True,

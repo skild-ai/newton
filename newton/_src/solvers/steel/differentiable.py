@@ -23,8 +23,9 @@ from ...geometry.flags import ShapeFlags
 from ...geometry.utils import scan_with_total
 from ...sim import Contacts, Control, Model, State
 from ...sim.articulation import eval_fk
-from ...sim.enums import FRICTION_ROLLING_BIT, BodyFlags, JointType
+from ...sim.enums import FRICTION_ROLLING_BIT, BodyFlags, JointType, ShapeFrictionMode
 from ..featherstone.kernels import spatial_cross
+from ..solver import contact_friction_mode
 from . import differentiable_implicit_mf as implicit_mf
 from . import differentiable_rows_adjoint as rows_adjoint
 from .contact_angular_friction import free_rigid_friction_modes
@@ -55,6 +56,9 @@ from .friction_patches import (
     link_patch_rows,
 )
 from .kernels import (
+    MATERIAL_COMBINE_MAX,
+    MATERIAL_COMBINE_MIN,
+    MATERIAL_COMBINE_MULTIPLY,
     PGS_CONSTRAINT_TYPE_CONNECT,
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
@@ -83,6 +87,7 @@ from .kernels import (
     allocate_world_contact_slots,
     apply_free_root_transport_to_predictor,
     assign_world_contact_slots,
+    combine_coefficient_pair,
     compute_contact_spatial_force_from_impulses,
     compute_link_transform,
     compute_physx_pgs_drive_desc,
@@ -186,6 +191,7 @@ def validate_differentiable_options(model: Model, production_forward: bool, opti
         (production_forward and options["reuse_kinematics"], "reuse_kinematics=False"),
         # The lagged velocity-product correction carries the solved velocity into the next step off the tape.
         (options["velocity_terms_theta"] != 0.0, "velocity_terms_theta=0"),
+        (options["free_rigid_rotation"] != "end", 'free_rigid_rotation="end"'),
         # The step's buffers are sized for the full capacities, which virtual-memory pools map on demand.
         (options["virtual_memory_buffers"], "virtual_memory_buffers=False"),
     )
@@ -240,6 +246,11 @@ def validate_differentiable_model(solver: SolverSteel) -> None:
             and options.pgs_adjoint == "implicit"
             and options.implicit_regularization > 1.0e-4,
             "implicit_regularization<=1e-4 with free-body rolling friction and an articulated body",
+        ),
+        # The coefficient adjoint assumes separate friction disks for the anchors.
+        (
+            solver._friction_patch_ellipsoid and options.friction_gradients,
+            'friction_patch_limit_surface="anchors" with friction_gradients=True',
         ),
         # The barrier's cones and the torsion budget bound each anchor by its own friction disk.
         (
@@ -357,7 +368,9 @@ class DifferentiableOptions:
     ``body_q``. Requires ``pgs_adjoint="implicit"``. Skipped automatically for models without a supported pair."""
     zero_nonfinite_adjoints: bool = False
     """Drop a step's contribution to a world's input-state and control adjoints when the backward leaves it with a
-    non-finite one, so one diverged world cannot spread NaN to the batch. Requires :attr:`world_diagnostics`."""
+    non-finite one, so one diverged world cannot spread NaN to the batch. With :attr:`friction_gradients`, the world's
+    contribution to ``model.shape_material_mu.grad`` is dropped too; a shape shared by several worlds keeps the other
+    worlds' sum. Requires :attr:`world_diagnostics`."""
     forward: Literal["mirrored", "production"] | None = None
     """``"production"`` runs the default Steel step as the forward, so from the same input state and contacts its
     output equals the default step's bitwise for every option it accepts, while no island sleeps (the differentiable
@@ -375,13 +388,24 @@ class DifferentiableOptions:
     below it can still be far from its fixed point relative to its velocities."""
     forward_residual_policy: Literal["flag", "zero", "refine"] = "flag"
     """What an unconverged production-forward world gets: ``"flag"`` keeps its adjoint, ``"zero"`` drops the step's
-    contribution to its input-state and control adjoints (gradients reaching them by other paths are kept),
+    contribution to its input-state and control adjoints, and to ``shape_material_mu.grad`` with
+    :attr:`friction_gradients` (gradients reaching them by other paths are kept),
     ``"refine"`` linearizes at the impulses after :attr:`forward_refine_sweeps` more plain sweeps (the forward is
     unchanged) and drops the step of worlds still unconverged.
     Refining moves the linearization away from the impulses the forward applied, so it does not make the adjoint
     match differences of the forward more closely."""
     forward_refine_sweeps: int = 16
     """Plain sweeps of ``forward_residual_policy="refine"``."""
+    friction_gradients: bool = False
+    """Differentiate the Coulomb friction coefficients: the backward accumulates the gradient of each contact row's
+    coefficient into ``model.shape_material_mu.grad``, through ``contact_friction_scale`` and the solver's
+    ``friction_combine``. The unrolled and truncated adjoints differentiate the cone bound of every taped sweep. The
+    implicit adjoint adds ``load * u_i`` for each sliding pair, whose radial equation ``d^T lambda_t = mu * load``
+    moves with ``mu`` (sticking pairs do not depend on it). A sliding pair's adjoint is exact on its active set; a pair
+    at the stick-slip boundary takes the one-sided derivative of the side the solve ended on. Contact torsion's spin
+    budget ``r mu L`` is differentiated too; free-body torsional and rolling coefficients stay constant. Requires
+    ``pgs_adjoint`` other than ``"barrier"`` and excludes ellipsoid friction patches.
+    With ``False``, friction coefficients are constant, as before."""
     retain_y_per_step: bool = False
     """Retain per-step ``Y = H^-1 J^T`` buffers to skip backward recomputation (~11 KiB/world/step at 184 rows x 15 DOFs; 4 * rows * sum_dof bytes/world/step)."""
 
@@ -413,6 +437,8 @@ class DifferentiableOptions:
             raise ValueError(f"barrier_band_rows must be >= 0, got {self.barrier_band_rows}")
         if self.zero_nonfinite_adjoints and not self.world_diagnostics:
             raise ValueError("zero_nonfinite_adjoints requires world_diagnostics=True")
+        if self.friction_gradients and self.pgs_adjoint == "barrier":
+            raise ValueError("friction_gradients requires pgs_adjoint other than 'barrier'")
         if self.forward is None:
             # Frozen: resolve the default in place.
             production = self.pgs_adjoint in ("implicit", "barrier")
@@ -497,6 +523,11 @@ class DifferentiableDiagnostics:
 
 class DifferentiableStep:
     """Fixed-selection Steel step whose intermediates are owned by the output state."""
+
+    # Set from DifferentiableOptions in __init__; the class default keeps friction coefficients constant.
+    friction_gradients = False
+    # The current step's coefficient scatters, run after its world-adjoint check; None while no world can be rejected.
+    _deferred_mu_scatter = None
 
     def __init__(self, solver: SolverSteel, options: DifferentiableOptions | None = None):
         options = DifferentiableOptions() if options is None else options
@@ -677,6 +708,7 @@ class DifferentiableStep:
             model
         )
         self.zero_nonfinite_adjoints = options.zero_nonfinite_adjoints
+        self.friction_gradients = options.friction_gradients
         self.production_forward = options.forward == "production"
         # The production forward gathers the default step's final impulses and differentiates no sweep.
         self.stored_sweeps = 0 if self.production_forward else solver._iterations
@@ -834,6 +866,7 @@ class DifferentiableStep:
                 diagnostics.band_dropped,
             ):
                 array.zero_()
+            self._record_deferred_mu_scatter()
             self._record_world_adjoint(b, state_in, state_out, control, leaving=True)
         # The wrench recursion accumulates into body_ft_s; buffers are reused when a state is stepped into again.
         b.body_ft_s.zero_()
@@ -1243,6 +1276,33 @@ class DifferentiableStep:
             self._record_world_adjoint(b, state_in, state_out, control, leaving=False)
         return state_out
 
+    def _rejected_world_flags(self) -> int:
+        """Flag bits that make the leaving world-adjoint check reject a world's step (zero when none can)."""
+        bits = int(_FORWARD_UNCONVERGED) if self.zero_unconverged else 0
+        if self.zero_nonfinite_adjoints:
+            bits |= int(_NONFINITE_ADJOINT)
+        return bits
+
+    def _record_deferred_mu_scatter(self) -> None:
+        """Record where this step's ``shape_material_mu`` scatter runs when worlds can be rejected.
+
+        Recorded just before the leaving world-adjoint check, the scatter runs right after it in the backward, once the
+        check has flagged the step's rejected worlds; the scatter then skips their contacts. A shape shared by several
+        worlds, such as the ground, keeps the accepted worlds' sum.
+        """
+        self._deferred_mu_scatter = None
+        tape = wp._src.context.runtime.tape
+        if not self.friction_gradients or tape is None or not self._rejected_world_flags():
+            return
+        launches = []
+        self._deferred_mu_scatter = launches
+
+        def scatter():
+            for launch in launches:
+                launch()
+
+        tape.record_func(scatter, [self.solver.model.shape_material_mu])
+
     def _record_world_adjoint(
         self, b: _StepBuffers, state_in: State, state_out: State, control: Control, leaving: bool
     ) -> None:
@@ -1323,7 +1383,7 @@ class DifferentiableStep:
         from .solver_steel import (  # noqa: PLC0415
             _CONTACT_BUILD_THREAD_CAP,
             _ROW_SLOT_UNBOUNDED,
-            _clear_dense_row_state,
+            _clear_row_allocation,
             _finalize_constraint_status,
         )
 
@@ -1354,24 +1414,28 @@ class DifferentiableStep:
         ):
             wp.copy(dst, src)
         threads = min(c.capacity, _CONTACT_BUILD_THREAD_CAP)
-        self.status.cross_world_contacts.zero_()
 
         # Topology: integer bookkeeping, frozen for the derivative and kept off the tape.
         wp.launch(
-            _clear_dense_row_state,
+            _clear_row_allocation,
             dim=solver._world_count,
-            inputs=[c.slot_counter, c.dense_world_flag, self.status.row_dropped_all],
+            outputs=[
+                c.slot_counter,
+                c.dense_world_flag,
+                self.status.row_dropped_all,
+                self.status.dense_first_rejected_slot,
+                c.mf_slot_counter,
+                c.mf_first_rejected,
+                c.propagation_slot_counter,
+                c.propagation_first_rejected,
+                self.status.cross_world_contacts,
+            ],
             device=device,
             record_tape=False,
         )
-        self.status.dense_first_rejected_slot.fill_(_ROW_SLOT_UNBOUNDED)
         # Free-body contacts reserve matrix-free slots first and take dense rows after the articulated ones,
         # the order in which the matrix-free kernel sweeps the two families.
         free_rows = int(solver._has_free_rigid_bodies)
-        c.mf_slot_counter.zero_()
-        c.mf_first_rejected.fill_(_ROW_SLOT_UNBOUNDED)
-        c.propagation_slot_counter.zero_()
-        c.propagation_first_rejected.fill_(_ROW_SLOT_UNBOUNDED)
         ordered = int(solver._ordered_rows)
         rows = c.rows
         for size in solver._size_groups:
@@ -3270,6 +3334,29 @@ class DifferentiableStep:
                 device=device,
             )
 
+            if self.friction_gradients:
+                wp.launch(
+                    implicit_mf.mf_row_mu_bar,
+                    dim=(worlds, rows),
+                    inputs=[
+                        all_rows,
+                        c.row_type,
+                        c.row_parent,
+                        patches,
+                        c.ring,
+                        torsion,
+                        c.torsion_group,
+                        c.torsion_radius,
+                        lam,
+                        scratch["row_class"],
+                        scratch["u_full"],
+                        scratch["unsupported_flag"],
+                        scratch["singular_flag"],
+                    ],
+                    outputs=[c.row_mu.grad],
+                    device=device,
+                )
+
             if ellipsoid:
                 wp.launch(
                     implicit_mf.mf_ellipsoid_restore,
@@ -4232,6 +4319,7 @@ class DifferentiableStep:
                     model.joint_target_ke,
                     model.joint_target_kd,
                     solver._art_to_world,
+                    solver._constraint_art_active,
                     c.max_rows,
                 ],
                 outputs=[c.drive_slot, c.slot_counter, mode, solver._row_cursor],
@@ -4780,6 +4868,7 @@ class DifferentiableStep:
                     model.body_flags,
                     b.body_q,
                     model.body_com,
+                    None,
                     model.body_mass,
                     model.body_inertia,
                     b.articulation_origin,
@@ -5094,6 +5183,49 @@ class DifferentiableStep:
             device=device,
             record_tape=False,
         )
+        tape = wp._src.context.runtime.tape
+        mu_grad = model.shape_material_mu.grad if model.shape_material_mu is not None else None
+        if self.friction_gradients and tape is not None and mu_grad is not None:
+            scatter_inputs = [
+                c.count,
+                c.normal,
+                c.shape0,
+                c.shape1,
+                route.world,
+                route.slot,
+                route.path,
+                route.slots_needed,
+                solver._shape_mu,
+                model.shape_material_friction_mode,
+                solver._friction_combine_id,
+                float(solver._contact_friction_scale),
+                c.row_mu,
+                c.row_mu.grad,
+                int(solver._contact_torsion_enabled),
+                c.torsion_group,
+                c.row_parent,
+            ]
+            deferred = self._deferred_mu_scatter
+            if deferred is not None:
+                # Runs after the leaving world-adjoint check (_record_deferred_mu_scatter), which flags the worlds
+                # whose step it rejects; their coefficient adjoints are dropped with their other input adjoints.
+                scatter_inputs += [b.diagnostics().flags, self._rejected_world_flags()]
+            else:
+                scatter_inputs += [None, 0]
+
+            def scatter_row_mu_grad():
+                wp.launch(
+                    _scatter_contact_row_mu_grad,
+                    dim=c.capacity,
+                    inputs=scatter_inputs,
+                    outputs=[mu_grad],
+                    device=device,
+                )
+
+            if deferred is not None:
+                deferred.append(scatter_row_mu_grad)
+            else:
+                tape.record_func(scatter_row_mu_grad, [model.shape_material_mu])
         wp.launch(
             self._ordered(_dense_contact_rows),
             dim=c.capacity,
@@ -5105,6 +5237,8 @@ class DifferentiableStep:
                 model.shape_body,
                 b.body_q,
                 b.body_v_s,
+                None if contacts is None else contacts.rigid_contact_surface_velocity,
+                solver._contact_surface_normal_velocity,
                 solver._prescribed_articulation,
                 b.articulation_origin,
                 solver._shape_restitution,
@@ -7234,6 +7368,105 @@ def _dense_contact_row_kinds(
         row_mu[world, slot + row_offset] = angular_mu
 
 
+@wp.func
+def _combine_partial(value: float, other: float, has_other: bool, combine: int) -> float:
+    """d/d value of ``combine_coefficient_pair(value, True, other, has_other, combine)``; ties split evenly."""
+    if not has_other:
+        return 1.0
+    if combine == MATERIAL_COMBINE_MIN or combine == MATERIAL_COMBINE_MAX:
+        if value == other:
+            return 0.5
+        if (value < other) == (combine == MATERIAL_COMBINE_MIN):
+            return 1.0
+        return 0.0
+    if combine == MATERIAL_COMBINE_MULTIPLY:
+        return other
+    return 0.5
+
+
+@wp.kernel
+def _scatter_contact_row_mu_grad(
+    contact_count: wp.array[int],
+    contact_normal: wp.array[wp.vec3],
+    shape0: wp.array[int],
+    shape1: wp.array[int],
+    contact_world: wp.array[int],
+    contact_slot: wp.array[int],
+    contact_path: wp.array[int],
+    slots_needed: wp.array[int],
+    shape_mu: wp.array[float],
+    shape_material_friction_mode: wp.array[wp.int32],
+    friction_combine: int,
+    friction_scale: float,
+    row_mu: wp.array2d[float],
+    row_mu_grad: wp.array2d[float],
+    torsion: int,
+    torsion_group: wp.array2d[int],
+    row_parent: wp.array2d[int],
+    world_flags: wp.array[int],
+    rejected_flags: int,
+    # outputs, accumulated
+    shape_material_mu_grad: wp.array[float],
+):
+    """Chain each contact's row coefficient adjoints to its shapes' ``shape_material_mu`` (_dense_contact_row_kinds).
+
+    A contact's normal and two tangent rows hold its pair coefficient ``mu`` times a constant: one, or a friction
+    patch anchor's share of the region's budget (link_patch_rows), so ``d row_mu / d mu = row_mu / mu``. A pair with
+    ``mu = 0`` takes a factor of one. ``shape_mu`` is the solver's scaled copy, ``friction_scale *
+    shape_material_mu``; a shape whose scaled coefficient was not finite holds zero there and gets no gradient.
+    A contact-torsion spin row carries its group's coefficient; the group's lead contact (the row's parent) adds it.
+    A world with a ``rejected_flags`` bit in ``world_flags`` adds nothing: its step was rejected
+    (``zero_nonfinite_adjoints`` or ``forward_residual_policy``), as for its input-state and control adjoints.
+    """
+    c = wp.tid()
+    if c >= wp.min(contact_count[0], contact_normal.shape[0]):
+        return
+    slot = contact_slot[c]
+    if contact_path[c] < 0 or contact_path[c] > 1 or slot < 0:
+        return
+    if world_flags:
+        if (world_flags[contact_world[c]] & rejected_flags) != 0:
+            return
+    a = shape0[c]
+    b = shape1[c]
+    if contact_friction_mode(shape_material_friction_mode, a, b) == int(ShapeFrictionMode.NONE):
+        return
+    world = contact_world[c]
+    value_a = float(0.0)
+    value_b = float(0.0)
+    if a >= 0:
+        value_a = shape_mu[a]
+    if b >= 0:
+        value_b = shape_mu[b]
+    mu = combine_coefficient_pair(value_a, a >= 0, value_b, b >= 0, friction_combine)
+    rows = int(1)
+    if slots_needed[c] >= 3:
+        rows = 3
+    g = float(0.0)
+    for t in range(rows):
+        if mu > 0.0:
+            g += row_mu_grad[world, slot + t] * (row_mu[world, slot + t] / mu)
+        else:
+            g += row_mu_grad[world, slot + t]
+    if torsion != 0:
+        spin = torsion_group[world, slot]
+        if spin >= 0 and row_parent[world, spin] == slot:
+            if mu > 0.0:
+                g += row_mu_grad[world, spin] * (row_mu[world, spin] / mu)
+            else:
+                g += row_mu_grad[world, spin]
+    if g == 0.0:
+        return
+    if a >= 0:
+        wp.atomic_add(
+            shape_material_mu_grad, a, g * friction_scale * _combine_partial(value_a, value_b, b >= 0, friction_combine)
+        )
+    if b >= 0:
+        wp.atomic_add(
+            shape_material_mu_grad, b, g * friction_scale * _combine_partial(value_b, value_a, a >= 0, friction_combine)
+        )
+
+
 # The taped row kernels stay apart: one kernel's adjoint would pass more than the 4 KB of launch parameters that a
 # CUDA graph capture takes on older drivers.
 @wp.kernel
@@ -7254,6 +7487,8 @@ def _dense_contact_rows(
     shape_body: wp.array[int],
     body_q: wp.array[wp.transform],
     body_v_s: wp.array[wp.spatial_vector],
+    contact_surface_velocity: wp.array[wp.vec3],
+    contact_surface_normal_velocity: bool,
     prescribed_articulation: wp.array[int],
     articulation_origin: wp.array[wp.vec3],
     shape_material_restitution: wp.array[float],
@@ -7295,6 +7530,9 @@ def _dense_contact_rows(
             restitution = mixed_contact_restitution(
                 shape0[c], shape1[c], shape_material_restitution, restitution_combine
             )
+            normal_target = (
+                surface_contact_target(contact_surface_velocity, c, normal) if contact_surface_normal_velocity else 0.0
+            )
             row_rebound_velocity[world, slot] = contact_rebound_velocity(
                 restitution,
                 body_a,
@@ -7307,12 +7545,13 @@ def _dense_contact_rows(
                 articulation_origin,
                 body_v_s,
                 restitution_velocity_threshold,
+                normal_target,
             )
             row_max_depenetration[world, slot] = contact_max_depenetration_velocity(
                 body_a, body_b, max_depenetration_velocity
             )
             row_phi[world, slot] = wp.dot(normal, point_a - point_b)
-            row_target_velocity[world, slot] = prescribed_relative_contact_target(
+            row_target_velocity[world, slot] = normal_target + prescribed_relative_contact_target(
                 body_a,
                 contact_art_a[c],
                 body_b,

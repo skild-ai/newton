@@ -390,6 +390,37 @@ def test_production_forward_without_tape_runs_default_step_only(test, device):
     test.assertFalse(any(hasattr(state, "_steel_differentiable_buffers") for state in states))
 
 
+def test_production_temporal_and_membership_guards(test, device):
+    """Reject temporal derivatives and changing topology before writing to the tape."""
+    model = _build_box_chain_on_plane(device)
+    with test.assertRaisesRegex(ValueError, "temporal_iterations"):
+        SolverSteel(
+            model,
+            differentiable=True,
+            temporal_iterations=True,
+            articulated_contact_response="propagation",
+            contact_hertz=30.0,
+        )
+    solver = SolverSteel(model, differentiable=True, differentiable_options=_options())
+    state, out = model.state(), model.state()
+    active = wp.zeros(model.articulation_count, dtype=bool, device=device)
+    mirrored = SolverSteel(
+        model,
+        differentiable=True,
+        differentiable_options=steel.DifferentiableOptions(forward="mirrored", pgs_adjoint="unrolled"),
+        nesterov_momentum=False,
+    )
+    with test.assertRaisesRegex(ValueError, "untaped production"):
+        mirrored.set_articulation_activity(state, active)
+    with wp.Tape(), test.assertRaisesRegex(ValueError, "untaped production"):
+        solver.set_articulation_activity(state, active)
+    np.testing.assert_array_equal(solver._slot_arts.numpy(), 1)
+    solver.set_articulation_activity(state, active)
+    solver.step(state, out, None, None, _DT)
+    with wp.Tape(), test.assertRaisesRegex(ValueError, "fixed articulation membership"):
+        solver.step(state, out, None, None, _DT)
+
+
 def test_production_forward_rejects_unsupported_configs(test, device):
     """Reject requests for unsupported solver or contact derivative settings."""
     for adjoint in ("barrier", "unrolled", "truncated"):
@@ -869,6 +900,7 @@ for _device in get_test_devices():
         test_residual_guard_keeps_independent_input_adjoints,
         test_residual_guard_reuses_output_with_new_gradients,
         test_production_forward_without_tape_runs_default_step_only,
+        test_production_temporal_and_membership_guards,
         test_production_forward_rejects_unsupported_configs,
         test_backward_keeps_barrier_flags,
         test_production_patch_forward_matches_default_bitwise,

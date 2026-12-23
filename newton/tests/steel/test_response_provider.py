@@ -14,6 +14,7 @@ import newton
 from newton._src.solvers.steel._testing import kernel_overrides
 from newton._src.solvers.steel.provider_response import ProviderPropagation
 from newton.solvers import SolverSteel
+from newton.tests.steel.test_articulation import _build_planar_linkage, _closure_frames, _closure_metrics
 
 
 class _Impulse:
@@ -31,6 +32,27 @@ class _Impulse:
     def finish(self, solver, state, augmented, control, contacts, dt):
         self.calls.append("finish")
         wp.copy(self.result, solver._v_out)
+
+
+class _AddedInertia:
+    """Add a diagonal inertia to the tree DOFs, as the same joint armature would."""
+
+    def __init__(self, armature):
+        self.armature = np.diag(armature)
+
+    def prepare(self, solver, state, *args):
+        ((n, factor),) = solver._L_by_size.items()
+        L = np.tril(factor.numpy()[0].astype(np.float64))
+        H = L @ L.T
+        # The loop joint's DOFs trail the tree's and have no rows in the factor.
+        velocity = solver._v_hat.numpy()
+        start = state.joint_qd.numpy()[:n]
+        velocity[:n] = start + np.linalg.solve(H + self.armature, H @ (velocity[:n] - start))
+        solver._v_hat.assign(velocity)
+        factor.assign(np.linalg.cholesky(H + self.armature)[None].astype(np.float32))
+
+    def finish(self, *args):
+        pass
 
 
 class TestResponseProvider(unittest.TestCase):
@@ -128,6 +150,66 @@ class TestResponseProvider(unittest.TestCase):
                 kernel_overrides({"response_provider": _Impulse(model)}),
             ):
                 SolverSteel(model, **settings)
+
+    def test_loop_closures_use_provider_factor(self):
+        """Solve closures and a contact with a provider's added inertia like the same joint armature."""
+
+        def run(closure, settings, armature, provided):
+            builder, loop = _build_planar_linkage(closure, wp.quat_identity())
+            # The rocker lands on the ground, so the contact reaches the crank through the closure too.
+            builder.add_shape_sphere(
+                builder.joint_child[loop],
+                xform=wp.transform(wp.vec3(0.0, -0.2, 0.0), wp.quat_identity()),
+                radius=0.02,
+                cfg=builder.ShapeConfig(density=0.0),
+            )
+            builder.add_ground_plane(height=-0.03)
+            tree_dofs = builder.joint_qd_start[loop]
+            builder.joint_qd[2] = -0.5
+            builder.joint_qd[6] = 2.0
+            if not provided:
+                for i in range(tree_dofs):
+                    builder.joint_armature[i] += armature
+            model = builder.finalize(device=wp.get_device())
+            provider = _AddedInertia(np.full(tree_dofs, armature)) if provided else None
+            with kernel_overrides({"response_provider": provider} if provided else {}):
+                solver = SolverSteel(model, iterations=32, nesterov_momentum=False, **settings)
+            states = [model.state(), model.state()]
+            newton.eval_fk(model, model.joint_q, model.joint_qd, states[0])
+            pipeline = newton.CollisionPipeline(model)
+            contacts = pipeline.contacts()
+            touched, gap = 0, 0.0
+            for _ in range(60):
+                states[0].clear_forces()
+                pipeline.collide(states[0], contacts)
+                touched += int(contacts.rigid_contact_count.numpy()[0] > 0)
+                solver.step(states[0], states[1], None, contacts, 1.0 / 480.0)
+                states.reverse()
+                gap = max(gap, _closure_metrics(_closure_frames(model, loop), states[0].body_q.numpy())[0])
+            self.assertGreater(touched, 0)
+            self.assertLess(gap, 1.0e-3)
+            return states[0].joint_q.numpy()[: builder.joint_q_start[loop]]
+
+        configs = [{"articulated_contact_response": response} for response in ("immediate", "propagation")]
+        if wp.is_cuda_available():
+            configs.append({"articulated_contact_response": "propagation", "solve_mode": "colored"})
+        for settings in configs:
+            for closure in ("ball", "revolute", "fixed"):
+                with self.subTest(settings=settings, closure=closure):
+                    reference = run(closure, settings, 0.2, False)
+                    np.testing.assert_allclose(run(closure, settings, 0.2, True), reference, atol=2.0e-4)
+                    # The added inertia must matter, or a solve that ignored the factor would pass too.
+                    plain = run(closure, settings, 0.0, False)
+                    self.assertGreater(np.abs(plain - reference).max(), 5.0e-3)
+
+    def test_rejects_closures_without_provider_factor(self):
+        """Reject the closure solves that never read the provider's factor."""
+        model = _build_planar_linkage("ball", wp.quat_identity())[0].finalize(device=wp.get_device())
+        with (
+            self.assertRaisesRegex(ValueError, "sparse direct loop-closure"),
+            kernel_overrides({"response_provider": _Impulse(model), "closure_direct_factor": "sparse"}),
+        ):
+            SolverSteel(model)
 
     def test_provider_mark_awake(self):
         class SleepProvider:

@@ -16,8 +16,11 @@ internal extension point with a version-specific ABI and no cross-version compat
 - ``finish(solver, state_in, state_aug, control, contacts, dt)`` receives the same arguments after
   the velocity solve and before integration, and may read ``solver._v_out``.
 - All other solver, state and augmented arrays are borrowed, read-only and valid only during the call.
-- Requires fresh dense factors and no kinematic DOFs, loop closures, pre-elimination or subsequent
-  velocity passes.
+- Requires fresh dense factors and no kinematic DOFs, pre-elimination or subsequent velocity passes.
+- BALL, REVOLUTE and FIXED loop closures are constraint rows assembled after ``prepare``, so they are
+  solved with the provider's factor. The factor covers tree DOFs only: the DOFs of a loop joint have
+  entries in ``solver._v_hat`` and ``solver._v_out`` but none in ``solver._L_by_size``. Loop-closing
+  rods and the sparse direct closure solve are rejected.
 - For sleeping, implement ``mark_awake(solver, mask)`` to flag every articulation with an incoming
   load in a cleared ``int32`` array before island selection.
 - Propagation projects the new factor to body space instead of using tree inertia.

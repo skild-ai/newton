@@ -155,6 +155,15 @@ def _world_point(q: wp.array[wp.transform], body: int, point: wp.vec3):
 
 
 @wp.func
+def _surface_point(q: wp.array[wp.transform], body: int, point: wp.vec3, normal: wp.vec3, margin: float):
+    # Collision points are already local. Rotating only the margin avoids losing
+    # witness precision in a round trip through a distant world origin.
+    if body >= 0 and margin != 0.0:
+        normal = wp.quat_rotate_inv(wp.transform_get_rotation(q[body]), normal)
+    return point + margin * normal
+
+
+@wp.func
 def _local_point(q: wp.array[wp.transform], body: int, point: wp.vec3):
     result = point
     if body >= 0:
@@ -228,13 +237,12 @@ def _prepare(
     angular_friction_mode: wp.array[wp.int32],
     recovery_phi: wp.array[float],
     key_shift: int,
-    clean_from: wp.array[int],
+    extent: wp.array[int],
     frame: _PatchFrame,
     patches: FrictionPatches,
 ):
     c = wp.tid()
-    # Rows from clean_from on still hold the reset values below: only rows under a contact count are written.
-    if c >= count[0] and c >= clean_from[0]:
+    if c >= wp.max(count[0], extent[0]):
         return
     frame.indices[c] = c
     frame.keys[c] = wp.int64(0x7FFFFFFFFFFFFFFF)
@@ -284,6 +292,8 @@ def _prepare(
     frame.support_gap_limit[c] = wp.max(support_gap_limit, 0.0)
     frame.eligible[c] = int(eligible)
     frame.gap[c] = gap
+    surface_a = _surface_point(q, a, point0[c], n, -margin0[c])
+    surface_b = _surface_point(q, b, point1[c], n, margin1[c])
     flip = int(ka > kb)
     if flip != 0:
         t = a
@@ -302,8 +312,8 @@ def _prepare(
     frame.shape_a[c] = sa
     frame.shape_b[c] = sb
     frame.flipped[c] = flip
-    frame.surface_a[c] = _local_point(q, a, pb if flip != 0 else pa)
-    frame.surface_b[c] = _local_point(q, b, pa if flip != 0 else pb)
+    frame.surface_a[c] = surface_b if flip != 0 else surface_a
+    frame.surface_b[c] = surface_a if flip != 0 else surface_b
     frame.center[c] = 0.5 * (pa + pb)
     frame.normal[c] = n
     mu_a = float(0.0)
@@ -336,11 +346,6 @@ def _prepare(
     if b >= 0:
         r = wp.min(r, body_radius[b])
     frame.radius[c] = wp.max(r, 1.0e-4)
-
-
-@wp.kernel
-def _mark_clean_from(count: wp.array[int], clean_from: wp.array[int]):
-    clean_from[0] = count[0]
 
 
 @wp.func
@@ -701,6 +706,11 @@ _SUPPORT_EDGE_FRACTION = wp.constant(0.05)
 An empirical endpoint band: it sets which members give an anchor its transverse offset and height, while the axial
 position always comes from the footprint's extreme."""
 
+_TWIST_LEVER_RATIO = wp.constant(2.0)
+"""Largest distance from two carried anchors' midpoint, in units of their span, at which a new anchor takes their twist.
+
+Beyond it the new anchor carries its source's displacement alone, as in a one-anchor region."""
+
 _SHARE_TOLERANCE = wp.constant(1.0e-3)
 """Offset of a region's center of pressure from its anchors' midpoint, as a fraction of their span, below which the two
 anchors keep equal shares of the region's Coulomb budget."""
@@ -708,35 +718,6 @@ anchors keep equal shares of the region's Coulomb budget."""
 _CENTERING_TOLERANCE = wp.constant(1.0e-4)
 """Offset of an isotropic footprint's farthest pair from the centroid, relative to the region radius, beyond which its
 anchors are moved onto the line through the centroid."""
-
-
-@wp.kernel(enable_backward=False)
-def _list_flood_pairs(
-    capacity: int,
-    count: wp.array[int],
-    keys: wp.array[wp.int64],
-    min_contacts: int,
-    frozen_bodies: wp.array[int],
-    frame: _PatchFrame,
-    pair_list: wp.array[int],
-    pair_count: wp.array[int],
-):
-    """List the sorted body pairs with more than ``min_contacts`` contacts for :func:`_flood_regions`."""
-    start = wp.tid()
-    end = wp.min(count[0], capacity)
-    if start >= end or (start > 0 and keys[start - 1] == keys[start]):
-        return
-    key = keys[start]
-    if key == wp.int64(0x7FFFFFFFFFFFFFFF):
-        return
-    if start + min_contacts >= end or keys[start + min_contacts] != key:
-        return
-    # Frozen pairs carry their history in :func:`_carry_frozen_pairs` and flood only if the carry fails.
-    if _pair_frozen(frozen_bodies, frame, start) and frame.carry_failed[start] == 0:
-        return
-    index = wp.atomic_add(pair_count, 0, 1)
-    if index < pair_list.shape[0]:
-        pair_list[index] = start
 
 
 @wp.kernel(enable_backward=False)
@@ -760,7 +741,7 @@ def _flood_regions(
     order: owners, region links and each region's first friction location match the
     serial flood exactly. The same holds for each region's member list, collected right
     after its flood. A fixed grid of warps strides over the pairs listed by
-    :func:`_list_flood_pairs`, so the launch does not scale with contact capacity.
+    :func:`_mark_pairs`, so the launch does not scale with contact capacity.
     CUDA only; ``_build`` floods the other pairs, and all pairs on the CPU.
     """
     tile, _lane = wp.tid()
@@ -847,10 +828,83 @@ def _span_over_mean_radius(
     return length / radius
 
 
+@wp.kernel(enable_backward=False)
+def _list_flood_pairs(
+    capacity: int,
+    count: wp.array[int],
+    keys: wp.array[wp.int64],
+    min_contacts: int,
+    frozen_bodies: wp.array[int],
+    frame: _PatchFrame,
+    pair_list: wp.array[int],
+    pair_count: wp.array[int],
+):
+    """List the sorted body pairs with more than ``min_contacts`` contacts for :func:`_flood_regions`."""
+    start = wp.tid()
+    end = wp.min(count[0], capacity)
+    if start >= end or (start > 0 and keys[start - 1] == keys[start]):
+        return
+    key = keys[start]
+    if key == wp.int64(0x7FFFFFFFFFFFFFFF):
+        return
+    if start + min_contacts >= end or keys[start + min_contacts] != key:
+        return
+    # Frozen pairs carry their history in :func:`_carry_frozen_pairs` and flood only if the carry fails.
+    if _pair_frozen(frozen_bodies, frame, start) and frame.carry_failed[start] == 0:
+        return
+    index = wp.atomic_add(pair_count, 0, 1)
+    if index < pair_list.shape[0]:
+        pair_list[index] = start
+
+
+@wp.kernel(enable_backward=False)
+def _mark_pairs(
+    count: wp.array[int],
+    frozen_bodies: wp.array[int],
+    frame: _PatchFrame,
+    pair_end: wp.array[int],
+    min_contacts: int,
+    flood_pairs: wp.array[int],
+    flood_count: wp.array[int],
+):
+    """Flag the sorted contacts that start a body pair :func:`_build` must grow.
+
+    Also list the flagged pairs with more than ``min_contacts`` contacts for :func:`_flood_regions`.
+    """
+    start = wp.tid()
+    end = wp.min(count[0], frame.center.shape[0])
+    first = int(0)
+    if start < end and (start == 0 or frame.keys[start - 1] != frame.keys[start]):
+        key = frame.keys[start]
+        if key != wp.int64(0x7FFFFFFFFFFFFFFF):
+            # Frozen pairs carry their history in :func:`_carry_frozen_pairs`.
+            if not _pair_frozen(frozen_bodies, frame, start) or frame.carry_failed[start] != 0:
+                first = 1
+                if start + min_contacts < end and frame.keys[start + min_contacts] == key:
+                    index = wp.atomic_add(flood_count, 0, 1)
+                    if index < flood_pairs.shape[0]:
+                        flood_pairs[index] = start
+    pair_end[start] = first
+
+
+@wp.kernel(enable_backward=False)
+def _list_pairs(pair_end: wp.array[int], pair_start: wp.array[int]):
+    """Store each flagged pair start at its rank in the inclusive scan of the flags."""
+    i = wp.tid()
+    rank = pair_end[i]
+    if rank != wp.where(i > 0, pair_end[i - 1], 0):
+        pair_start[rank - 1] = i
+
+
 # Capped at the register count of the single-path kernel: the device-flood branch
 # otherwise raises it from 96 to 120, and the lost occupancy costs more than the
 # branch saves when a batch of small worlds floods every pair here.
-@wp.kernel(enable_backward=False, cuda_max_registers=96)
+@wp.kernel(
+    enable_backward=False,
+    cuda_max_registers=96,
+    module="unique",
+    module_options=WARP_DETERMINISM_OFF,
+)
 def _build(
     count: wp.array[int],
     q: wp.array[wp.transform],
@@ -859,35 +913,48 @@ def _build(
     split_bodies: wp.array[int],
     shape_transform: wp.array[wp.transform],
     shape_radius: wp.array[float],
-    frozen_bodies: wp.array[int],
     frame: _PatchFrame,
     prev: _PatchFrame,
     patches: FrictionPatches,
     flooded: int,
     contact_surface_velocity: wp.array[wp.vec3],
     dt: float,
+    pair_end: wp.array[int],
+    pair_start: wp.array[int],
+    warps: int,
+    frozen_bodies: wp.array[int],
 ):
-    """One thread per sorted body pair; writes disjoint current/previous records.
-
+    """One thread per sorted body pair listed by :func:`_list_pairs`; writes disjoint current/previous records.
+    Consecutive pairs share a warp, as few as spread them over ``warps`` warps: each pair grows serially,
+    so a few large pairs get a warp each, and many pairs still fill whole warps.
     Frozen pairs carried by :func:`_carry_frozen_pairs` are skipped.
-
     With ``flooded``, pairs with more than ``_FLOOD_MIN_CONTACTS`` contacts, including frozen pairs whose carry
     failed, were grown by :func:`_flood_regions`; their seeds own themselves and each region's first location,
     member range and farthest member are stored. Other pairs flood here.
     """
-    start = wp.tid()
     end = wp.min(count[0], frame.center.shape[0])
-    if start >= end or (start > 0 and frame.keys[start - 1] == frame.keys[start]):
-        return
+    start = wp.tid()
+    if pair_end:
+        tid = start
+        pairs = pair_end[pair_end.shape[0] - 1]
+        per_warp = wp.clamp((pairs + warps - 1) // warps, 1, 32)
+        lane = tid % 32
+        pair = tid // 32 * per_warp + lane
+        if lane >= per_warp or pair >= pairs:
+            return
+        start = pair_start[pair]
+    else:
+        if start >= end or (start > 0 and frame.keys[start - 1] == frame.keys[start]):
+            return
+        key = frame.keys[start]
+        if key == wp.int64(0x7FFFFFFFFFFFFFFF):
+            return
+        if _pair_frozen(frozen_bodies, frame, start) and frame.carry_failed[start] == 0:
+            return
     key = frame.keys[start]
-    if key == wp.int64(0x7FFFFFFFFFFFFFFF):
-        return
-    if _pair_frozen(frozen_bodies, frame, start) and frame.carry_failed[start] == 0:
-        return
     stop = start + 1
     while stop < end and frame.keys[stop] == key:
         stop += 1
-
     # Binary search the previous pair, avoiding a scan over other worlds/pairs.
     lo = int(0)
     hi = prev.valid.shape[0]
@@ -909,7 +976,6 @@ def _build(
             prev.members[prev_anchor_stop] = p
             prev_anchor_stop += 1
         prev_stop += 1
-
     member_stop = start
     remaining = stop - start
     pair_flooded = int(0)
@@ -1276,7 +1342,12 @@ def _build(
                 if not (wp.length_sq(tangent_delta) <= 0.01 * r * r):
                     continue
                 connected = _geometry_adjacent(
-                    prev.shape_a[p], prev.shape_b[p], frame.shape_a[c], frame.shape_b[c], shape_transform, shape_radius
+                    prev.shape_a[p],
+                    prev.shape_b[p],
+                    frame.shape_a[c],
+                    frame.shape_b[c],
+                    shape_transform,
+                    shape_radius,
                 )
                 if not connected:
                     for k in range(member_start, member_stop):
@@ -1317,7 +1388,8 @@ def _build(
                         if a >= 0:
                             other_normal = wp.transform_vector(q[a], other_normal)
                         other_gap = wp.dot(
-                            _world_point(q, a, prev.surface_a[partner]) - _world_point(q, b, prev.surface_b[partner]), n
+                            _world_point(q, a, prev.surface_a[partner]) - _world_point(q, b, prev.surface_b[partner]),
+                            n,
                         )
                         if (
                             wp.dot(other_normal, n) < 0.995
@@ -1331,7 +1403,12 @@ def _build(
                         span = other_center - old_center
                         span -= n * wp.dot(span, n)
                         span_sq = wp.length_sq(span)
-                        if span_sq > 1.0e-8 * r * r:
+                        lever = pa - 0.5 * (old_center + other_center)
+                        lever -= n * wp.dot(lever, n)
+                        # The twist scales the samples' difference by lever / span. Far beyond a short span it
+                        # turns roundoff into slip: two samples 20 um apart put a 1 mm error on a point 94 mm away.
+                        reach_sq = _TWIST_LEVER_RATIO * _TWIST_LEVER_RATIO * span_sq
+                        if span_sq > 1.0e-8 * r * r and wp.length_sq(lever) <= reach_sq:
                             frame.partner[c] = partner
                             other_error = _carried_displacement(q, prev, partner, n)
                             spin = wp.dot(other_error - error, wp.cross(n, span)) / span_sq
@@ -1497,11 +1574,12 @@ def _carry_frozen_pairs(
 
 @wp.kernel(enable_backward=False)
 def _store_history(
+    count: wp.array[int],
     q: wp.array[wp.transform],
     frame: _PatchFrame,
     prev: _PatchFrame,
     previous_q: wp.array[wp.transform],
-    count: wp.array[wp.int32],
+    extent: wp.array[int],
 ):
     """Carry contact history and input poses, independent of solver velocity passes.
 
@@ -1513,17 +1591,21 @@ def _store_history(
         previous_q[c] = q[c]
     if c >= frame.valid.shape[0]:
         return
+    # Clear the sorted lookup and validity up to the last stored contacts, but carry payload only for live ones.
     if c >= count[0]:
+        if c >= extent[0]:
+            return
         if prev.keys[c] != wp.int64(0x7FFFFFFFFFFFFFFF):
             prev.keys[c] = wp.int64(0x7FFFFFFFFFFFFFFF)
         if prev.valid[c] != 0:
             prev.valid[c] = 0
         return
+    prev.keys[c] = frame.keys[c]
+    prev.indices[c] = frame.indices[c]
+    prev.valid[c] = frame.valid[c]
     normal = frame.normal[c]
     if frame.valid[c] != 0 and frame.body_a[c] >= 0:
         normal = wp.transform_vector(wp.transform_inverse(q[frame.body_a[c]]), normal)
-    prev.keys[c] = frame.keys[c]
-    prev.indices[c] = frame.indices[c]
     prev.normal[c] = normal
     prev.displacement[c] = frame.displacement[c]
     prev.mu[c] = frame.mu[c]
@@ -1536,7 +1618,6 @@ def _store_history(
     prev.anchor_b[c] = frame.anchor_b[c]
     prev.surface_a[c] = frame.surface_a[c]
     prev.surface_b[c] = frame.surface_b[c]
-    prev.valid[c] = frame.valid[c]
     prev.tangent_impulse[c] = frame.tangent_impulse[c]
 
 
@@ -1798,6 +1879,11 @@ def _fill_int64_sentinel(arr: wp.array[wp.int64], start: int, end: int):
         arr[i] = wp.int64(0x7FFFFFFFFFFFFFFF)
 
 
+@wp.kernel(enable_backward=False)
+def _record_extent(count: wp.array[int], capacity: int, extent: wp.array[int]):
+    extent[0] = wp.clamp(count[0], 0, capacity)
+
+
 class _FrictionPatchState:
     """Own preallocated patch frames; never read device counters on the host unless VMM growth is active."""
 
@@ -1814,6 +1900,7 @@ class _FrictionPatchState:
         virtual_memory: bool = False,
         initial_capacity: int | None = None,
         world_count: int = 1,
+        pack_pairs: bool = False,
     ):
         self.view = FrictionPatches()
         self.view.enabled = int(enabled)
@@ -1860,7 +1947,7 @@ class _FrictionPatchState:
         self.view.point_b = wp.zeros(n, dtype=wp.vec3, device=device)
         if not enabled:
             return
-        self._init_common_state(model, capacity, device)
+        self._init_common_state(model, capacity, device, pack_pairs)
         self.current = self._frame(capacity, device)
         # The previous frame holds the carried history and the two fields _build and _check_frozen_carry use as
         # scratch on it; the rest only the current frame builds and reads.
@@ -1877,10 +1964,8 @@ class _FrictionPatchState:
         pair_capacity = capacity // (_FLOOD_MIN_CONTACTS + 1) + 1
         self._flood_pair_list = wp.zeros(pair_capacity, dtype=int, device=device)
         self._flood_tiles = min(pair_capacity, 1024)
-        # Every row is reset by the first build; later builds reset only rows a contact count reached.
-        self._clean_from = wp.full(1, capacity, dtype=int, device=device)
 
-    def _init_common_state(self, model, capacity, device):
+    def _init_common_state(self, model, capacity, device, pack_pairs=False):
         self.body_world = model.body_world
         self.body_radius = wp.zeros(model.body_count, dtype=float, device=device)
         self._refresh_body_radius(model)
@@ -1890,7 +1975,26 @@ class _FrictionPatchState:
         # [record-count high water, records dropped past the table (cumulative)]
         self._history_status = wp.zeros(2, dtype=int, device=device)
         self.previous_q = wp.zeros(model.body_count, dtype=wp.transform, device=device)
+        # How far each frame's per-contact entries may differ from their cleared values.
+        self._current_extent = wp.full(1, capacity, dtype=int, device=device)
+        self._previous_extent = wp.full(1, capacity, dtype=int, device=device)
         self._flood_pair_count = wp.zeros(1, dtype=int, device=device)
+        self._pack_pairs = pack_pairs
+        self._pair_end = self._pair_start = None
+        self._build_warps = 0
+        if pack_pairs:
+            # Body pair starts in sorted order, so ``_build`` launches no idle warps between pairs.
+            self._pair_end = wp.zeros(capacity, dtype=int, device=device)
+            self._pair_start = wp.zeros(capacity, dtype=int, device=device)
+            self._pair_scan = {}
+            if device.is_cuda and hasattr(wp.utils, "array_scan_temp_storage_size"):
+                size = wp.utils.array_scan_temp_storage_size(capacity, int, device)
+                self._pair_scan["temp_storage"] = wp.empty(size, dtype=wp.uint8, device=device)
+            # A warp for each multiprocessor scheduler before ``_build`` packs several pairs per warp,
+            # within whole warps that cover one thread per contact.
+            launched_warps = (max(capacity, 1) + 31) // 32
+            self._build_warps = min(4 * device.sm_count, launched_warps) if device.is_cuda else launched_warps
+            self._build_threads = 32 * launched_warps
         self._no_frozen_bodies = wp.zeros(0, dtype=int, device=device)
         self._no_body_com = wp.zeros(0, dtype=wp.vec3, device=device)
         self._split_bodies = self._contact_held_bodies(model, device)
@@ -2005,7 +2109,6 @@ class _FrictionPatchState:
             raw_init = max(block, min(capacity // 2, 128 * self._vmm_world_count))
         init_cap = min(capacity, ((raw_init + block - 1) // block) * block)
         self.ensure_capacity(init_cap)
-        self._clean_from = wp.full(1, self._active_capacity, dtype=int, device=device)
 
     def ensure_capacity(self, needed: int, *, consumer_streams=()) -> int:
         if not self._vmm_enabled or self._vmm_group is None:
@@ -2046,6 +2149,8 @@ class _FrictionPatchState:
             inputs=[self.current.keys, 0, target * 2],
             device=self._device,
         )
+        self._current_extent.fill_(target)
+        self._previous_extent.fill_(target)
         self._active_capacity = target
         self._flood_tiles = min(target // (_FLOOD_MIN_CONTACTS + 1) + 1, 1024)
         self._vmm_generation = getattr(self, "_vmm_generation", 0) + 1
@@ -2245,17 +2350,19 @@ class _FrictionPatchState:
                 angular_mu[0] if angular_mu is not None else model.shape_gap,
                 angular_mu[1] if angular_mu is not None else model.shape_gap,
                 angular_mu[2] if angular_mu is not None else self._no_route_bodies,
-                angular_mu[3] if angular_mu is not None else model.shape_material_friction_mode,
+                angular_mu[3]
+                if angular_mu is not None and len(angular_mu) == 4
+                else model.shape_material_friction_mode,
                 recovery_phi,
                 self._key_shift,
-                self._clean_from,
+                self._current_extent,
                 self.current,
                 self.view,
             ],
             device=model.device,
             record_tape=record_tape,
         )
-        wp.launch(_mark_clean_from, dim=1, inputs=[cc, self._clean_from], device=model.device)
+        wp.launch(_record_extent, dim=1, inputs=[cc, cap, self._current_extent], device=model.device)
         wp.utils.radix_sort_pairs(self.current.keys, self.current.indices, cap, 0, self._sort_end_bit)
         if frozen_bodies is not None:
             wp.launch(
@@ -2275,7 +2382,24 @@ class _FrictionPatchState:
         # The warp-per-pair flood matches the serial one exactly; the switch exists so
         # tests can compare them.
         flooded = model.device.is_cuda and getattr(self, "device_flood", True)
-        if flooded:
+        if self._pack_pairs:
+            self._flood_pair_count.zero_()
+            wp.launch(
+                _mark_pairs,
+                dim=cap,
+                inputs=[
+                    cc,
+                    frozen_bodies if frozen_bodies is not None else self._no_frozen_bodies,
+                    self.current,
+                    self._pair_end,
+                    _FLOOD_MIN_CONTACTS,
+                    self._flood_pair_list,
+                    self._flood_pair_count,
+                ],
+                device=model.device,
+                record_tape=record_tape,
+            )
+        elif flooded:
             self._flood_pair_count.zero_()
             wp.launch(
                 _list_flood_pairs,
@@ -2293,6 +2417,7 @@ class _FrictionPatchState:
                 device=model.device,
                 record_tape=record_tape,
             )
+        if flooded:
             wp.launch_tiled(
                 _flood_regions,
                 dim=[self._flood_tiles],
@@ -2315,9 +2440,18 @@ class _FrictionPatchState:
         body_com = getattr(model, "body_com", None)
         if body_com is None:
             body_com = self._no_body_com
+        if self._pack_pairs:
+            wp.utils.array_scan(self._pair_end, self._pair_end, inclusive=True, **self._pair_scan)
+            wp.launch(
+                _list_pairs,
+                dim=cap,
+                inputs=[self._pair_end, self._pair_start],
+                device=model.device,
+                record_tape=record_tape,
+            )
         wp.launch(
             _build,
-            dim=cap,
+            dim=self._build_threads if self._pack_pairs else cap,
             inputs=[
                 cc,
                 state.body_q,
@@ -2326,14 +2460,18 @@ class _FrictionPatchState:
                 self._split_bodies,
                 model.shape_transform,
                 model.shape_collision_radius,
-                frozen_bodies if frozen_bodies is not None else self._no_frozen_bodies,
                 self.current,
                 self.previous,
                 self.view,
                 int(flooded),
                 contacts.rigid_contact_surface_velocity,
                 dt,
+                self._pair_end,
+                self._pair_start,
+                self._build_warps,
+                frozen_bodies if frozen_bodies is not None else self._no_frozen_bodies,
             ],
+            block_dim=32 if self._pack_pairs else 256,
             device=model.device,
             record_tape=record_tape,
         )
@@ -2362,6 +2500,7 @@ class _FrictionPatchState:
         frame, q = buffers
         if restore:
             self._copy_history(frame, q, self.previous, self.previous_q)
+            self._previous_extent.fill_(self.capacity)
         else:
             self._copy_history(self.previous, self.previous_q, frame, q)
 
@@ -2379,6 +2518,7 @@ class _FrictionPatchState:
             return
         frame, q = self._history_snapshot
         self._copy_history(frame, q, self.previous, self.previous_q)
+        self._previous_extent.fill_(self.capacity)
 
     def _copy_history(self, src, src_q, dst, dst_q):
         wp.launch(
@@ -2444,7 +2584,13 @@ class _FrictionPatchState:
         wp.launch(
             _store_history,
             dim=max(self._active_capacity, self.previous_q.shape[0]),
-            inputs=[state.body_q, self.current, self.previous, self.previous_q, count],
+            inputs=[count, state.body_q, self.current, self.previous, self.previous_q, self._previous_extent],
+            device=state.body_q.device,
+        )
+        wp.launch(
+            _record_extent,
+            dim=1,
+            inputs=[count, self._active_capacity, self._previous_extent],
             device=state.body_q.device,
         )
 
@@ -2543,6 +2689,16 @@ def coupled_patch_partner(parents: wp.array2d[int], mu: wp.array2d[float], world
             return row
         row = parents[world, row]
     return int(-1)
+
+
+@wp.func
+def mf_anchor_reversed(dof_a: wp.array2d[int], dof_b: wp.array2d[int], world: int, row: int, other: int):
+    """Whether free-body row ``other`` lists its two bodies in the opposite order of ``row`` (the same pair).
+
+    Both anchors of a patch join the same two bodies, but each takes its contact's shape order: when one body has
+    several shapes and the other body's shape index lies between them, the anchors' orders differ.
+    """
+    return dof_a[world, other] != dof_a[world, row] or dof_b[world, other] != dof_b[world, row]
 
 
 @wp.kernel(enable_backward=False)

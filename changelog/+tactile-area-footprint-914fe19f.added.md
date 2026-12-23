@@ -1,0 +1,1 @@
+Add an opt-in `footprint="area"` to `SensorHydroelasticTactile` that spreads each hydroelastic contact face over the pixels its penetrating part covers, with each pixel's force centroid, so pressure images stay smooth and conservative at pixels finer than the SDF voxels, and faces across the image edge split exactly between the image and `outside_force`.

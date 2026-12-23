@@ -44,6 +44,7 @@ from ...sim.contacts import GENERATION_SENTINEL as _GENERATION_SENTINEL
 from ...sim.graph_coloring import color_graph, plot_graph
 from ...utils import topological_sort
 from ...utils.benchmark import event_scope
+from ...utils.deprecation import warn_deprecation
 from ...utils.import_utils import string_to_warp
 from ..coupled.interface import CouplingEndpointKind, CouplingInterface
 from ..solver import SolverBase
@@ -166,6 +167,11 @@ logger = logging.getLogger(__name__)
 
 AttributeAssignment = Model.AttributeAssignment
 AttributeFrequency = Model.AttributeFrequency
+
+
+def _equality_constraint_count(model: Model) -> int:
+    """Number of MuJoCo equality rows; models that never registered them have none."""
+    return int(getattr(getattr(model, "mujoco", None), "equality_constraint_count", 0) or 0)
 
 
 def _unique_name(label: str, used: set[str]) -> str:
@@ -445,6 +451,28 @@ def _mujoco_accepted_inertia(inertia: np.ndarray) -> np.ndarray:
         # Adding s to every moment shrinks C - A - B by s. The extra eps * C covers MuJoCo's rounding.
         return inertia + (excess + rounding) * np.eye(3)
     return inertia
+
+
+def _has_mass_and_inertia(
+    body_mass: np.ndarray, body_inertia: np.ndarray, world_count: int, template_bodies: int
+) -> np.ndarray:
+    """Whether each world's template body has a mass and a positive definite inertia, shape (worlds, bodies)."""
+    n = world_count * template_bodies
+    mass = body_mass[:n].reshape(world_count, template_bodies)
+    inertia = body_inertia[:n].reshape(world_count, template_bodies, 3, 3)
+    has_mass = mass > FLOAT64_EPS
+    positive = np.zeros_like(has_mass)
+    # Only massive bodies' inertias matter, and replicated worlds share them: reuse world 0's check where they match.
+    shared = has_mass & np.all(inertia == inertia[:1], axis=(2, 3))
+    columns = np.flatnonzero(shared.any(axis=0))
+    if columns.size:
+        template = np.zeros(template_bodies, dtype=bool)
+        template[columns] = np.linalg.eigvalsh(inertia[0, columns]).min(axis=1) > FLOAT64_EPS
+        positive[shared] = np.broadcast_to(template, positive.shape)[shared]
+    own = has_mass & ~shared
+    if own.any():
+        positive[own] = np.linalg.eigvalsh(inertia[own]).min(axis=1) > FLOAT64_EPS
+    return positive
 
 
 # MuJoCo Warp model fields allocated with one entry per world (instead of a
@@ -4967,7 +4995,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         deterministic: wp.DeterministicMode | None = None,
         strict_capacity: bool = False,
         kinematic_switchable_roots: bool = True,
-        kinematic_root_mode: Literal["weld", "mocap"] = "weld",
+        kinematic_root_mode: Literal["weld", "mocap"] | None = None,
         run_qacc_smooth: bool = False,
     ):
         """
@@ -5097,7 +5125,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 have no weld and stay kinematic.
             kinematic_root_mode: How kinematic roots that are not fixed to the world are exported.
 
-                - ``"weld"`` (default): a kinematic root keeps its MuJoCo degrees of freedom and a
+                - ``"weld"`` (used when omitted): a kinematic root keeps its MuJoCo degrees of freedom and a
                   weld holds it, so it can become dynamic at runtime and everything attached to it
                   sees its velocity. A root without mass or inertia is a MuJoCo mocap body instead,
                   whose velocity MuJoCo does not see.
@@ -5111,6 +5139,16 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                   movable joints below it, if a loop joint, equality constraint, mimic relationship,
                   tendon or relative site actuator involves it, or if its joint has an imported
                   ``springdamper``. See :ref:`mujoco-kinematic-root-mode`.
+
+                .. deprecated:: 1.10
+                    Omitting the argument is deprecated for a model with kinematic roots that
+                    ``"mocap"`` changes: roots with mass, which it exports without a weld, so they push
+                    or lift bodies only by penetrating them, cannot be switched to dynamic at runtime,
+                    and lose joint targets and joint actuators on their joint, and, unless contacts are
+                    disabled, massless roots with colliding shapes, whose contacts it gives the root's
+                    velocity. The default will change to ``"mocap"``; pass ``"weld"`` to keep the
+                    current behavior, which roots that push or lift, such as moving platforms, need.
+                    See :ref:`mujoco-kinematic-root-mode`.
             run_qacc_smooth: If ``False`` (default), MuJoCo Warp starts its Newton solver from the
                 previous step's acceleration and skips the unconstrained acceleration ``qacc_smooth``
                 and the factorization of the inertia matrix, which makes the step faster. Both are
@@ -5133,9 +5171,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         super().__init__(model)
         self._raise_if_kinematic_particles()
         self._kinematic_switchable_roots = kinematic_switchable_roots
-        if kinematic_root_mode not in ("weld", "mocap"):
+        if kinematic_root_mode not in (None, "weld", "mocap"):
             raise ValueError(f"kinematic_root_mode must be 'weld' or 'mocap', got {kinematic_root_mode!r}.")
-        self._kinematic_root_mode = kinematic_root_mode
+        self._kinematic_root_mode = kinematic_root_mode or "weld"
+        self._kinematic_root_mode_omitted = kinematic_root_mode is None
+        self._mocap_default_welded_roots = 0
+        self._mocap_default_mocap_roots = 0
         if use_speculative_contacts and use_mujoco_contacts:
             raise ValueError("use_speculative_contacts=True requires Newton contacts on the MuJoCo Warp backend.")
         self._use_speculative_contacts = use_speculative_contacts
@@ -5572,6 +5613,21 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             self._contact_unlimited_solref = wp.zeros(map_size, dtype=wp.vec2, device=self.device)
             if not use_mujoco_cpu:
                 self._init_hydroelastic_patch_response(map_size)
+        if self._kinematic_root_mode_omitted:
+            # The roots the coming "mocap" default changes: roots with mass that lose their weld and, with contacts,
+            # mocap roots whose contacts it gives the root's velocity.
+            changed = self._mocap_default_welded_roots + (0 if disable_contacts else self._mocap_default_mocap_roots)
+            if changed:
+                warn_deprecation(
+                    f"SolverMuJoCo was created without kinematic_root_mode, which is deprecated in Newton 1.10: the "
+                    f"default will change from 'weld' to 'mocap', which changes {changed} kinematic root(s) per world in "
+                    "this model. 'mocap' exports kinematic roots with mass as MuJoCo mocap bodies without welds: "
+                    "such a root pushes or lifts bodies only by penetrating them, switching it to dynamic at runtime "
+                    "raises ValueError, and joint targets and joint actuators on its joint are not created. It also "
+                    "gives the contacts of mocap roots their velocity. Pass kinematic_root_mode='weld' to keep the "
+                    "current behavior, which roots that push or lift, such as moving platforms, need, or 'mocap' to "
+                    "adopt the new default; see 'Kinematic root mode' in the SolverMuJoCo documentation."
+                )
         if kinematic_root_mode == "mocap" and not disable_contacts and np.any(self._kinematic_mocap_root_bodies):
             # MuJoCo holds no velocity for a mocap body; contact friction takes it from this twist.
             self._mocap_twist = wp.zeros(
@@ -8682,7 +8738,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             selected_shapes = np.arange(model.shape_count, dtype=np.int32)
             selected_bodies = np.arange(model.body_count, dtype=np.int32)
             selected_joints = np.arange(model.joint_count, dtype=np.int32)
-            selected_constraints = np.arange(model.mujoco.equality_constraint_count, dtype=np.int32)
+            selected_constraints = np.arange(_equality_constraint_count(model), dtype=np.int32)
             selected_particles = np.arange(len(particle_world))
 
         selected_joint_mimics = np.asarray(
@@ -9586,12 +9642,16 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         def any_world(mask: np.ndarray) -> np.ndarray:
             return mask[: template_bodies * model.world_count].reshape(model.world_count, -1).any(axis=0)
 
+        # The inertia update kernel decomposes every body's inertia, massless ones included.
+        if not np.isfinite(body_inertia).all():
+            non_finite = np.flatnonzero(~np.isfinite(body_inertia).all(axis=(1, 2)))
+            raise ValueError(f"Bodies {non_finite.tolist()} have a non-finite inertia.")
+
         # MuJoCo rejects movable bodies without mass and inertia, unless a body
         # welded to them has both. Such a massless body can never be dynamic,
         # so a massless kinematic root is driven like a fixed root: as a mocap
         # body without DOFs.
-        has_mass = (body_mass > FLOAT64_EPS) & (np.linalg.eigvalsh(body_inertia).min(axis=1) > FLOAT64_EPS)
-        has_mass = has_mass[: template_bodies * model.world_count].reshape(model.world_count, -1)
+        has_mass = _has_mass_and_inertia(body_mass, body_inertia, model.world_count, template_bodies)
         weld_group = np.arange(template_bodies)
         for j in joint_order:
             parent = int(joint_parent[j])
@@ -9606,7 +9666,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         # Only contact friction gets a mocap root's velocity, so "mocap" skips roots that a joint, constraint,
         # tendon or actuator couples to another body.
         mocap_mode_root = ~any_world((body_flags & int(BodyFlags.KINEMATIC)) == 0)
-        if self._kinematic_root_mode == "weld":
+        if self._kinematic_root_mode == "weld" and not self._kinematic_root_mode_omitted:
             mocap_mode_root[:] = False
         if mocap_mode_root.any():
             coupled = np.zeros(template_bodies, dtype=bool)
@@ -9615,9 +9675,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 bodies = np.asarray(bodies, dtype=np.int64).ravel()
                 coupled[bodies[bodies >= 0] % template_bodies] = True
 
+            def valid(indices, count):
+                # The export warns about and skips invalid references.
+                indices = np.asarray(indices, dtype=np.int64).ravel()
+                return indices[(indices >= 0) & (indices < count)]
+
             def couple_joints(joints):
-                joints = np.asarray(joints, dtype=np.int64).ravel()
-                couple(joint_child[joints[joints >= 0]])
+                couple(joint_child[valid(joints, len(joint_child))])
 
             couple(joint_parent[joints_loop])
             couple(joint_child[joints_loop])
@@ -9635,15 +9699,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             for name in ("tendon_wrap_shape", "tendon_wrap_sidesite"):
                 wrap_shape = get_custom_attribute(name)
                 if wrap_shape is not None:
-                    couple(shape_body[wrap_shape[wrap_shape >= 0]])
+                    couple(shape_body[valid(wrap_shape, len(shape_body))])
             trnid, trntype = get_custom_attribute("actuator_trnid"), get_custom_attribute("actuator_trntype")
             if trnid is not None and trntype is not None:
                 # A site actuator measured against a second site couples the bodies of both.
                 relative = np.isin(trntype, (int(self.TrnType.SITE), int(self.TrnType.SLIDERCRANK))) & (
                     trnid[:, 1] >= 0
                 )
-                sites = trnid[relative].ravel()
-                couple(shape_body[sites[sites >= 0]])
+                couple(shape_body[valid(trnid[relative], len(shape_body))])
                 if relative.any():
                     # USD rows name their site by label instead.
                     labels = getattr(mujoco_attrs, "actuator_target_label", None) or ()
@@ -9662,6 +9725,25 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 ):
                     coupled[parent % template_bodies] = True
             mocap_mode_root &= ~coupled
+        if self._kinematic_root_mode == "weld":
+            # Movable kinematic roots: "mocap" exports those with mass without a weld, and gives the contacts of the
+            # massless ones, mocap bodies in either mode, the root's velocity. A massless root changes only if it, or
+            # a body fixed to it, has a colliding shape.
+            movable_roots = {
+                int(joint_child[j]) % template_bodies
+                for j in joints_with_bodies
+                if int(joint_parent[j]) == -1 and joint_dof_dim[j][0] + joint_dof_dim[j][1] > 0
+            }
+            massless = {b for b in movable_roots if body_kinematic[b] and body_massless[b]}
+            colliding_body = model.shape_body.numpy()[(shape_flags & int(ShapeFlags.COLLIDE_SHAPES)) != 0]
+            colliding_body = colliding_body[
+                (colliding_body >= 0) & (colliding_body < template_bodies * model.world_count)
+            ]
+            group_collides = np.zeros(template_bodies, dtype=bool)
+            group_collides[weld_group[colliding_body % template_bodies]] = True
+            self._mocap_default_welded_roots = sum(bool(mocap_mode_root[b]) for b in movable_roots - massless)
+            self._mocap_default_mocap_roots = sum(bool(group_collides[weld_group[b]]) for b in massless)
+            mocap_mode_root[:] = False
         kinematic_mocap_root_joints = []
         for j in joints_with_bodies:
             parent = int(joint_parent[j])
@@ -10934,7 +11016,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             # Create mjc_eq_to_newton_eq: MuJoCo[world, eq] -> Newton equality constraint
             # selected_constraints[idx] is the Newton template constraint index
             neq = self.mj_model.neq
-            eq_constraints_per_world = model.mujoco.equality_constraint_count // model.world_count
+            eq_constraints_per_world = _equality_constraint_count(model) // model.world_count
             world_offsets = np.arange(nworld, dtype=np.int32)
             mjc_eq_to_newton_eq_np = np.full((nworld, neq), -1, dtype=np.int32)
             mjc_eq_to_newton_jnt_np = np.full((nworld, neq), -1, dtype=np.int32)
@@ -12253,6 +12335,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
         model = self.model
         launch_args = {"dim": self.mjc_eq_to_newton_eq.shape, "device": model.device}
+        # Models built without registering MuJoCo attributes have no ``mujoco`` namespace;
+        # loop-joint connects then map no MuJoCo equality to a Newton row, so the kernels never read them.
+        mujoco_attrs = getattr(model, "mujoco", None)
+        eq_type = getattr(mujoco_attrs, "equality_constraint_type", None)
 
         if update_anchor_rel_xform_at_ref_pose:
             ref_q = SolverMuJoCo._build_ref_q(model, self._notify_ref_q)
@@ -12261,9 +12347,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 inputs=[
                     self.mjc_eq_to_newton_eq,
                     self.mjc_eq_to_newton_jnt,
-                    model.mujoco.equality_constraint_type,
-                    model.mujoco.equality_constraint_body1,
-                    model.mujoco.equality_constraint_body2,
+                    eq_type,
+                    getattr(mujoco_attrs, "equality_constraint_body1", None),
+                    getattr(mujoco_attrs, "equality_constraint_body2", None),
                     self._body_tree_joint,
                     model.joint_type,
                     model.joint_parent,
@@ -12287,7 +12373,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             inputs=[
                 self.mjc_eq_to_newton_eq,
                 self.mjc_eq_to_newton_jnt,
-                model.mujoco.equality_constraint_type,
+                eq_type,
                 self.jnt_connect_hinge_side,
                 model.joint_X_p,
                 model.joint_axis,
@@ -12739,7 +12825,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             that were projected to loop joints during import.
             Generic loop closures synthesized directly from loop joints are updated
             by the joint-connect path."""
-        if self.model.mujoco.equality_constraint_count == 0:
+        if _equality_constraint_count(self.model) == 0:
             return
 
         neq = self.mj_model.neq
@@ -13162,18 +13248,19 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
         body_world = model.body_world.numpy()
         joint_world = model.joint_world.numpy()
-        # finalize() materializes this as an empty array at zero rows; guard on the count anyway
-        # so models assembled without the standard pipeline still work.
+        # Models built without registering MuJoCo attributes have no ``mujoco`` namespace;
+        # with it, finalize() publishes zero-length equality arrays, so guard on the count.
+        mujoco_attrs = getattr(model, "mujoco", None)
         eq_constraint_world = (
-            model.mujoco.equality_constraint_world.numpy()
-            if model.mujoco.equality_constraint_count > 0
+            mujoco_attrs.equality_constraint_world.numpy()
+            if _equality_constraint_count(model) > 0
             else np.empty(0, dtype=np.int32)
         )
         # Pair rows mark world ownership the same way (``-1`` is global), and only
         # global or template rows are compiled, so rows owned by a single world
         # would be silently dropped for every other world.
         pair_count = model.custom_frequency_counts.get("mujoco:pair", 0)
-        pair_world = model.mujoco.pair_world.numpy() if pair_count > 0 else np.empty(0, dtype=np.int32)
+        pair_world = mujoco_attrs.pair_world.numpy() if pair_count > 0 else np.empty(0, dtype=np.int32)
 
         # --- Check global world restrictions (always, regardless of world_count) ---
         # No bodies in global world
@@ -13207,7 +13294,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         if world_count <= 1:
             return
 
-        actuator_world_attribute = getattr(model.mujoco, "actuator_world", None)
+        actuator_world_attribute = getattr(mujoco_attrs, "actuator_world", None)
         if actuator_world_attribute is not None:
             # Group once in actuator order; these fields are not batched by MuJoCo-Warp.
             actuator_world = actuator_world_attribute.numpy()
@@ -13217,7 +13304,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 raise ValueError("SolverMuJoCo requires matching actuator layouts across worlds.")
             rows = rows[np.argsort(actuator_world[rows], kind="stable")].reshape(world_count, row_counts[0])
             for name in ("actuator_damping", "actuator_dampingpoly", "actuator_armature", "actuator_ctrlspec"):
-                attribute = getattr(model.mujoco, name, None)
+                attribute = getattr(mujoco_attrs, name, None)
                 if attribute is not None:
                     values = attribute.numpy()[rows]
                     if np.any(values != values[0]):
@@ -13270,7 +13357,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     f"flags in world {np.argmax(differs)} differ from world 0."
                 )
             particle_start = model.particle_world_start.numpy()
-            mujoco_attrs = getattr(model, "mujoco", None)
             for name, (dim, attribute, _, field) in flex.ELEMENTS.items():
                 indices = getattr(model, field)
                 if indices is None or indices.size == 0:
@@ -13364,9 +13450,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     f"{references[0]}, but other worlds reference {references[1:].tolist()}."
                 )
 
-        constraints_per_world = (model.mujoco.equality_constraint_count // world_count) if world_count > 0 else 0
+        constraints_per_world = (_equality_constraint_count(model) // world_count) if world_count > 0 else 0
         if constraints_per_world > 0:
-            eq_constraint_type = model.mujoco.equality_constraint_type.numpy()
+            eq_constraint_type = mujoco_attrs.equality_constraint_type.numpy()
             constraint_types_2d = eq_constraint_type.reshape(world_count, constraints_per_world)
             # Vectorized mismatch check
             mismatches = constraint_types_2d != constraint_types_2d[0]
@@ -13387,7 +13473,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 ("equality_constraint_joint1_dof", dofs_per_world),
                 ("equality_constraint_joint2_dof", dofs_per_world),
             ):
-                refs = getattr(model.mujoco, key, None)
+                refs = getattr(mujoco_attrs, key, None)
                 if refs is None or per_world == 0:
                     continue
                 refs = refs.numpy().reshape(world_count, constraints_per_world)
@@ -13410,7 +13496,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     )
 
             # Tendon equalities export world 0's tendon names, so later worlds must target the same tendons.
-            tendon_world = getattr(model.mujoco, "tendon_world", None)
+            tendon_world = getattr(mujoco_attrs, "tendon_world", None)
             tendon_world = tendon_world.numpy() if tendon_world is not None else np.empty(0, dtype=np.int32)
             # Index of each tendon within its world; global tendons keep a world-independent key.
             order = np.argsort(tendon_world, kind="stable")
@@ -13419,7 +13505,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             tendon_key[order] = np.arange(len(tendon_world)) - np.searchsorted(sorted_world, sorted_world)
             tendon_key = np.where(tendon_world < 0, -2 - np.arange(len(tendon_world)), tendon_key)
             for key in ("equality_constraint_tendon1", "equality_constraint_tendon2"):
-                tendon_refs = getattr(model.mujoco, key, None)
+                tendon_refs = getattr(mujoco_attrs, key, None)
                 if tendon_refs is None or len(tendon_world) == 0:
                     continue
                 tendon_refs = tendon_refs.numpy().reshape(world_count, constraints_per_world)

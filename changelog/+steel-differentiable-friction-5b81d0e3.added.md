@@ -1,0 +1,1 @@
+Add `DifferentiableOptions.friction_gradients` to the differentiable `SolverSteel` step: the unrolled, truncated and implicit adjoints accumulate the loss gradient of the Coulomb friction coefficients into `model.shape_material_mu.grad`, through `friction_combine`, `contact_friction_scale` and friction patch shares, for friction identification from trajectories.

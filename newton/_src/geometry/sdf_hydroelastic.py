@@ -369,10 +369,11 @@ def mc_calc_face_texture(
     z_id: wp.int32,
     edge_clamp_min: wp.float32,
     edge_clamp_max: wp.float32,
-) -> tuple[float, float, wp.vec3, wp.vec3, float, float, wp.mat33f]:
+) -> tuple[float, float, wp.vec3, wp.vec3, float, float, wp.mat33f, wp.vec3f]:
     """Extract a triangle face from a marching cubes voxel using texture SDF.
 
-    Vertex positions are returned in the SDF's local coordinate space.
+    Vertex positions are returned in the SDF's local coordinate space, followed by
+    the pair separation at each vertex (negative where the shapes overlap).
 
     ``edge_clamp_min`` / ``edge_clamp_max`` clamp the edge-interpolation
     parameter ``t`` to ``[edge_clamp_min, edge_clamp_max]``.  Pass
@@ -436,7 +437,7 @@ def mc_calc_face_texture(
     adjusted_sdf = (vert_adjusted_sdf[0] + vert_adjusted_sdf[1] + vert_adjusted_sdf[2]) / 3.0
     pair_separation = (vert_pair_separation[0] + vert_pair_separation[1] + vert_pair_separation[2]) / 3.0
     force_area = geometric_area * get_triangle_fraction(vert_pair_separation, num_inside)
-    return force_area, geometric_area, normal, center, adjusted_sdf, pair_separation, face_verts
+    return force_area, geometric_area, normal, center, adjusted_sdf, pair_separation, face_verts, vert_pair_separation
 
 
 class HydroelasticSDF:
@@ -644,6 +645,18 @@ class HydroelasticSDF:
 
         .. experimental::
         """
+        output_pressure_face_vertices: bool = False
+        """Whether to keep, with each pressure face, its triangle and the pair separation at
+        its vertices (:attr:`PressureFaceData.vertex`, :attr:`PressureFaceData.vertex_separation`).
+
+        The penetrating part of a face is where the separation, linear over the triangle,
+        is negative; its area is the face's :attr:`PressureFaceData.area`. A sensor can then
+        rasterize the face's footprint instead of its centroid (see the ``footprint``
+        argument of :class:`~newton.sensors.SensorHydroelasticTactile`). Requires
+        :attr:`output_pressure_faces`. Costs 48 bytes per buffered face.
+
+        .. experimental::
+        """
         pressure_face_buffer_fraction: float = 0.05
         """Fraction of the face contact buffer estimate to allocate for the pressure faces
         when ``output_pressure_faces`` is True. Range: (0, 1].
@@ -673,6 +686,10 @@ class HydroelasticSDF:
                     f"HydroelasticSDF.Config.mc_edge_clamp_min must be in [0.0, 0.5], got {self.mc_edge_clamp_min}"
                 )
             self.speculative_stiffness = _check_speculative_stiffness(self)
+            if self.output_pressure_face_vertices and not self.output_pressure_faces:
+                raise ValueError(
+                    "HydroelasticSDF.Config.output_pressure_face_vertices requires output_pressure_faces=True"
+                )
             if not float(self.contact_reduction_hashtable_size_factor) > 0.0:
                 raise ValueError(
                     "HydroelasticSDF.Config.contact_reduction_hashtable_size_factor "
@@ -732,6 +749,14 @@ class HydroelasticSDF:
         """World transform of each shape in the pass that wrote the faces, shape ``(shape_count,)``.
         The faces are in world space at these poses, which can differ from the state a solver
         step leaves behind."""
+        vertex: wp.array2d[wp.vec3f] | None = None
+        """World-space vertices of each face's triangle [m], shape ``(capacity, 3)``, or None unless
+        :attr:`HydroelasticSDF.Config.output_pressure_face_vertices` is set. Their mean is
+        :attr:`point` and their winding gives :attr:`normal`."""
+        vertex_separation: wp.array[wp.vec3f] | None = None
+        """Pair separation [m] at the three vertices of each face, shape ``(capacity,)``, or None unless
+        :attr:`HydroelasticSDF.Config.output_pressure_face_vertices` is set. Linear over the
+        triangle; the penetrating part (separation below zero) has area :attr:`area`."""
 
     def __init__(
         self,
@@ -897,6 +922,9 @@ class HydroelasticSDF:
             self._pressure_face_area = wp.empty((n_faces,), dtype=wp.float32)
             self._pressure_face_pressure = wp.empty((n_faces,), dtype=wp.float32)
             self._pressure_face_shape_pair = wp.empty((n_faces,), dtype=wp.vec2i)
+            n_vertex_faces = n_faces if config.output_pressure_face_vertices else 0
+            self._pressure_face_vertex = wp.empty((n_vertex_faces, 3), dtype=wp.vec3f)
+            self._pressure_face_vertex_separation = wp.empty((n_vertex_faces,), dtype=wp.vec3f)
 
             self.mc_tables = get_mc_tables(device)
 
@@ -939,6 +967,7 @@ class HydroelasticSDF:
             self.generate_contacts_kernel = get_generate_contacts_kernel(
                 output_vertices=self.config.output_contact_surface,
                 output_pressure_faces=self.config.output_pressure_faces,
+                output_pressure_face_vertices=self.config.output_pressure_face_vertices,
                 pre_prune=self.config.reduce_contacts and self.config.pre_prune_contacts,
                 reduce_contacts=self.config.reduce_contacts,
                 deterministic_reduction=bool(self.deterministic) and self.config.reduce_contacts,
@@ -1149,6 +1178,10 @@ class HydroelasticSDF:
             count=self._pressure_face_count,
             capacity=self._pressure_face_capacity,
             shape_transform=self._pressure_face_shape_transform,
+            vertex=self._pressure_face_vertex if self.config.output_pressure_face_vertices else None,
+            vertex_separation=(
+                self._pressure_face_vertex_separation if self.config.output_pressure_face_vertices else None
+            ),
         )
 
     def launch(
@@ -1557,6 +1590,8 @@ class HydroelasticSDF:
                 self._pressure_face_area,
                 self._pressure_face_pressure,
                 self._pressure_face_shape_pair,
+                self._pressure_face_vertex,
+                self._pressure_face_vertex_separation,
             ],
             block_dim=HYDRO_GENERATE_BLOCK_DIM,
             device=self.device,
@@ -2295,6 +2330,7 @@ def get_decode_contacts_kernel(writer_func: Any = None):
 def get_generate_contacts_kernel(
     output_vertices: bool,
     output_pressure_faces: bool = False,
+    output_pressure_face_vertices: bool = False,
     pre_prune: bool = False,
     reduce_contacts: bool = True,
     deterministic_reduction: bool = False,
@@ -2324,6 +2360,9 @@ def get_generate_contacts_kernel(
         output_vertices: Whether to output contact surface vertices for visualization.
         output_pressure_faces: Whether to append every penetrating face to the
             pressure-face buffers (see :attr:`HydroelasticSDF.Config.output_pressure_faces`).
+        output_pressure_face_vertices: Whether to also write each pressure face's world
+            vertices and vertex pair separations (see
+            :attr:`HydroelasticSDF.Config.output_pressure_face_vertices`).
         pre_prune: Whether to perform local-first face compaction.
         reduce_contacts: Whether generated contacts are reduced before export.
         deterministic_reduction: Whether aggregate accumulation is deferred
@@ -2382,6 +2421,8 @@ def get_generate_contacts_kernel(
         pressure_face_area: wp.array[wp.float32],
         pressure_face_pressure: wp.array[wp.float32],
         pressure_face_shape_pair: wp.array[wp.vec2i],
+        pressure_face_vertex: wp.array2d[wp.vec3f],
+        pressure_face_vertex_separation: wp.array[wp.vec3f],
     ):
         """Generate marching cubes contacts and write to GlobalContactReducer."""
         offset = wp.tid()
@@ -2490,20 +2531,27 @@ def get_generate_contacts_kernel(
             best_nonpen_v2 = wp.vec3(0.0, 0.0, 0.0)
             for fi in range(num_faces):
                 face_fingerprint = voxel_in_pair * MAX_MC_FACES_PER_VOXEL + fi
-                force_area, geometric_area, normal, face_center, adjusted_sdf_shape_b, pair_separation, face_verts = (
-                    mc_calc_face_texture(
-                        flat_edge_verts_table,
-                        tri_range_start + 3 * fi,
-                        corner_vals,
-                        corner_sdf_self,
-                        corner_sdf_other,
-                        sdf_data_b,
-                        x_id,
-                        y_id,
-                        z_id,
-                        wp.static(edge_clamp_min),
-                        wp.static(edge_clamp_max),
-                    )
+                (
+                    force_area,
+                    geometric_area,
+                    normal,
+                    face_center,
+                    adjusted_sdf_shape_b,
+                    pair_separation,
+                    face_verts,
+                    vert_pair_separation,
+                ) = mc_calc_face_texture(
+                    flat_edge_verts_table,
+                    tri_range_start + 3 * fi,
+                    corner_vals,
+                    corner_sdf_self,
+                    corner_sdf_other,
+                    sdf_data_b,
+                    x_id,
+                    y_id,
+                    z_id,
+                    wp.static(edge_clamp_min),
+                    wp.static(edge_clamp_max),
                 )
                 if geometric_area <= 0.0:
                     continue
@@ -2528,6 +2576,10 @@ def get_generate_contacts_kernel(
                             pressure_face_area[face_idx] = force_area
                             pressure_face_pressure[face_idx] = face_pressure
                             pressure_face_shape_pair[face_idx] = pair
+                            if wp.static(output_pressure_face_vertices):
+                                for vi in range(3):
+                                    pressure_face_vertex[face_idx, vi] = wp.transform_point(X_ws_b, face_verts[vi])
+                                pressure_face_vertex_separation[face_idx] = vert_pair_separation
                 # Accumulate stats per normal bin
                 if pair_separation < 0.0 and wp.static(reduce_contacts and not deterministic_reduction):
                     bin_id = get_slot(normal)

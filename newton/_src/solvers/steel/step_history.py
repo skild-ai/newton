@@ -16,6 +16,14 @@ import warp as wp
 from ...core.reset import reset_world_selected
 from .friction_patches import _CARRIED_HISTORY_FIELDS, WARP_DETERMINISM_OFF
 from .kernels import publish_fk_id_source
+from .step_history_worlds import (
+    MERGE_KEPT_PATCHES,
+    MERGE_OTHER_COLOR_STEP,
+    MERGE_OTHER_CONTACTS,
+    MERGE_OVERFLOW,
+    WorldLayout,
+    WorldMerge,
+)
 
 if TYPE_CHECKING:
     from ...sim.collide import CollisionPipeline
@@ -29,6 +37,8 @@ wp.set_module_options(WARP_DETERMINISM_OFF)
 _ROWS_WORLD = "world"
 _ROWS_ARTICULATION = "articulation"
 _ROWS_BODY = "body"
+_ROWS_JOINT = "joint"
+_ROWS_LOCAL = "local"
 _ROWS_DOF = "dof"
 _ROWS_COORD = "coord"
 _ROWS_CONNECT = "connect"
@@ -36,7 +46,16 @@ _ROWS_SHARED = "shared"
 # A solver-wide tag that names the caller's State object rather than a world's data.
 _ROWS_TAG = "tag"
 _ROWS_CONTACT = "contact"
-_WORLD_ROWS = (_ROWS_WORLD, _ROWS_ARTICULATION, _ROWS_BODY, _ROWS_DOF, _ROWS_COORD, _ROWS_CONNECT)
+_WORLD_ROWS = (
+    _ROWS_WORLD,
+    _ROWS_ARTICULATION,
+    _ROWS_BODY,
+    _ROWS_JOINT,
+    _ROWS_LOCAL,
+    _ROWS_DOF,
+    _ROWS_COORD,
+    _ROWS_CONNECT,
+)
 
 # Buffers that name a contact frame, contact buffer, step or State and are compared only with each other.
 _TAG_BUFFERS = frozenset(
@@ -123,6 +142,10 @@ class StepHistory:
             self._all_worlds = wp.ones(int(solver.model.world_count) + 1, dtype=wp.bool, device=device)
         self._buffer_index = 0
         self._saved = False
+        # World layout and scratch copies of the live contact buffers, allocated by the first world_source restore.
+        self._layout = None
+        self._scratch: dict[str, wp.array] = {}
+        self._merge_buffers: dict[str, wp.array] = {}
 
     @property
     def buffer_names(self) -> tuple[str, ...]:
@@ -156,8 +179,23 @@ class StepHistory:
 
     @property
     def world_maskable(self) -> bool:
-        """Whether every buffer splits by world, so a restore accepts a ``world_mask``."""
-        return all(field.rows in (*_WORLD_ROWS, _ROWS_TAG) for field in self._fields)
+        """Whether every buffer splits by world, so a restore accepts a ``world_mask`` or a ``world_source``.
+
+        Contact history splits by world when the history holds the contact matcher of a pipeline that sorts its
+        contacts and the friction-patch history is the full one; sleep state, mass factors kept between refreshes
+        and rod material history do not.
+        """
+        for field in self._fields:
+            if field.rows == _ROWS_SHARED and field.name not in _SOLVER_WIDE_BUFFERS:
+                return False
+        if any(field.rows == _ROWS_CONTACT for field in self._fields):
+            solver = self._solver()
+            if self._matcher is None or self._matcher.orders_by_keys or solver is None:
+                return False
+            patches = solver._friction_patches if solver._friction_anchors_enabled else None
+            if patches is not None and (patches._vmm_enabled or patches.compact):
+                return False
+        return True
 
     def _owner(self, solver: SolverSteel) -> None:
         if self._solver() is not solver:
@@ -197,6 +235,20 @@ class StepHistory:
             raise RuntimeError("restore_step_history cannot be captured with differentiable friction anchors.")
         if world_mask is not None:
             shared = [field.name for field in self._fields if field.rows not in (*_WORLD_ROWS, _ROWS_TAG)]
+            if shared and all(
+                field.rows != _ROWS_SHARED or field.name in _SOLVER_WIDE_BUFFERS for field in self._fields
+            ):
+                # Contact history merges per world: the selected worlds take their own saved history.
+                if solver.model.device.is_capturing:
+                    raise RuntimeError(
+                        "A masked restore of contact history checks the worlds on the host; do not capture it."
+                    )
+                selected = world_mask.numpy()
+                if selected[-1]:
+                    raise ValueError("A masked restore of contact history cannot select the global entry.")
+                source = np.where(selected[:-1], np.arange(selected.shape[0] - 1), -1)
+                self._restore_worlds(solver, source, state)
+                return
             if shared:
                 raise ValueError(f"A masked restore needs world-local history; these buffers are shared: {shared}")
             for field, row_world in zip(self._fields, self._row_world, strict=True):
@@ -219,12 +271,124 @@ class StepHistory:
             self._restore_all(solver)
         if self._kinematics_source is not None:
             self._restore_kinematics(solver, self._all_worlds if world_mask is None else world_mask, target)
+        if solver._local_joints is not None:
+            solver._local_joints._build_split(solver)
+            solver._local_joints._build_runs()
         solver._buffer_index = self._buffer_index
         solver._coupling_history_snapshot_pending = False
         solver._coupling_history_restore_pending = False
         if patch_chain:
             # The restored patch history is constant to the tape, as after an untaped step.
             solver._differentiable_step._patch_history_buffers = None
+
+    def _restore_worlds(self, solver: SolverSteel, world_source: np.ndarray | wp.array, state: State | None) -> None:
+        """Give each world ``w`` with ``world_source[w] >= 0`` the saved history of world ``world_source[w]``.
+
+        Worlds with a negative entry and global entities keep their live history. See
+        :mod:`~newton._src.solvers.steel.step_history_worlds` for how the contact history is merged.
+        """
+        self._owner(solver)
+        if not self._saved:
+            raise RuntimeError("restore_step_history needs a history filled by save_step_history.")
+        if solver._differentiable_step is not None and solver._friction_anchors_enabled:
+            raise ValueError("restore_step_history with world_source does not support differentiable friction anchors.")
+        model = solver.model
+        world_count = int(model.world_count)
+        capturing = model.device.is_capturing
+        target = 0
+        if self._kinematics_source is not None:
+            target = solver._fk_id_state_token(_require_state(state, "restore_step_history"))
+        shared = [
+            field.name
+            for field in self._fields
+            if field.rows == _ROWS_SHARED and field.name not in _SOLVER_WIDE_BUFFERS
+        ]
+        if shared:
+            raise ValueError(f"A per-world restore cannot split these solver-wide buffers by world: {shared}")
+        kinds = sorted({field.rows for field in self._fields if field.rows in _WORLD_ROWS})
+        if self._layout is None:
+            if capturing:
+                raise RuntimeError(
+                    "Run restore_step_history with world_source once outside graph capture before capturing it; "
+                    "the first restore allocates its work buffers."
+                )
+            self._layout = WorldLayout(solver, kinds)
+        layout = self._layout
+        if isinstance(world_source, wp.array) and (capturing or layout.uniform):
+            # Every world pairs with every other, or the caller captures: the device array is used as is.
+            if world_source.shape != (world_count,) or world_source.dtype != wp.int32:
+                raise ValueError(f"world_source needs one int32 entry per world ({world_count}).")
+            if not layout.uniform:
+                raise RuntimeError(
+                    "A captured restore with world_source needs worlds of one layout; this model's worlds differ."
+                )
+            device_source = world_source
+        else:
+            if capturing:
+                raise RuntimeError("A captured restore with world_source needs world_source as a device array.")
+            host = (world_source.numpy() if isinstance(world_source, wp.array) else np.asarray(world_source)).astype(
+                np.int64
+            )
+            host = host.reshape(-1)
+            if host.shape[0] != world_count:
+                raise ValueError(f"world_source needs one entry per world ({world_count}), got {host.shape[0]}.")
+            if np.any(host >= world_count):
+                raise ValueError("world_source names a world past world_count.")
+            layout.check(host, kinds)
+            if not np.any(host >= 0):
+                return
+            device_source = wp.array(host.astype(np.int32), dtype=wp.int32, device=model.device)
+        merge = WorldMerge(self, solver, layout, device_source)
+        color_step = None
+        if solver._propagation_color_order == "rotating" and "propagation.color_step" in self.buffer_names:
+            # The color step sets every world's color walk, so a world sent back in time replays only while the
+            # saved and live steps agree; the other worlds keep the live one.
+            color_step = self._field("propagation.color_step")
+            merge.check_color_step(color_step.storage, color_step.live(solver))
+        contact = [field for field in self._fields if field.rows == _ROWS_CONTACT]
+        if contact:
+            merge.build_contacts(contact)
+            merge.apply_contacts()
+        for field in self._fields:
+            if field.rows in _WORLD_ROWS and field.name not in _KINEMATICS_SOURCE:
+                merge.copy_world_rows(field.storage, field.live(solver), layout.kind(field.rows))
+        merge.flush_world_rows()
+        if contact:
+            merge.adopt_saved_tags()
+        if self._kinematics_source is not None:
+            merge.copy_kinematics(
+                self._field("kinematics.valid"),
+                self._field("kinematics.published_token"),
+                self._kinematics_source,
+                target,
+            )
+        if not capturing:
+            status = merge.status.numpy()
+            if status[1] == MERGE_OVERFLOW:
+                raise ValueError(
+                    f"The merged contact frame holds {int(status[0])} contacts, past the capacity {merge.cap}; "
+                    "nothing was restored."
+                )
+            if status[1] == MERGE_OTHER_CONTACTS:
+                raise ValueError(
+                    "restore_step_history with world_source needs the saved and live contact history of the same "
+                    "Contacts buffer; nothing was restored."
+                )
+            if status[1] == MERGE_KEPT_PATCHES:
+                raise ValueError(
+                    "After a full reset of the contact matcher alone, a per-world restore that keeps a world would "
+                    "drop that world's friction-patch history; reset the solver too or restore every world. "
+                    "Nothing was restored."
+                )
+            if status[1] == MERGE_OTHER_COLOR_STEP:
+                raise ValueError(
+                    "With propagation_color_order='rotating', a per-world restore needs the saved color step "
+                    f"({int(color_step.storage.numpy()[0])}) to equal the live one "
+                    f"({int(color_step.live(solver).numpy()[0])}), as right after the save: it sets every world's "
+                    "color walk. Restore every world instead; nothing was restored."
+                )
+        solver._coupling_history_snapshot_pending = False
+        solver._coupling_history_restore_pending = False
 
     def _restore_all(self, solver: SolverSteel) -> None:
         for field in self._fields:
@@ -240,7 +404,8 @@ class StepHistory:
             if patches._vmm_enabled:
                 _clear_grown_patch_rows(patches, self._field("friction_patches.previous.valid").saved_rows)
             # Rows mapped after the save hold the discarded steps' bytes; the next build resets their keys and flags.
-            patches._clean_from.fill_(patches._active_capacity)
+            patches._current_extent.fill_(patches._active_capacity)
+            patches._previous_extent.fill_(patches._active_capacity)
 
     def _restore_kinematics(self, solver: SolverSteel, world_mask: wp.array[wp.bool], target: int) -> None:
         """Carry the selected worlds' saved kinematics and the others' live ones into the ``target`` State token."""
@@ -343,7 +508,28 @@ def _history_buffers(solver: SolverSteel):
     if model.articulation_count:
         yield "mass_update_phase", attrgetter("_mass_update_phase"), _ROWS_ARTICULATION, None
         yield "mass_update_requested", attrgetter("_mass_update_requested"), _ROWS_ARTICULATION, None
+    for name, kind in (
+        ("slot_arts", _ROWS_ARTICULATION),
+        ("slot_bodies", _ROWS_BODY),
+        ("constraint_art_active", _ROWS_ARTICULATION),
+        ("dynamics_joint_active", _ROWS_JOINT),
+        ("dynamics_dof_active", _ROWS_DOF),
+    ):
+        yield f"membership.{name}", attrgetter(f"_{name}"), kind, None
+    if solver._slot_limit_q_index is not None:
+        yield "membership.limit_q_index", attrgetter("_slot_limit_q_index"), _ROWS_DOF, None
+    if solver._sleeping is not None:
+        yield "membership.active_art", attrgetter("_dynamics_art_active"), _ROWS_ARTICULATION, None
+        yield "membership.active_body", attrgetter("_dynamics_body_active"), _ROWS_BODY, None
+        yield "membership.art_mask", attrgetter("_dynamics_art_mask"), _ROWS_ARTICULATION, None
+    if solver._local_joints is not None:
+        for name in ("parents", "children", "attached"):
+            yield f"local_d6.{name}", attrgetter(f"_local_joints.{name}"), _ROWS_JOINT, None
+        yield "local_d6.accumulated", attrgetter("_local_joints.accumulated"), _ROWS_LOCAL, None
     if solver._contact_warmstart and solver._world_count:
+        # Membership edits use the last contact owners to invalidate stale warm starts.
+        for name in ("contact_art_a", "contact_art_b"):
+            yield f"warm_start.{name}", attrgetter(f"_{name}"), _ROWS_CONTACT, None
         families = [""]
         if solver._mf_rows_possible:
             families.append("mf_")
@@ -537,16 +723,16 @@ def _row_worlds(solver: SolverSteel, fields: list[_Field]) -> list[wp.array | No
             values = canonical(model.articulation_world.numpy())
         elif kind == _ROWS_BODY:
             values = canonical(model.body_world.numpy())
+        elif kind == _ROWS_JOINT:
+            values = canonical(model.joint_world.numpy())
+            articulation = model.joint_articulation.numpy()
+            tree = articulation >= 0
+            values[tree] = worlds(_ROWS_ARTICULATION)[articulation[tree]]
+        elif kind == _ROWS_LOCAL:
+            values = worlds(_ROWS_JOINT)[solver._local_joints.joints.numpy()]
         elif kind in (_ROWS_DOF, _ROWS_COORD):
             starts = (model.joint_qd_start if kind == _ROWS_DOF else model.joint_q_start).numpy()
-            joint_articulation = model.joint_articulation.numpy()
-            articulation_world = model.articulation_world.numpy()
-            joint_world = np.where(
-                joint_articulation >= 0,
-                articulation_world[np.maximum(joint_articulation, 0)],
-                model.joint_world.numpy(),
-            )
-            values = canonical(np.repeat(joint_world, np.diff(starts)))
+            values = np.repeat(worlds(_ROWS_JOINT), np.diff(starts))
         elif kind == _ROWS_CONNECT:
             values = canonical(model.articulation_world.numpy()[solver._connect_art_np])
         else:
@@ -565,6 +751,42 @@ def _row_worlds(solver: SolverSteel, fields: list[_Field]) -> list[wp.array | No
         padded[: min(rows, len(values))] = values[:rows]
         out.append(wp.array(padded, dtype=wp.int32, device=model.device))
     return out
+
+
+# Shared buffers that hold one solver-wide value rather than per-world data; a per-world restore keeps them live.
+# Under propagation_color_order="rotating" the color step sets every world's color walk, so a per-world restore
+# requires the saved and live values to agree.
+_SOLVER_WIDE_BUFFERS = frozenset({"propagation.color_step"})
+
+
+def _kind_worlds(solver: SolverSteel, kind: str) -> np.ndarray:
+    """World of each row of a world-local kind, ``world_count`` for global entities."""
+    model = solver.model
+    world_count = int(model.world_count)
+
+    def canonical(world):
+        world = np.asarray(world, dtype=np.int64)
+        return np.where((world >= 0) & (world < world_count), world, world_count)
+
+    if kind == _ROWS_WORLD:
+        return np.arange(world_count + 1, dtype=np.int64)
+    if kind == _ROWS_ARTICULATION:
+        return canonical(model.articulation_world.numpy())
+    if kind == _ROWS_BODY:
+        return canonical(model.body_world.numpy())
+    if kind in (_ROWS_DOF, _ROWS_COORD):
+        starts = (model.joint_qd_start if kind == _ROWS_DOF else model.joint_q_start).numpy()
+        joint_articulation = model.joint_articulation.numpy()
+        articulation_world = model.articulation_world.numpy()
+        joint_world = np.where(
+            joint_articulation >= 0,
+            articulation_world[np.maximum(joint_articulation, 0)],
+            model.joint_world.numpy(),
+        )
+        return canonical(np.repeat(joint_world, np.diff(starts)))
+    if kind == _ROWS_CONNECT:
+        return canonical(model.articulation_world.numpy()[solver._connect_art_np])
+    raise AssertionError(kind)
 
 
 def _require_state(state: State | None, method: str) -> State:

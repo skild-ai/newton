@@ -41,7 +41,19 @@ def test_axial_impulse(test, device, mode):
 
 
 class TestSteelRod(unittest.TestCase):
-    pass
+    def test_island_exclusions(self):
+        """Reject rod and virtual memory layouts before allocating island buffers."""
+        options = {"local_d6": "islands", "articulated_contact_response": "propagation"}
+        for device in wp.get_devices():
+            with self.subTest(device=device):
+                rod, _ = _clamped_rod(device)
+                with self.assertRaisesRegex(ValueError, "local_d6='islands'.*rod joints"):
+                    newton.solvers.SolverSteel(rod, **options)
+                builder = newton.ModelBuilder()
+                builder.add_shape_sphere(builder.add_body(), radius=0.1)
+                model = builder.finalize(device=device)
+                with self.assertRaisesRegex(ValueError, "local_d6='islands'.*virtual memory"):
+                    newton.solvers.SolverSteel(model, virtual_memory_buffers=True, **options)
 
 
 for mode in ("serial", "colored"):

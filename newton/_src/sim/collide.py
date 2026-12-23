@@ -511,6 +511,7 @@ def _create_shape_aabb_kernel(tight_tetrahedra: bool = False) -> wp.Kernel:
         shape_body: wp.array[int],
         shape_type: wp.array[int],
         shape_scale: wp.array[wp.vec3],
+        shape_interior_point: wp.array[wp.vec3],
         shape_collision_radius: wp.array[float],
         shape_source_ptr: wp.array[wp.handle],
         shape_margin: wp.array[float],
@@ -532,6 +533,7 @@ def _create_shape_aabb_kernel(tight_tetrahedra: bool = False) -> wp.Kernel:
         aabb_upper: wp.array[wp.vec3],
         geom_data: wp.array[wp.vec4],
         geom_xform: wp.array[wp.transform],
+        geom_interior_point: wp.array[wp.vec3],
         narrow_phase_counters: wp.array[wp.int32],
     ):
         """Compute AABBs, narrow-phase geometry data, and zero collision counters.
@@ -746,6 +748,12 @@ def _create_shape_aabb_kernel(tight_tetrahedra: bool = False) -> wp.Kernel:
         # Narrow-phase geometry data (reuses X_ws and scale already computed above)
         geom_data[shape_id] = wp.vec4(geom_scale[0], geom_scale[1], geom_scale[2], margin)
         geom_xform[shape_id] = X_ws
+        # Scale the cached centroid with the same live scale used by the support map.
+        if shape_interior_point:
+            point = wp.vec3(0.0)
+            if geo_type == GeoType.CONVEX_MESH:
+                point = wp.cw_mul(shape_interior_point[shape_id], scale)
+            geom_interior_point[shape_id] = point
 
     return compute_shape_aabbs
 
@@ -3181,6 +3189,7 @@ class CollisionPipeline:
             )
             self.geom_data = wp.zeros(shape_count, dtype=wp.vec4, device=device)
             self.geom_transform = wp.zeros(shape_count, dtype=wp.transform, device=device)
+            self._geom_interior_point = wp.zeros(shape_count, dtype=wp.vec3, device=device)
             # Updated in place by Model.select_body_variants(); skipped for models without variants.
             has_variant_rows = model._has_variant_rows
             self._shape_variant_row = (
@@ -4064,15 +4073,19 @@ class CollisionPipeline:
     ):
         """Run the collision pipeline using NarrowPhase.
 
-        Safe to call inside a :class:`wp.Tape` context.  The non-differentiable
-        broad-phase and narrow-phase kernels are launched with tape recording
-        hardcoded ``record_tape=False`` internally.  The differentiable
-        soft-contact generation kernels are recorded on the tape so that
-        gradients flow through ``state.body_q`` and ``state.particle_q``.
-        With ``enable_rigid_soft_full_surface_contact``, the SDF edge and
-        face kernels are differentiable and recorded only when
-        ``requires_grad`` is true; otherwise forward-only variants run with
-        ``record_tape=False``.
+        Safe to call inside a :class:`wp.Tape` context. The tape records
+        particle-shape contact generation so gradients can flow through
+        ``state.body_q`` and ``state.particle_q``.
+
+        With ``enable_rigid_soft_full_surface_contact``, SDF edge and face
+        detection and heightfield face detection run off the tape even
+        when ``requires_grad=True``. Their contact points, barycentric weights
+        and normals are fixed during the backward pass. To differentiate
+        the contact gap, evaluate it on the tape using those fixed values
+        and the live particle positions. Each vertex then contributes its
+        barycentric weight times the contact normal to the gap gradient.
+
+        The rigid broad and narrow phases run off the tape.
         Call :func:`newton.eval_rigid_contact_kinematics` after collision
         detection for differentiable rigid-contact quantities.
 
@@ -4186,6 +4199,7 @@ class CollisionPipeline:
                 model.shape_body,
                 model.shape_type,
                 model.shape_scale,
+                model._shape_interior_point,
                 model.shape_collision_radius,
                 model.shape_source_ptr,
                 model.shape_margin,
@@ -4206,6 +4220,7 @@ class CollisionPipeline:
                 self.narrow_phase.shape_aabb_upper,
                 self.geom_data,
                 self.geom_transform,
+                self._geom_interior_point,
                 getattr(self.narrow_phase, "_counter_array", None),
             ],
             device=self.device,
@@ -4381,7 +4396,7 @@ class CollisionPipeline:
             shape_collision_aabb_lower=model.shape_collision_aabb_lower,
             shape_collision_aabb_upper=model.shape_collision_aabb_upper,
             shape_voxel_resolution=self.narrow_phase.shape_voxel_resolution,
-            shape_interior_point=model._shape_interior_point,
+            shape_interior_point=self._geom_interior_point if model._shape_interior_point is not None else None,
             shape_heightfield_index=model.shape_heightfield_index,
             heightfield_data=model.heightfield_data,
             heightfield_elevations=model.heightfield_elevations,
