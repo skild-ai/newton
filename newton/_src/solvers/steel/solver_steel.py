@@ -10866,9 +10866,14 @@ class SolverSteel(SolverBase, CouplingInterface):
         joint_ancestor = model.joint_ancestor.numpy()
         joint_qd_start = model.joint_qd_start.numpy()
         free_rigid = plan.is_free_rigid != 0
+        # A TENDON_PROPERTIES notification can give any tendon mass terms, which propagation takes only on a dense
+        # factor.
+        dense_propagation = self._articulated_contact_response == "propagation" and model_declares_tendons(model)
         diagonal_sizes: set[int] = set()
         for size in self._size_groups:
-            if self._articulated_contact_response == "propagation" and not 1 < size <= self._small_dof_threshold:
+            if self._articulated_contact_response == "propagation" and (
+                not 1 < size <= self._small_dof_threshold or dense_propagation
+            ):
                 continue
             arts = np.flatnonzero(plan.response_dof_count == size)
             if not arts.size or np.any(free_rigid[arts]):
