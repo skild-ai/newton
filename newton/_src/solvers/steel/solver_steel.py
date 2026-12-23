@@ -5681,6 +5681,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._local_d6_child_trees and self._local_joints is None:
             raise ValueError("local_d6_child_trees requires standalone joints and local_d6 enabled")
         self._build_tendon_plan(model)
+        if self._local_joints is not None and self._tendon_count:
+            raise ValueError("local_d6 is incompatible with MuJoCo tendons")
         # Root-relative body positions for the loop-closure geometry (see _launch_body_relative_poses).
         self._body_rel_t = None
         self._articulation_ref_t = None
@@ -9124,7 +9126,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         tendons must also not run a fast path that construction enables only without tendons.
         """
         if first_tendons and (
-            self._sparse_mass_matrix_size is not None or self._sparse_diagonal_contact_solve or self._latency_fused
+            self._sparse_mass_matrix_size is not None
+            or self._sparse_diagonal_contact_solve
+            or self._latency_fused
+            or self._skip_split_factor
+            or self._local_joints is not None
         ):
             return False
         ds_size = self._closure_direct_sparse.size if self._closure_direct_sparse is not None else None
@@ -10800,6 +10806,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 or self._has_drive_rows
                 or self._joint_friction_warp_kernels
                 or self._distance_limit_count
+                or self._tendon.has_rows
+                or self._has_tendon_free_root_velocity_limits
             )
             and self._row_schedule == "interleaved"
         )
