@@ -546,6 +546,41 @@ class TestNarrowPhase(_NarrowPhaseSetupMixin, unittest.TestCase):
         self.assertEqual(narrow_phase._contact_sort_sub_key_bits, 23)
         self.assertEqual(narrow_phase._contact_sorter._key_bit_count, 27)
 
+    def test_deterministic_launch_repeats_bitwise(self):
+        """Sort standalone deterministic contacts identically across launches, and reject launch() without a sorter."""
+        kwargs = {
+            "max_candidate_pairs": 3,
+            "max_triangle_pairs": 8,
+            "reduce_contacts": False,
+            "has_meshes": False,
+            "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+            "contact_max": 30,
+            "verify_buffers": False,
+        }
+        geom_list = [
+            {"type": GeoType.BOX, "data": ([0.5, 0.5, 0.5], 0.0)},
+            {"type": GeoType.BOX, "data": ([0.5, 0.5, 0.5], 0.0), "transform": ([0.2, 0.1, 0.9], [0, 0, 0, 1])},
+            {"type": GeoType.SPHERE, "data": ([0.3, 0.3, 0.3], 0.0), "transform": ([0.0, 0.0, -0.7], [0, 0, 0, 1])},
+        ]
+        pairs = [(1, 2), (0, 2), (0, 1)]
+        self.narrow_phase = NarrowPhase(**kwargs)
+        self.assertEqual(self.narrow_phase._sort_key_array.shape[0], 30)
+        self.assertEqual(self.narrow_phase._contact_sorter._capacity, 30)
+        first = self._run_narrow_phase(geom_list, pairs, max_contacts=30)
+        second = self._run_narrow_phase(geom_list, pairs, max_contacts=30)
+        self.assertGreater(first[0], 4)
+        self.assertEqual(first[0], second[0])
+        for a, b in zip(first[1:], second[1:], strict=True):
+            np.testing.assert_array_equal(a, b)
+        keys = first[1].astype(np.int64)
+        np.testing.assert_array_equal(np.lexsort((keys[:, 1], keys[:, 0])), np.arange(first[0]))
+
+        self.narrow_phase = NarrowPhase(**kwargs, _caller_sorts_contacts=True)
+        self.assertIsNone(self.narrow_phase._sort_key_array)
+        self.assertIsNone(self.narrow_phase._contact_sorter)
+        with self.assertRaisesRegex(ValueError, "requires launch_custom_write"):
+            self._run_narrow_phase(geom_list, pairs, max_contacts=30)
+
     def _launch_spheres_past_2_20(self):
         """Collide the sphere pairs ``(2**20, 2**20 + 1)`` and ``(2, 3)`` among ``2**20 + 2`` shapes."""
         shape_count = (1 << 20) + 2
@@ -2577,7 +2612,11 @@ class TestBufferOverflowWarnings(unittest.TestCase):
 
     @unittest.skipUnless(_cuda_available, "Split GJK/MPR is enabled only on CUDA")
     def test_split_convex_launch_uses_one_warp_blocks(self):
-        """Launch each split-convex work block with exactly one CUDA warp."""
+        """Launch split-convex work in one-warp blocks with the narrow phase's thread count.
+
+        The latency-bound GJK queries need every resident warp; one-warp blocks
+        must not also cut the launched threads to a quarter.
+        """
         narrow_phase = NarrowPhase(
             max_candidate_pairs=5000,
             candidate_pair_work_estimate=4096,
@@ -2587,10 +2626,7 @@ class TestBufferOverflowWarnings(unittest.TestCase):
         )
 
         self.assertEqual(narrow_phase.split_convex_block_dim, 32)
-        self.assertEqual(
-            narrow_phase.split_convex_total_num_threads,
-            narrow_phase.split_convex_block_dim * narrow_phase.num_tile_blocks,
-        )
+        self.assertEqual(narrow_phase.split_convex_total_num_threads, narrow_phase.total_num_threads)
 
     @unittest.skipUnless(_cuda_available, "Split GJK/MPR is enabled only on CUDA")
     def test_split_convex_launch_uses_full_blocks_without_support_acceleration(self):
@@ -2935,7 +2971,7 @@ class TestMeshNonUniformScaling(_NarrowPhaseSetupMixin, unittest.TestCase):
         inds = np.array([0, 1, 2, 0, 2, 3], dtype=np.int32)
         return verts, inds
 
-    def _run_mesh_vs_sphere(self, mesh_scale, sphere_pos, sphere_radius=0.3, gap=0.02):
+    def _run_mesh_vs_sphere(self, mesh_scale, sphere_pos, sphere_radius=0.3, gap=0.02, *, mesh_last=False):
         """Drop a sphere onto a unit quad with the given mesh_scale and return contact count.
 
         Returns a tuple ``(contact_count, normals, penetrations)`` for further validation.
@@ -2961,6 +2997,9 @@ class TestMeshNonUniformScaling(_NarrowPhaseSetupMixin, unittest.TestCase):
                     "cutoff": gap,
                 },
             ]
+
+            if mesh_last:
+                geom_list.reverse()
 
             (
                 geom_types,
@@ -3033,6 +3072,17 @@ class TestMeshNonUniformScaling(_NarrowPhaseSetupMixin, unittest.TestCase):
     def test_uniform_scale_sanity(self):
         """Sanity: uniform mesh scale (1, 1, 1) must produce contacts (regression baseline)."""
         self._assert_sphere_above_quad_contacts((1.0, 1.0, 1.0), (0.0, 0.0), "uniform 1x1x1")
+
+    def test_mesh_shape_index_can_exceed_pair_capacity_without_support_metadata(self):
+        """Produce contacts without support metadata for a mesh beyond the candidate pair capacity."""
+        for reduce_contacts in (False, True):
+            with self.subTest(reduce_contacts=reduce_contacts):
+                self.narrow_phase = NarrowPhase(
+                    max_candidate_pairs=1, max_triangle_pairs=2, reduce_contacts=reduce_contacts, device="cpu"
+                )
+                count, normals, _ = self._run_mesh_vs_sphere((1.0, 1.0, 1.0), (0.25, -0.25, 0.25), mesh_last=True)
+                self.assertGreater(count, 0)
+                np.testing.assert_allclose(normals[:, 2], 1.0, atol=1.0e-6)
 
     def test_sphere_on_coplanar_triangle_seam_has_single_contact(self):
         """Merge duplicate triangle contacts for a sphere on a coplanar seam."""

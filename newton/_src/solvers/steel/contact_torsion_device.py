@@ -9,7 +9,7 @@ Under the propagation ``articulated_contact_response`` values it also groups the
 contacts that reserved a torsion spare, which the host path does not cover.
 A world that dropped dense rows gets no dense torsion rows, and a world whose dense
 torsion rows do not all fit keeps the rows that fit; both flag the world in
-``constraint_overflow``.
+``constraint_overflow`` with the dense cause of the loss.
 """
 
 from typing import Any
@@ -20,6 +20,9 @@ import warp as wp
 from ...core import vmm as _vmm
 from .contact_torsion import _NORMAL_COSINE, _SUPPORTED_TYPES, _TORSION_WARNING, _TOUCH_TOLERANCE
 from .kernels import (
+    _OVERFLOW_CAUSE_COUNT,
+    _OVERFLOW_CAUSE_DENSE,
+    _OVERFLOW_CAUSE_VMM_DENSE,
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_FRICTION,
     PGS_CONSTRAINT_TYPE_TORSION,
@@ -440,7 +443,9 @@ def _emit_patches(
     torsion_head: wp.array[int],
     torsion_first: wp.array2d[int],
     torsion_next: wp.array2d[int],
+    hard_capacity: int,
     overflow: wp.array[wp.bool],
+    overflow_causes: wp.array2d[wp.int32],
     shares_global: int,
     warn: int,
     warning_emitted: wp.array[wp.int32],
@@ -466,7 +471,18 @@ def _emit_patches(
                 )
     if family == _DENSE:
         _finish_dense_rows(
-            work, world, row_count[world], requested, row, row_capacity, overflow, shares_global, warn, warning_emitted
+            work,
+            world,
+            row_count[world],
+            requested,
+            row,
+            row_capacity,
+            hard_capacity,
+            overflow,
+            overflow_causes,
+            shares_global,
+            warn,
+            warning_emitted,
         )
 
 
@@ -501,21 +517,28 @@ def _finish_dense_rows(
     requested: int,
     row: int,
     capacity: int,
+    hard_capacity: int,
     overflow: wp.array[wp.bool],
+    overflow_causes: wp.array2d[wp.int32],
     shares_global: int,
     warn: int,
     warning_emitted: wp.array[wp.int32],
 ):
-    """Publish the world's planned and requested row counts and flag the world when torsion groups found no row."""
+    """Publish the world's planned and requested row counts and flag the world when torsion groups found no row.
+
+    ``capacity`` is the mapped row limit and ``hard_capacity`` is ``articulation_constraint_max``.
+    """
     work.planned_count[world] = row
     work.requested_count[world] = first_row + requested
     dropped = first_row + requested - row
     if dropped <= 0:
         return
-    overflow[world] = True
+    _flag_dense_loss(world, first_row + requested, capacity, hard_capacity, overflow, overflow_causes)
     # Global articulations are solved in world 0's rows.
     if world == 0 and shares_global != 0:
-        overflow[overflow.shape[0] - 1] = True
+        _flag_dense_loss(
+            overflow.shape[0] - 1, first_row + requested, capacity, hard_capacity, overflow, overflow_causes
+        )
     if warn != 0 and wp.atomic_exch(warning_emitted, _TORSION_WARNING, 1) == 0:
         wp.printf(
             "Warning: Steel contact torsion row overflow in world %d: requested %d rows, limit %d; "
@@ -525,6 +548,23 @@ def _finish_dense_rows(
             capacity,
             dropped,
         )
+
+
+@wp.func
+def _flag_dense_loss(
+    slot: int,
+    requested: int,
+    capacity: int,
+    hard_capacity: int,
+    overflow: wp.array[wp.bool],
+    overflow_causes: wp.array2d[wp.int32],
+):
+    """Flag a status slot and its causes as ``_finalize_constraint_status`` does for dense rows."""
+    overflow[slot] = True
+    if requested > hard_capacity:
+        overflow_causes[slot, _OVERFLOW_CAUSE_DENSE] = 1
+    if capacity < hard_capacity:
+        overflow_causes[slot, _OVERFLOW_CAUSE_VMM_DENSE] = 1
 
 
 @wp.func
@@ -772,7 +812,9 @@ def _emit_grouped_world(
     torsion_head: wp.array[int],
     torsion_first: wp.array2d[int],
     torsion_next: wp.array2d[int],
+    hard_capacity: int,
     overflow: wp.array[wp.bool],
+    overflow_causes: wp.array2d[wp.int32],
     shares_global: int,
     warn: int,
     warning_emitted: wp.array[wp.int32],
@@ -822,15 +864,34 @@ def _emit_grouped_world(
                         )
     if family == _DENSE:
         _finish_dense_rows(
-            work, world, row_count[world], requested, row, row_capacity, overflow, shares_global, warn, warning_emitted
+            work,
+            world,
+            row_count[world],
+            requested,
+            row,
+            row_capacity,
+            hard_capacity,
+            overflow,
+            overflow_causes,
+            shares_global,
+            warn,
+            warning_emitted,
         )
 
 
 @wp.kernel(enable_backward=False)
-def _or_overflow(dst: wp.array[wp.bool], src: wp.array[wp.bool]):
+def _or_overflow(
+    dst: wp.array[wp.bool],
+    src: wp.array[wp.bool],
+    dst_causes: wp.array2d[wp.int32],
+    src_causes: wp.array2d[wp.int32],
+):
     i = wp.tid()
     if src[i]:
         dst[i] = True
+    for cause in range(src_causes.shape[1]):
+        if src_causes[i, cause] != 0:
+            dst_causes[i, cause] = 1
 
 
 @wp.kernel(enable_backward=False)
@@ -1106,6 +1167,12 @@ class DeviceTorsionPreparation:
         self._vmm_torsion_overflow = (
             wp.zeros_like(solver.constraint_overflow) if getattr(solver, "_vmm_dense_enabled", False) else None
         )
+        # The solver allocates _overflow_causes after this preparation, so size the scratch from the flags.
+        self._vmm_torsion_overflow_causes = (
+            wp.zeros((solver.constraint_overflow.shape[0], _OVERFLOW_CAUSE_COUNT), dtype=wp.int32, device=device)
+            if getattr(solver, "_vmm_dense_enabled", False)
+            else None
+        )
         self._vmm_step_max = (
             wp.zeros(1, dtype=wp.int32, device=device) if getattr(solver, "_vmm_dense_enabled", False) else None
         )
@@ -1253,10 +1320,11 @@ class DeviceTorsionPreparation:
         return [s._propagation_torsion_head, s._propagation_torsion_first, s._propagation_torsion_next]
 
     def _overflow_inputs(self):
-        """Return the solver's capacity flags and warning state for the dense emission kernels."""
+        """Return the solver's capacity flags, their causes and warning state for the dense emission kernels."""
         s = self.solver
         return [
             s.constraint_overflow,
+            s._overflow_causes,
             int(s._has_responding_global),
             int(s._warn_constraint_overflow),
             s._row_overflow_warning_emitted,
@@ -1386,8 +1454,10 @@ class DeviceTorsionPreparation:
 
         overflow_inputs = self._overflow_inputs()
 
-        def _emit(limit: int, overflow_arr: wp.array, warn_flag: int) -> None:
-            ovf = (overflow_arr, overflow_inputs[1], warn_flag, overflow_inputs[3])
+        hard_max = s._articulation_constraint_max
+
+        def _emit(limit: int, overflow_arr: wp.array, causes_arr: wp.array, warn_flag: int) -> None:
+            ovf = (hard_max, overflow_arr, causes_arr, overflow_inputs[2], warn_flag, overflow_inputs[4])
             if segmented:
                 wp.launch(
                     _emit_patches,
@@ -1422,14 +1492,14 @@ class DeviceTorsionPreparation:
                     device=device,
                 )
 
-        hard_max = s._articulation_constraint_max
         if getattr(s, "_vmm_dense_enabled", False):
             row_limit = s._vmm_mapped_dense_rows
             is_capturing = wp.get_stream(device).is_capturing
             eager_grow = (not is_capturing) and (s._virtual_memory_growth in ("auto", "sync"))
             if eager_grow and row_limit < hard_max:
                 self._vmm_torsion_overflow.zero_()
-                _emit(row_limit, self._vmm_torsion_overflow, 0)
+                self._vmm_torsion_overflow_causes.zero_()
+                _emit(row_limit, self._vmm_torsion_overflow, self._vmm_torsion_overflow_causes, 0)
                 self._vmm_step_max.zero_()
                 wp.launch(
                     _record_vmm_torsion_demand,
@@ -1454,7 +1524,8 @@ class DeviceTorsionPreparation:
                     w.spin_row.fill_(-1)
                     w.spin_source.fill_(-1)
                     self._vmm_torsion_overflow.zero_()
-                    _emit(row_limit, self._vmm_torsion_overflow, overflow_inputs[2])
+                    self._vmm_torsion_overflow_causes.zero_()
+                    _emit(row_limit, self._vmm_torsion_overflow, self._vmm_torsion_overflow_causes, overflow_inputs[3])
                     self._vmm_step_max.zero_()
                     wp.launch(
                         _record_vmm_torsion_demand,
@@ -1473,11 +1544,16 @@ class DeviceTorsionPreparation:
                 wp.launch(
                     _or_overflow,
                     dim=s.constraint_overflow.shape[0],
-                    inputs=[s.constraint_overflow, self._vmm_torsion_overflow],
+                    inputs=[
+                        s.constraint_overflow,
+                        self._vmm_torsion_overflow,
+                        s._overflow_causes,
+                        self._vmm_torsion_overflow_causes,
+                    ],
                     device=device,
                 )
             else:
-                _emit(row_limit, overflow_inputs[0], overflow_inputs[2])
+                _emit(row_limit, overflow_inputs[0], overflow_inputs[1], overflow_inputs[3])
                 self._vmm_step_max.zero_()
                 wp.launch(
                     _record_vmm_torsion_demand,
@@ -1495,7 +1571,7 @@ class DeviceTorsionPreparation:
                 )
         else:
             row_limit = hard_max
-            _emit(row_limit, overflow_inputs[0], overflow_inputs[2])
+            _emit(row_limit, overflow_inputs[0], overflow_inputs[1], overflow_inputs[3])
         if not self.deferred_errors:
             self.validate()
         wp.launch(

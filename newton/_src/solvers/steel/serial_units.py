@@ -318,7 +318,7 @@ def fill_row_slots(
 
 
 @functools.cache
-def sweep_kernel(max_rows: int, max_bodies: int) -> wp.Kernel:
+def sweep_kernel(max_rows: int, max_bodies: int, *, prop_row_major: bool = False) -> wp.Kernel:
     """Kernel running one serial unit sweep of every world; launch ``launch_dim`` tiles of ``block_dim`` threads."""
     wpb = worlds_per_block(max_bodies)
     defines = (
@@ -326,7 +326,23 @@ def sweep_kernel(max_rows: int, max_bodies: int) -> wp.Kernel:
         f"#define SU_CONTACT {int(PGS_CONSTRAINT_TYPE_CONTACT)}\n#define SU_FRICTION {int(PGS_CONSTRAINT_TYPE_FRICTION)}\n"
         f"#define SU_CONNECT {int(PGS_CONSTRAINT_TYPE_CONNECT)}\n#define SU_CH {CHUNK_ROWS}\n"
     )
-    source = _SOURCE.replace("#if defined(__CUDA_ARCH__)\n", "#if defined(__CUDA_ARCH__)\n" + defines, 1)
+    body = _SOURCE
+    if prop_row_major:
+        old_cpa = (
+            "            cpa(&sf[r * 29 + c], (c < 6 ? propagation_J_a.data : propagation_J_b.data) + off * 6 + (c < 6 ? c : c - 6));\n"
+            "            cpa(&sf[r * 29 + 12 + c],\n"
+            "                (c < 6 ? propagation_MiJt_a.data : propagation_MiJt_b.data) + off * 6 + (c < 6 ? c : c - 6));"
+        )
+        new_cpa = (
+            "            const size_t p_off = ((size_t)(start + r) * (size_t)propagation_J_a.shape[0] + (size_t)world) * 6;\n"
+            "            cpa(&sf[r * 29 + c], (c < 6 ? propagation_J_a.data : propagation_J_b.data) + p_off + (c < 6 ? c : c - 6));\n"
+            "            cpa(&sf[r * 29 + 12 + c],\n"
+            "                (c < 6 ? propagation_MiJt_a.data : propagation_MiJt_b.data) + p_off + (c < 6 ? c : c - 6));"
+        )
+        if old_cpa not in body:
+            raise RuntimeError("serial_units: expected cp.async pattern not found")
+        body = body.replace(old_cpa, new_cpa, 1)
+    source = body.replace("#if defined(__CUDA_ARCH__)\n", "#if defined(__CUDA_ARCH__)\n" + defines, 1)
 
     @wp.func_native(source)
     def serial_units_native(
@@ -412,7 +428,7 @@ def sweep_kernel(max_rows: int, max_bodies: int) -> wp.Kernel:
             propagation_body_impulses,
         )
 
-    name = f"pgs_solve_propagation_serial_units_{max_rows}_mb{max_bodies}_w{wpb}"
+    name = f"pgs_solve_propagation_serial_units_{max_rows}_mb{max_bodies}_w{wpb}{'_prm' if prop_row_major else ''}"
     serial_units.__name__ = name
     serial_units.__qualname__ = name
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(serial_units)

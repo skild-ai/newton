@@ -1,1 +1,1 @@
-Run `SolverSteel`'s Cholesky mass solve on one thread block per articulation when its tiled triangular solve needs more shared memory than the device provides (above 157 DOFs at 99 KiB per block); the first step previously failed to launch.
+Fix `SolverSteel` failing to launch its first step when an articulation is too large for the tiled triangular solve in shared memory (above 157 DOFs at 99 KiB per block); it now falls back to the per-articulation solve.

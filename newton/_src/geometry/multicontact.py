@@ -51,6 +51,9 @@ PENT_SIN_4 = wp.static(math.sin(8.0 * math.pi / 5.0))
 
 COS_DEEPEST_CONTACT_THRESHOLD_ANGLE = wp.static(math.cos(0.1 * math.pi / 180.0))
 
+# Bits of the ``face_clip`` flag: box/plane versus convex mesh, and box versus box.
+FACE_CLIP_CONVEX = 1
+FACE_CLIP_BOX = 2
 # Face clipping applies while the collision normal is within this angle of a reference face normal.
 COS_FACE_CLIP_MAX_ANGLE = wp.constant(math.cos(15.0 * math.pi / 180.0))
 # Vertices kept on the boundary of the incident face.
@@ -237,6 +240,46 @@ def contact_feature_supports_anchor(tracker: IncrementalPlaneTracker, anchor: wp
 
 
 @wp.func
+def _recover_support_edge(
+    tracker: IncrementalPlaneTracker,
+    polygon: wp.array[wp.vec2],
+    points: _SamplePoints,
+    count: int,
+    anchor: wp.vec3,
+    normal: wp.vec3,
+) -> tuple[IncrementalPlaneTracker, int]:
+    """Recover a supporting segment when perturbed samples pick up a steep adjacent face."""
+    if tracker.largest_area_sq == 0.0 or not excess_normal_deviation(normal, wp.normalize(tracker.normal)):
+        return tracker, count
+
+    # The tilted queries can reach vertices behind the witness plane. Only
+    # recover an unambiguous edge, leaving projection and support checks to
+    # the same path as a directly sampled segment.
+    first = int(-1)
+    second = int(-1)
+    for i in range(count):
+        offset = wp.dot(points[i] - anchor, normal)
+        if offset > EPS:
+            return tracker, count
+        if offset >= -EPS:
+            if second >= 0:
+                return tracker, count
+            if first < 0:
+                first = i
+            else:
+                second = i
+    if second < 0:
+        return tracker, count
+
+    polygon[0] = polygon[first]
+    polygon[1] = polygon[second]
+    edge = IncrementalPlaneTracker()
+    edge.reference_point = points[first]
+    edge.previous_point = points[second]
+    return edge, 2
+
+
+@wp.func
 def compute_line_segment_projector_normal(
     segment_dir: wp.vec3,
     reference_normal: wp.vec3,
@@ -284,12 +327,13 @@ def create_body_projectors(
 
         return projector_a, projector_b
 
+    # The angle checks require unit normals even for small faces. Zero-area features use the segment path.
     if plane_tracker_a.largest_area_sq > 0.0:
-        inv_len_n = 1.0 / wp.sqrt(wp.max(1.0e-12, plane_tracker_a.largest_area_sq))
+        inv_len_n = 1.0 / wp.sqrt(plane_tracker_a.largest_area_sq)
         projector_a.normal = plane_tracker_a.normal * inv_len_n
         projector_a.plane_d = -wp.dot(anchor_point_a, projector_a.normal)
     if plane_tracker_b.largest_area_sq > 0.0:
-        inv_len_n = 1.0 / wp.sqrt(wp.max(1.0e-12, plane_tracker_b.largest_area_sq))
+        inv_len_n = 1.0 / wp.sqrt(plane_tracker_b.largest_area_sq)
         projector_b.normal = plane_tracker_b.normal * inv_len_n
         projector_b.plane_d = -wp.dot(anchor_point_b, projector_b.normal)
 
@@ -468,11 +512,31 @@ def trim_in_place(
 
 
 @wp.func
+def line_side_radius(geom: Any, feature_count: int, radius_eff: float) -> float:
+    """Radius [m] about the line of a capsule's or cylinder's side feature, else zero.
+
+    Args:
+        geom: Shape data of the feature's shape.
+        feature_count: Number of vertices of the contact feature.
+        radius_eff: Minkowski radius [m] split off a capsule's core, else zero.
+    """
+    if feature_count == 2:
+        if geom.shape_type == int(GeoType.CAPSULE):
+            # The collision core may stand in for the capsule; its sides curve with the full radius.
+            return wp.max(geom.scale[0], radius_eff)
+        if geom.shape_type == int(GeoType.CYLINDER) and geom.scale[2] == 0.0:
+            return geom.scale[0]
+    return 0.0
+
+
+@wp.func
 def trim_all_in_place(
     trim_poly: wp.array[wp.vec2],
     trim_poly_count: int,
     loop: wp.array[wp.vec2],
     loop_count: int,
+    trim_radius: float,
+    loop_radius: float,
 ) -> int:
     """
     Trim a polygon using all edges of another polygon (Sutherland-Hodgman clipping).
@@ -484,6 +548,10 @@ def trim_all_in_place(
         trim_poly_count: Number of vertices in the trimming polygon.
         loop: Array of vertices in the loop to be trimmed (2D).
         loop_count: Number of vertices in the loop.
+        trim_radius: Radius [m] with which a line feature of ``trim_poly``
+            curves away across its line, such as a cylinder side; zero for
+            sharp edges and polygons.
+        loop_radius: Same as ``trim_radius``, for ``loop``.
 
     Returns:
         New number of vertices in the trimmed loop.
@@ -497,9 +565,18 @@ def trim_all_in_place(
         # whose spacing grows as the crossing angle decreases.
         start = loop[0]
         end = loop[1]
-        if trim_poly_count == 2:
+        other_start = trim_poly[0]
+        other_end = trim_poly[1]
+        other_radius = trim_radius
+        if trim_poly_count == 2 and (loop_count != 2 or trim_radius <= loop_radius):
+            # Two lines clip the more curved one, and its contacts keep their
+            # witnesses on it. The flatter feature's witnesses then lie on its
+            # tangent plane off its line, within EPS of its surface (see below).
             start = trim_poly[0]
             end = trim_poly[1]
+            other_start = loop[0]
+            other_end = loop[1]
+            other_radius = loop_radius
         direction = end - start
         length_sq = wp.length_sq(direction)
         if length_sq <= EPS * EPS:
@@ -507,8 +584,6 @@ def trim_all_in_place(
         lo = float(0.0)
         hi = float(1.0)
         if trim_poly_count == 2 and loop_count == 2:
-            other_start = loop[0]
-            other_end = loop[1]
             other_direction = other_end - other_start
             # The pair already has a GJK/MPR contact. Project parallel
             # supporting lines onto a shared tangent to tolerate normal error.
@@ -519,6 +594,15 @@ def trim_all_in_place(
             other_length_sq = wp.length_sq(other_direction)
             cross = direction[0] * other_direction[1] - direction[1] * other_direction[0]
             if other_length_sq > 0.0 and wp.abs(cross) > 1.0e-6 * wp.sqrt(length_sq * other_length_sq):
+                # A skew segment can project past the other barrel's rim.
+                # Bound the witnesses along that axis as well.
+                along = wp.dot(direction, other_direction)
+                if other_radius > 0.0 and along != 0.0:
+                    projection = wp.dot(other_start - start, other_direction)
+                    lower = projection / along
+                    upper = (projection + other_length_sq) / along
+                    lo = wp.max(lo, wp.min(lower, upper))
+                    hi = wp.min(hi, wp.max(lower, upper))
                 # Keep separation within EPS of its closest value so normal
                 # error does not drop nearly parallel contacts.
                 inv_other_length = 1.0 / wp.sqrt(other_length_sq)
@@ -531,8 +615,15 @@ def trim_all_in_place(
                 closest = float(0.0)
                 if separation_lo * separation_hi > 0.0:
                     closest = wp.min(wp.abs(separation_lo), wp.abs(separation_hi))
-                band_lo = (-(closest + EPS) - offset) / slope
-                band_hi = (closest + EPS - offset) / slope
+                # Sharp edges part as fast as their lines. A rounded side
+                # only curves away, by offset^2 / (2 radius), so its tangent-
+                # plane error grows by at most EPS from the closest point.
+                # The true gap between the features grows even more slowly.
+                width = closest + EPS
+                if other_radius > 0.0:
+                    width = wp.sqrt(closest * closest + 2.0 * other_radius * EPS)
+                band_lo = (-width - offset) / slope
+                band_hi = (width - offset) / slope
                 overlap = (hi - lo) * wp.sqrt(length_sq)
                 lo = wp.max(lo, wp.min(band_lo, band_hi))
                 hi = wp.min(hi, wp.max(band_lo, band_hi))
@@ -1420,8 +1511,10 @@ def create_build_manifold(
                      (geometry, direction, data_provider) and returns a support point
         writer_func: Function to write contact data (signature: (ContactData, writer_data) -> None)
         post_process_contact: Function to post-process contact data
-        face_clip: Build box/plane versus convex-mesh manifolds by clipping the hull's contact patch
-            against the box or plane reference face, falling back to perturbed support mapping.
+        face_clip: Bit mask of face-clipped manifolds. ``FACE_CLIP_CONVEX`` (or ``True``) builds box/plane
+            versus convex-mesh manifolds by clipping the hull's contact patch against the box or plane reference
+            face; ``FACE_CLIP_BOX`` builds box versus box manifolds from one box's whole incident face. Pairs the
+            faces do not explain fall back to perturbed support mapping.
 
     Returns:
         build_manifold function that generates up to 5 contact points between two shapes
@@ -1472,8 +1565,9 @@ def create_build_manifold(
         is_line_side = geom.shape_type == int(GeoType.CAPSULE) or (
             geom.shape_type == int(GeoType.CYLINDER) and geom.scale[2] == 0.0
         )
-        if is_line_side and wp.abs(normal[2]) <= 1.0e-4:
-            # Allow GJK/MPR normal error in rotated frames. Radial
+        if is_line_side and wp.abs(normal[2]) < SIN_TILT_ANGLE:
+            # The perturbed directions reach both ends of the side, also for
+            # nearly parallel axes and GJK/MPR normal error. Radial
             # perturbations must not turn a side segment into a polygon.
             radial = wp.normalize(wp.vec3(normal[0], normal[1], 0.0)) * geom.scale[0]
             point[0] = radial[0]
@@ -1585,7 +1679,14 @@ def create_build_manifold(
         )
 
         redundant = bool(False)
-        loop_count = trim_all_in_place(m_a, m_a_count, m_b, m_b_count)
+        loop_count = trim_all_in_place(
+            m_a,
+            m_a_count,
+            m_b,
+            m_b_count,
+            line_side_radius(geom_a, m_a_count, contact_template.radius_eff_a),
+            line_side_radius(geom_b, m_b_count, contact_template.radius_eff_b),
+        )
 
         loop_count = remove_zero_length_edges(m_b, loop_count, merge_distance)
 
@@ -1596,6 +1697,12 @@ def create_build_manifold(
                 loop_count = 4
             else:
                 result = wp.vec4i(0, 1, 2, 3)
+
+            check_witness = (
+                should_include_deepest_contact(normal_dot)
+                and (geom_a.shape_type == int(GeoType.BOX) or geom_a.shape_type == int(GeoType.CONVEX_MESH))
+                and (geom_b.shape_type == int(GeoType.BOX) or geom_b.shape_type == int(GeoType.CONVEX_MESH))
+            )
 
             # Store which clipped endpoints penetrate without keeping projected points
             # live across the contact writer. Each bit corresponds to a polygon vertex.
@@ -1610,6 +1717,27 @@ def create_build_manifold(
                 b = body_projector_project(projector_b, p_local, normal_local)
                 contact_point_local = 0.5 * (a + b)
                 signed_distance = wp.dot(b - a, normal_local)
+
+                # Match both surface points at the same tolerance used to sample
+                # support vertices. Outside the static gap, distinct points can
+                # have different approach velocities and need separate checks.
+                if check_witness and not redundant:
+                    delta = contact_point_local - center_local
+                    offset = 0.5 * (signed_distance - deepest_depth) * normal_local
+                    separation = wp.min(signed_distance, deepest_depth) - (
+                        contact_template.margin_a + contact_template.margin_b
+                    )
+                    if (
+                        wp.length_sq(delta - offset) <= EPS * EPS
+                        and wp.length_sq(delta + offset) <= EPS * EPS
+                        and separation <= contact_template.gap_sum
+                    ):
+                        # Rounding can put the two depths on opposite sides of
+                        # the gap. Write the deeper one in the clipped slot.
+                        if deepest_depth < signed_distance:
+                            contact_point_local = center_local
+                            signed_distance = deepest_depth
+                        redundant = True
 
                 # Transform from A-local to world space
                 contact_point_world = wp.quat_rotate(orientation_a, contact_point_local) + position_a_world
@@ -1627,12 +1755,7 @@ def create_build_manifold(
                 writer_func(contact_data, writer_data, -1)
 
             # Two penetrating endpoints are required to support the deepest point.
-            if (
-                (penetrating_mask & (penetrating_mask - 1)) != 0
-                and should_include_deepest_contact(normal_dot)
-                and (geom_a.shape_type == int(GeoType.BOX) or geom_a.shape_type == int(GeoType.CONVEX_MESH))
-                and (geom_b.shape_type == int(GeoType.BOX) or geom_b.shape_type == int(GeoType.CONVEX_MESH))
-            ):
+            if check_witness and not redundant and (penetrating_mask & (penetrating_mask - 1)) != 0:
                 for i in range(loop_count):
                     j = (i + 1) % loop_count
                     if (penetrating_mask & (1 << i)) != 0 and (penetrating_mask & (1 << j)) != 0:
@@ -1769,6 +1892,227 @@ def create_build_manifold(
         for slot in range(chosen_count):
             point = chosen[slot]
             center_local = point[0] * axis_u + point[1] * axis_v + (face_offset + 0.5 * point[2]) * face_normal
+            contact_data = contact_template
+            contact_data.contact_point_center = wp.quat_rotate(orientation_a, center_local) + position_a_world
+            contact_data.contact_normal_a_to_b = normal_world
+            contact_data.contact_distance = point[2]
+            contact_data.sort_sub_key = (contact_template.sort_sub_key << 3) | slot
+            contact_data = post_process_contact(
+                contact_data, geom_a, position_a_world, orientation_a, geom_b, position_b_ws, quaternion_b_ws
+            )
+            writer_func(contact_data, writer_data, -1)
+        return chosen_count
+
+    @wp.func
+    def build_box_face_clip_manifold(
+        geom_a: Any,
+        geom_b: Any,
+        orientation_a: wp.quat,
+        position_a_world: wp.vec3,
+        relative_orientation_b: wp.quat,
+        relative_position_b: wp.vec3,
+        p_a: wp.vec3,
+        p_b: wp.vec3,
+        normal: wp.vec3,
+        writer_data: Any,
+        contact_template: ContactData,
+    ) -> int:
+        """Write up to 4 contacts of two boxes: one box's incident face clipped to the other's reference face.
+
+        The reference face is the face, of either box, most parallel to the contact normal; the incident face is
+        the other box's face most anti-parallel to it. Every clipped incident point within the contact gap is a
+        candidate, so a tilted box gets the corners of its whole near face, not only the corner GJK/MPR found.
+        Works in A's frame. Writes nothing and returns 0 when no face is within the face-clip angle of the normal.
+        """
+        ha = geom_a.scale
+        hb = geom_b.scale
+        # A's best face
+        ka = int(2)
+        if wp.abs(normal[0]) >= wp.abs(normal[1]) and wp.abs(normal[0]) >= wp.abs(normal[2]):
+            ka = 0
+        elif wp.abs(normal[1]) >= wp.abs(normal[2]):
+            ka = 1
+        align_a = wp.abs(normal[ka])
+        # B's axes in A's frame and its best face
+        b0 = wp.quat_rotate(relative_orientation_b, wp.vec3(1.0, 0.0, 0.0))
+        b1 = wp.quat_rotate(relative_orientation_b, wp.vec3(0.0, 1.0, 0.0))
+        b2 = wp.quat_rotate(relative_orientation_b, wp.vec3(0.0, 0.0, 1.0))
+        d0 = wp.dot(normal, b0)
+        d1 = wp.dot(normal, b1)
+        d2 = wp.dot(normal, b2)
+        kb = int(2)
+        if wp.abs(d0) >= wp.abs(d1) and wp.abs(d0) >= wp.abs(d2):
+            kb = 0
+        elif wp.abs(d1) >= wp.abs(d2):
+            kb = 1
+        align_b = wp.max(wp.abs(d0), wp.max(wp.abs(d1), wp.abs(d2)))
+        ref_on_a = align_a >= align_b
+        if wp.max(align_a, align_b) < COS_FACE_CLIP_MAX_ANGLE:
+            return 0
+
+        # Reference frame: face normal f (outward from the reference box, toward the other box), face centre c,
+        # in-plane axes u, v and half extents; incident box centre, axes and half extents.
+        f = wp.vec3(0.0)
+        c = wp.vec3(0.0)
+        u = wp.vec3(0.0)
+        v = wp.vec3(0.0)
+        hu = float(0.0)
+        hv = float(0.0)
+        ic = wp.vec3(0.0)
+        i0 = wp.vec3(1.0, 0.0, 0.0)
+        i1 = wp.vec3(0.0, 1.0, 0.0)
+        i2 = wp.vec3(0.0, 0.0, 1.0)
+        ih = hb
+        if ref_on_a:
+            sgn = wp.sign(normal[ka])
+            f = wp.vec3(0.0)
+            f[ka] = sgn
+            ku = (ka + 1) % 3
+            kv = (ka + 2) % 3
+            u = wp.vec3(0.0)
+            u[ku] = 1.0
+            v = wp.vec3(0.0)
+            v[kv] = 1.0
+            hu = ha[ku]
+            hv = ha[kv]
+            c = f * ha[ka]
+            ic = relative_position_b
+            i0 = b0
+            i1 = b1
+            i2 = b2
+            ih = hb
+        else:
+            dk = d2
+            bk = b2
+            bu = b0
+            bv = b1
+            hu = hb[0]
+            hv = hb[1]
+            hk = hb[2]
+            if kb == 0:
+                dk = d0
+                bk = b0
+                bu = b1
+                bv = b2
+                hu = hb[1]
+                hv = hb[2]
+                hk = hb[0]
+            elif kb == 1:
+                dk = d1
+                bk = b1
+                bu = b2
+                bv = b0
+                hu = hb[2]
+                hv = hb[0]
+                hk = hb[1]
+            # B's face toward A: outward normal opposite to the A-to-B normal
+            f = -wp.sign(dk) * bk
+            u = bu
+            v = bv
+            c = relative_position_b + f * hk
+            ic = wp.vec3(0.0)
+            ih = ha
+
+        # Incident face: the incident box's face most anti-parallel to f.
+        e0 = wp.dot(f, i0)
+        e1 = wp.dot(f, i1)
+        e2 = wp.dot(f, i2)
+        n_in = i2
+        t1 = i0
+        t2 = i1
+        hn = ih[2]
+        h1 = ih[0]
+        h2 = ih[1]
+        en = e2
+        if wp.abs(e0) >= wp.abs(e1) and wp.abs(e0) >= wp.abs(e2):
+            n_in = i0
+            t1 = i1
+            t2 = i2
+            hn = ih[0]
+            h1 = ih[1]
+            h2 = ih[2]
+            en = e0
+        elif wp.abs(e1) >= wp.abs(e2):
+            n_in = i1
+            t1 = i2
+            t2 = i0
+            hn = ih[1]
+            h1 = ih[2]
+            h2 = ih[0]
+            en = e1
+        face_center = ic - wp.sign(en) * n_in * hn
+        polygon = wp.zeros(shape=(FACE_CLIP_POLYGON_CAPACITY,), dtype=wp.vec3f)
+        scratch = wp.zeros(shape=(FACE_CLIP_POLYGON_CAPACITY,), dtype=wp.vec3f)
+        for corner in range(4):
+            s1 = 1.0
+            s2 = 1.0
+            if corner == 1 or corner == 2:
+                s1 = -1.0
+            if corner >= 2:
+                s2 = -1.0
+            q = face_center + s1 * h1 * t1 + s2 * h2 * t2 - c
+            polygon[corner] = wp.vec3(wp.dot(q, u), wp.dot(q, v), wp.dot(q, f))
+        count = int(4)
+        count = face_clip_side(polygon, count, scratch, 0, 1.0, hu)
+        count = face_clip_side(scratch, count, polygon, 0, -1.0, hu)
+        count = face_clip_side(polygon, count, scratch, 1, 1.0, hv)
+        count = face_clip_side(scratch, count, polygon, 1, -1.0, hv)
+        if count <= 0:
+            return 0
+        depth_max = contact_template.gap_sum + contact_template.margin_a + contact_template.margin_b
+        count = face_clip_side(polygon, count, scratch, 2, 1.0, depth_max)
+        if count <= 0:
+            return 0
+
+        # Reduce to the deepest point, the farthest point, then the largest triangle and quadrilateral.
+        chosen = wp.zeros(shape=(4,), dtype=wp.vec3f)
+        chosen_count = int(0)
+        for i in range(count):
+            if chosen_count == 0 or scratch[i][2] < chosen[0][2]:
+                chosen[0] = scratch[i]
+                chosen_count = 1
+        if chosen[0][2] > wp.dot(p_b - p_a, normal) + FACE_CLIP_DEPTH_TOLERANCE:
+            return 0
+        p0 = chosen[0]
+        best_dist_sq = float(FACE_CLIP_MERGE_DISTANCE_SQ)
+        for i in range(count):
+            du = scratch[i][0] - p0[0]
+            dv = scratch[i][1] - p0[1]
+            dist_sq = du * du + dv * dv
+            if dist_sq > best_dist_sq:
+                best_dist_sq = dist_sq
+                chosen[1] = scratch[i]
+                chosen_count = 2
+        if chosen_count == 2:
+            eu = chosen[1][0] - p0[0]
+            ev = chosen[1][1] - p0[1]
+            best_area = float(FACE_CLIP_MIN_DOUBLE_AREA)
+            side = float(0.0)
+            for i in range(count):
+                area = eu * (scratch[i][1] - p0[1]) - ev * (scratch[i][0] - p0[0])
+                if wp.abs(area) > best_area:
+                    best_area = wp.abs(area)
+                    side = wp.sign(area)
+                    chosen[2] = scratch[i]
+                    chosen_count = 3
+            if chosen_count == 3:
+                best_area = float(FACE_CLIP_MIN_DOUBLE_AREA)
+                for i in range(count):
+                    area = -side * (eu * (scratch[i][1] - p0[1]) - ev * (scratch[i][0] - p0[0]))
+                    if area > best_area:
+                        best_area = area
+                        chosen[3] = scratch[i]
+                        chosen_count = 4
+
+        normal_ab = f
+        if not ref_on_a:
+            normal_ab = -f
+        normal_world = wp.quat_rotate(orientation_a, normal_ab)
+        position_b_ws = wp.quat_rotate(orientation_a, relative_position_b) + position_a_world
+        quaternion_b_ws = orientation_a * relative_orientation_b
+        for slot in range(chosen_count):
+            point = chosen[slot]
+            center_local = c + point[0] * u + point[1] * v + 0.5 * point[2] * f
             contact_data = contact_template
             contact_data.contact_point_center = wp.quat_rotate(orientation_a, center_local) + position_a_world
             contact_data.contact_normal_a_to_b = normal_world
@@ -1919,7 +2263,24 @@ def create_build_manifold(
         Returns:
             Number of valid contact points written (0-5).
         """
-        if wp.static(face_clip):
+        if wp.static(bool(int(face_clip) & FACE_CLIP_BOX)):
+            if geom_a.shape_type == int(GeoType.BOX) and geom_b.shape_type == int(GeoType.BOX):
+                box_count = build_box_face_clip_manifold(
+                    geom_a,
+                    geom_b,
+                    orientation_a,
+                    position_a_world,
+                    relative_orientation_b,
+                    relative_position_b,
+                    p_a,
+                    p_b,
+                    normal,
+                    writer_data,
+                    contact_template,
+                )
+                if box_count > 0:
+                    return box_count
+        if wp.static(bool(int(face_clip) & FACE_CLIP_CONVEX)):
             if (
                 geom_a.shape_type == int(GeoType.BOX) or geom_a.shape_type == int(GeoType.PLANE)
             ) and geom_b.shape_type == int(GeoType.CONVEX_MESH):
@@ -2163,6 +2524,14 @@ def create_build_manifold(
                             quaternion_b_ws,
                         )
         else:
+            if geom_a.shape_type == int(GeoType.CONVEX_MESH) and a_count > 2:
+                plane_tracker_a, a_count = _recover_support_edge(
+                    plane_tracker_a, a_buffer, points_a, a_count, p_a, normal
+                )
+            if geom_b.shape_type == int(GeoType.CONVEX_MESH) and b_count > 2:
+                plane_tracker_b, b_count = _recover_support_edge(
+                    plane_tracker_b, b_buffer, points_b, b_count, p_b, -normal
+                )
             projector_a, projector_b = create_body_projectors(plane_tracker_a, p_a, plane_tracker_b, p_b, normal)
 
             aligned_a = not excess_normal_deviation(normal, projector_a.normal)

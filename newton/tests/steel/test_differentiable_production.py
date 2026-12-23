@@ -10,7 +10,6 @@ import warp as wp
 
 import newton
 from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_TORSION
-from newton._src.solvers.steel.solver_steel import SteelStepHistory
 from newton.solvers import SolverSteel, steel
 from newton.tests.steel._fixtures import set_torsion_radius
 from newton.tests.steel.test_differentiable import (
@@ -391,6 +390,37 @@ def test_production_forward_without_tape_runs_default_step_only(test, device):
     test.assertFalse(any(hasattr(state, "_steel_differentiable_buffers") for state in states))
 
 
+def test_production_temporal_and_membership_guards(test, device):
+    """Reject temporal derivatives and changing topology before writing to the tape."""
+    model = _build_box_chain_on_plane(device)
+    with test.assertRaisesRegex(ValueError, "temporal_iterations"):
+        SolverSteel(
+            model,
+            differentiable=True,
+            temporal_iterations=True,
+            articulated_contact_response="propagation",
+            contact_hertz=30.0,
+        )
+    solver = SolverSteel(model, differentiable=True, differentiable_options=_options())
+    state, out = model.state(), model.state()
+    active = wp.zeros(model.articulation_count, dtype=bool, device=device)
+    mirrored = SolverSteel(
+        model,
+        differentiable=True,
+        differentiable_options=steel.DifferentiableOptions(forward="mirrored", pgs_adjoint="unrolled"),
+        nesterov_momentum=False,
+    )
+    with test.assertRaisesRegex(ValueError, "untaped production"):
+        mirrored.set_articulation_activity(state, active)
+    with wp.Tape(), test.assertRaisesRegex(ValueError, "untaped production"):
+        solver.set_articulation_activity(state, active)
+    np.testing.assert_array_equal(solver._slot_arts.numpy(), 1)
+    solver.set_articulation_activity(state, active)
+    solver.step(state, out, None, None, _DT)
+    with wp.Tape(), test.assertRaisesRegex(ValueError, "fixed articulation membership"):
+        solver.step(state, out, None, None, _DT)
+
+
 def test_production_forward_rejects_unsupported_configs(test, device):
     """Reject requests for unsupported solver or contact derivative settings."""
     for adjoint in ("barrier", "unrolled", "truncated"):
@@ -431,7 +461,8 @@ def _patch_rollout(device, options, *, differentiable, recompute_at=None, steps=
         control.joint_f.assign((joint_f if k >= 8 else 0.0 * joint_f).reshape(-1))
         pipeline.collide(states[k], contacts)
         if k == recompute_at:
-            history = solver.save_step_history()
+            history = solver.step_history()
+            solver.save_step_history(history)
             solver.step(states[k], states[k + 1], control, contacts, _PATCH_DT)
             first = states[k + 1].joint_qd.numpy().copy()
             solver.restore_step_history(history)
@@ -485,16 +516,6 @@ def test_step_history_restore_repeats_a_step(test, device):
             np.testing.assert_array_equal(taped[-1].joint_qd.numpy(), reference[-1].joint_qd.numpy())
 
 
-def test_step_history_rejects_mass_matrix_interval(test, device):
-    """The history omits the mass-matrix refresh cadence, so a solver that reuses factors cannot save or restore it."""
-    model = _build_box_chain_on_plane(device, requires_grad=False)
-    solver = _solver(model, {**_CONTACT_OPTIONS, "nesterov_momentum": False, "update_mass_matrix_interval": 2})
-    with test.assertRaisesRegex(ValueError, "update_mass_matrix_interval=1"):
-        solver.save_step_history()
-    with test.assertRaisesRegex(ValueError, "update_mass_matrix_interval=1"):
-        solver.restore_step_history(SteelStepHistory(solver))
-
-
 def test_step_history_rejects_another_solver(test, device):
     """Saving into or restoring from another solver's history raises and leaves the history unchanged."""
     model = _build_box_chain_on_plane(device, requires_grad=False)
@@ -503,17 +524,19 @@ def test_step_history_rejects_another_solver(test, device):
     inputs = _contact_inputs(model)
     _rollout(model, a, inputs, 3)
     _rollout(model, b, {**inputs, "joint_qd": 0.0 * inputs["joint_qd"]}, 1)
-    history = a.save_step_history()
-    saved = {name: array.numpy().copy() for name, array in history.warmstart.items()}
-    test.assertTrue(any(not np.array_equal(value, getattr(b, name).numpy()) for name, value in saved.items()))
-    with test.assertRaisesRegex(ValueError, "another solver"):
+    history, other = a.step_history(), b.step_history()
+    a.save_step_history(history)
+    b.save_step_history(other)
+    saved = {name: array.numpy().copy() for name, array in history.buffers.items()}
+    test.assertTrue(any(not np.array_equal(value, other.buffers[name].numpy()) for name, value in saved.items()))
+    with test.assertRaisesRegex(ValueError, "another SolverSteel"):
         b.save_step_history(history)
-    with test.assertRaisesRegex(ValueError, "another solver"):
+    with test.assertRaisesRegex(ValueError, "another SolverSteel"):
         b.restore_step_history(history)
     for name, value in saved.items():
         with test.subTest(buffer=name):
-            np.testing.assert_array_equal(history.warmstart[name].numpy(), value)
-    a.restore_step_history(a.save_step_history(history))
+            np.testing.assert_array_equal(history.buffers[name].numpy(), value)
+    a.restore_step_history(history)
 
 
 def test_production_patch_gradient_matches_finite_difference(test, device):
@@ -877,11 +900,11 @@ for _device in get_test_devices():
         test_residual_guard_keeps_independent_input_adjoints,
         test_residual_guard_reuses_output_with_new_gradients,
         test_production_forward_without_tape_runs_default_step_only,
+        test_production_temporal_and_membership_guards,
         test_production_forward_rejects_unsupported_configs,
         test_backward_keeps_barrier_flags,
         test_production_patch_forward_matches_default_bitwise,
         test_step_history_restore_repeats_a_step,
-        test_step_history_rejects_mass_matrix_interval,
         test_step_history_rejects_another_solver,
         test_production_patch_gradient_matches_finite_difference,
         test_production_velocity_limit_impulses_reproduce_forward,

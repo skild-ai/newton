@@ -1,0 +1,1 @@
+Add the experimental `box_face_clip` option to `CollisionPipeline` and `NarrowPhase`, which builds box-box manifolds from a whole incident face so that a tilted box keeps up to four contacts and spinning boxes no longer pass through thin boxes at large time steps.

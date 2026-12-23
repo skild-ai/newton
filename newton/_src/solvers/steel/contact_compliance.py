@@ -203,7 +203,7 @@ def prepare_rows(solver, contacts, dt):
             solver._constraint_count,
             solver._articulation_constraint_max,
             solver._mf_constraint_count,
-            solver._free_body_constraint_max,
+            solver._mf_row_capacity,
             solver._propagation_constraint_count,
             solver._propagation_max_constraints,
             solver._row_dropped_all,
@@ -223,7 +223,7 @@ def prepare_rows(solver, contacts, dt):
         _prepare_contacts,
         dim=contacts.rigid_contact_max,
         inputs=[
-            contacts.rigid_contact_count,
+            solver._view_checked_contact_count(contacts),
             contacts.rigid_contact_stiffness,
             contacts.rigid_contact_damping,
             contacts.rigid_contact_friction,

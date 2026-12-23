@@ -154,7 +154,7 @@ repository examples spend tuning effort, not a shared solver API.
      - ``iterations``, ``ls_iterations``, ``solver``, ``integrator``, ``cone``,
        ``jacobian``, ``impratio``, ``tolerance``, ``ls_tolerance``,
        ``ccd_iterations``, ``ccd_tolerance``, ``sdf_iterations``,
-       ``sdf_initpoints``, ``noslip_iterations``, ``noslip_tolerance``,
+       ``noslip_iterations``, ``noslip_tolerance``,
        ``nconmax``, ``njmax``, ``use_mujoco_contacts``,
        ``enable_multiccd``, ``disable_contacts``, ``use_mujoco_cpu``.
      - Uses MuJoCo or MuJoCo Warp semantics. Newton's constructor supports the
@@ -180,6 +180,7 @@ repository examples spend tuning effort, not a shared solver API.
        ``rigid_joint_linear_ke``, ``rigid_joint_angular_ke``,
        ``rigid_joint_linear_kd``, ``rigid_joint_angular_kd``,
        ``integrate_with_external_rigid_solver``,
+       ``particle_contact_initialization``,
        ``particle_enable_self_contact``, ``particle_self_contact_margin``,
        ``particle_self_contact_gap``,
        ``particle_vertex_contact_buffer_size``,
@@ -229,8 +230,7 @@ repository examples spend tuning effort, not a shared solver API.
        derivative bound. See
        :ref:`Tuning VBD` for the VBD-specific tuning page.
    * - :class:`~newton.solvers.SolverFeatherstone`
-     - ``angular_damping``,
-       ``update_mass_matrix_interval``, ``use_tile_gemm``, ``fuse_cholesky``.
+     - ``update_mass_matrix_interval``, ``use_tile_gemm``, ``fuse_cholesky``.
      - This semi-implicit articulated solver is tuned mainly through ``dt``,
        contact materials, drive gains, joint limits, and armature. Large stiffness
        generally requires smaller ``dt``. Examples use
@@ -256,7 +256,7 @@ repository examples spend tuning effort, not a shared solver API.
        ``contact_compliance``, ``parallel_tree``,
        ``shared_articulation_model``, ``enable_sleeping``,
        ``sleep_linear_threshold``, ``sleep_angular_threshold``,
-       ``sleep_quiet_time``, ``sleep_skip_constraints``,
+       ``sleep_motion_threshold``, ``sleep_quiet_time``, ``sleep_skip_constraints``,
        ``articulated_contact_response``, ``propagation_same_articulation_rows``,
        ``propagation_cached_response``, ``propagation_cached_response_body_max``,
        ``propagation_color_order``, ``friction_combine``, ``restitution_combine``,
@@ -483,7 +483,7 @@ repository examples spend tuning effort, not a shared solver API.
        change, contact with a moving body or a tangentially moving mesh
        surface, reset or model notification wakes them; it saves work on
        scenes where many objects rest, and costs a few extra launches per
-       step when nothing sleeps. An island sleeps once its bodies' speeds, checked
+       step when nothing sleeps. By default an island sleeps once its bodies' speeds, checked
        at the end of each step, stay within both thresholds for
        ``sleep_quiet_time``. Articulations with nonzero drive gains or passive
        springs (nonzero ``joint_stiffness`` on a PRISMATIC, REVOLUTE or D6 tree
@@ -496,7 +496,19 @@ repository examples spend tuning effort, not a shared solver API.
        more residual motion. It also puts to sleep bodies that genuinely turn
        slower than the threshold, such as a slowly spinning ball or a box
        turning on a slippery floor, so raise it only where such motion does not
-       matter. ``articulated_contact_response``
+       matter.
+
+       For vibrating stacks, try ``enable_sleeping=True``, ``sleep_motion_threshold=0.0002`` and
+       ``sleep_quiet_time=0.2``. For bodies with positive inverse mass this
+       replaces the speed test with a displacement test. At each step the
+       solver measures how far the material of each body has moved from its
+       pose at the start of the quiet interval. Translation and rotation
+       contribute to a single mass-weighted root-mean-square distance.
+       A displacement of at least 0.2 mm at a step end restarts the island's timer.
+       Smaller oscillations can settle while a slow, steady drift that covers
+       0.2 mm at a sampled step end keeps the island awake.
+
+       ``articulated_contact_response``
        selects how contacts of articulated bodies are solved: ``"immediate"`` rows of
        the generalized coordinates, or the ``"propagation"`` response,
        which solves them as body-space rows and propagates their impulses through each
@@ -520,7 +532,22 @@ repository examples spend tuning effort, not a shared solver API.
        ``propagation_color_order="rotating"`` walks the contact order in a different
        permutation every step. Use it with a sorted contact stream (contact matching or a
        deterministic pipeline), where the fixed order favours the same contacts in every
-       sweep and can twist a symmetric grasp. Both solve modes of
+       sweep and can twist a symmetric grasp.
+       In large single CUDA worlds that group body pairs with
+       ``propagation_grouped_pairs=True``, experimental
+       ``propagation_color_order="compact"`` fills earlier colors with independent
+       pairs to shorten the sweep. Check stack drift at the intended iteration
+       count because this can reorder dependent contacts. Other schedules
+       use the default contact order for this setting.
+       For dense free-body stacks, experimental ``propagation_color_order="split"``
+       processes nine compact colors in sequence, then solves all remaining pairs
+       concurrently. Each body divides its mass among those pairs. Check drift and
+       settling at the target iteration count, especially on high stacks. The
+       parallel tail uses atomic velocity updates. With grouped CUDA scheduling,
+       deterministic solves, articulated response, standalone joints, island
+       scheduling, compliance and temporal iterations fall back to compact ordering.
+       Without grouped CUDA scheduling, both orders use contact order.
+       Both solve modes of
        ``"propagation"`` solve contact torsion with ``contact_torsion_device=True`` and
        ``velocity_iterations=0``. ``solve_mode="serial"`` rejects contact compliance with
        ``"propagation"``, and ``solve_mode="colored"`` accepts it without contact torsion, which

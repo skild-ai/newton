@@ -7,11 +7,12 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.solvers.steel.differentiable_barrier import VECTOR_ROWS, pgs_barrier_adjoint
+from newton._src.solvers.steel.differentiable_barrier import BARRIER_DAMPED, VECTOR_ROWS, pgs_barrier_adjoint
 from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_FRICTION,
     PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
+    PGS_CONSTRAINT_TYPE_TORSION,
 )
 from newton.solvers import SolverSteel, steel
 from newton.tests.steel.test_differentiable import _CONTACT_OPTIONS, _build_box_chain_on_plane
@@ -428,6 +429,148 @@ def test_barrier_redundant_supports_stay_finite(test, device):
     test.assertEqual(int(barrier_solver._differentiable_step.barrier_status.numpy()[2]), 0)
 
 
+def test_barrier_symmetric_torsion_grasp_matches_finite_differences(test, device):
+    """Two sticking spin rows of a symmetric grasp act on one body with opposite Jacobians: the solve converges
+    undamped and its VJP matches differences of the barrier problem; inconsistent rows stay flagged."""
+    contact, friction, torsion = PGS_CONSTRAINT_TYPE_CONTACT, PGS_CONSTRAINT_TYPE_FRICTION, PGS_CONSTRAINT_TYPE_TORSION
+    rng = np.random.default_rng(3)
+    dofs = 9
+    J = rng.normal(size=(8, dofs))
+    J[7] = -J[6]
+    M = rng.normal(size=(dofs, dofs))
+    M = M @ M.T + dofs * np.eye(dofs)
+    M_inv = np.linalg.inv(M)
+    C = J @ M_inv @ J.T
+    bias = np.array([-0.5, 0.0, 0.0, -0.5, 0.0, 0.0, 0.0, 0.0])
+    velocity = 0.02 * rng.normal(size=dofs)
+    world = {
+        "type": [contact, friction, friction, contact, friction, friction, torsion, torsion],
+        "parent": [-1, 0, 0, -1, 3, 3, 0, 3],
+        "mu": [0.0, 0.8, 0.8, 0.0, 0.8, 0.8, 0.8, 0.8],
+        "C": C,
+        "rhs": J @ velocity + bias,
+        "phi": [-0.001, 0.0, 0.0, -0.001, 0.0, 0.0, 0.0, 0.0],
+        "lam": [0.3, 0.0, 0.0, 0.3, 0.0, 0.0, 0.0, 0.0],
+        "pair": [0, 0, 0, 1, 1, 1, -1, -1],
+    }
+    problem = _Problem(device, [world])
+    groups = np.full(problem.rhs.shape, -1)
+    groups[0, [0, 3]] = (6, 7)
+    radius = np.zeros(problem.rhs.shape)
+    radius[0, 6:8] = 0.01
+    # Cotangents and velocity changes through the rows' Jacobian keep both in the consistent subspace.
+    lam_bar = np.zeros(problem.rhs.shape, np.float32)
+    lam_bar[0, :8] = J @ rng.normal(size=dofs)
+    energy = 1.0e-3
+
+    def solve(rhs):
+        return problem.solve(
+            rhs, problem.C, problem.phi, lam_bar, energy=energy, torsion_group=groups, torsion_radius=radius
+        )
+
+    base = solve(problem.rhs)
+    np.testing.assert_array_equal(base["handled"], 1)
+    np.testing.assert_array_equal(base["flags"], 0)
+    test.assertEqual(int(base["status"][1]), 0)
+    test.assertLess(float(base["residual"][0]), 1.0e-6)
+    for trial in range(3):
+        drhs = np.zeros(problem.rhs.shape)
+        drhs[0, :8] = J @ (1.0e-3 * rng.normal(size=dofs))
+        plus, minus = (solve(problem.rhs + sign * drhs)["impulse"] for sign in (1.0, -1.0))
+        fd = float(((plus - minus) * lam_bar).sum()) / 2.0
+        predicted = float((base["rhs_bar"] * drhs).sum())
+        with test.subTest(trial=trial):
+            np.testing.assert_allclose(predicted, fd, rtol=5.0e-3, atol=1.0e-6)
+    # Varying J and M together keeps the rows opposed: C_bar and rhs_bar predict the change of the solve.
+    for trial in range(2):
+        dJ = rng.normal(size=J.shape)
+        dJ[7] = -dJ[6]
+        dM = rng.normal(size=M.shape)
+        dM = dM + dM.T
+        h = 5.0e-4
+        sides = []
+        for sign in (1.0, -1.0):
+            Jh = J + sign * h * dJ
+            Ch = np.zeros(problem.C.shape, np.float32)
+            Ch[0, :8, :8] = Jh @ np.linalg.inv(M + sign * h * dM) @ Jh.T
+            rhs_h = np.zeros(problem.rhs.shape, np.float32)
+            rhs_h[0, :8] = Jh @ velocity + bias
+            sides.append(
+                problem.solve(
+                    rhs_h, Ch, problem.phi, lam_bar, energy=energy, torsion_group=groups, torsion_radius=radius
+                )
+            )
+        for side in sides:
+            np.testing.assert_array_equal(side["flags"], 0)
+        fd = float(((sides[0]["impulse"] - sides[1]["impulse"]) * lam_bar).sum()) / (2.0 * h)
+        dC = J @ M_inv @ dJ.T + dJ @ M_inv @ J.T - J @ M_inv @ dM @ M_inv @ J.T
+        predicted = float((base["C_bar"][0, :8, :8] * dC).sum() + (base["rhs_bar"][0, :8] * (dJ @ velocity)).sum())
+        with test.subTest(variation=trial):
+            np.testing.assert_allclose(predicted, fd, rtol=1.0e-2, atol=1.0e-3)
+    inconsistent = problem.rhs.copy()
+    inconsistent[0, 7] += 1.0e-3
+    np.testing.assert_array_equal(solve(inconsistent)["flags"] & BARRIER_DAMPED, BARRIER_DAMPED)
+
+
+def test_barrier_redundant_held_rows_pin_deterministically(test, device):
+    """Repeated, opposed and distinct sticking spin rows across worlds: the later copies carry no impulse, the solve
+    converges undamped, and repeated launches agree bitwise."""
+    contact, friction, torsion = PGS_CONSTRAINT_TYPE_CONTACT, PGS_CONSTRAINT_TYPE_FRICTION, PGS_CONSTRAINT_TYPE_TORSION
+    rng = np.random.default_rng(5)
+    dofs = 12
+    # Spin rows 9, 10, 11 per world: opposed then distinct, an opposed and repeated chain, and a repeat then distinct.
+    layouts = (((10, 9, -1.0),), ((10, 9, -1.0), (11, 9, 1.0)), ((10, 9, 1.0),))
+    worlds, pinned = [], []
+    for layout in layouts * 3:
+        J = rng.normal(size=(12, dofs))
+        for row, source, sign in layout:
+            J[row] = sign * J[source]
+        M = rng.normal(size=(dofs, dofs))
+        M = M @ M.T + dofs * np.eye(dofs)
+        worlds.append(
+            {
+                "type": [contact, friction, friction] * 3 + [torsion] * 3,
+                "parent": [-1, 0, 0, -1, 3, 3, -1, 6, 6, 0, 3, 6],
+                "mu": [0.0, 0.8, 0.8] * 3 + [0.8] * 3,
+                "C": J @ np.linalg.inv(M) @ J.T,
+                "rhs": J @ (0.02 * rng.normal(size=dofs)) + np.array([-0.5, 0.0, 0.0] * 3 + [0.0] * 3),
+                "phi": [-0.001, 0.0, 0.0] * 3 + [0.0] * 3,
+                "lam": [0.3, 0.0, 0.0] * 3 + [0.0] * 3,
+                "pair": [0, 0, 0, 1, 1, 1, 2, 2, 2, -1, -1, -1],
+            }
+        )
+        pinned.append([row for row, _, _ in layout])
+    problem = _Problem(device, worlds)
+    groups = np.full(problem.rhs.shape, -1)
+    groups[:, [0, 3, 6]] = (9, 10, 11)
+    radius = np.zeros(problem.rhs.shape)
+    radius[:, 9:12] = 0.01
+    lam_bar = rng.normal(size=problem.rhs.shape).astype(np.float32)
+    for lanes in (32, 128):
+        runs = [
+            problem.solve(
+                problem.rhs,
+                problem.C,
+                problem.phi,
+                lam_bar,
+                energy=1.0e-3,
+                lanes=lanes,
+                torsion_group=groups,
+                torsion_radius=radius,
+            )
+            for _ in range(5)
+        ]
+        with test.subTest(lanes=lanes):
+            np.testing.assert_array_equal(runs[0]["handled"], 1)
+            np.testing.assert_array_equal(runs[0]["flags"], 0)
+            for w, rows in enumerate(pinned):
+                np.testing.assert_array_equal(runs[0]["impulse"][w, rows], 0.0)
+                test.assertNotEqual(float(runs[0]["impulse"][w, 9]), 0.0)
+            for run in runs[1:]:
+                for key in ("impulse", "rhs_bar", "C_bar", "phi_bar"):
+                    np.testing.assert_array_equal(run[key], runs[0][key])
+
+
 def test_barrier_forward_is_bitwise_hard(test, device):
     """The barrier backward leaves the forward untouched: taped and untaped, every step equals the implicit mode."""
     model = _build_box_chain_on_plane(device)
@@ -526,6 +669,8 @@ for _test in (
     test_barrier_near_miss_gradient,
     test_barrier_stick_slip_is_smooth,
     test_barrier_redundant_supports_stay_finite,
+    test_barrier_symmetric_torsion_grasp_matches_finite_differences,
+    test_barrier_redundant_held_rows_pin_deterministically,
     test_barrier_forward_is_bitwise_hard,
     test_barrier_options,
 ):

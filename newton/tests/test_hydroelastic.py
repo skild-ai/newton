@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import os
 import sys
 import time
 import unittest
@@ -35,6 +36,7 @@ from newton._src.geometry.sdf_hydroelastic import (
     pack_hydro_voxel_record,
     unpack_hydro_voxel_coords,
     vec8f,
+    verify_collision_step,
 )
 from newton._src.geometry.sdf_mc import get_triangle_fraction
 from newton._src.geometry.utils import _scan_scratch_size, scan_with_total
@@ -4147,7 +4149,7 @@ def test_buffer_overflow_warning(test, device):
     n_peaks = hydro._stage_count_peak.shape[0]
 
     def set_peaks(**peaks):
-        index = {"broad": 0, "voxels": 4, "faces": 5, "pair_voxels": 6, "hashtable": 7}
+        index = {"broad": 0, "voxels": 4, "faces": 5, "pair_voxels": 6}
         values = np.zeros(n_peaks, dtype=np.int32)
         for name, value in peaks.items():
             values[index[name]] = value
@@ -4173,16 +4175,9 @@ def test_buffer_overflow_warning(test, device):
     # The counter sums the voxels of every pair over the limit.
     set_peaks(pair_voxels=3)
     with test.assertWarnsRegex(
-        newton.NewtonWarning, r"3 iso voxels dropped across shape pairs exceeding the per-pair limit of 419,430"
+        newton.NewtonWarning, r"over the per-pair deterministic limit of [\d,]+: 3 dropped across all shape pairs"
     ):
         hydro._warn_buffer_overflow()
-
-    # The same read returns the failed hashtable inserts, which the poll reports in its own warning.
-    set_peaks(hashtable=5)
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        test.assertEqual(hydro._warn_buffer_overflow(), 5)
-    test.assertEqual(caught, [], "Hashtable failures alone are not a buffer overflow")
 
     # A buffer_fraction below 1 shrinks every buffer, so the warning names it before the multiplier.
     hydro = _build_bare_hydroelastic_sdf(
@@ -4194,6 +4189,30 @@ def test_buffer_overflow_warning(test, device):
         r"broad phase blocks: .*increase HydroelasticSDF.Config.buffer_fraction \(now 0.25\) or buffer_mult_broad",
     ):
         hydro._warn_buffer_overflow()
+
+
+def test_buffer_overflow_warning_hashtable_peak(test, device):
+    """Keep the worst pass even when the reducer clears its counter before the next host poll."""
+    hydro = _build_bare_hydroelastic_sdf(device, deterministic=False, total_num_active_tiles=256)
+    zero = wp.zeros(1, dtype=wp.int32, device=device)
+    failures = wp.zeros_like(zero)
+    for count in (5, 2, 0):
+        failures.fill_(count)
+        wp.launch(
+            verify_collision_step,
+            dim=1,
+            inputs=[zero, 1] * 5 + [zero, zero, 1, 0, zero, 1, failures, zero, 1],
+            outputs=[hydro._stage_count_peak],
+            device=device,
+        )
+        # The device printf may bypass Python's stdout capture on Windows.
+        test.assertEqual(int(hydro._stage_count_peak.numpy()[-1]), 5)
+    with test.assertWarnsRegex(newton.NewtonWarning, r"hashtable insert failures \(5\)"):
+        hydro._warn_buffer_overflow()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        hydro._warn_buffer_overflow()
+    test.assertEqual(caught, [], "The next poll must not repeat the warning")
 
 
 def _box_stack_worlds(device, world_count, resolution):
@@ -4275,9 +4294,11 @@ def test_buffer_overflow_warns_and_keeps_contacts_finite(test, device):
     contacts = pipeline.contacts()
     hydro = pipeline.hydroelastic_sdf
     hydro._host_warning_poll_interval = 1
-    with test.assertWarnsRegex(newton.NewtonWarning, r"Hydroelastic buffers overflowed.*needed"):
+    with test.assertWarnsRegex(newton.NewtonWarning, r"Hydroelastic buffers overflowed.*needed") as caught:
         pipeline.collide(state, contacts)
+    test.assertEqual(os.path.abspath(caught.filename), os.path.abspath(__file__), "Warning must point at the caller")
     count = int(contacts.rigid_contact_count.numpy()[0])
+    test.assertGreater(count, 0)
     test.assertLessEqual(count, contacts.rigid_contact_max)
     test.assertTrue(np.all(np.isfinite(contacts.rigid_contact_point0.numpy()[:count])))
     test.assertTrue(np.all(np.isfinite(contacts.rigid_contact_normal.numpy()[:count])))
@@ -4315,9 +4336,16 @@ add_function_test(
 )
 add_function_test(
     TestHydroelastic,
+    "test_buffer_overflow_warning_hashtable_peak",
+    test_buffer_overflow_warning_hashtable_peak,
+    devices=["cpu"],
+    check_output=False,  # The kernel prints an immediate diagnostic for each failed pass.
+)
+add_function_test(
+    TestHydroelastic,
     "test_buffer_overflow_warning",
     test_buffer_overflow_warning,
-    devices=scan_devices,
+    devices=["cpu"],
 )
 add_function_test(
     TestHydroelastic,

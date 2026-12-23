@@ -211,7 +211,6 @@ def ds_sweep_closure_reaction(
     KL: int,
     MAXR: int,
     KJ: int,
-    CF: int,
     max_constraints: int,
     impulses: wp.array2d[float],
 ):
@@ -228,7 +227,7 @@ def ds_sweep_closure_reaction(
     slot = connect_slot[k]
     if r >= rows_local[kl] or slot < 0:
         return
-    if geom_closure[k, CF - 1] == 0.0:
+    if geom_closure[k, 7] == 0.0:
         return
     ns = sup_count[kl]
     dot = float(0.0)
@@ -311,8 +310,6 @@ def launch_warmstart(solver, impulses: wp.array | None = None) -> None:
 
 def launch_closure_reaction(solver, v_closure: wp.array, impulses_before: wp.array | None = None) -> None:
     """Step 6: the closures' share of the swept impulses (since ``impulses_before``, with refined responses)."""
-    from .closure_direct_sparse import CLOSURE_FLOATS  # noqa: PLC0415
-
     buf = solver._closure_direct_sparse
     dv = solver._v_out
     if buf.refine:
@@ -361,7 +358,6 @@ def launch_closure_reaction(solver, v_closure: wp.array, impulses_before: wp.arr
             buf.KL,
             buf.MAXR,
             buf.KJ,
-            CLOSURE_FLOATS,
             buf.M_D,
         ],
         outputs=[solver._impulses],

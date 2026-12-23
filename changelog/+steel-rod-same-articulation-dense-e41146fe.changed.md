@@ -1,0 +1,1 @@
+Accept `propagation_same_articulation_rows=False` in `SolverSteel` on models with rod joints under `articulated_contact_response="propagation"`, where it raised `ValueError`. An articulation with rod joints always solves contacts between its own links as propagation rows; `False` keeps the self contacts of the other articulations dense, as on a model without rods.

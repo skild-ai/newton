@@ -42,7 +42,8 @@ Available Sensors
    * - :class:`~newton.sensors.SensorHydroelasticTactile`
      - Pressure and shear images [Pa] of hydroelastic sensor pads, per
        counterpart shape. Experimental.
-     - Hydroelastic contacts with ``HydroelasticSDF.Config(output_pressure_faces=True)``,
+     - Hydroelastic contacts with ``HydroelasticSDF.Config(output_pressure_faces=True)``
+       (also ``output_pressure_face_vertices=True`` for ``footprint="area"``),
        and a solver that reports contact forces for the shear image.
    * - :class:`~newton.sensors.SensorCamera`
      - Ray-traced color, depth, surface normal, albedo, and shape-index images,

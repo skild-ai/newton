@@ -1,0 +1,1 @@
+Remove the experimental `SteelStepHistory` that `SolverSteel.save_step_history()` allocated and returned. Allocate a `SolverSteel.StepHistory` once with `SolverSteel.step_history()`, then pass it to `save_step_history()`, which now returns `None`, and to `restore_step_history()`.

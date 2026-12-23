@@ -334,6 +334,21 @@ MF_META_ROW_TYPE_MASK = (1 << MF_META_ROW_TYPE_BITS) - 1
 # rows that land exactly at contact.
 _CONTACT_END_GAP_SLOP = wp.constant(1.0e-6)
 
+# Columns of SolverSteel._overflow_causes, one per kind of loss.
+_OVERFLOW_CAUSE_DENSE = wp.constant(0)
+_OVERFLOW_CAUSE_FREE_BODY = wp.constant(1)
+_OVERFLOW_CAUSE_PROPAGATION = wp.constant(2)
+_OVERFLOW_CAUSE_CONTACTS = wp.constant(3)
+_OVERFLOW_CAUSE_CROSS_WORLD = wp.constant(4)
+_OVERFLOW_CAUSE_REDUCTION = wp.constant(5)
+_OVERFLOW_CAUSE_VMM_PATCH = wp.constant(6)
+_OVERFLOW_CAUSE_VMM_MF = wp.constant(7)
+_OVERFLOW_CAUSE_VMM_DENSE = wp.constant(8)
+_OVERFLOW_CAUSE_CONTACT_VIEW = wp.constant(9)
+_OVERFLOW_CAUSE_VMM_PROP = wp.constant(10)
+_OVERFLOW_CAUSE_COUNT = 11
+
+
 # How a contact pair combines its two shapes' friction or restitution coefficients; PhysX's combine modes.
 MATERIAL_COMBINE_AVERAGE = wp.constant(0)
 MATERIAL_COMBINE_MIN = wp.constant(1)
@@ -2119,6 +2134,28 @@ def eval_rigid_fk_kinematics_shared(
     valid_out[index] = 1
 
 
+@wp.func
+def _world_joint_translation(X_pj: wp.transform, X_j: wp.transform):
+    """Return a world joint pivot and the translation lost when rounding to float32."""
+    frame_t = wp.transform_get_translation(X_pj)
+    move_t = wp.quat_rotate(wp.transform_get_rotation(X_pj), wp.transform_get_translation(X_j))
+    ref_t = frame_t + move_t
+    # Two-sum: frame_t + move_t == ref_t + residual exactly, so a small joint translation that the
+    # rounded reference loses far from the origin stays in the offsets.
+    move_rounded = ref_t - frame_t
+    residual = (frame_t - (ref_t - move_rounded)) + (move_t - move_rounded)
+    return ref_t, residual
+
+
+@wp.func
+def _relative_joint_transform(parent: int, X_wpj: wp.transform, X_j: wp.transform, ref_t: wp.vec3):
+    if parent < 0:
+        # Combine the two world translations before subtracting the nearby reference.
+        pivot, error = _world_joint_translation(X_wpj, X_j)
+        return wp.transform((pivot - ref_t) + error, wp.transform_get_rotation(X_wpj) * wp.transform_get_rotation(X_j))
+    return X_wpj * X_j
+
+
 @wp.kernel(module=_KINEMATICS_KERNEL_MODULE, enable_backward=False)
 def eval_body_relative_poses_shared(
     template_joint_count: int,
@@ -2141,6 +2178,7 @@ def eval_body_relative_poses_shared(
     # outputs
     body_rel_t: wp.array[wp.vec3],
     articulation_ref_t: wp.array[wp.vec3],
+    joint_pivot_rel_t: wp.array[wp.vec3],
 ):
     """:func:`eval_body_relative_poses` for articulations that all share one layout.
 
@@ -2167,22 +2205,19 @@ def eval_body_relative_poses_shared(
     )
     X_pj = joint_X_p[joint_base]
     X_cinv = wp.transform_inverse(joint_X_c[source_joint])
-    ref_t = wp.transform_get_translation(X_pj) + wp.quat_rotate(
-        wp.transform_get_rotation(X_pj), wp.transform_get_translation(X_j)
-    )
-    root_rel = wp.quat_rotate(
+    ref_t, residual = _world_joint_translation(X_pj, X_j)
+    root_rel = residual + wp.quat_rotate(
         wp.transform_get_rotation(X_pj) * wp.transform_get_rotation(X_j), wp.transform_get_translation(X_cinv)
     )
     articulation_ref_t[art] = ref_t
     body_rel_t[t_joint_child[0] + body_base] = root_rel
+    joint_pivot_rel_t[joint_base] = residual
     for k in range(1, template_joint_count):
         p = t_joint_parent[k]
         X_wpj = joint_X_p[shared_joint_frame_index(k, joint_base, source_joint)]
         if p >= 0:
             parent = p + body_base
             X_wpj = wp.transform(body_rel_t[parent], wp.transform_get_rotation(body_q[parent])) * X_wpj
-        else:
-            X_wpj = wp.transform(wp.transform_get_translation(X_wpj) - ref_t, wp.transform_get_rotation(X_wpj))
         X_j = jcalc_transform(
             t_joint_type[k],
             joint_axis,
@@ -2192,8 +2227,10 @@ def eval_body_relative_poses_shared(
             joint_q,
             t_joint_q_start[k] + q_base,
         )
+        X_rel = _relative_joint_transform(p, X_wpj, X_j, ref_t)
+        joint_pivot_rel_t[joint_base + k] = wp.transform_get_translation(X_rel)
         body_rel_t[t_joint_child[k] + body_base] = wp.transform_get_translation(
-            X_wpj * X_j * wp.transform_inverse(joint_X_c[source_joint + k])
+            X_rel * wp.transform_inverse(joint_X_c[source_joint + k])
         )
 
 
@@ -2213,9 +2250,11 @@ def eval_body_relative_poses(
     joint_axis: wp.array[wp.vec3],
     joint_dof_dim: wp.array2d[int],
     body_q: wp.array[wp.transform],
+    joint_order: wp.array[int],
     # outputs
     body_rel_t: wp.array[wp.vec3],
     articulation_ref_t: wp.array[wp.vec3],
+    joint_pivot_rel_t: wp.array[wp.vec3],
 ):
     """Compose each articulation's body positions relative to a reference point of its root joint.
 
@@ -2224,49 +2263,55 @@ def eval_body_relative_poses(
     carries the float32 rounding of its world position (about ``|x| * 6e-8`` per composition), and
     the difference of two nearby points, such as a loop closure's gap, inherits it in full.
     Composing from the reference keeps those differences at the precision of the articulation's
-    own size. The reference is a point the model or state holds exactly: for a root joint to the
-    world, its parent frame origin moved by the joint's own translation (``joint_X_p`` for a fixed
-    or hinged base, the free joint's position for a floating base); for a root joint to a body
-    outside the tree, that body's position. World anchors and other articulations' bodies then
-    subtract it without rounding a far-away position. Rotations do not depend on the world
-    position, so the chain takes them from ``body_q`` and only the translations are stored. Joints
-    run in articulation order, parents before children, as in :func:`eval_rigid_fk_kinematics`.
-    One thread per articulation.
+    own size. The reference is near a point the model or state holds exactly: for a root joint to
+    the world, its parent frame origin moved by the joint's own translation (``joint_X_p`` for a
+    fixed or hinged base, the free joint's position for a floating base), rounded once, with the
+    rounding residual kept in the offsets; for a root joint to a body outside the tree, that
+    body's position. World anchors and other articulations' bodies then subtract it without
+    rounding a far-away position. Rotations do not depend on the world position, so the chain
+    takes them from ``body_q`` and only the translations are stored. ``joint_pivot_rel_t[j]`` is
+    the point joint ``j``'s rotation axes pass through, after its own translation, measured the
+    same way. Joints run in ``joint_order``, which puts each articulation's root joint first and a
+    parent's joint before its children's. One thread per articulation.
     """
     art = wp.tid()
     start = articulation_start[art]
     end = articulation_joint_end[art]
     if start >= end:
         return
-    root_parent = joint_parent[start]
+    # The articulation's root joint in the parent-first order: usually its first joint.
+    seed = joint_order[start]
+    root_parent = joint_parent[seed]
     X_j = jcalc_transform(
-        joint_type[start],
+        joint_type[seed],
         joint_axis,
-        joint_qd_start[start],
-        joint_dof_dim[start, 0],
-        joint_dof_dim[start, 1],
+        joint_qd_start[seed],
+        joint_dof_dim[seed, 0],
+        joint_dof_dim[seed, 1],
         joint_q,
-        joint_q_start[start],
+        joint_q_start[seed],
     )
-    X_pj = joint_X_p[start]
-    X_cinv = wp.transform_inverse(joint_X_c[start])
+    X_pj = joint_X_p[seed]
+    X_cinv = wp.transform_inverse(joint_X_c[seed])
     if root_parent < 0:
-        ref_t = wp.transform_get_translation(X_pj) + wp.quat_rotate(
-            wp.transform_get_rotation(X_pj), wp.transform_get_translation(X_j)
-        )
-        # The root body's offset from the reference: only the child-frame lever, rotated by the parent frame and joint.
-        root_rel = wp.quat_rotate(
+        ref_t, residual = _world_joint_translation(X_pj, X_j)
+        pivot_rel = residual
+        # The root body's offset from the reference: the residual plus the child-frame lever, rotated by the
+        # parent frame and joint.
+        root_rel = residual + wp.quat_rotate(
             wp.transform_get_rotation(X_pj) * wp.transform_get_rotation(X_j), wp.transform_get_translation(X_cinv)
         )
     else:
         X_parent = body_q[root_parent]
         ref_t = wp.transform_get_translation(X_parent)
-        root_rel = wp.quat_rotate(
-            wp.transform_get_rotation(X_parent), wp.transform_get_translation(X_pj * X_j * X_cinv)
-        )
+        R_parent = wp.transform_get_rotation(X_parent)
+        pivot_rel = wp.quat_rotate(R_parent, wp.transform_point(X_pj, wp.transform_get_translation(X_j)))
+        root_rel = wp.quat_rotate(R_parent, wp.transform_get_translation(X_pj * X_j * X_cinv))
     articulation_ref_t[art] = ref_t
-    body_rel_t[joint_child[start]] = root_rel
-    for i in range(start + 1, end):
+    body_rel_t[joint_child[seed]] = root_rel
+    joint_pivot_rel_t[seed] = pivot_rel
+    for slot in range(start + 1, end):
+        i = joint_order[slot]
         parent = joint_parent[i]
         X_wpj = joint_X_p[i]
         in_tree = False
@@ -2274,11 +2319,14 @@ def eval_body_relative_poses(
             in_tree = body_to_articulation[parent] == art
         if in_tree:
             X_wpj = wp.transform(body_rel_t[parent], wp.transform_get_rotation(body_q[parent])) * X_wpj
-        else:
-            # Another root joint: its parent (the world or a body outside the tree) is in world coordinates.
-            if parent >= 0:
-                X_wpj = body_q[parent] * X_wpj
-            X_wpj = wp.transform(wp.transform_get_translation(X_wpj) - ref_t, wp.transform_get_rotation(X_wpj))
+        elif parent >= 0:
+            # Another root joint under a body outside the tree: take that body's position from the reference
+            # before composing, so the joint offset is not rounded at the body's world position.
+            X_parent = body_q[parent]
+            X_wpj = (
+                wp.transform(wp.transform_get_translation(X_parent) - ref_t, wp.transform_get_rotation(X_parent))
+                * X_wpj
+            )
         X_j = jcalc_transform(
             joint_type[i],
             joint_axis,
@@ -2288,7 +2336,9 @@ def eval_body_relative_poses(
             joint_q,
             joint_q_start[i],
         )
-        body_rel_t[joint_child[i]] = wp.transform_get_translation(X_wpj * X_j * wp.transform_inverse(joint_X_c[i]))
+        X_rel = _relative_joint_transform(parent, X_wpj, X_j, ref_t)
+        joint_pivot_rel_t[i] = wp.transform_get_translation(X_rel)
+        body_rel_t[joint_child[i]] = wp.transform_get_translation(X_rel * wp.transform_inverse(joint_X_c[i]))
 
 
 @wp.kernel(module=_KINEMATICS_KERNEL_MODULE, enable_backward=False)
@@ -2390,31 +2440,47 @@ def _tree_warp_sync():
     """Order dependent tree levels within one complete CUDA warp."""
 
 
+@wp.func
+def _tree_band_slot(bands: wp.array[wp.vec4i], block: int, lane: int):
+    """Return a lane's launch row, its lane within the row's articulation, the band's width and
+    level count, and whether the row exists.
+
+    Each band row holds its first warp, the end of its launch rows, its width and its level count.
+    """
+    band = int(0)
+    while band + 1 < bands.shape[0] and block >= bands[band + 1][0]:
+        band += 1
+    first = int(0)
+    if band > 0:
+        first = bands[band - 1][1]
+    entry = bands[band]
+    lanes = entry[2]
+    row = first + (block - entry[0]) * (32 // lanes) + lane // lanes
+    return row, lane % lanes, lanes, entry[3], row < entry[1]
+
+
 @cache
-def _get_tree_fk_kernel(lanes: int, mode: str):
+def _get_tree_fk_kernel(mode: str):
     """Build a cooperative traversal of independent tree branches.
 
-    Each articulation is assigned ``lanes`` threads of a warp. Its branches are
+    Each articulation is assigned its band width in threads of a warp. Its branches are
     grouped into levels; the branches of one level run in parallel and levels are
     separated by a warp barrier. The per-joint mathematics is the serial kernels'.
 
     ``mode`` ``"id"`` evaluates poses and the inverse-dynamics bias with the
-    :func:`eval_rigid_fk_id` signature after the six schedule arguments;
+    :func:`eval_rigid_fk_id` signature after the five schedule arguments;
     ``"public"`` publishes ``body_q`` / ``body_qd`` like :func:`newton.eval_fk`.
     Launch complete 32-thread warps.
     """
-    if lanes not in (1, 2, 4, 8, 16, 32):
-        raise ValueError("Tree traversal lanes must be a power of two between 1 and 32")
     if mode not in ("id", "public"):
         raise ValueError(f"Unknown tree traversal mode: {mode}")
-    module = _steel_module(f"{__name__}.tree_fk_{mode}_{lanes}")
+    module = _steel_module(f"{__name__}.tree_fk_{mode}")
 
     if mode == "public":
 
         @wp.kernel(module=module, enable_backward=False)
         def tree_fk_public(
-            group_count: int,
-            max_levels: int,
+            bands: wp.array[wp.vec4i],
             art_indices: wp.array[int],
             level_offsets: wp.array2d[int],
             segment_offsets: wp.array[int],
@@ -2441,9 +2507,7 @@ def _get_tree_fk_kernel(lanes: int, mode: str):
             body_qd: wp.array[wp.spatial_vector],
         ):
             block, lane = wp.tid()
-            group = block * (32 // lanes) + lane // lanes
-            local = lane % lanes
-            active = group < group_count
+            group, local, lanes, max_levels, active = _tree_band_slot(bands, block, lane)
             if active:
                 active = articulation_active[art_indices[group]] != 0
             for level in range(max_levels):
@@ -2478,15 +2542,14 @@ def _get_tree_fk_kernel(lanes: int, mode: str):
                             )
                         segment += lanes
                 # Inactive groups still participate in every full-warp barrier.
-                if wp.static(lanes > 1):
+                if lanes > 1:
                     _tree_warp_sync()
 
         return tree_fk_public
 
     @wp.kernel(module=module, enable_backward=False)
     def tree_fk_id(
-        group_count: int,
-        max_levels: int,
+        bands: wp.array[wp.vec4i],
         art_indices: wp.array[int],
         level_offsets: wp.array2d[int],
         segment_offsets: wp.array[int],
@@ -2526,9 +2589,7 @@ def _get_tree_fk_kernel(lanes: int, mode: str):
         body_a_s: wp.array[wp.spatial_vector],
     ):
         block, lane = wp.tid()
-        group = block * (32 // lanes) + lane // lanes
-        local = lane % lanes
-        active = group < group_count
+        group, local, lanes, max_levels, active = _tree_band_slot(bands, block, lane)
         articulation = int(0)
         if active:
             articulation = art_indices[group]
@@ -2564,7 +2625,7 @@ def _get_tree_fk_kernel(lanes: int, mode: str):
                     if root_body >= 0:
                         origin = wp.transform_point(body_q[root_body], body_com[root_body])
                 articulation_origin[articulation] = origin
-        if wp.static(lanes > 1):
+        if lanes > 1:
             _tree_warp_sync()
 
         origin = wp.vec3()
@@ -2645,7 +2706,7 @@ def _get_tree_fk_kernel(lanes: int, mode: str):
                         )
                     segment += lanes
             # Inactive groups still participate in every full-warp barrier.
-            if wp.static(lanes > 1):
+            if lanes > 1:
                 _tree_warp_sync()
 
     return tree_fk_id
@@ -2694,6 +2755,26 @@ def refresh_masked_body_inertia(
 
 
 @wp.func
+def _net_wrench_at_com(
+    child: int,
+    f_t_s: wp.spatial_vector,
+    com_rel: wp.vec3,
+    body_fb_s: wp.array[wp.spatial_vector],
+    body_f_ext: wp.array[wp.spatial_vector],
+    body_flags: wp.array[wp.int32],
+):
+    """Subtract the external COM wrench in the articulation's origin frame."""
+    f_ext_com = wp.spatial_vector()
+    if (body_flags[child] & BodyFlags.KINEMATIC) == 0:
+        f_ext_com = body_f_ext[child]
+    f_ext_f = wp.spatial_bottom(f_ext_com)
+    f_ext_t = wp.spatial_top(f_ext_com)
+    tau_origin = f_ext_f + wp.cross(com_rel, f_ext_t)
+    f_ext_origin = wp.spatial_vector(f_ext_t, tau_origin)
+    return body_fb_s[child] + f_t_s - f_ext_origin
+
+
+@wp.func
 def _compute_body_net_wrench(
     child: int,
     f_t_s: wp.spatial_vector,
@@ -2705,16 +2786,8 @@ def _compute_body_net_wrench(
     body_com: wp.array[wp.vec3],
 ):
     """Subtract the external COM wrench in the articulation's origin frame."""
-    f_ext_com = wp.spatial_vector()
-    if (body_flags[child] & BodyFlags.KINEMATIC) == 0:
-        f_ext_com = body_f_ext[child]
-    f_ext_f = wp.spatial_bottom(f_ext_com)
-    f_ext_t = wp.spatial_top(f_ext_com)
-    com_world = wp.transform_point(body_q[child], body_com[child])
-    com_rel = com_world - origin
-    tau_origin = f_ext_f + wp.cross(com_rel, f_ext_t)
-    f_ext_origin = wp.spatial_vector(f_ext_t, tau_origin)
-    return body_fb_s[child] + f_t_s - f_ext_origin
+    com_rel = wp.transform_point(body_q[child], body_com[child]) - origin
+    return _net_wrench_at_com(child, f_t_s, com_rel, body_fb_s, body_f_ext, body_flags)
 
 
 _FLOAT32_MAX = wp.constant(3.4028234663852886e38)
@@ -2954,20 +3027,17 @@ def eval_rigid_tau(
 
 
 @cache
-def _get_tree_tau_kernel(lanes: int):
+def _get_tree_tau_kernel():
     """Build the cooperative backward pass of :func:`eval_rigid_tau` over independent branches.
 
     Branch wrenches are reduced without atomics; the immediate children of a branch are
     summed in descending joint order, the order of the serial pass.
     """
-    if lanes not in (1, 2, 4, 8, 16, 32):
-        raise ValueError("Tree traversal lanes must be a power of two between 1 and 32")
-    module = _steel_module(f"{__name__}.tree_tau_{lanes}")
+    module = _steel_module(f"{__name__}.tree_tau")
 
     @wp.kernel(module=module, enable_backward=False)
     def tree_tau(
-        group_count: int,
-        max_levels: int,
+        bands: wp.array[wp.vec4i],
         art_indices: wp.array[int],
         level_offsets: wp.array2d[int],
         segment_offsets: wp.array[int],
@@ -2999,9 +3069,7 @@ def _get_tree_tau_kernel(lanes: int):
         segment_net: wp.array[wp.spatial_vector],
     ):
         block, lane = wp.tid()
-        group = block * (32 // lanes) + lane // lanes
-        local = lane % lanes
-        active = group < group_count
+        group, local, lanes, max_levels, active = _tree_band_slot(bands, block, lane)
         if active:
             active = articulation_active[art_indices[group]] != 0
         for reverse_level in range(max_levels):
@@ -3050,7 +3118,7 @@ def _get_tree_tau_kernel(lanes: int):
                     segment_net[segment] = f_s
                     segment += lanes
             # Inactive groups still participate in every full-warp barrier.
-            if wp.static(lanes > 1):
+            if lanes > 1:
                 _tree_warp_sync()
 
     return tree_tau
@@ -3923,6 +3991,16 @@ def _get_tree_ab_solve_tau_kernel(lanes: int):
     return tree_ab_solve_tau
 
 
+@wp.func
+def _limit_augmented_drive(force: float, diagonal: float, limit: float, scale_drive: bool):
+    """Reduce both gains by the same factor on saturation, leaving passive damping untouched."""
+    if limit > 0.0:
+        if scale_drive and wp.abs(force) > limit:
+            diagonal = diagonal * (limit / wp.abs(force))
+        force = wp.clamp(force, -limit, limit)
+    return force, diagonal
+
+
 @cache
 def _get_tree_augmented_drives_kernel(lanes: int):
     """Build the augmented-drive pass of :func:`eval_rigid_tau_and_augmented_drives` with the joints of an articulation split over its lanes.
@@ -3950,6 +4028,7 @@ def _get_tree_augmented_drives_kernel(lanes: int):
         joint_qd: wp.array[float],
         joint_damping: wp.array[float],
         augment_drives: bool,
+        scale_drive: bool,
         joint_target_ke: wp.array[float],
         joint_target_kd: wp.array[float],
         joint_target_pos: wp.array[float],
@@ -4032,8 +4111,8 @@ def _get_tree_augmented_drives_kernel(lanes: int):
                     drive_K = float(0.0)
                     if drive:
                         drive_K = stiffness_theta * ke * dt * dt + kd * dt
-                    K = drive_K + wp.max(joint_damping[dof_index], 0.0) * dt
-                    if not drive and K <= 0.0:
+                    passive_K = wp.max(joint_damping[dof_index], 0.0) * dt
+                    if not drive and passive_K <= 0.0:
                         continue
                     u0 = float(0.0)
                     if drive:
@@ -4043,12 +4122,10 @@ def _get_tree_augmented_drives_kernel(lanes: int):
                         u0 = -(
                             ke * (q - target_pos + stiffness_theta * dt * qd) + kd * (qd - joint_target_vel[dof_index])
                         )
-                        effort_limit = joint_effort_limit[dof_index]
-                        if effort_limit > 0.0:
-                            u0 = wp.clamp(u0, -effort_limit, effort_limit)
+                        u0, drive_K = _limit_augmented_drive(u0, drive_K, joint_effort_limit[dof_index], scale_drive)
                     row_index = art * max_dofs + slot
                     row_dof_index[row_index] = dof_index
-                    row_K[row_index] = K
+                    row_K[row_index] = drive_K + passive_K
                     tau[dof_index] = tau[dof_index] + u0
                     slot += 1
             base += _tree_lane_last(inclusive, lanes)
@@ -4063,7 +4140,8 @@ def _get_tree_body_relative_poses_kernel(lanes: int):
     """Build :func:`eval_body_relative_poses` over independent tree branches.
 
     A joint needs only its parent's relative position, so the levels of the tree plan run in
-    order and the results match the serial kernel bit for bit. Launch complete warps.
+    order and the results match the serial kernel bit for bit. The root joint is
+    ``joint_order[start]``, as in the serial kernel. Launch complete warps.
     """
     if lanes not in (1, 2, 4, 8, 16, 32):
         raise ValueError("Tree traversal lanes must be a power of two between 1 and 32")
@@ -4091,9 +4169,11 @@ def _get_tree_body_relative_poses_kernel(lanes: int):
         joint_axis: wp.array[wp.vec3],
         joint_dof_dim: wp.array2d[int],
         body_q: wp.array[wp.transform],
+        joint_order: wp.array[int],
         # outputs
         body_rel_t: wp.array[wp.vec3],
         articulation_ref_t: wp.array[wp.vec3],
+        joint_pivot_rel_t: wp.array[wp.vec3],
     ):
         block, lane = wp.tid()
         group = block * (32 // lanes) + lane // lanes
@@ -4101,40 +4181,41 @@ def _get_tree_body_relative_poses_kernel(lanes: int):
         active = group < group_count
         art = int(0)
         start = int(0)
+        seed = int(0)
         if active:
             art = art_indices[group]
             start = articulation_start[art]
             active = start < articulation_joint_end[art]
+            seed = joint_order[start]
         # Every lane forms the reference point and the root body's offset itself, composed as in
         # the serial kernel.
         ref_t = wp.vec3()
         root_rel = wp.vec3()
+        root_pivot = wp.vec3()
         if active:
             X_j0 = jcalc_transform(
-                joint_type[start],
+                joint_type[seed],
                 joint_axis,
-                joint_qd_start[start],
-                joint_dof_dim[start, 0],
-                joint_dof_dim[start, 1],
+                joint_qd_start[seed],
+                joint_dof_dim[seed, 0],
+                joint_dof_dim[seed, 1],
                 joint_q,
-                joint_q_start[start],
+                joint_q_start[seed],
             )
-            X_pj0 = joint_X_p[start]
-            X_cinv0 = wp.transform_inverse(joint_X_c[start])
-            if joint_parent[start] < 0:
-                ref_t = wp.transform_get_translation(X_pj0) + wp.quat_rotate(
-                    wp.transform_get_rotation(X_pj0), wp.transform_get_translation(X_j0)
-                )
-                root_rel = wp.quat_rotate(
+            X_pj0 = joint_X_p[seed]
+            X_cinv0 = wp.transform_inverse(joint_X_c[seed])
+            if joint_parent[seed] < 0:
+                ref_t, root_pivot = _world_joint_translation(X_pj0, X_j0)
+                root_rel = root_pivot + wp.quat_rotate(
                     wp.transform_get_rotation(X_pj0) * wp.transform_get_rotation(X_j0),
                     wp.transform_get_translation(X_cinv0),
                 )
             else:
-                X_parent = body_q[joint_parent[start]]
+                X_parent = body_q[joint_parent[seed]]
                 ref_t = wp.transform_get_translation(X_parent)
-                root_rel = wp.quat_rotate(
-                    wp.transform_get_rotation(X_parent), wp.transform_get_translation(X_pj0 * X_j0 * X_cinv0)
-                )
+                R_parent = wp.transform_get_rotation(X_parent)
+                root_pivot = wp.quat_rotate(R_parent, wp.transform_point(X_pj0, wp.transform_get_translation(X_j0)))
+                root_rel = wp.quat_rotate(R_parent, wp.transform_get_translation(X_pj0 * X_j0 * X_cinv0))
             if local == 0:
                 articulation_ref_t[art] = ref_t
         for level in range(max_levels):
@@ -4151,11 +4232,13 @@ def _get_tree_body_relative_poses_kernel(lanes: int):
                             in_tree = body_to_articulation[parent] == art
                         if in_tree:
                             X_wpj = wp.transform(body_rel_t[parent], wp.transform_get_rotation(body_q[parent])) * X_wpj
-                        else:
-                            if parent >= 0:
-                                X_wpj = body_q[parent] * X_wpj
-                            X_wpj = wp.transform(
-                                wp.transform_get_translation(X_wpj) - ref_t, wp.transform_get_rotation(X_wpj)
+                        elif parent >= 0:
+                            X_parent = body_q[parent]
+                            X_wpj = (
+                                wp.transform(
+                                    wp.transform_get_translation(X_parent) - ref_t, wp.transform_get_rotation(X_parent)
+                                )
+                                * X_wpj
                             )
                         X_j = jcalc_transform(
                             joint_type[i],
@@ -4166,11 +4249,14 @@ def _get_tree_body_relative_poses_kernel(lanes: int):
                             joint_q,
                             joint_q_start[i],
                         )
-                        if i == start:
+                        if i == seed:
                             body_rel_t[joint_child[i]] = root_rel
+                            joint_pivot_rel_t[i] = root_pivot
                         else:
+                            X_rel = _relative_joint_transform(parent, X_wpj, X_j, ref_t)
+                            joint_pivot_rel_t[i] = wp.transform_get_translation(X_rel)
                             body_rel_t[joint_child[i]] = wp.transform_get_translation(
-                                X_wpj * X_j * wp.transform_inverse(joint_X_c[i])
+                                X_rel * wp.transform_inverse(joint_X_c[i])
                             )
                     segment += lanes
             if wp.static(lanes > 1):
@@ -4485,6 +4571,7 @@ def _get_tree_body_relative_poses_shared_kernel(lanes: int):
         # outputs
         body_rel_t: wp.array[wp.vec3],
         articulation_ref_t: wp.array[wp.vec3],
+        joint_pivot_rel_t: wp.array[wp.vec3],
     ):
         block, lane = wp.tid()
         group = block * (32 // lanes) + lane // lanes
@@ -4505,6 +4592,7 @@ def _get_tree_body_relative_poses_shared_kernel(lanes: int):
             source_joint = source_joint_base[art]
         ref_t = wp.vec3()
         root_rel = wp.vec3()
+        root_pivot = wp.vec3()
         if active:
             X_j0 = jcalc_transform(
                 t_joint_type[0],
@@ -4517,10 +4605,8 @@ def _get_tree_body_relative_poses_shared_kernel(lanes: int):
             )
             X_pj0 = joint_X_p[joint_base]
             X_cinv0 = wp.transform_inverse(joint_X_c[source_joint])
-            ref_t = wp.transform_get_translation(X_pj0) + wp.quat_rotate(
-                wp.transform_get_rotation(X_pj0), wp.transform_get_translation(X_j0)
-            )
-            root_rel = wp.quat_rotate(
+            ref_t, root_pivot = _world_joint_translation(X_pj0, X_j0)
+            root_rel = root_pivot + wp.quat_rotate(
                 wp.transform_get_rotation(X_pj0) * wp.transform_get_rotation(X_j0),
                 wp.transform_get_translation(X_cinv0),
             )
@@ -4538,10 +4624,6 @@ def _get_tree_body_relative_poses_shared_kernel(lanes: int):
                         if p >= 0:
                             parent = p + body_base
                             X_wpj = wp.transform(body_rel_t[parent], wp.transform_get_rotation(body_q[parent])) * X_wpj
-                        else:
-                            X_wpj = wp.transform(
-                                wp.transform_get_translation(X_wpj) - ref_t, wp.transform_get_rotation(X_wpj)
-                            )
                         X_j = jcalc_transform(
                             t_joint_type[k],
                             joint_axis,
@@ -4553,9 +4635,12 @@ def _get_tree_body_relative_poses_shared_kernel(lanes: int):
                         )
                         if k == 0:
                             body_rel_t[t_joint_child[k] + body_base] = root_rel
+                            joint_pivot_rel_t[joint_base] = root_pivot
                         else:
+                            X_rel = _relative_joint_transform(p, X_wpj, X_j, ref_t)
+                            joint_pivot_rel_t[joint_base + k] = wp.transform_get_translation(X_rel)
                             body_rel_t[t_joint_child[k] + body_base] = wp.transform_get_translation(
-                                X_wpj * X_j * wp.transform_inverse(joint_X_c[source_joint + k])
+                                X_rel * wp.transform_inverse(joint_X_c[source_joint + k])
                             )
                     segment += lanes
             if wp.static(lanes > 1):
@@ -4742,7 +4827,7 @@ def _gyro_skew(v: wp.vec3):
 
 
 @wp.func
-def _gyroscopic_velocity(inertia: wp.mat33, effective_inertia: wp.mat33, omega: wp.vec3, predicted: wp.vec3, dt: float):
+def _gyroscopic_step(inertia: wp.mat33, effective_inertia: wp.mat33, omega: wp.vec3, predicted: wp.vec3, dt: float):
     """Replace the explicit gyroscopic kick with energy-preserving Cayley updates.
 
     Every solve has the form ``(A-S) w = (A+S) u``, with symmetric positive
@@ -4750,6 +4835,12 @@ def _gyroscopic_velocity(inertia: wp.mat33, effective_inertia: wp.mat33, omega: 
     of fixed-point convergence. Updating S from the midpoint approximates
     implicit midpoint without an unconverged Newton step injecting energy.
     External torque remains in u; only the gyroscopic kick is replaced.
+
+    Also returns the body-frame rotation of the step: the product of each
+    microstep's Cayley rotation ``(0.5 * h * w_mid, 1)`` at its midpoint
+    angular velocity, unnormalized. Turning the body by it carries the
+    end-of-step angular momentum back onto the start-of-step one (see
+    ``free_rigid_rotation="midpoint"``).
     """
     scale = wp.max(effective_inertia[0, 0], wp.max(effective_inertia[1, 1], effective_inertia[2, 2]))
     a = effective_inertia / scale
@@ -4763,6 +4854,7 @@ def _gyroscopic_velocity(inertia: wp.mat33, effective_inertia: wp.mat33, omega: 
     microsteps = wp.int32(wp.clamp(wp.ceil(2.0 * wp.abs(dt) * speed_bound), 1.0, 32.0))
     h = dt / float(microsteps)
     w = u
+    turn = wp.quat_identity()
     for _ in range(microsteps):
         u = w
         energy = wp.dot(u, a * u)
@@ -4773,6 +4865,15 @@ def _gyroscopic_velocity(inertia: wp.mat33, effective_inertia: wp.mat33, omega: 
             w = candidate
             if wp.dot(delta, a * delta) <= 1.0e-12 * energy:
                 break
+        half = (0.25 * h) * (u + w)
+        turn = turn * wp.quat(half[0], half[1], half[2], 1.0)
+    return w, turn
+
+
+@wp.func
+def _gyroscopic_velocity(inertia: wp.mat33, effective_inertia: wp.mat33, omega: wp.vec3, predicted: wp.vec3, dt: float):
+    """The end-of-step angular velocity of :func:`_gyroscopic_step`."""
+    w, _turn = _gyroscopic_step(inertia, effective_inertia, omega, predicted, dt)
     return w
 
 
@@ -4813,13 +4914,30 @@ def apply_free_root_velocity_corrections(
     free_root_rotation: wp.array[wp.quat],
     body_inertia: wp.array[wp.mat33],
     cholesky: wp.array3d[float],
+    angular_inertia: wp.array[wp.mat33],
     joint_qd: wp.array[float],
     dt: float,
     joint_active: wp.array[int],
+    midpoint_rotation: int,
     v_hat: wp.array[float],
+    midpoint_offset: wp.array[wp.vec3],
+    midpoint_frame: wp.array[wp.quat],
+    midpoint_inertia: wp.array[wp.mat33],
+    midpoint_velocity: wp.array[wp.vec3],
 ):
-    """Fuse free-root transport with the isolated rigid-body gyroscopic update."""
+    """Fuse free-root transport with the isolated rigid-body gyroscopic update.
+
+    With ``midpoint_rotation`` nonzero the body turns by the step's midpoint rotation instead of
+    its end-of-step angular velocity (``free_rigid_rotation="midpoint"``). The predicted velocity
+    is then expressed in the turned frame, and the root records what
+    :func:`apply_free_root_midpoint_rotation` needs after the solve: the angular velocity to add to
+    the solved one in the orientation update, the turned frame (zero when the body takes the
+    end-of-step update), its body-frame inertia and the predicted angular velocity.
+    """
     root_index = wp.tid()
+    if midpoint_rotation != 0:
+        midpoint_offset[root_index] = wp.vec3(0.0)
+        midpoint_frame[root_index] = wp.quat(0.0, 0.0, 0.0, 0.0)
     if joint_active[free_root_joint_indices[root_index]] == 0:
         return
     d = _active_free_root_dof_start(free_root_joint_indices, joint_qd_start, kinematic_joint_mask, root_index)
@@ -4860,21 +4978,165 @@ def apply_free_root_velocity_corrections(
         and inertia[2, 1] == 0.0
     ):
         return
-    group = art_group_index[art]
-    # At the root COM, translation and rotation decouple. The angular
-    # Cholesky block includes armature and the factorization's pivot floor.
-    lower = wp.mat33(0.0)
-    for r in range(3):
-        for c in range(r + 1):
-            lower[r, c] = cholesky[group, r + 3, c + 3]
+    # The angular Schur complement is also the product of the lower
+    # angular Cholesky block and its transpose. Both include armature.
+    if angular_inertia:
+        angular = angular_inertia[body]
+    else:
+        group = art_group_index[art]
+        lower = wp.mat33(0.0)
+        for r in range(3):
+            for col in range(r + 1):
+                lower[r, col] = cholesky[group, r + 3, col + 3]
+        angular = lower * wp.transpose(lower)
     rotation = free_root_rotation[root_index]
     basis = wp.quat_to_matrix(rotation)
-    effective = wp.transpose(basis) * (lower * wp.transpose(lower)) * basis
+    effective = wp.transpose(basis) * angular * basis
     omega = wp.quat_rotate_inv(rotation, w)
     predicted = wp.quat_rotate_inv(rotation, predicted_world)
-    corrected = wp.quat_rotate(rotation, _gyroscopic_velocity(inertia, effective, omega, predicted, dt))
+    if midpoint_rotation == 0:
+        corrected = wp.quat_rotate(rotation, _gyroscopic_velocity(inertia, effective, omega, predicted, dt))
+        for k in range(3):
+            v_hat[d + 3 + k] = corrected[k]
+        return
+    body_velocity, turn = _gyroscopic_step(inertia, effective, omega, predicted, dt)
+    # q and -q are one rotation; the integrator's Cayley quaternion (0.5 * dt * w, 1) needs a
+    # positive scalar part. Near a half turn per step it cannot represent the turn: keep the
+    # end-of-step update.
+    if turn[3] < 0.0:
+        turn = -turn
+    if turn[3] <= 1.0e-3 * wp.length(turn):
+        corrected = wp.quat_rotate(rotation, body_velocity)
+        for k in range(3):
+            v_hat[d + 3 + k] = corrected[k]
+        return
+    # The turn carries the end-of-step body angular momentum back onto the start-of-step one, so
+    # the world angular momentum is unchanged. The end-of-step velocity lives in the turned frame,
+    # and the integrator's update with dt * w_turn reproduces the turn exactly.
+    turned = rotation * wp.normalize(turn)
+    corrected = wp.quat_rotate(turned, body_velocity)
+    w_turn = (2.0 / dt) * wp.quat_rotate(rotation, wp.vec3(turn[0], turn[1], turn[2]) / turn[3])
     for k in range(3):
         v_hat[d + 3 + k] = corrected[k]
+    midpoint_offset[root_index] = w_turn - corrected
+    midpoint_frame[root_index] = turned
+    midpoint_inertia[root_index] = effective
+    midpoint_velocity[root_index] = corrected
+
+
+@wp.kernel
+def apply_free_root_midpoint_rotation(
+    free_root_joint_indices: wp.array[int],
+    joint_q_start: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_child: wp.array[int],
+    kinematic_joint_mask: wp.array[int],
+    body_com: wp.array[wp.vec3],
+    joint_X_c: wp.array[wp.transform],
+    free_root_rotation: wp.array[wp.quat],
+    midpoint_offset: wp.array[wp.vec3],
+    midpoint_frame: wp.array[wp.quat],
+    midpoint_inertia: wp.array[wp.mat33],
+    midpoint_velocity: wp.array[wp.vec3],
+    joint_q: wp.array[float],
+    joint_qd: wp.array[float],
+    joint_qdd: wp.array[float],
+    velocity: wp.array[float],
+    dt: float,
+    joint_active: wp.array[int],
+    joint_q_new: wp.array[float],
+    joint_qd_new: wp.array[float],
+    published_correction: wp.array[wp.vec3],
+):
+    """Turn a free root by its midpoint rotation and publish the angular velocity of its momentum.
+
+    The orientation is re-integrated with the solved angular velocity plus the turn's offset; the
+    center of mass keeps the position the integrator gave it. The constraint impulses change the
+    world angular momentum by ``H dw`` (``H`` the start-of-step angular mass matrix and ``dw`` the
+    solved minus the predicted angular velocity), and the gyroscopic turn keeps the predicted one.
+    The published angular velocity is the one that carries this momentum in the end-of-step pose,
+    so the contact moment does not also turn the body's spin (which tips a fast top over), capped
+    so that it carries no more kinetic energy than the prediction plus the impulses' work. The
+    correction added to ``joint_qd_new`` is stored in ``published_correction``. Without a constraint
+    velocity change (``velocity`` equal to the prediction) there is nothing to publish: the
+    predicted velocity already lives in the turned frame.
+    """
+    root_index = wp.tid()
+    published_correction[root_index] = wp.vec3(0.0)
+    joint = free_root_joint_indices[root_index]
+    if joint_active[joint] == 0 or kinematic_joint_mask[joint] != 0:
+        return
+    turned = midpoint_frame[root_index]
+    if turned[3] == 0.0 and turned[0] == 0.0 and turned[1] == 0.0 and turned[2] == 0.0:
+        return
+    c = joint_q_start[joint]
+    d = joint_qd_start[joint]
+    solved = wp.vec3(
+        joint_qd[d + 3] + joint_qdd[d + 3] * dt,
+        joint_qd[d + 4] + joint_qdd[d + 4] * dt,
+        joint_qd[d + 5] + joint_qdd[d + 5] * dt,
+    )
+    w = solved + midpoint_offset[root_index]
+    r = wp.quat(joint_q[c + 3], joint_q[c + 4], joint_q[c + 5], joint_q[c + 6])
+    r_new = wp.normalize(r + wp.quat(w, 0.0) * r * (0.5 * dt))
+    r_old = wp.quat(joint_q_new[c + 3], joint_q_new[c + 4], joint_q_new[c + 5], joint_q_new[c + 6])
+    child_rotation = wp.transform_get_rotation(joint_X_c[joint])
+    r_ac = wp.transform_point(wp.transform_inverse(joint_X_c[joint]), body_com[joint_child[joint]])
+    p_old = wp.vec3(joint_q_new[c + 0], joint_q_new[c + 1], joint_q_new[c + 2])
+    p_new = p_old + wp.quat_rotate(r_old, r_ac) - wp.quat_rotate(r_new, r_ac)
+    for k in range(3):
+        joint_q_new[c + k] = p_new[k]
+    for k in range(4):
+        joint_q_new[c + 3 + k] = r_new[k]
+
+    predicted = midpoint_velocity[root_index]
+    change = wp.vec3(velocity[d + 3], velocity[d + 4], velocity[d + 5]) - predicted
+    if change[0] == 0.0 and change[1] == 0.0 and change[2] == 0.0:
+        return
+    inertia = midpoint_inertia[root_index]
+    start = free_root_rotation[root_index]
+    momentum = wp.quat_rotate(turned, inertia * wp.quat_rotate_inv(turned, predicted))
+    momentum = momentum + wp.quat_rotate(start, inertia * wp.quat_rotate_inv(start, change))
+    end = r_new * wp.quat_inverse(child_rotation)
+    published = wp.quat_rotate(end, wp.inverse(inertia) * wp.quat_rotate_inv(end, momentum))
+    # Energy guard: turning the body by the constraint velocity change moves its inertia under the
+    # fixed momentum, which can add kinetic energy at first order in dt. Never publish more than the
+    # predicted energy plus the impulses' work, dL . (w_pred + dw / 2) with the start-of-step angular
+    # mass matrix (as the solve measures it): scale the published velocity down to that budget.
+    solved_body = wp.quat_rotate_inv(start, predicted + change)
+    predicted_start = wp.quat_rotate_inv(start, predicted)
+    predicted_turned = wp.quat_rotate_inv(turned, predicted)
+    budget = wp.dot(predicted_turned, inertia * predicted_turned) + (
+        wp.dot(solved_body, inertia * solved_body) - wp.dot(predicted_start, inertia * predicted_start)
+    )
+    published_body = wp.quat_rotate_inv(end, published)
+    energy = wp.dot(published_body, inertia * published_body)
+    if energy > budget and budget > 0.0:
+        published = published * wp.sqrt(budget / energy)
+    correction = published - (predicted + change)
+    for k in range(3):
+        joint_qd_new[d + 3 + k] = joint_qd_new[d + 3 + k] + correction[k]
+    published_correction[root_index] = correction
+
+
+@wp.kernel
+def add_free_root_angular_velocity_offset(
+    free_root_joint_indices: wp.array[int],
+    joint_qd_start: wp.array[int],
+    kinematic_joint_mask: wp.array[int],
+    joint_active: wp.array[int],
+    offset: wp.array[wp.vec3],
+    joint_qd: wp.array[float],
+):
+    """Add a free root's angular ``offset`` to its published angular velocity."""
+    root_index = wp.tid()
+    joint = free_root_joint_indices[root_index]
+    if joint_active[joint] == 0 or kinematic_joint_mask[joint] != 0:
+        return
+    o = offset[root_index]
+    d = joint_qd_start[joint]
+    for k in range(3):
+        joint_qd[d + 3 + k] = joint_qd[d + 3 + k] + o[k]
 
 
 @wp.kernel
@@ -5205,6 +5467,45 @@ def _point_wrench(
     return wp.spatial_vector(force, wp.cross(point - origin, force))
 
 
+@wp.func
+def _response_body(body: int, art: int, response_dof_count: wp.array[int]):
+    """Keep geometry on zero-DOF bodies but omit their solver response."""
+    if body >= 0 and art >= 0 and response_dof_count[art] > 0:
+        return body
+    return -1
+
+
+@wp.func
+def contact_normal_bias(
+    phi: float,
+    beta: float,
+    speculative_scale: float,
+    dt: float,
+    bounds: wp.array2d[float],
+    world: int,
+    row: int,
+):
+    """Limit separation speed for penetrating rows and allow closing across a positive gap."""
+    if phi < 0.0:
+        bias = beta * phi / dt
+        bound = bounds[world, row]
+        if wp.isfinite(bound):
+            bias = wp.max(bias, -bound)
+        return bias
+    return speculative_scale * phi / dt
+
+
+@wp.func
+def _contact_bodies(shape_a: int, shape_b: int, shape_body: wp.array[int]):
+    body_a = -1
+    body_b = -1
+    if shape_a >= 0:
+        body_a = shape_body[shape_a]
+    if shape_b >= 0:
+        body_b = shape_body[shape_b]
+    return body_a, body_b
+
+
 @wp.kernel
 def accumulate_contact_wrenches_from_impulses(
     contact_count: wp.array[wp.int32],
@@ -5276,12 +5577,7 @@ def accumulate_contact_wrenches_from_impulses(
         return
     shape_a = contact_shape0[c]
     shape_b = contact_shape1[c]
-    body_a = -1
-    body_b = -1
-    if shape_a >= 0:
-        body_a = shape_body[shape_a]
-    if shape_b >= 0:
-        body_b = shape_body[shape_b]
+    body_a, body_b = _contact_bodies(shape_a, shape_b, shape_body)
     # The rows act along the B-to-A normal at the points the row builders use.
     normal = -contact_normal[c]
     point_a, point_b = _contact_points_world(
@@ -5434,10 +5730,12 @@ def accumulate_connect_wrenches_from_impulses(
     joint_X_p: wp.array[wp.transform],
     joint_X_c: wp.array[wp.transform],
     connect_at_midpoint: wp.array[int],
+    connect_lever: wp.array2d[wp.vec3],
     connect_row_inv_norm: wp.array2d[float],
     connect_row_dir: wp.array2d[wp.vec3],
     art_to_world: wp.array[int],
     body_q: wp.array[wp.transform],
+    body_com: wp.array[wp.vec3],
     body_to_articulation: wp.array[int],
     articulation_origin: wp.array[wp.vec3],
     world_constraint_count: wp.array[wp.int32],
@@ -5454,8 +5752,10 @@ def accumulate_connect_wrenches_from_impulses(
     The row builder stores each row's world direction ``e`` (``connect_row_dir``) and the normalization factor it
     applied, so a row impulse maps back to the force ``e * lambda * inv_norm / dt``: ``+`` on the parent and ``-`` on
     the child, at the points the row's Jacobian uses (the anchors' midpoint where the row builder set
-    ``connect_at_midpoint``, otherwise each body's own anchor). A REVOLUTE closure's two hinge rows
-    and a FIXED closure's three rotation rows map back to the couple ``e_i * lambda * inv_norm / dt`` the same way.
+    ``connect_at_midpoint``, otherwise each body's own anchor). A body of the closure's
+    articulation uses the row's lever about the root COM. A prescribed parent outside the articulation takes its
+    world anchor. A REVOLUTE closure's two hinge rows and a FIXED closure's three rotation rows
+    map back to the couple ``e_i * lambda * inv_norm / dt`` the same way.
     Given ``side_wrench``, sides ``connect_side_start + 2 * k`` (parent) and ``+ 1`` (child) hold the wrenches instead.
     """
     k = wp.tid()
@@ -5470,13 +5770,13 @@ def accumulate_connect_wrenches_from_impulses(
     body_p = connect_body_p[k]
     body_c = connect_body_c[k]
     joint = connect_joint[k]
+    parent_in_articulation = body_p >= 0 and body_to_articulation[body_p] == connect_art[k]
+    # A parent outside the articulation is prescribed, so its rows keep its own world anchor.
     p_a = wp.transform_get_translation(joint_X_p[joint])
-    if body_p >= 0:
+    if body_p >= 0 and not parent_in_articulation:
         p_a = wp.transform_point(body_q[body_p], p_a)
-    p_b = wp.transform_point(body_q[body_c], wp.transform_get_translation(joint_X_c[joint]))
-    if connect_at_midpoint[k] != 0:
-        p_a = 0.5 * (p_a + p_b)
-        p_b = p_a
+    arm_a = connect_lever[k, 0]
+    arm_b = connect_lever[k, 1]
     for axis in range(3):
         slot = base_slot + axis
         if slot >= world_constraint_count[world] or world_row_type[world, slot] != PGS_CONSTRAINT_TYPE_CONNECT:
@@ -5485,16 +5785,17 @@ def accumulate_connect_wrenches_from_impulses(
         if inv_norm == 0.0:
             continue
         force = connect_row_dir[k, axis] * (world_impulses[world, slot] * inv_dt * inv_norm)
+        wrench_p = wp.spatial_vector(force, wp.cross(arm_a, force))
+        if not parent_in_articulation:
+            wrench_p = _point_wrench(body_p, force, p_a, body_to_articulation, articulation_origin)
+        wrench_c = wp.spatial_vector(-force, wp.cross(arm_b, -force))
         if side_wrench:
-            side_wrench[side_p] = side_wrench[side_p] + _point_wrench(
-                body_p, force, p_a, body_to_articulation, articulation_origin
-            )
-            side_wrench[side_p + 1] = side_wrench[side_p + 1] + _point_wrench(
-                body_c, -force, p_b, body_to_articulation, articulation_origin
-            )
+            side_wrench[side_p] = side_wrench[side_p] + wrench_p
+            side_wrench[side_p + 1] = side_wrench[side_p + 1] + wrench_c
             continue
-        _add_point_force(body_p, force, p_a, body_to_articulation, articulation_origin, body_contact_wrench)
-        _add_point_force(body_c, -force, p_b, body_to_articulation, articulation_origin, body_contact_wrench)
+        if body_p >= 0:
+            wp.atomic_add(body_contact_wrench, body_p, wrench_p)
+        wp.atomic_add(body_contact_wrench, body_c, wrench_c)
     rows = connect_rows[k]
     if rows < 5:
         return
@@ -5580,6 +5881,7 @@ def eval_post_solve_parent_wrenches(
     body_flags: wp.array[wp.int32],
     body_q: wp.array[wp.transform],
     body_com: wp.array[wp.vec3],
+    body_rel_t: wp.array[wp.vec3],
     body_mass: wp.array[float],
     body_inertia: wp.array[wp.mat33],
     articulation_origin: wp.array[wp.vec3],
@@ -5603,6 +5905,10 @@ def eval_post_solve_parent_wrenches(
     start = articulation_start[articulation]
     end = articulation_joint_end[articulation]
     origin = articulation_origin[articulation]
+    root_com = wp.vec3()
+    if body_rel_t and start < end:
+        root = joint_child[start]
+        root_com = body_rel_t[root] + wp.quat_rotate(wp.transform_get_rotation(body_q[root]), body_com[root])
     for i in range(start, end):
         parent = joint_parent[i]
         child = joint_child[i]
@@ -5622,23 +5928,27 @@ def eval_post_solve_parent_wrenches(
         parent = joint_parent[i]
         child = joint_child[i]
         X_wb = body_q[child]
-        com_world = wp.transform_point(X_wb, body_com[child])
-        com_rel = com_world - origin
+        # Match write_body_dynamics when combining the acceleration wrench with the saved bias.
+        solve_com = wp.transform_point(X_wb, body_com[child]) - origin
         mass = body_mass[child]
         com, inertia_origin = transform_com_inertia_terms(
-            wp.transform(com_rel, wp.transform_get_rotation(X_wb)), mass, body_inertia[child]
+            wp.transform(solve_com, wp.transform_get_rotation(X_wb)), mass, body_inertia[child]
         )
-        f_s = _compute_body_net_wrench(
+        inertial = mul_com_spatial_inertia(mass, com, inertia_origin, body_a_s[child])
+        com_rel = solve_com
+        if body_rel_t:
+            # Transport only this body's inertial and bias forces to the precise COM. Subtree
+            # and CONNECT moments already use the root-relative arms and must not shift again.
+            com_rel = body_rel_t[child] + wp.quat_rotate(wp.transform_get_rotation(X_wb), body_com[child]) - root_com
+            own_force = wp.spatial_top(body_fb_s[child] + inertial)
+            inertial += wp.spatial_vector(wp.vec3(), wp.cross(com_rel - solve_com, own_force))
+        f_s = _net_wrench_at_com(
             child,
-            body_ft_s[child]
-            + mul_com_spatial_inertia(mass, com, inertia_origin, body_a_s[child])
-            - body_contact_wrench[child],
-            origin,
+            body_ft_s[child] + inertial - body_contact_wrench[child],
+            com_rel,
             body_fb_s,
             body_f_ext,
             body_flags,
-            body_q,
-            body_com,
         )
         if parent >= 0:
             body_ft_s[parent] = body_ft_s[parent] + f_s
@@ -5660,6 +5970,7 @@ def prepare_articulation_augmented_drives(
     joint_qd: wp.array[float],
     joint_damping: wp.array[float],
     augment_drives: bool,
+    scale_drive: bool,
     joint_target_ke: wp.array[float],
     joint_target_kd: wp.array[float],
     joint_target_pos: wp.array[float],
@@ -5722,8 +6033,8 @@ def prepare_articulation_augmented_drives(
                 drive_K = stiffness_theta * ke * dt * dt + kd * dt
             # The explicit -damping * qd remains in tau. This diagonal makes
             # its velocity dependence implicit without applying drive limits.
-            K = drive_K + wp.max(joint_damping[dof_index], 0.0) * dt
-            if not drive and K <= 0.0:
+            passive_K = wp.max(joint_damping[dof_index], 0.0) * dt
+            if not drive and passive_K <= 0.0:
                 continue
 
             u0 = float(0.0)
@@ -5732,13 +6043,11 @@ def prepare_articulation_augmented_drives(
                 qd = joint_qd[dof_index]
                 target_pos = joint_target_pos[joint_target_q_start[joint_index] + axis]
                 u0 = -(ke * (q - target_pos + stiffness_theta * dt * qd) + kd * (qd - joint_target_vel[dof_index]))
-                effort_limit = joint_effort_limit[dof_index]
-                if effort_limit > 0.0:
-                    u0 = wp.clamp(u0, -effort_limit, effort_limit)
+                u0, drive_K = _limit_augmented_drive(u0, drive_K, joint_effort_limit[dof_index], scale_drive)
 
             row_index = articulation * max_dofs + slot
             row_dof_index[row_index] = dof_index
-            row_K[row_index] = K
+            row_K[row_index] = drive_K + passive_K
             if reset_tau != 0:
                 tau[dof_index] = u0
             else:
@@ -5777,6 +6086,7 @@ def eval_rigid_tau_and_augmented_drives(
     articulation_origin: wp.array[wp.vec3],
     drive_joint_qd: wp.array[float],
     augment_drives: bool,
+    scale_drive: bool,
     joint_target_ke: wp.array[float],
     joint_target_kd: wp.array[float],
     joint_target_pos: wp.array[float],
@@ -5839,6 +6149,7 @@ def eval_rigid_tau_and_augmented_drives(
         drive_joint_qd,
         joint_damping,
         augment_drives,
+        scale_drive,
         joint_target_ke,
         joint_target_kd,
         joint_target_pos,
@@ -6565,9 +6876,9 @@ def rebasis_connect_rows_for_size(
     and the relative floor use only the DOFs that respond (not kinematic): a direction the closure can move only
     through a kinematic DOF is a null row too. A row is inert when ``|J|^2 <= 1e-8``, when its norm is NaN, or when
     the norm of its responding part is at most ``rel_tol`` times the largest of its group. Rows are normalized by their full norm,
-    as :func:`populate_connect_J_for_size` normalizes them, and a live row's finite normalized ``phi`` is clamped to
-    ``CONNECT_PHI_MAX`` (a non-finite one passes through). ``phi`` and the target rotate by :func:`_rotate_rows`, so a
-    NaN along a direction a row does not weigh stays out of it. ``connect_row_dir`` keeps each row's direction for the
+    as :func:`populate_connect_J_for_size` normalizes them, and :func:`saturate_connect_phi` then saturates each
+    closure's normalized errors. ``phi`` and the target rotate by :func:`_rotate_rows`, so a NaN along a direction a
+    row does not weigh stays out of it. ``connect_row_dir`` keeps each row's direction for the
     force report.
 
     The rows are read and written only on the closure's support: the sorted local DOFs of the two bodies' ancestor
@@ -6673,8 +6984,6 @@ def rebasis_connect_rows_for_size(
             t_i = float(0.0)
             if inv[i] > 0.0:
                 p_i = phi[i] * inv[i]
-                if wp.isfinite(p_i):
-                    p_i = wp.clamp(p_i, -CONNECT_PHI_MAX, CONNECT_PHI_MAX)
                 t_i = tgt[i] * inv[i]
             world_phi[world, s0 + i] = p_i
             world_target_velocity[world, s0 + i] = t_i
@@ -6764,8 +7073,6 @@ def rebasis_connect_rows_for_size(
             t_i = float(0.0)
             if hinv[i] > 0.0:
                 p_i = hphi[i] * hinv[i]
-                if wp.isfinite(p_i):
-                    p_i = wp.clamp(p_i, -CONNECT_PHI_MAX, CONNECT_PHI_MAX)
                 t_i = htgt[i] * hinv[i]
             world_phi[world, s3 + i] = p_i
             world_target_velocity[world, s3 + i] = t_i
@@ -6790,8 +7097,7 @@ def _finish_connect_row(
 ) -> float:
     """Normalize a connect row's Jacobian, ``phi`` and target, write its metadata, and return the factor applied.
 
-    A finite normalized ``phi`` is clamped to ``CONNECT_PHI_MAX``. A row with ``|J|^2 <= 1e-8`` or a NaN norm is left
-    inert and returns zero.
+    A row with ``|J|^2 <= 1e-8`` or a NaN norm is left inert and returns zero.
     """
     norm_sq = float(0.0)
     for d in range(n_dofs):
@@ -6804,9 +7110,6 @@ def _finish_connect_row(
         for d in range(n_dofs):
             J_group[group_idx, slot, d] *= inv_norm
         row_phi *= inv_norm
-        # A non-finite error passes through so a bad anchor reaches the state's finiteness checks.
-        if wp.isfinite(row_phi):
-            row_phi = wp.clamp(row_phi, -CONNECT_PHI_MAX, CONNECT_PHI_MAX)
         row_target *= inv_norm
     else:
         for d in range(n_dofs):
@@ -6819,6 +7122,18 @@ def _finish_connect_row(
     world_phi[world, slot] = row_phi
     world_target_velocity[world, slot] = row_target
     return inv_norm
+
+
+@wp.func
+def _saturate_closure_phi(world: int, base_slot: int, rows: int, peak: float, world_phi: wp.array2d[float]):
+    """Scale a closure's finite normalized errors together when the largest, ``peak``, exceeds ``CONNECT_PHI_MAX``."""
+    if peak > CONNECT_PHI_MAX:
+        scale = CONNECT_PHI_MAX / peak
+        # A non-finite error passes through so a bad anchor reaches the state's finiteness checks.
+        for i in range(rows):
+            phi = world_phi[world, base_slot + i]
+            if wp.isfinite(phi):
+                world_phi[world, base_slot + i] = phi * scale
 
 
 @wp.func
@@ -6841,27 +7156,69 @@ def _walk_has_free_dof(
 
 @wp.func
 def _closure_anchor_parts(
-    art: int,
     body: int,
-    in_articulation: bool,
     anchor: wp.vec3,
     body_q: wp.array[wp.transform],
+    body_to_articulation: wp.array[int],
     body_rel_t: wp.array[wp.vec3],
     articulation_ref_t: wp.array[wp.vec3],
 ):
     """Split a closure anchor's world position [m] into a reference point and a small offset.
 
-    A body of articulation ``art`` (``in_articulation``) takes the articulation's reference and
-    its root-relative position (:func:`eval_body_relative_poses`); the world (``body < 0``) takes
-    the anchor itself; any other body takes its ``body_q`` position. The offset is the rest.
+    A body of an articulation takes that articulation's reference and its root-relative position
+    (:func:`eval_body_relative_poses`); the world (``body < 0``) takes the anchor itself; a body
+    outside every articulation takes its ``body_q`` position. The offset is the rest.
     """
     if body < 0:
         return anchor, wp.vec3(0.0, 0.0, 0.0)
     X = body_q[body]
     offset = wp.quat_rotate(wp.transform_get_rotation(X), anchor)
-    if in_articulation:
+    art = body_to_articulation[body]
+    if art >= 0:
         return articulation_ref_t[art], body_rel_t[body] + offset
     return wp.transform_get_translation(X), offset
+
+
+@wp.func
+def _closure_dof_point_velocity(S: wp.spatial_vector, joint_type: int, pivot: wp.vec3, point: wp.vec3) -> wp.vec3:
+    """Velocity [m/s per unit qd] of ``point`` from one DOF with motion subspace ``S``.
+
+    ``point`` and ``pivot`` (the joint's rotation center: the child COM for FREE and DISTANCE) are
+    relative to the articulation origin. A rotation DOF turns ``point`` about ``pivot`` taken from
+    root-relative poses: ``S`` places its axis at the world position rounded to float32, which far
+    from the origin would not match a root-relative ``point``.
+    """
+    lin = wp.vec3(S[0], S[1], S[2])
+    ang = wp.vec3(S[3], S[4], S[5])
+    if (
+        joint_type == JointType.REVOLUTE
+        or joint_type == JointType.BALL
+        or joint_type == JointType.D6
+        or joint_type == JointType.FREE
+        or joint_type == JointType.DISTANCE
+    ) and wp.length_sq(ang) > 0.0:
+        return wp.cross(ang, point - pivot)
+    return lin + wp.cross(ang, point)
+
+
+@wp.func
+def _closure_dof_pivot(
+    joint: int,
+    joint_type: wp.array[int],
+    joint_child: wp.array[int],
+    joint_pivot_rel_t: wp.array[wp.vec3],
+    body_rel_t: wp.array[wp.vec3],
+    body_q: wp.array[wp.transform],
+    body_com: wp.array[wp.vec3],
+    origin: wp.vec3,
+) -> wp.vec3:
+    """Rotation center [m] of ``joint``'s DOFs relative to the articulation origin, from root-relative poses."""
+    type = joint_type[joint]
+    if type == JointType.FREE or type == JointType.DISTANCE:
+        # A FREE/DISTANCE twist turns about the child COM (see ``compute_link_kinematics``).
+        child = joint_child[joint]
+        return body_rel_t[child] + wp.quat_rotate(wp.transform_get_rotation(body_q[child]), body_com[child]) - origin
+    return joint_pivot_rel_t[joint] - origin
 
 
 CONNECT_MAX_ROWS = 6
@@ -6895,8 +7252,11 @@ def populate_connect_J_for_size(
     joint_S_s: wp.array[wp.spatial_vector],
     body_rel_t: wp.array[wp.vec3],
     articulation_ref_t: wp.array[wp.vec3],
+    joint_pivot_rel_t: wp.array[wp.vec3],
+    joint_type: wp.array[int],
     articulation_start: wp.array[int],
     joint_child: wp.array[int],
+    body_to_articulation: wp.array[int],
     defer: int,
     # outputs
     J_group: wp.array3d[float],
@@ -6908,6 +7268,7 @@ def populate_connect_J_for_size(
     connect_row_inv_norm: wp.array2d[float],
     connect_at_midpoint: wp.array[int],
     connect_row_dir: wp.array2d[wp.vec3],
+    connect_lever: wp.array2d[wp.vec3],
 ):
     """Fill the Jacobian and metadata of the connect rows of one size group.
 
@@ -6942,21 +7303,26 @@ def populate_connect_J_for_size(
     ``phi`` and target). ``connect_row_inv_norm`` keeps each row's factor (zero when
     inert) so a solved impulse maps back to a force. The normalized error is ``phi / |J|``;
     near a singular configuration ``|J|`` is small, and an open gap along that row asks for a
-    joint-space speed of ``baumgarte * phi / (dt |J|)``. ``CONNECT_PHI_MAX`` saturates the
-    finite normalized error of every closure row (point, hinge and weld rows alike), which bounds
-    the row's position correction (the Baumgarte bias, or the spring term of the implicit direct
-    bias); ``J``, the target velocity and the force mapping are unchanged. On a row that is not
-    degenerate, a non-finite normalized error passes through the clamp unchanged.
+    joint-space speed of ``baumgarte * phi / (dt |J|)``. :func:`saturate_connect_phi` then
+    saturates each closure's finite normalized errors together at ``CONNECT_PHI_MAX``: all of its
+    rows (point, hinge and weld rows alike) are scaled by one factor so the largest is at most that
+    bound, which bounds the closure's position correction (the Baumgarte bias, or the spring term
+    of the implicit direct bias) and keeps its direction; ``J``, the target velocity and the force
+    mapping are unchanged. On a row that is not degenerate, a non-finite normalized error passes
+    through unscaled.
 
     The gap and lever arms are measured from the articulation's reference point
     ``articulation_ref_t`` (see :func:`eval_body_relative_poses`), not from world positions.
-    Each anchor is a reference plus a small offset: a body of the closure's articulation takes
-    the articulation reference and its root-relative position ``body_rel_t``; the world anchor
-    of a world-parent closure is its own reference; a body outside the articulation takes its
-    ``body_q`` position. The large parts are subtracted first, which is exact for nearby points,
-    and only then the offsets are added. The world poses of an articulation far from the origin
-    carry the float32 rounding of its position, which the gap of two nearby anchors would
-    inherit and the normalization above would amplify.
+    Each anchor is a reference plus a small offset: a body of an articulation (the closure's, or
+    a kinematic parent's) takes that articulation's reference and its root-relative position
+    ``body_rel_t``; the world anchor of a world-parent closure is its own reference; a body
+    outside every articulation takes its ``body_q`` position. The large parts are subtracted
+    first, which is exact for nearby points, and only then the offsets are added. The world poses
+    of an articulation far from the origin carry the float32 rounding of its position, which the
+    gap of two nearby anchors would inherit and the normalization above would amplify. A rotation
+    DOF turns the anchors about its joint's pivot from the same relative poses
+    (``joint_pivot_rel_t``, or the child COM for FREE and DISTANCE joints), so an anchor on a hinge
+    axis stays inert there too. ``connect_lever`` stores both row arms about the root COM.
     With ``defer`` nonzero every row is written unnormalized (the point rows and a FIXED
     closure's rotation rows along the world axes), and :func:`rebasis_connect_rows_for_size`
     rotates each row group into its eigenbasis and normalizes it. ``connect_row_dir`` keeps each
@@ -6991,16 +7357,20 @@ def populate_connect_J_for_size(
         lever = wp.quat_rotate(wp.transform_get_rotation(body_q[body_p]), anchor_p - body_com[body_p])
         v_a = wp.spatial_top(twist) + wp.cross(wp.spatial_bottom(twist), lever)
     # Each anchor as a large reference part plus a small offset, measured in the frame of the
-    # articulation's reference point. The child is always in the articulation, the parent
-    # unless it is prescribed (see ``SolverSteel._build_connect_plan``).
+    # articulation's reference point.
     frame_t = articulation_ref_t[art]
     root = joint_child[articulation_start[art]]
     origin = body_rel_t[root] + wp.quat_rotate(wp.transform_get_rotation(body_q[root]), body_com[root])
     big_a, small_a = _closure_anchor_parts(
-        art, body_p, not prescribed, anchor_p, body_q, body_rel_t, articulation_ref_t
+        body_p, anchor_p, body_q, body_to_articulation, body_rel_t, articulation_ref_t
     )
     big_b, small_b = _closure_anchor_parts(
-        art, body_c, True, wp.transform_get_translation(joint_X_c[joint]), body_q, body_rel_t, articulation_ref_t
+        body_c,
+        wp.transform_get_translation(joint_X_c[joint]),
+        body_q,
+        body_to_articulation,
+        body_rel_t,
+        articulation_ref_t,
     )
     rel_a = (big_a - frame_t) + small_a - origin
     rel_b = (big_b - frame_t) + small_b - origin
@@ -7010,13 +7380,15 @@ def populate_connect_J_for_size(
         and _walk_has_free_dof(body_p, body_to_joint, joint_ancestor, joint_qd_start, kinematic_dof_mask)
         and _walk_has_free_dof(body_c, body_to_joint, joint_ancestor, joint_qd_start, kinematic_dof_mask)
     )
-    if r == 0:
-        connect_at_midpoint[k] = int(at_midpoint)
     if at_midpoint:
         # Both walks take their lever arm from the anchors' midpoint, so the impulse pair
         # is not a couple across an open closure.
         rel_a = rel_a - 0.5 * delta
         rel_b = rel_a
+    if r == 0:
+        connect_at_midpoint[k] = int(at_midpoint)
+        connect_lever[k, 0] = rel_a
+        connect_lever[k, 1] = rel_b
 
     if r < 3:
         axis = r
@@ -7031,19 +7403,21 @@ def populate_connect_J_for_size(
         else:
             curr = body_to_joint[body_p]
             while curr != -1:
+                pivot = _closure_dof_pivot(
+                    curr, joint_type, joint_child, joint_pivot_rel_t, body_rel_t, body_q, body_com, origin
+                )
                 for d in range(joint_qd_start[curr], joint_qd_start[curr + 1]):
-                    S = joint_S_s[d]
-                    lin = wp.vec3(S[0], S[1], S[2])
-                    ang = wp.vec3(S[3], S[4], S[5])
-                    J_group[group_idx, slot, d - dof_start] += wp.dot(e, lin + wp.cross(ang, rel_a))
+                    v = _closure_dof_point_velocity(joint_S_s[d], joint_type[curr], pivot, rel_a)
+                    J_group[group_idx, slot, d - dof_start] += wp.dot(e, v)
                 curr = joint_ancestor[curr]
         curr = body_to_joint[body_c]
         while curr != -1:
+            pivot = _closure_dof_pivot(
+                curr, joint_type, joint_child, joint_pivot_rel_t, body_rel_t, body_q, body_com, origin
+            )
             for d in range(joint_qd_start[curr], joint_qd_start[curr + 1]):
-                S = joint_S_s[d]
-                lin = wp.vec3(S[0], S[1], S[2])
-                ang = wp.vec3(S[3], S[4], S[5])
-                J_group[group_idx, slot, d - dof_start] -= wp.dot(e, lin + wp.cross(ang, rel_b))
+                v = _closure_dof_point_velocity(joint_S_s[d], joint_type[curr], pivot, rel_b)
+                J_group[group_idx, slot, d - dof_start] -= wp.dot(e, v)
             curr = joint_ancestor[curr]
 
         connect_row_dir[k, axis] = e
@@ -7145,6 +7519,38 @@ def populate_connect_J_for_size(
         world_phi,
         world_target_velocity,
     )
+
+
+@wp.kernel
+def saturate_connect_phi(
+    connect_slot: wp.array[int],
+    connect_art: wp.array[int],
+    connect_rows: wp.array[int],
+    art_group_idx: wp.array[int],
+    art_to_world: wp.array[int],
+    # outputs
+    world_phi: wp.array2d[float],
+):
+    """Scale each closure's finite normalized errors together so the largest is at most ``CONNECT_PHI_MAX``.
+
+    Runs after the row builder (and :func:`rebasis_connect_rows_for_size`) has written and normalized every row of the
+    closure; the sparse direct row builder applies the same scaling itself. One thread per closure.
+    """
+    k = wp.tid()
+    base_slot = connect_slot[k]
+    if base_slot < 0:
+        return
+    art = connect_art[k]
+    if art_group_idx[art] < 0:
+        return
+    world = art_to_world[art]
+    rows = connect_rows[k]
+    peak = float(0.0)
+    for i in range(rows):
+        a = wp.abs(world_phi[world, base_slot + i])
+        if wp.isfinite(a) and a > peak:
+            peak = a
+    _saturate_closure_phi(world, base_slot, rows, peak, world_phi)
 
 
 # =============================================================================
@@ -7607,6 +8013,7 @@ def allocate_physx_drive_slots(
     joint_target_ke: wp.array[float],
     joint_target_kd: wp.array[float],
     art_to_world: wp.array[int],
+    articulation_active: wp.array[int],
     max_constraints: int,
     # outputs
     drive_slot: wp.array[int],
@@ -7626,6 +8033,8 @@ def allocate_physx_drive_slots(
     dof_base = articulation_dof_start[art]
     for d in range(articulation_H_rows[art]):
         drive_slot[dof_base + d] = -1
+    if articulation_active[art] == 0:
+        return
 
     for j in range(articulation_start[art], articulation_joint_end[art]):
         jtype = joint_type[j]
@@ -8000,6 +8409,7 @@ def _allocate_world_contact_slot(
     has_free_rigid: int,
     propagation_articulated: int,
     propagation_same_articulation: int,
+    propagation_same_articulation_mask: wp.array[int],
     propagation_free_free: int,
     max_constraints: int,
     mf_max_constraints: int,
@@ -8058,7 +8468,7 @@ def _allocate_world_contact_slot(
     With a propagation response (``propagation_articulated``), contacts touching an
     articulation that is not a free body go to the body-space propagation rows
     (``contact_path == 2``) instead, except contacts between two links of the same
-    articulation unless ``propagation_same_articulation`` is set.
+    articulation unless ``propagation_same_articulation`` is set or ``propagation_same_articulation_mask`` marks it.
     ``propagation_free_free`` also moves the free-body contacts to the propagation
     rows. ``dense_contact_world_flag`` marks the worlds that keep dense contact rows.
 
@@ -8073,12 +8483,7 @@ def _allocate_world_contact_slot(
     shape_a = contact_shape0[c]
     shape_b = contact_shape1[c]
 
-    body_a = -1
-    body_b = -1
-    if shape_a >= 0:
-        body_a = shape_body[shape_a]
-    if shape_b >= 0:
-        body_b = shape_body[shape_b]
+    body_a, body_b = _contact_bodies(shape_a, shape_b, shape_body)
 
     art_a = -1
     art_b = -1
@@ -8164,13 +8569,17 @@ def _allocate_world_contact_slot(
     if propagation_articulated != 0 and not is_mf and not is_propagation:
         a_non_free = art_a >= 0 and is_free_rigid[art_a] == 0
         b_non_free = art_b >= 0 and is_free_rigid[art_b] == 0
-        same_articulation = a_non_free and b_non_free and art_a == art_b
-        if (a_non_free or b_non_free) and (propagation_same_articulation != 0 or not same_articulation):
+        dense_same = a_non_free and b_non_free and art_a == art_b and propagation_same_articulation == 0
+        if dense_same and propagation_same_articulation_mask:
+            dense_same = propagation_same_articulation_mask[art_a] == 0
+        if (a_non_free or b_non_free) and not dense_same:
             is_propagation = True
 
-    # Every normal row survives; only the selected patch anchors receive friction rows.
+    # Only the selected patch anchors receive friction rows.
     slots_needed = 1
-    add_friction = phi <= contact_friction_gap_limit
+    # Unbounded point friction selects kernels that index fixed triples.
+    # A NaN gap must not shorten a triple and shift every later contact.
+    add_friction = contact_friction_gap_limit == wp.inf or phi <= contact_friction_gap_limit
     if friction_patches.enabled != 0:
         add_friction = add_friction and friction_patches.weight[c] > 0.0
     if add_friction:
@@ -8287,6 +8696,7 @@ def allocate_world_contact_slots(
     has_free_rigid: int,
     propagation_articulated: int,
     propagation_same_articulation: int,
+    propagation_same_articulation_mask: wp.array[int],
     propagation_free_free: int,
     max_constraints: int,
     mf_max_constraints: int,
@@ -8364,6 +8774,7 @@ def allocate_world_contact_slots(
             has_free_rigid,
             propagation_articulated,
             propagation_same_articulation,
+            propagation_same_articulation_mask,
             propagation_free_free,
             max_constraints,
             mf_max_constraints,
@@ -8681,6 +9092,7 @@ def contact_rebound_velocity(
     articulation_origin: wp.array[wp.vec3],
     body_v_s: wp.array[wp.spatial_vector],
     restitution_velocity_threshold: float,
+    normal_target: float,
 ):
     """Return the separating speed ``-e * u_start`` a contact closing at ``u_start`` must leave with, else zero.
 
@@ -8692,6 +9104,7 @@ def contact_rebound_velocity(
     start_velocity = contact_point_velocity(
         body_a, art_a, point_a_world, normal, articulation_origin, body_v_s
     ) - contact_point_velocity(body_b, art_b, point_b_world, normal, articulation_origin, body_v_s)
+    start_velocity -= normal_target
     if start_velocity >= -restitution_velocity_threshold:
         return 0.0
     return -restitution * start_velocity
@@ -8794,6 +9207,7 @@ def prepare_world_contact_rows(
     body_q: wp.array[wp.transform],
     body_v_s: wp.array[wp.spatial_vector],
     contact_surface_velocity: wp.array[wp.vec3],
+    contact_surface_normal_velocity: bool,
     prescribed_articulation: wp.array[int],
     articulation_origin: wp.array[wp.vec3],
     shape_material_mu: wp.array[float],
@@ -8865,6 +9279,9 @@ def prepare_world_contact_rows(
         point_a_normal, point_b_normal = contact_row_points(
             c, 0, point_a_world, point_b_world, contact_shared_anchor, contact_friction_shared_anchor, friction_patches
         )
+        normal_target = (
+            surface_contact_target(contact_surface_velocity, c, normal) if contact_surface_normal_velocity else 0.0
+        )
         world_row_rebound_velocity[world, slot] = contact_rebound_velocity(
             restitution,
             body_a,
@@ -8877,8 +9294,9 @@ def prepare_world_contact_rows(
             articulation_origin,
             body_v_s,
             restitution_velocity_threshold,
+            normal_target,
         )
-        world_target_velocity[world, slot] = prescribed_relative_contact_target(
+        world_target_velocity[world, slot] = normal_target + prescribed_relative_contact_target(
             body_a,
             art_a,
             body_b,
@@ -8990,12 +9408,7 @@ def populate_world_J_for_compact_size(
 
         shape_a = contact_shape0[c]
         shape_b = contact_shape1[c]
-        body_a = -1
-        body_b = -1
-        if shape_a >= 0:
-            body_a = shape_body[shape_a]
-        if shape_b >= 0:
-            body_b = shape_body[shape_b]
+        body_a, body_b = _contact_bodies(shape_a, shape_b, shape_body)
 
         normal = -contact_normal[c]
         point_a_world, point_b_world = _contact_points_world(
@@ -9106,12 +9519,7 @@ def _populate_world_J_for_size_contact(
     normal = -contact_normal[c]
     shape_a = contact_shape0[c]
     shape_b = contact_shape1[c]
-    body_a = -1
-    body_b = -1
-    if shape_a >= 0:
-        body_a = shape_body[shape_a]
-    if shape_b >= 0:
-        body_b = shape_body[shape_b]
+    body_a, body_b = _contact_bodies(shape_a, shape_b, shape_body)
     point_a_world, point_b_world = _contact_points_world(
         c, body_a, body_b, normal, contact_point0, contact_point1, contact_thickness0, contact_thickness1, body_q
     )
@@ -10255,6 +10663,9 @@ def gather_JY_to_world(
     world = art_to_world[art]
     if c >= world_constraint_count[world]:
         return
+    # A six-DOF group may contain both trees and propagation-only free bodies.
+    if articulation_world_dof_offset[art] < 0:
+        return
     local_d = articulation_world_dof_offset[art] + d
     # Write unconditionally (including zeros) so J_world/Y_world don't need pre-zeroing
     J_world[world, c, local_d] = J_group[idx, c, d]
@@ -10321,6 +10732,7 @@ def _build_mf_contact_row(
     body_q: wp.array[wp.transform],
     body_v_s: wp.array[wp.spatial_vector],
     contact_surface_velocity: wp.array[wp.vec3],
+    contact_surface_normal_velocity: bool,
     prescribed_articulation: wp.array[int],
     has_target_velocity: int,
     shape_material_mu: wp.array[float],
@@ -10394,6 +10806,9 @@ def _build_mf_contact_row(
     point_a_normal, point_b_normal = contact_row_points(
         c, 0, point_a_world, point_b_world, contact_shared_anchor, contact_friction_shared_anchor, friction_patches
     )
+    normal_target = (
+        surface_contact_target(contact_surface_velocity, c, normal) if contact_surface_normal_velocity else 0.0
+    )
     rebound_velocity = contact_rebound_velocity(
         restitution,
         body_a,
@@ -10406,6 +10821,7 @@ def _build_mf_contact_row(
         articulation_origin,
         body_v_s,
         restitution_velocity_threshold,
+        normal_target,
     )
     t0, t1 = contact_tangent_basis(normal)
 
@@ -10482,6 +10898,8 @@ def _build_mf_contact_row(
             )
             if row_offset > 0:
                 target += surface_contact_target(contact_surface_velocity, c, d)
+            else:
+                target += normal_target
             mf_target_velocity[world, row_idx] = target
 
 
@@ -10507,6 +10925,7 @@ def build_mf_contact_rows(
     body_q: wp.array[wp.transform],
     body_v_s: wp.array[wp.spatial_vector],
     contact_surface_velocity: wp.array[wp.vec3],
+    contact_surface_normal_velocity: bool,
     prescribed_articulation: wp.array[int],
     has_target_velocity: int,
     shape_material_mu: wp.array[float],
@@ -10558,6 +10977,7 @@ def build_mf_contact_rows(
             body_q,
             body_v_s,
             contact_surface_velocity,
+            contact_surface_normal_velocity,
             prescribed_articulation,
             has_target_velocity,
             shape_material_mu,
@@ -10757,18 +11177,9 @@ def build_mf_angular_friction_rows(
         torsional, rolling = free_rigid_angular_friction_coefficients(
             shape_a, shape_b, shape_material_friction_mode, free_rigid_mu_torsional, free_rigid_mu_rolling
         )
-        body_a = -1
-        body_b = -1
-        if shape_a >= 0:
-            body_a = shape_body[shape_a]
-        if shape_b >= 0:
-            body_b = shape_body[shape_b]
-        response_body_a = -1
-        response_body_b = -1
-        if body_a >= 0 and contact_art_a[c] >= 0 and articulation_response_dof_count[contact_art_a[c]] > 0:
-            response_body_a = body_a
-        if body_b >= 0 and contact_art_b[c] >= 0 and articulation_response_dof_count[contact_art_b[c]] > 0:
-            response_body_b = body_b
+        body_a, body_b = _contact_bodies(shape_a, shape_b, shape_body)
+        response_body_a = _response_body(body_a, contact_art_a[c], articulation_response_dof_count)
+        response_body_b = _response_body(body_b, contact_art_b[c], articulation_response_dof_count)
         normal = -contact_normal[c]
         t0, t1 = contact_tangent_basis(normal)
         for row_offset in range(3, slots):
@@ -11095,6 +11506,81 @@ def add_free_rigid_angular_torques_to_contact_f(
 
 
 @wp.kernel
+def sweep_free_velocity_limits(
+    bodies: wp.array[int],
+    owner: wp.array[int],
+    starts: wp.array[int],
+    flags: wp.array[int],
+    active: wp.array[int],
+    linear: wp.array[float],
+    angular: wp.array[float],
+    anchors: wp.array[wp.quat],
+    predicted: wp.array[float],
+    mobility: wp.array[wp.spatial_matrix],
+    fraction: float,
+    iterations: int,
+    worlds: wp.array[int],
+    offsets: wp.array[int],
+    cfm: float,
+    stateless: bool,
+    impulses: wp.array2d[float],
+    twist: wp.array2d[float],
+    velocity: wp.array[float],
+):
+    """Project the signed world-axis speed bounds in the free root's anchor frame."""
+    candidate = wp.tid()
+    body = bodies[candidate]
+    art = owner[body]
+    if active[art] == 0 or (flags[body] & BodyFlags.KINEMATIC) != 0:
+        return
+    if not (0.0 < linear[body] and wp.isfinite(linear[body])) and not (
+        0.0 < angular[body] and wp.isfinite(angular[body])
+    ):
+        return
+    world = worlds[art]
+    base = offsets[candidate]
+    first = starts[art]
+    anchor = anchors[art]
+    v = wp.spatial_vector()
+    for k in range(6):
+        v[k] = twist[body, k]
+    for _iteration in range(iterations):
+        for axis in range(6):
+            limit = wp.where(axis < 3, linear[body], angular[body])
+            if limit <= 0.0 or not wp.isfinite(limit):
+                continue
+            if fraction > 0.0:
+                d = first + 3 * (axis // 3)
+                initial = wp.vec3(predicted[d], predicted[d + 1], predicted[d + 2])
+                if wp.abs(_anchor_to_world(anchor, initial)[axis % 3]) < fraction * limit:
+                    continue
+            unit = wp.vec3()
+            unit[axis % 3] = 1.0
+            direction = wp.quat_rotate_inv(anchor, unit)
+            row = wp.spatial_vector()
+            for k in range(3):
+                row[3 * (axis // 3) + k] = direction[k]
+            response = mobility[body] * row
+            diagonal = cfm + wp.dot(row, response)
+            if diagonal <= 0.0:
+                continue
+            # Contacts can release a bound from an earlier sweep. Visit lower then upper.
+            for side in range(2):
+                sign = 1.0 - 2.0 * float(side)
+                slot = base + 2 * axis + side
+                old = float(0.0)
+                if not stateless:
+                    old = impulses[world, slot]
+                residual = limit + sign * wp.dot(row, v)
+                updated = wp.max(0.0, old - residual * (1.0 / diagonal))
+                impulses[world, slot] = updated
+                v += response * (sign * (updated - old))
+    for k in range(6):
+        twist[body, k] = v[k]
+        velocity[first + k] = v[k]
+
+
+@wp.kernel
 def allocate_rigid_velocity_limit_slots(
     free_rigid_body_indices: wp.array[int],
     body_to_articulation: wp.array[int],
@@ -11256,7 +11742,7 @@ def populate_rigid_velocity_limit_rows(
 
 @wp.func
 def spatial_matrix_block_inverse(M: wp.spatial_matrix):
-    """Invert a 6x6 spatial matrix using 3x3 block inversion.
+    """Return the inverse and the angular Schur complement of a spatial matrix.
 
     Partition M = [A B; C D] into 3x3 blocks, then:
         S = D - C * A^-1 * B   (Schur complement)
@@ -11323,7 +11809,7 @@ def spatial_matrix_block_inverse(M: wp.spatial_matrix):
     # Bottom-right: Sinv
     BR = Sinv
 
-    return wp.spatial_matrix(
+    inverse = wp.spatial_matrix(
         TL[0, 0],
         TL[0, 1],
         TL[0, 2],
@@ -11361,6 +11847,7 @@ def spatial_matrix_block_inverse(M: wp.spatial_matrix):
         BR[2, 1],
         BR[2, 2],
     )
+    return inverse, S
 
 
 @wp.kernel
@@ -11373,15 +11860,19 @@ def compute_mf_body_Hinv(
     articulation_dof_start: wp.array[int],
     joint_armature: wp.array[float],
     free_root_anchor: wp.array[wp.quat],
+    articulation_active: wp.array[int],
+    joint_tau: wp.array[float],
     # outputs
     mf_body_Hinv: wp.array[wp.spatial_matrix],
+    split_response: wp.array[wp.spatial_matrix],
+    angular_inertia: wp.array[wp.mat33],
+    joint_qdd: wp.array[float],
 ):
-    """Compute H^-1 = inverse(S' body_I_s S + diag(armature)) for free rigid bodies.
+    """Compute inverse inertia in the FREE-joint anchor frame, including armature.
 
-    For root free joints, H = body_I_s in articulation-local coordinates (rotated into the
-    FREE-joint parent-anchor frame when non-identity), plus the free joint's armature on
-    the diagonal as in the articulated mass matrix. This remains a full 6x6 matrix for
-    bodies with non-zero CoM offsets.
+    For root free joints, H = body_I_s in articulation-local coordinates, plus the free
+    joint's armature on the diagonal as in the articulated mass matrix. This remains a
+    full 6x6 matrix for bodies with non-zero CoM offsets.
     """
     b = free_rigid_body_indices[wp.tid()]
     art = body_to_articulation[b]
@@ -11391,13 +11882,29 @@ def compute_mf_body_Hinv(
         return
     if (body_flags[b] & BodyFlags.KINEMATIC) != 0:
         mf_body_Hinv[b] = wp.spatial_matrix(0.0)
+        if split_response:
+            split_response[b] = wp.spatial_matrix(0.0)
         return
 
-    H = _spatial_matrix_world_to_anchor(body_I_s[b], free_root_anchor[art])
+    H = body_I_s[b]
+    anchor = free_root_anchor[art]
+    if not _is_identity_rotation(anchor):
+        H = _spatial_matrix_world_to_anchor(H, anchor)
     dof_start = articulation_dof_start[art]
     for k in range(6):
         H[k, k] = H[k, k] + joint_armature[dof_start + k]
-    mf_body_Hinv[b] = spatial_matrix_block_inverse(H)
+    inverse, angular = spatial_matrix_block_inverse(H)
+    mf_body_Hinv[b] = inverse
+    if split_response:
+        split_response[b] = inverse
+    if angular_inertia and articulation_active[art] != 0:
+        angular_inertia[b] = angular
+        tau = wp.spatial_vector()
+        for k in range(6):
+            tau[k] = joint_tau[dof_start + k]
+        acceleration = inverse * tau
+        for k in range(6):
+            joint_qdd[dof_start + k] = acceleration[k]
 
 
 @wp.kernel
@@ -11524,13 +12031,9 @@ def compute_mf_effective_mass_and_rhs(
             # Speculative rows stay rigid so a closing contact reaches the surface
             # instead of leaking closing speed into penetration.
             row_w = contact_w
-        if phi_val < 0.0:
-            bias = pgs_beta * phi_val / dt
-            bound = mf_row_max_depenetration_velocity[world, i]
-            if wp.isfinite(bound):
-                bias = wp.max(bias, -bound)
-        else:
-            bias = contact_speculative_scale * phi_val / dt
+        bias = contact_normal_bias(
+            phi_val, pgs_beta, contact_speculative_scale, dt, mf_row_max_depenetration_velocity, world, i
+        )
         rebound_velocity = mf_row_rebound_velocity[world, i]
         if rebound_velocity > 0.0:
             relative_incident = float(0.0)
@@ -11690,6 +12193,65 @@ def compute_mf_world_dof_offsets(
 # =============================================================================
 # These kernels parallelize across constraints (and constraint pairs) to achieve
 # much better GPU utilization than the single-thread-per-articulation versions.
+
+
+@wp.func
+def _solve_factor_row(
+    L_group: wp.array3d[float],
+    idx: int,
+    J_group: wp.array3d[float],
+    Y_group: wp.array3d[float],
+    owner: int,
+    c: int,
+    n_dofs: int,
+):
+    """Solve one row using the articulation's Cholesky factor and the given row storage."""
+    # Y_group holds the forward solution until the backward pass overwrites it.
+    for i in range(n_dofs):
+        val = J_group[owner, c, i]
+        for k in range(i):
+            val -= L_group[idx, i, k] * Y_group[owner, c, k]
+        L_ii = L_group[idx, i, i]
+        if L_ii != 0.0:
+            Y_group[owner, c, i] = val / L_ii
+        else:
+            Y_group[owner, c, i] = 0.0
+    for i_rev in range(n_dofs):
+        i = n_dofs - 1 - i_rev
+        val = Y_group[owner, c, i]
+        for k in range(i + 1, n_dofs):
+            val -= L_group[idx, k, i] * Y_group[owner, c, k]
+        L_ii = L_group[idx, i, i]
+        if L_ii != 0.0:
+            Y_group[owner, c, i] = val / L_ii
+        else:
+            Y_group[owner, c, i] = 0.0
+
+
+@wp.kernel
+def solve_limit_rows(
+    factors: wp.array3d[float],
+    arts: wp.array[int],
+    worlds: wp.array[int],
+    starts: wp.array[int],
+    ends: wp.array[int],
+    jacobian: wp.array3d[float],
+    response: wp.array3d[float],
+    diagonal: wp.array2d[float],
+):
+    """Solve only the owning tree's active rows, at most two per DOF."""
+    idx, lane = wp.tid()
+    art = arts[idx]
+    row = starts[art] + lane
+    if row >= ends[art] or row >= jacobian.shape[1]:
+        return
+    world = worlds[art]
+    size = factors.shape[1]
+    _solve_factor_row(factors, idx, jacobian, response, world, row, size)
+    value = float(0.0)
+    for k in range(size):
+        value += jacobian[world, row, k] * response[world, row, k]
+    diagonal[world, row] = value
 
 
 @wp.kernel
@@ -12679,6 +13241,7 @@ def build_propagation_contact_rows(
     body_com: wp.array[wp.vec3],
     body_v_s: wp.array[wp.spatial_vector],
     contact_surface_velocity: wp.array[wp.vec3],
+    contact_surface_normal_velocity: bool,
     prescribed_articulation: wp.array[int],
     articulation_origin: wp.array[wp.vec3],
     shape_material_mu: wp.array[float],
@@ -12697,6 +13260,8 @@ def build_propagation_contact_rows(
     contact_unit_response: wp.array[int],
     recovery_phi: wp.array[float],
     rigid_body_max_depenetration_velocity: wp.array[float],
+    reuse_rows: bool,
+    canonical_pairs: bool,
     # outputs
     propagation_body_a: wp.array2d[int],
     propagation_body_b: wp.array2d[int],
@@ -12760,6 +13325,9 @@ def build_propagation_contact_rows(
         if body_b >= 0 and art_b >= 0 and articulation_response_dof_count[art_b] > 0:
             response_body_b = body_b
 
+        flipped = canonical_pairs and response_body_b >= 0 and response_body_a > response_body_b
+        if flipped:
+            response_body_a, response_body_b = response_body_b, response_body_a
         point_a_world, point_b_world = _contact_points_world(
             c, body_a, body_b, normal, contact_point0, contact_point1, contact_thickness0, contact_thickness1, body_q
         )
@@ -12780,6 +13348,9 @@ def build_propagation_contact_rows(
         point_a_normal, point_b_normal = contact_row_points(
             c, 0, point_a_world, point_b_world, contact_shared_anchor, contact_friction_shared_anchor, friction_patches
         )
+        normal_target = (
+            surface_contact_target(contact_surface_velocity, c, normal) if contact_surface_normal_velocity else 0.0
+        )
         rebound_velocity = contact_rebound_velocity(
             restitution,
             body_a,
@@ -12792,6 +13363,7 @@ def build_propagation_contact_rows(
             articulation_origin,
             body_v_s,
             restitution_velocity_threshold,
+            normal_target,
         )
         base_rows = contact_base_rows(contact_slots_needed[c])
         unit = int(-1)
@@ -12835,24 +13407,25 @@ def build_propagation_contact_rows(
                 contact_friction_shared_anchor,
                 friction_patches,
             )
+            direction = wp.where(flipped, -d, d)
             if response_body_a >= 0 and unit < 0 and row < propagation_J_a.shape[1]:
-                ang_a = wp.cross(row_point_a - com_a, d)
+                ang_a = wp.cross(wp.where(flipped, row_point_b, row_point_a) - com_a, direction)
                 for k in range(3):
-                    propagation_J_a[world, row, k] = d[k]
+                    propagation_J_a[world, row, k] = direction[k]
                     propagation_J_a[world, row, 3 + k] = ang_a[k]
             if response_body_b >= 0 and unit < 0 and row < propagation_J_b.shape[1]:
-                ang_b = wp.cross(row_point_b - com_b, d)
+                ang_b = wp.cross(wp.where(flipped, row_point_a, row_point_b) - com_b, direction)
                 for k in range(3):
-                    propagation_J_b[world, row, k] = -d[k]
+                    propagation_J_b[world, row, k] = -direction[k]
                     propagation_J_b[world, row, 3 + k] = -ang_b[k]
             propagation_body_a[world, row] = response_body_a
             propagation_body_b[world, row] = response_body_b
-            if propagation_row_mu.shape[1] > 1:
+            if not reuse_rows and propagation_row_mu.shape[1] > 1:
                 propagation_row_mu[world, row] = mu
             # Without per-row gaps (every row a contact unit's) the unit keeps its normal row's.
             per_row = propagation_phi.shape[1] > 1
             # Without per-row layouts (every row a contact unit's) the types and parents are implied.
-            per_layout = propagation_row_type.shape[1] > 1
+            per_layout = not reuse_rows and propagation_row_type.shape[1] > 1
             if row_offset == 0:
                 if per_layout:
                     propagation_row_type[world, row] = PGS_CONSTRAINT_TYPE_CONTACT
@@ -12889,6 +13462,8 @@ def build_propagation_contact_rows(
             )
             if row_offset > 0:
                 target += surface_contact_target(contact_surface_velocity, c, d)
+            else:
+                target += normal_target
             propagation_target_velocity[world, row] = target
         if unit >= 0:
             # A contact that stores its exact responses has a response slot (map_propagation_contact_units).
@@ -12915,7 +13490,7 @@ def build_propagation_contact_rows(
 @wp.kernel
 def rotate_propagation_rows_to_free_root_anchor(
     propagation_constraint_count: wp.array[int],
-    propagation_max_constraints: int,
+    row_lanes: int,
     body_to_articulation: wp.array[int],
     free_root_anchor: wp.array[wp.quat],
     propagation_body_a: wp.array2d[int],
@@ -12929,17 +13504,14 @@ def rotate_propagation_rows_to_free_root_anchor(
     Their propagation velocity and response are plain copies of the generalized ones, so only the rows rotate.
     Articulated links and world-aligned anchors are skipped.
     """
-    tid = wp.tid()
-    world = tid // propagation_max_constraints
-    row = tid - world * propagation_max_constraints
-    if row >= wp.min(propagation_constraint_count[world], propagation_max_constraints):
-        return
-    body_a = propagation_body_a[world, row]
-    if body_a >= 0 and body_to_articulation[body_a] >= 0:
-        _rotate_row_to_anchor(propagation_J_a, world, row, free_root_anchor[body_to_articulation[body_a]])
-    body_b = propagation_body_b[world, row]
-    if body_b >= 0 and body_to_articulation[body_b] >= 0:
-        _rotate_row_to_anchor(propagation_J_b, world, row, free_root_anchor[body_to_articulation[body_b]])
+    world, lane = wp.tid()
+    for row in range(lane, propagation_constraint_count[world], row_lanes):
+        body_a = propagation_body_a[world, row]
+        if body_a >= 0 and body_to_articulation[body_a] >= 0:
+            _rotate_row_to_anchor(propagation_J_a, world, row, free_root_anchor[body_to_articulation[body_a]])
+        body_b = propagation_body_b[world, row]
+        if body_b >= 0 and body_to_articulation[body_b] >= 0:
+            _rotate_row_to_anchor(propagation_J_b, world, row, free_root_anchor[body_to_articulation[body_b]])
 
 
 @wp.kernel
@@ -13089,6 +13661,58 @@ def scale_propagation_split_response(
     for r in range(6):
         for c in range(6):
             propagation_body_response_split[body, r, c] = propagation_body_response_split[body, r, c] * inv
+
+
+@wp.kernel
+def count_temporal_joint_split(
+    propagation_constraint_count: wp.array[int],
+    propagation_body_a: wp.array2d[int],
+    propagation_body_b: wp.array2d[int],
+    propagation_max_constraints: int,
+    row_lanes: int,
+    body_to_joint: wp.array[int],
+    joint_parent: wp.array[int],
+    max_depth: int,
+    body_to_articulation: wp.array[int],
+    temporal_free_rigid: wp.array[int],
+    # outputs
+    propagation_body_split_seen: wp.array[int],
+    propagation_joint_split: wp.array[int],
+):
+    """Count temporal rows on each link and each joint on its path to the root."""
+    world, lane = wp.tid()
+    for i in range(lane, wp.min(propagation_constraint_count[world], propagation_max_constraints), row_lanes):
+        for side in range(2):
+            body = propagation_body_a[world, i]
+            if side == 1:
+                body = propagation_body_b[world, i]
+            if body < 0:
+                continue
+            art = body_to_articulation[body]
+            if art < 0 or temporal_free_rigid[art] != 0:
+                continue
+            wp.atomic_add(propagation_body_split_seen, body, 1)
+            joint = body_to_joint[body]
+            for _depth in range(max_depth):
+                if joint < 0:
+                    break
+                wp.atomic_add(propagation_joint_split, joint, 1)
+                parent = joint_parent[joint]
+                joint = -1
+                if parent >= 0:
+                    joint = body_to_joint[parent]
+
+
+@wp.kernel
+def normalize_propagation_split(body_rows: wp.array[int], split: wp.array3d[float]):
+    """Scale each shared joint term by subtree rows / link rows, leaving private terms unchanged."""
+    body, element = wp.tid()
+    rows = body_rows[body]
+    if rows > 1:
+        # The reciprocal factors sum to one per joint, preserving the simultaneous impulse bound.
+        r = element // 6
+        c = element % 6
+        split[body, r, c] = split[body, r, c] / float(rows)
 
 
 @wp.kernel
@@ -13664,12 +14288,17 @@ def reserve_propagation_connect_rows(
     propagation_slot_counter: wp.array[int],
     # outputs
     contact_slot: wp.array[int],
+    first_rejected_slot: wp.array[int],
+    row_dropped: wp.array[int],
 ):
     """Reserve each closure's rows on its world's propagation slot counter."""
     k = wp.tid()
+    world = connect_world[k]
     rows = connect_rows[k]
-    slot = wp.atomic_add(propagation_slot_counter, connect_world[k], rows)
+    slot = wp.atomic_add(propagation_slot_counter, world, rows)
     if slot + rows > propagation_max_constraints:
+        wp.atomic_min(first_rejected_slot, world, slot)
+        wp.atomic_add(row_dropped, world, rows)
         slot = -1
     contact_slot[virtual_base + k] = slot
 
@@ -13734,6 +14363,8 @@ def reserve_propagation_connect_rows_ordered(
     propagation_slot_counter: wp.array[int],
     # outputs
     contact_slot: wp.array[int],
+    first_rejected_slot: wp.array[int],
+    row_dropped: wp.array[int],
 ):
     """Reserve each closure's rows at a fixed offset after its world's earlier closures, in closure order.
 
@@ -13741,9 +14372,12 @@ def reserve_propagation_connect_rows_ordered(
     world's counter first. :func:`advance_propagation_connect_counter` then moves the counters past the closures.
     """
     k = wp.tid()
+    world = connect_world[k]
     rows = connect_rows[k]
-    slot = propagation_slot_counter[connect_world[k]] + connect_row_offset[k]
+    slot = propagation_slot_counter[world] + connect_row_offset[k]
     if slot + rows > propagation_max_constraints:
+        wp.atomic_min(first_rejected_slot, world, slot)
+        wp.atomic_add(row_dropped, world, rows)
         slot = -1
     contact_slot[virtual_base + k] = slot
 
@@ -14101,7 +14735,7 @@ def _make_propagation_effective_mass_and_rhs(dense: bool):
         contact_w: float,
         dt: float,
         contact_speculative_scale: float,
-        propagation_max_constraints: int,
+        row_lanes: int,
         propagation_row_contact: wp.array2d[int],
         contact_unit_response: wp.array[int],
         contact_unit_phi: wp.array[float],
@@ -14133,165 +14767,161 @@ def _make_propagation_effective_mass_and_rhs(dense: bool):
         Patch friction rows get their anchor bias. ``propagation_row_w`` receives the
         regularization weight when regularization is on.
         """
-        tid = wp.tid()
-        world = tid // propagation_max_constraints
-        i = tid - world * propagation_max_constraints
-        if i >= propagation_constraint_count[world]:
-            return
-
-        ba = propagation_body_a[world, i]
-        bb = propagation_body_b[world, i]
-        d = pgs_cfm
-        d_unsplit = pgs_cfm
-        # Mass splitting: a sweep sees only each body's own response, so the step uses the split
-        # response, which scales each joint's share of the mobility by the row-bearing bodies sharing it.
-        # A contact unit's rows read their Jacobians from the unit and store their responses there.
-        ja = propagation_row_J(propagation_J_a, propagation_row_contact, contact_units, world, i, 0)
-        jb = propagation_row_J(propagation_J_b, propagation_row_contact, contact_units, world, i, 1)
-        dense_a = False
-        dense_b = False
-        split_stored = True
-        if wp.static(dense):
-            if ba >= 0:
-                dense_a = dense_response_art[body_to_articulation[ba]] != 0
-            if bb >= 0:
-                dense_b = dense_response_art[body_to_articulation[bb]] != 0
-            # A contact unit without a response slot rebuilds its split response in the sweep, so it stays unscaled.
-            if dense_a or dense_b:
-                row_unit = propagation_row_unit(propagation_row_contact, world, i)
-                split_stored = row_unit < 0 or contact_unit_response[row_unit >> 2] >= 0
-        if ba >= 0:
-            exact_a = _response_apply(propagation_body_response, ba, ja)
-            value_a = _response_apply(propagation_body_response_split, ba, ja)
+        world, lane = wp.tid()
+        for i in range(lane, propagation_constraint_count[world], row_lanes):
+            ba = propagation_body_a[world, i]
+            bb = propagation_body_b[world, i]
+            d = pgs_cfm
+            d_unsplit = pgs_cfm
+            # Mass splitting: a sweep sees only each body's own response, so the step uses the split
+            # response, which scales each joint's share of the mobility by the row-bearing bodies sharing it.
+            # A contact unit's rows read their Jacobians from the unit and store their responses there.
+            ja = propagation_row_J(propagation_J_a, propagation_row_contact, contact_units, world, i, 0)
+            jb = propagation_row_J(propagation_J_b, propagation_row_contact, contact_units, world, i, 1)
+            dense_a = False
+            dense_b = False
+            split_stored = True
             if wp.static(dense):
-                if dense_a:
-                    da_exact = float(0.0)
-                    da_split = float(0.0)
-                    for r in range(6):
-                        da_exact += ja[r] * exact_a[r]
-                        da_split += ja[r] * value_a[r]
-                    scale_a = _dense_propagation_row_scale(propagation_body_response_dense, ba, ja, da_exact)
-                    d_unsplit += scale_a[1]
-                    if split_stored:
-                        value_a = value_a * scale_a[0]
-                        da_split = da_split * scale_a[0]
-                    d += da_split
+                if ba >= 0:
+                    dense_a = dense_response_art[body_to_articulation[ba]] != 0
+                if bb >= 0:
+                    dense_b = dense_response_art[body_to_articulation[bb]] != 0
+                # A contact unit without a response slot rebuilds its split response in the sweep, so it stays unscaled.
+                if dense_a or dense_b:
+                    row_unit = propagation_row_unit(propagation_row_contact, world, i)
+                    split_stored = row_unit < 0 or contact_unit_response[row_unit >> 2] >= 0
+            if ba >= 0:
+                exact_a = _response_apply(propagation_body_response, ba, ja)
+                value_a = _response_apply(propagation_body_response_split, ba, ja)
+                if wp.static(dense):
+                    if dense_a:
+                        da_exact = float(0.0)
+                        da_split = float(0.0)
+                        for r in range(6):
+                            da_exact += ja[r] * exact_a[r]
+                            da_split += ja[r] * value_a[r]
+                        scale_a = _dense_propagation_row_scale(propagation_body_response_dense, ba, ja, da_exact)
+                        d_unsplit += scale_a[1]
+                        if split_stored:
+                            value_a = value_a * scale_a[0]
+                            da_split = da_split * scale_a[0]
+                        d += da_split
+                    else:
+                        for r in range(6):
+                            d_unsplit += ja[r] * exact_a[r]
+                            d += ja[r] * value_a[r]
                 else:
                     for r in range(6):
                         d_unsplit += ja[r] * exact_a[r]
                         d += ja[r] * value_a[r]
-            else:
-                for r in range(6):
-                    d_unsplit += ja[r] * exact_a[r]
-                    d += ja[r] * value_a[r]
-            propagation_store_M(
-                propagation_MiJt_a,
-                propagation_row_contact,
-                contact_unit_response,
-                contact_responses,
-                world,
-                i,
-                0,
-                value_a,
-            )
-        if bb >= 0:
-            exact_b = _response_apply(propagation_body_response, bb, jb)
-            value_b = _response_apply(propagation_body_response_split, bb, jb)
-            if wp.static(dense):
-                if dense_b:
-                    db_exact = float(0.0)
-                    db_split = float(0.0)
-                    for r in range(6):
-                        db_exact += jb[r] * exact_b[r]
-                        db_split += jb[r] * value_b[r]
-                    scale_b = _dense_propagation_row_scale(propagation_body_response_dense, bb, jb, db_exact)
-                    d_unsplit += scale_b[1]
-                    if split_stored:
-                        value_b = value_b * scale_b[0]
-                        db_split = db_split * scale_b[0]
-                    d += db_split
+                propagation_store_M(
+                    propagation_MiJt_a,
+                    propagation_row_contact,
+                    contact_unit_response,
+                    contact_responses,
+                    world,
+                    i,
+                    0,
+                    value_a,
+                )
+            if bb >= 0:
+                exact_b = _response_apply(propagation_body_response, bb, jb)
+                value_b = _response_apply(propagation_body_response_split, bb, jb)
+                if wp.static(dense):
+                    if dense_b:
+                        db_exact = float(0.0)
+                        db_split = float(0.0)
+                        for r in range(6):
+                            db_exact += jb[r] * exact_b[r]
+                            db_split += jb[r] * value_b[r]
+                        scale_b = _dense_propagation_row_scale(propagation_body_response_dense, bb, jb, db_exact)
+                        d_unsplit += scale_b[1]
+                        if split_stored:
+                            value_b = value_b * scale_b[0]
+                            db_split = db_split * scale_b[0]
+                        d += db_split
+                    else:
+                        for r in range(6):
+                            d_unsplit += jb[r] * exact_b[r]
+                            d += jb[r] * value_b[r]
                 else:
                     for r in range(6):
                         d_unsplit += jb[r] * exact_b[r]
                         d += jb[r] * value_b[r]
-            else:
-                for r in range(6):
-                    d_unsplit += jb[r] * exact_b[r]
-                    d += jb[r] * value_b[r]
-            propagation_store_M(
-                propagation_MiJt_b,
-                propagation_row_contact,
-                contact_unit_response,
-                contact_responses,
-                world,
-                i,
-                1,
-                value_b,
-            )
-        eff = float(0.0)
-        if d > 0.0:
-            eff = 1.0 / d
-        propagation_eff_mass_inv[world, i] = eff
-        rc = propagation_row_unit(propagation_row_contact, world, i)
-        if rc >= 0 and (rc & 3) == 0:
-            contact_unit_set_word(contact_units, 0, rc >> 2, 3, eff)
+                propagation_store_M(
+                    propagation_MiJt_b,
+                    propagation_row_contact,
+                    contact_unit_response,
+                    contact_responses,
+                    world,
+                    i,
+                    1,
+                    value_b,
+                )
+            eff = float(0.0)
+            if d > 0.0:
+                eff = 1.0 / d
+            propagation_eff_mass_inv[world, i] = eff
+            rc = propagation_row_unit(propagation_row_contact, world, i)
+            if rc >= 0 and (rc & 3) == 0:
+                contact_unit_set_word(contact_units, 0, rc >> 2, 3, eff)
 
-        bias = float(0.0)
-        restitution_bias = float(0.0)
-        row_w = float(1.0)
-        row_type = propagation_row_type_of(propagation_row_type, world, i)
-        target_velocity = propagation_target_velocity[world, i]
-        if row_type == PGS_CONSTRAINT_TYPE_CONTACT:
-            phi = float(0.0)
-            rebound_velocity = float(0.0)
-            bound = float(wp.inf)
-            if rc >= 0:
-                phi = contact_unit_phi[rc >> 2]
-                rebound_velocity = contact_unit_rebound[rc >> 2]
-                bound = contact_unit_max_depenetration_velocity[rc >> 2]
-            else:
-                phi = propagation_phi[world, i]
-                rebound_velocity = propagation_row_rebound_velocity[world, i]
-                bound = propagation_row_max_depenetration_velocity[world, i]
-            if phi <= 0.0:
-                # Speculative rows stay rigid so a closing contact reaches the surface.
-                row_w = contact_w
-            if phi < 0.0:
-                bias = pgs_beta * phi / dt
-                if wp.isfinite(bound):
-                    bias = wp.max(bias, -bound)
-            else:
-                bias = contact_speculative_scale * phi / dt
-            if rebound_velocity > 0.0:
-                relative_incident = _spatial_row_dot(ja, jb, propagation_body_qd, ba, bb) - target_velocity
-                if contact_restitution_fires(phi, relative_incident, dt):
-                    bias = -rebound_velocity
-                    restitution_bias = bias
-                    # An impact is impulsive, not a spring: keep the rebound exact.
-                    row_w = 1.0
-        elif row_type == PGS_CONSTRAINT_TYPE_FRICTION:
-            if rc < 0:
-                bias = propagation_phi[world, i] / dt
-        elif row_type == PGS_CONSTRAINT_TYPE_CONNECT:
-            # A rigid closure corrects its drift with the Baumgarte term; a rod closure (compliance gamma in the
-            # row's mu) keeps its material bias and steps as a soft row, weight d / (d + gamma).
-            gamma = propagation_row_mu[world, i]
-            if gamma > 0.0:
-                bias = propagation_phi[world, i]
-                row_w = d / (d + gamma)
-            else:
-                bias = pgs_beta * propagation_phi[world, i] / dt
-        propagation_rhs[world, i] = bias - target_velocity
-        # A one-element stand-in without velocity-only iterations.
-        if world < propagation_restitution_bias.shape[0] and i < propagation_restitution_bias.shape[1]:
-            propagation_restitution_bias[world, i] = restitution_bias
-        if row_type == PGS_CONSTRAINT_TYPE_CONNECT:
-            propagation_row_w[world, i] = row_w
-        elif contact_w < 1.0:
-            if row_w < 1.0 and d != d_unsplit:
-                # Regularize against the unsplit diagonal so splitting changes the step, not the fixed point.
-                row_w = contact_w * d / (contact_w * d + (1.0 - contact_w) * d_unsplit)
-            propagation_row_w[world, i] = row_w
+            bias = float(0.0)
+            restitution_bias = float(0.0)
+            row_w = float(1.0)
+            row_type = propagation_row_type_of(propagation_row_type, world, i)
+            target_velocity = propagation_target_velocity[world, i]
+            if row_type == PGS_CONSTRAINT_TYPE_CONTACT:
+                phi = float(0.0)
+                rebound_velocity = float(0.0)
+                bound = float(wp.inf)
+                if rc >= 0:
+                    phi = contact_unit_phi[rc >> 2]
+                    rebound_velocity = contact_unit_rebound[rc >> 2]
+                    bound = contact_unit_max_depenetration_velocity[rc >> 2]
+                else:
+                    phi = propagation_phi[world, i]
+                    rebound_velocity = propagation_row_rebound_velocity[world, i]
+                    bound = propagation_row_max_depenetration_velocity[world, i]
+                if phi <= 0.0:
+                    # Speculative rows stay rigid so a closing contact reaches the surface.
+                    row_w = contact_w
+                if phi < 0.0:
+                    bias = pgs_beta * phi / dt
+                    if wp.isfinite(bound):
+                        bias = wp.max(bias, -bound)
+                else:
+                    bias = contact_speculative_scale * phi / dt
+                if rebound_velocity > 0.0:
+                    relative_incident = _spatial_row_dot(ja, jb, propagation_body_qd, ba, bb) - target_velocity
+                    if contact_restitution_fires(phi, relative_incident, dt):
+                        bias = -rebound_velocity
+                        restitution_bias = bias
+                        # An impact is impulsive, not a spring: keep the rebound exact.
+                        row_w = 1.0
+            elif row_type == PGS_CONSTRAINT_TYPE_FRICTION:
+                if rc < 0:
+                    bias = propagation_phi[world, i] / dt
+            elif row_type == PGS_CONSTRAINT_TYPE_CONNECT:
+                # A rigid closure corrects its drift with the Baumgarte term; a rod closure (compliance gamma in the
+                # row's mu) keeps its material bias and steps as a soft row, weight d / (d + gamma).
+                gamma = propagation_row_mu[world, i]
+                if gamma > 0.0:
+                    bias = propagation_phi[world, i]
+                    row_w = d / (d + gamma)
+                else:
+                    bias = pgs_beta * propagation_phi[world, i] / dt
+            propagation_rhs[world, i] = bias - target_velocity
+            # A one-element stand-in without velocity-only iterations.
+            if world < propagation_restitution_bias.shape[0] and i < propagation_restitution_bias.shape[1]:
+                propagation_restitution_bias[world, i] = restitution_bias
+            if row_type == PGS_CONSTRAINT_TYPE_CONNECT:
+                propagation_row_w[world, i] = row_w
+            elif contact_w < 1.0:
+                if row_w < 1.0 and d != d_unsplit:
+                    # Regularize against the unsplit diagonal so splitting changes the step, not the fixed point.
+                    row_w = contact_w * d / (contact_w * d + (1.0 - contact_w) * d_unsplit)
+                propagation_row_w[world, i] = row_w
 
     kernel = compute_propagation_effective_mass_and_rhs
     kernel.__name__ = f"compute_propagation_effective_mass_and_rhs{'_dense' if dense else ''}"
@@ -14302,6 +14932,154 @@ def _make_propagation_effective_mass_and_rhs(dense: bool):
 # Tendon-free scenes run the variant without the dense branch.
 compute_propagation_effective_mass_and_rhs = _make_propagation_effective_mass_and_rhs(False)
 compute_propagation_effective_mass_and_rhs_dense = _make_propagation_effective_mass_and_rhs(True)
+
+
+@wp.kernel(enable_backward=False)
+def advance_temporal_contacts(
+    counts: wp.array[int],
+    body_a: wp.array2d[int],
+    body_b: wp.array2d[int],
+    ja: wp.array3d[float],
+    jb: wp.array3d[float],
+    twists: wp.array2d[float],
+    types: wp.array2d[int],
+    targets: wp.array2d[float],
+    bounds: wp.array2d[float],
+    impulses: wp.array2d[float],
+    step: int,
+    dt: float,
+    beta: float,
+    speculative: float,
+    gaps: wp.array2d[float],
+    rebound: wp.array2d[float],
+    rhs: wp.array2d[float],
+    weights: wp.array2d[float],
+    spring: wp.array2d[float],
+    total: wp.array2d[float],
+):
+    """Advance separation with the preceding sweep's motion, before applying the next load."""
+    w, i = wp.tid()
+    if i >= counts[w]:
+        return
+    if step == 0:
+        total[w, i] = 0.0
+    else:
+        total[w, i] += impulses[w, i]
+    if types[w, i] != PGS_CONSTRAINT_TYPE_CONTACT:
+        return
+    target = targets[w, i]
+    gap = gaps[w, i]
+    if step == 0:
+        spring[w, i] = weights[w, i]
+    else:
+        speed = propagation_contact_row_dot(ja, jb, twists, w, i, body_a[w, i], body_b[w, i]) - target
+        gap += dt * speed
+        gaps[w, i] = gap
+    rebound[w, i] = 0.0
+    if gap > 0.0:
+        rhs[w, i] = speculative * gap / dt - target
+        weights[w, i] = 1.0
+    else:
+        rhs[w, i] = wp.max(beta * gap / dt, -bounds[w, i]) - target
+        weights[w, i] = spring[w, i]
+
+
+@wp.kernel(enable_backward=False)
+def apply_temporal_restitution(
+    counts: wp.array[int],
+    body_a: wp.array2d[int],
+    body_b: wp.array2d[int],
+    ja: wp.array3d[float],
+    jb: wp.array3d[float],
+    twists: wp.array2d[float],
+    types: wp.array2d[int],
+    targets: wp.array2d[float],
+    dt: float,
+    gaps: wp.array2d[float],
+    rebound_speed: wp.array2d[float],
+    rebound: wp.array2d[float],
+    rhs: wp.array2d[float],
+    weights: wp.array2d[float],
+):
+    """Test impact after distributing the current load, retaining the step-start rebound speed."""
+    w, i = wp.tid()
+    if i >= counts[w] or types[w, i] != PGS_CONSTRAINT_TYPE_CONTACT:
+        return
+    bounce = rebound_speed[w, i]
+    if bounce > 0.0:
+        target = targets[w, i]
+        speed = propagation_contact_row_dot(ja, jb, twists, w, i, body_a[w, i], body_b[w, i]) - target
+        if contact_restitution_fires(gaps[w, i], speed, dt):
+            rebound_speed[w, i] = 0.0
+            rebound[w, i] = -bounce
+            weights[w, i] = 1.0
+            rhs[w, i] = -bounce - target
+
+
+@wp.kernel(enable_backward=False)
+def distribute_free_load(
+    bodies: wp.array[int],
+    owner: wp.array[int],
+    starts: wp.array[int],
+    singles: int,
+    roots: wp.array[int],
+    children: wp.array[int],
+    anchors: wp.array[wp.transform],
+    active: wp.array[int],
+    offsets: wp.array2d[float],
+    initial: wp.array[float],
+    predicted: wp.array[float],
+    fraction: float,
+    twists: wp.array2d[float],
+    velocity: wp.array[float],
+):
+    """Divide the predicted velocity increment of a free rigid assembly among sweeps."""
+    i = wp.tid()
+    body = bodies[i]
+    art = owner[body]
+    if active[art] == 0:
+        return
+    start = starts[art]
+    delta = wp.spatial_vector()
+    for k in range(6):
+        delta[k] = fraction * (predicted[start + k] - initial[start + k])
+    if i < singles:
+        # Single bodies store their twist in generalized coordinates.
+        for k in range(6):
+            twists[body, k] += delta[k]
+            velocity[start + k] += delta[k]
+        return
+
+    # Fixed links store world-space twists at their own centers of mass.
+    # Only the root writes the shared generalized velocity.
+    root = roots[art]
+    if body == children[root]:
+        for k in range(6):
+            velocity[start + k] += delta[k]
+    linear = wp.transform_vector(anchors[root], wp.spatial_top(delta))
+    angular = wp.transform_vector(anchors[root], wp.spatial_bottom(delta))
+    change = linear + wp.cross(angular, _com_edge(offsets, body, children[root]))
+    for k in range(3):
+        twists[body, k] += change[k]
+        twists[body, k + 3] += angular[k]
+
+
+@wp.kernel(enable_backward=False)
+def accumulate_temporal_velocity(velocity: wp.array[float], fraction: float, first: bool, average: wp.array[float]):
+    i = wp.tid()
+    term = fraction * velocity[i]
+    if first:
+        average[i] = term
+    else:
+        average[i] += term
+
+
+@wp.kernel(enable_backward=False)
+def finish_temporal_impulses(counts: wp.array[int], impulses: wp.array2d[float], total: wp.array2d[float]):
+    """Include the final sweep after any velocity relaxation."""
+    w, i = wp.tid()
+    if i < counts[w]:
+        total[w, i] += impulses[w, i]
 
 
 @wp.kernel
@@ -14318,7 +15096,7 @@ def compute_propagation_velocity_rhs(
     propagation_restitution_bias: wp.array2d[float],
     position_body_qd: wp.array2d[float],
     dt: float,
-    propagation_max_constraints: int,
+    row_lanes: int,
     # outputs
     propagation_rhs: wp.array2d[float],
 ):
@@ -14329,37 +15107,78 @@ def compute_propagation_velocity_rhs(
     ``phi / dt`` and an impacting contact keeps the rebound target frozen before the
     position solve. ``position_body_qd`` holds the body twists after the position solve.
     """
-    tid = wp.tid()
-    world = tid // propagation_max_constraints
-    i = tid - world * propagation_max_constraints
-    if i >= propagation_constraint_count[world]:
-        return
+    world, lane = wp.tid()
+    for i in range(lane, propagation_constraint_count[world], row_lanes):
+        target_velocity = propagation_target_velocity[world, i]
+        bias = float(0.0)
+        if propagation_row_type[world, i] == PGS_CONSTRAINT_TYPE_CONTACT:
+            restitution_bias = propagation_restitution_bias[world, i]
+            phi = propagation_phi[world, i]
+            if restitution_bias != 0.0:
+                bias = restitution_bias
+            elif phi > 0.0:
+                jv_position = propagation_contact_row_dot(
+                    propagation_J_a,
+                    propagation_J_b,
+                    position_body_qd,
+                    world,
+                    i,
+                    propagation_body_a[world, i],
+                    propagation_body_b[world, i],
+                )
+                end_gap = phi + dt * (jv_position - target_velocity)
+                if end_gap > _CONTACT_END_GAP_SLOP:
+                    bias = phi / dt
+        elif propagation_row_type[world, i] == PGS_CONSTRAINT_TYPE_CONNECT:
+            # A rod closure's material bias (compliance gamma in the row's mu) is its elastic force, not drift.
+            if propagation_row_mu.shape[1] > 1 and propagation_row_mu[world, i] > 0.0:
+                bias = propagation_phi[world, i]
+        propagation_rhs[world, i] = bias - target_velocity
 
-    target_velocity = propagation_target_velocity[world, i]
-    bias = float(0.0)
-    if propagation_row_type[world, i] == PGS_CONSTRAINT_TYPE_CONTACT:
-        restitution_bias = propagation_restitution_bias[world, i]
-        phi = propagation_phi[world, i]
-        if restitution_bias != 0.0:
-            bias = restitution_bias
-        elif phi > 0.0:
-            jv_position = propagation_contact_row_dot(
-                propagation_J_a,
-                propagation_J_b,
-                position_body_qd,
-                world,
-                i,
-                propagation_body_a[world, i],
-                propagation_body_b[world, i],
-            )
-            end_gap = phi + dt * (jv_position - target_velocity)
-            if end_gap > _CONTACT_END_GAP_SLOP:
-                bias = phi / dt
-    elif propagation_row_type[world, i] == PGS_CONSTRAINT_TYPE_CONNECT:
-        # A rod closure's material bias (compliance gamma in the row's mu) is its elastic force, not drift.
-        if propagation_row_mu.shape[1] > 1 and propagation_row_mu[world, i] > 0.0:
-            bias = propagation_phi[world, i]
-    propagation_rhs[world, i] = bias - target_velocity
+
+@wp.kernel(enable_backward=False)
+def warmstart_free_pairs(
+    count: wp.array[int],
+    body_a: wp.array2d[int],
+    body_b: wp.array2d[int],
+    ma: wp.array3d[float],
+    mb: wp.array3d[float],
+    impulses: wp.array2d[float],
+    offsets: wp.array[int],
+    starts: wp.array[int],
+    first_split: int,
+    degree: wp.array[int],
+    velocity: wp.array2d[float],
+):
+    """Accumulate each grouped pair once per twist component before splitting mass."""
+    pair, k = wp.tid()
+    pairs = offsets[offsets.shape[0] - 1]
+    if pair >= pairs:
+        return
+    first = starts[pair]
+    end = wp.min(count[0], impulses.shape[1])
+    if first >= end:
+        return
+    if pair + 1 < pairs:
+        end = wp.min(end, starts[pair + 1])
+    a = body_a[0, first]
+    b = body_b[0, first]
+    va = float(0.0)
+    vb = float(0.0)
+    for row in range(first, end):
+        impulse = impulses[0, row]
+        va += ma[0, row, k] * impulse
+        vb += mb[0, row, k] * impulse
+    # The cached response already includes the split. Warm starts use physical mass.
+    if degree and pair >= offsets[first_split]:
+        if a >= 0:
+            va /= float(degree[a])
+        if b >= 0:
+            vb /= float(degree[b])
+    if a >= 0:
+        wp.atomic_add(velocity, a, k, va)
+    if b >= 0:
+        wp.atomic_add(velocity, b, k, vb)
 
 
 @wp.kernel
@@ -14443,17 +15262,31 @@ def accumulate_propagation_warmstart_body_impulses_ordered(
     propagation_MiJt_b: wp.array3d[float],
     propagation_impulses: wp.array2d[float],
     propagation_max_constraints: int,
+    offsets: wp.array[int],
+    starts: wp.array[int],
+    color: int,
+    tail: bool,
     # in/out
     propagation_body_qd: wp.array2d[float],
     propagation_body_impulses: wp.array2d[float],
 ):
-    """Turn the seeded propagation impulses into body twists and pending body impulses, summed in row order.
-
-    One thread per world and twist component walks the rows; a row's bodies belong to the row's world.
-    """
+    """Sum each body's warm start in row order, parallel across disjoint units of a color."""
     world, k = wp.tid()
-    count = wp.min(propagation_constraint_count[world], propagation_max_constraints)
-    for row in range(count):
+    start = int(0)
+    end = propagation_max_constraints
+    if offsets:
+        # A single grid-colored world stores each unit's rows consecutively.
+        # The final launch walks all remaining colors and any serial overflow.
+        pair = offsets[color] + world
+        world = 0
+        total = offsets[offsets.shape[0] - 1]
+        if pair >= total or (not tail and pair >= offsets[color + 1]):
+            return
+        start = starts[pair]
+        if not tail and pair + 1 < total:
+            end = wp.min(end, starts[pair + 1])
+    end = wp.min(end, propagation_constraint_count[world])
+    for row in range(start, end):
         impulse = propagation_impulses[world, row]
         if impulse == 0.0:
             continue
@@ -14471,6 +15304,124 @@ def accumulate_propagation_warmstart_body_impulses_ordered(
             )
 
 
+@wp.func
+def _split_weight(weight: float, diagonal: float, original: float):
+    # Keep the same spring equilibrium when splitting changes the solver diagonal.
+    return weight * diagonal / (weight * diagonal + (1.0 - weight) * original)
+
+
+@wp.kernel(enable_backward=False)
+def refresh_split_contacts(
+    count: wp.array[int],
+    path: wp.array[int],
+    slots: wp.array[int],
+    point0: wp.array[wp.vec3],
+    point1: wp.array[wp.vec3],
+    normal: wp.array[wp.vec3],
+    margin0: wp.array[float],
+    margin1: wp.array[float],
+    shape0: wp.array[int],
+    shape1: wp.array[int],
+    bodies: wp.array[int],
+    restitution: wp.array[float],
+    combine: int,
+    initial: wp.array[wp.transform],
+    current: wp.array[wp.transform],
+    body_a: wp.array2d[int],
+    body_b: wp.array2d[int],
+    bounds: wp.array2d[float],
+    first: int,
+    offsets: wp.array[int],
+    starts: wp.array[int],
+    spring: wp.array[float],
+    weight: float,
+    beta: float,
+    speculative: float,
+    dt: float,
+    gaps: wp.array2d[float],
+    rhs: wp.array2d[float],
+    weights: wp.array2d[float],
+    rebuild: wp.array[int],
+):
+    """Reuse the linearized free-body response, measuring separation at the current witnesses."""
+    c = wp.tid()
+    if c >= count[0] or path[c] != 2 or slots[c] < 0:
+        return
+    row = slots[c]
+    sa = shape0[c]
+    sb = shape1[c]
+    a, b = _contact_bodies(sa, sb, bodies)
+    # A prescribed endpoint changes its target. Impacts need fresh incident velocities.
+    if a != body_a[0, row] or b != body_b[0, row] or mixed_contact_restitution(sa, sb, restitution, combine) > 0.0:
+        wp.atomic_max(rebuild, 0, 1)
+        return
+    # Limit the change of a rotating lever to 1% of its length.
+    for side in range(2):
+        body = wp.where(side == 0, a, b)
+        if body >= 0:
+            dq = wp.transform_get_rotation(current[body]) - wp.transform_get_rotation(initial[body])
+            if wp.dot(dq, dq) > 0.005 * 0.005:
+                wp.atomic_max(rebuild, 0, 1)
+                return
+    n = -normal[c]
+    pa, pb = _contact_points_world(c, a, b, n, point0, point1, margin0, margin1, current)
+    gap = wp.dot(n, pa - pb)
+    gaps[0, row] = gap
+    rhs[0, row] = contact_normal_bias(gap, beta, speculative, dt, bounds, 0, row)
+    w = weight
+    if offsets[first] < offsets[offsets.shape[0] - 1] and row >= starts[offsets[first]]:
+        w = spring[row]
+    weights[0, row] = wp.where(gap > 0.0, 1.0, w)
+
+
+@wp.kernel(enable_backward=False)
+def split_contact_tail(
+    first: int,
+    offsets: wp.array[int],
+    starts: wp.array[int],
+    count: wp.array[int],
+    degree: wp.array[int],
+    body_a: wp.array2d[int],
+    body_b: wp.array2d[int],
+    ja: wp.array3d[float],
+    jb: wp.array3d[float],
+    cfm: float,
+    weight: float,
+    spring: wp.array[float],
+    ma: wp.array3d[float],
+    mb: wp.array3d[float],
+    eff: wp.array2d[float],
+    weights: wp.array2d[float],
+):
+    """Split a free body's mass across its tail pairs after applying the physical warm start."""
+    start = offsets[first]
+    if start >= offsets[offsets.shape[0] - 1]:
+        return
+    row = starts[start] + wp.tid()
+    if row >= count[0] or row >= eff.shape[1]:
+        return
+    d = cfm
+    a = body_a[0, row]
+    b = body_b[0, row]
+    if a >= 0:
+        for k in range(6):
+            ma[0, row, k] *= float(degree[a])
+            d += ja[0, row, k] * ma[0, row, k]
+    if b >= 0:
+        for k in range(6):
+            mb[0, row, k] *= float(degree[b])
+            d += jb[0, row, k] * mb[0, row, k]
+    if d > 0.0 and eff[0, row] > 0.0:
+        if spring or (weights.shape[1] > 1 and weights[0, row] < 1.0):
+            weight = _split_weight(weight, d, 1.0 / eff[0, row])
+            if weights[0, row] < 1.0:
+                weights[0, row] = weight
+        eff[0, row] = 1.0 / d
+    if spring:
+        # A speculative contact can close before the next collision sample.
+        spring[row] = weight
+
+
 # Coloring of the propagation contact units (solve_mode="colored").
 #
 # Two units conflict when they share a body with a response: their twist updates and deferred
@@ -14481,6 +15432,7 @@ def accumulate_propagation_warmstart_body_impulses_ordered(
 # which uses at most 2 * degree - 1 colors; units left
 # without a color below the cap run in an ordered serial tail.
 
+PROPAGATION_GRID_MIN_ROWS = 131072
 PROPAGATION_COLOR_TAIL = 512
 """Color cap of the unit coloring; the index of the serial tail bucket."""
 
@@ -14496,6 +15448,7 @@ def collect_propagation_units(
     contact_count: wp.array[int],
     contact_path: wp.array[int],
     contact_world: wp.array[int],
+    canonical_pairs: bool,
     contact_shape0: wp.array[int],
     contact_shape1: wp.array[int],
     contact_art_a: wp.array[int],
@@ -14543,6 +15496,8 @@ def collect_propagation_units(
         if body_prescribed[body_b] != 0:
             body_b = -1
     unit_contact[base + idx] = c
+    if canonical_pairs and body_b >= 0 and body_a > body_b:
+        body_a, body_b = body_b, body_a
     unit_body_a[base + idx] = body_a
     unit_body_b[base + idx] = body_b
     unit_len[base + idx] = contact_slots_needed[c]
@@ -14555,6 +15510,7 @@ def collect_propagation_units_ordered(
     segment_start: wp.array[int],
     segment_count: int,
     contact_path: wp.array[int],
+    canonical_pairs: bool,
     contact_shape0: wp.array[int],
     contact_shape1: wp.array[int],
     contact_art_a: wp.array[int],
@@ -14606,6 +15562,8 @@ def collect_propagation_units_ordered(
         if body_prescribed[body_b] != 0:
             body_b = -1
     unit_contact[base + idx] = c
+    if canonical_pairs and body_b >= 0 and body_a > body_b:
+        body_a, body_b = body_b, body_a
     unit_body_a[base + idx] = body_a
     unit_body_b[base + idx] = body_b
     unit_len[base + idx] = contact_slots_needed[c]
@@ -15133,6 +16091,7 @@ def compute_propagation_body_com_rel(
 
 @wp.kernel
 def flatten_propagation_joint_S(
+    joints: wp.array[int],
     joint_child: wp.array[int],
     joint_qd_start: wp.array[int],
     joint_S_s: wp.array[wp.spatial_vector],
@@ -15141,7 +16100,7 @@ def flatten_propagation_joint_S(
     propagation_joint_S_flat: wp.array2d[float],
 ):
     """Re-reference each joint motion subspace from the articulation origin to the child's center of mass."""
-    joint = wp.tid()
+    joint = joints[wp.tid()]
     child = joint_child[joint]
     if child < 0:
         return
@@ -15320,6 +16279,8 @@ def _propagation_tree_backward(
     propagation_tree_D_inv: wp.array3d[float],
     propagation_tree_pA: wp.array2d[float],
     propagation_tree_u: wp.array[float],
+    body_offset: int = 0,
+    dof_offset: int = 0,
 ):
     """Leaf-to-root pass: articulated bias forces and joint terms ``u`` of the impulses in ``pA``."""
     for offset in range(joint_end - joint_start):
@@ -15329,25 +16290,29 @@ def _propagation_tree_backward(
         dof_start = joint_qd_start[joint]
         dof_count = joint_dof_dim[joint, 0] + joint_dof_dim[joint, 1]
 
+        projected = wp.spatial_vector()
         for a in range(dof_count):
             gdof = dof_start + a
             v = float(0.0)
             for r in range(6):
-                v -= propagation_joint_S_flat[gdof, r] * propagation_tree_pA[child, r]
-            propagation_tree_u[gdof] = v
+                v -= propagation_joint_S_flat[gdof, r] * propagation_tree_pA[child + body_offset, r]
+            projected[a] = v
+            propagation_tree_u[gdof + dof_offset] = v
 
         if parent >= 0:
-            propagated_child = _spatial_row(propagation_tree_pA, child)
+            propagated_child = _spatial_row(propagation_tree_pA, child + body_offset)
             for a in range(dof_count):
                 coeff = float(0.0)
                 for b in range(dof_count):
-                    coeff += propagation_tree_D_inv[joint, a, b] * propagation_tree_u[dof_start + b]
+                    coeff += propagation_tree_D_inv[joint, a, b] * projected[b]
                 propagated_child += _spatial_row(propagation_tree_U, dof_start + a) * coeff
             propagated_parent = translate_wrench_between_parallel_frames(
                 propagated_child, _com_edge(propagation_body_com_rel, child, parent)
             )
             for r in range(6):
-                propagation_tree_pA[parent, r] = propagation_tree_pA[parent, r] + propagated_parent[r]
+                propagation_tree_pA[parent + body_offset, r] = (
+                    propagation_tree_pA[parent + body_offset, r] + propagated_parent[r]
+                )
 
 
 @wp.func
@@ -15362,24 +16327,103 @@ def _propagation_joint_qdd(
     propagation_tree_D_inv: wp.array3d[float],
     propagation_tree_u: wp.array[float],
     propagation_tree_body_delta: wp.array2d[float],
-    propagation_tree_qdd: wp.array[float],
+    body_offset: int = 0,
+    dof_offset: int = 0,
 ):
     """Root-to-leaf step of one joint: store its ``qdd`` and return the parent's twist change at the child."""
     parent_delta_child = wp.spatial_vector()
     if parent >= 0:
         parent_delta_child = translate_twist_between_parallel_frames(
-            _spatial_row(propagation_tree_body_delta, parent), _com_edge(propagation_body_com_rel, child, parent)
+            _spatial_row(propagation_tree_body_delta, parent + body_offset),
+            _com_edge(propagation_body_com_rel, child, parent),
         )
+    # The parent projection is common to all rows of this joint's inverse.
+    rhs = wp.spatial_vector()
+    for b in range(dof_count):
+        gdof = dof_start + b
+        parent_term = float(0.0)
+        if parent >= 0:
+            parent_term = wp.dot(_spatial_row(propagation_tree_U, gdof), parent_delta_child)
+        rhs[b] = propagation_tree_u[gdof + dof_offset] - parent_term
+    delta = wp.spatial_vector()
     for a in range(dof_count):
         qdd = float(0.0)
         for b in range(dof_count):
-            gdof_b = dof_start + b
-            parent_term = float(0.0)
-            if parent >= 0:
-                parent_term = wp.dot(_spatial_row(propagation_tree_U, gdof_b), parent_delta_child)
-            qdd += propagation_tree_D_inv[joint, a, b] * (propagation_tree_u[gdof_b] - parent_term)
-        propagation_tree_qdd[dof_start + a] = qdd
-    return parent_delta_child
+            qdd += propagation_tree_D_inv[joint, a, b] * rhs[b]
+        delta[a] = qdd
+    return parent_delta_child, delta
+
+
+@wp.func
+def propagate_link_pair(
+    joint_start: int,
+    joint_end: int,
+    ba: int,
+    bb: int,
+    ja: wp.spatial_vector,
+    jb: wp.spatial_vector,
+    joint_parent: wp.array[int],
+    joint_child: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_dof_dim: wp.array2d[int],
+    propagation_joint_S_flat: wp.array2d[float],
+    propagation_body_com_rel: wp.array2d[float],
+    propagation_tree_U: wp.array2d[float],
+    propagation_tree_D_inv: wp.array3d[float],
+    propagation_tree_u: wp.array[float],
+    propagation_tree_body_delta: wp.array2d[float],
+    body_offset: int = 0,
+    dof_offset: int = 0,
+):
+    """Apply both link wrenches in one tree solve to retain the cross response."""
+    # The backward pass leaves the projected forces in u. The forward pass
+    # writes each parent before reading it, so it can overwrite the forces.
+    for joint in range(joint_start, joint_end):
+        body = joint_child[joint]
+        for r in range(6):
+            propagation_tree_body_delta[body + body_offset, r] = 0.0
+    for r in range(6):
+        propagation_tree_body_delta[ba + body_offset, r] = propagation_tree_body_delta[ba + body_offset, r] - ja[r]
+        propagation_tree_body_delta[bb + body_offset, r] = propagation_tree_body_delta[bb + body_offset, r] - jb[r]
+
+    _propagation_tree_backward(
+        joint_start,
+        joint_end,
+        joint_parent,
+        joint_child,
+        joint_qd_start,
+        joint_dof_dim,
+        propagation_joint_S_flat,
+        propagation_body_com_rel,
+        propagation_tree_U,
+        propagation_tree_D_inv,
+        propagation_tree_body_delta,
+        propagation_tree_u,
+        body_offset,
+        dof_offset,
+    )
+    for joint in range(joint_start, joint_end):
+        child = joint_child[joint]
+        dof_start = joint_qd_start[joint]
+        dof_count = joint_dof_dim[joint, 0] + joint_dof_dim[joint, 1]
+        value, delta = _propagation_joint_qdd(
+            joint,
+            child,
+            joint_parent[joint],
+            dof_start,
+            dof_count,
+            propagation_body_com_rel,
+            propagation_tree_U,
+            propagation_tree_D_inv,
+            propagation_tree_u,
+            propagation_tree_body_delta,
+            body_offset,
+            dof_offset,
+        )
+        for a in range(dof_count):
+            value += _spatial_row(propagation_joint_S_flat, dof_start + a) * delta[a]
+        for r in range(6):
+            propagation_tree_body_delta[child + body_offset, r] = value[r]
 
 
 @wp.kernel
@@ -15469,7 +16513,7 @@ def refine_same_articulation_propagation_rows(
             child = joint_child[joint]
             dof_start = joint_qd_start[joint]
             dof_count = joint_dof_dim[joint, 0] + joint_dof_dim[joint, 1]
-            value = _propagation_joint_qdd(
+            value, delta = _propagation_joint_qdd(
                 joint,
                 child,
                 joint_parent[joint],
@@ -15480,10 +16524,9 @@ def refine_same_articulation_propagation_rows(
                 propagation_tree_D_inv,
                 propagation_tree_u,
                 propagation_tree_body_delta,
-                propagation_tree_qdd,
             )
             for a in range(dof_count):
-                value += _spatial_row(propagation_joint_S_flat, dof_start + a) * propagation_tree_qdd[dof_start + a]
+                value += _spatial_row(propagation_joint_S_flat, dof_start + a) * delta[a]
             for r in range(6):
                 propagation_tree_body_delta[child, r] = value[r]
 
@@ -16432,7 +17475,7 @@ def compute_propagation_tree_body_response_for_size(
                 child = joint_child[joint]
                 dof_start = joint_qd_start[joint]
                 dof_count = joint_dof_dim[joint, 0] + joint_dof_dim[joint, 1]
-                value = _propagation_joint_qdd(
+                value, delta = _propagation_joint_qdd(
                     joint,
                     child,
                     joint_parent[joint],
@@ -16443,10 +17486,9 @@ def compute_propagation_tree_body_response_for_size(
                     propagation_tree_D_inv,
                     propagation_tree_u,
                     propagation_tree_body_delta,
-                    propagation_tree_qdd,
                 )
                 for a in range(dof_count):
-                    value += _spatial_row(propagation_joint_S_flat, dof_start + a) * propagation_tree_qdd[dof_start + a]
+                    value += _spatial_row(propagation_joint_S_flat, dof_start + a) * delta[a]
                 for r in range(6):
                     propagation_tree_body_delta[child, r] = value[r]
 
@@ -16639,7 +17681,7 @@ def propagate_tree_impulses_for_size(
         child = joint_child[joint]
         dof_start = joint_qd_start[joint]
         dof_count = joint_dof_dim[joint, 0] + joint_dof_dim[joint, 1]
-        value = _propagation_joint_qdd(
+        value, delta = _propagation_joint_qdd(
             joint,
             child,
             joint_parent[joint],
@@ -16650,11 +17692,11 @@ def propagate_tree_impulses_for_size(
             propagation_tree_D_inv,
             propagation_tree_u,
             propagation_tree_body_delta,
-            propagation_tree_qdd,
         )
         for a in range(dof_count):
             gdof = dof_start + a
-            qdd = propagation_tree_qdd[gdof]
+            qdd = delta[a]
+            propagation_tree_qdd[gdof] = qdd
             v_out[gdof] = v_out[gdof] + qdd
             value += _spatial_row(propagation_joint_S_flat, gdof) * qdd
         for r in range(6):
@@ -16922,12 +17964,7 @@ def populate_sparse_diagonal_contact_response(
             continue
         shape_a = contact_shape0[c]
         shape_b = contact_shape1[c]
-        body_a = -1
-        body_b = -1
-        if shape_a >= 0:
-            body_a = shape_body[shape_a]
-        if shape_b >= 0:
-            body_b = shape_body[shape_b]
+        body_a, body_b = _contact_bodies(shape_a, shape_b, shape_body)
         normal = -contact_normal[c]
         point_a_world, point_b_world = _contact_points_world(
             c, body_a, body_b, normal, contact_point0, contact_point1, contact_thickness0, contact_thickness1, body_q

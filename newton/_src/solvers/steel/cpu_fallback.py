@@ -17,7 +17,7 @@ free-rigid angular friction or Nesterov momentum.
 import warp as wp
 
 from .friction import friction_pair_candidate, patch_ellipsoid_solve
-from .friction_patches import WARP_DETERMINISM_OFF, coupled_patch_partner, patch_normal_load
+from .friction_patches import WARP_DETERMINISM_OFF, coupled_patch_partner, mf_anchor_reversed, patch_normal_load
 from .kernels import (
     PGS_CONSTRAINT_TYPE_CONNECT,
     PGS_CONSTRAINT_TYPE_CONTACT,
@@ -108,6 +108,320 @@ def _mf_apply(
 
 
 @wp.func
+def _patch_line_step(gd: float, dad: float, cross: float):
+    """Exact step in ``[0, 1]`` along the feasible rows' change ``d`` after the infeasible rows' change ``e``.
+
+    ``gd = g.d``, ``dad = d^T A d`` and ``cross = e^T A d``: the patch energy along ``e + t d`` falls fastest at
+    ``t = -(g.d + e^T A d) / d^T A d``.
+    """
+    slope = gd + cross
+    if slope >= 0.0:
+        return 0.0
+    if dad <= 0.0:
+        return 1.0
+    return wp.min(1.0, -slope / dad)
+
+
+@wp.func
+def _mf_row_side_a(X_a: wp.array3d[float], X_b: wp.array3d[float], world: int, row: int, k: int, flipped: bool):
+    """Component ``k`` of a row's Jacobian (or response) on the ring head's body A.
+
+    A ring's rows lie on one body pair but not always in the same A/B order: a row whose bodies are listed the other
+    way round (``flipped``) has the head's body A as its own body B.
+    """
+    if flipped:
+        return X_b[world, row, k]
+    return X_a[world, row, k]
+
+
+@wp.func
+def _mf_row_side_b(X_a: wp.array3d[float], X_b: wp.array3d[float], world: int, row: int, k: int, flipped: bool):
+    """Component ``k`` of a row's Jacobian (or response) on the ring head's body B (see :func:`_mf_row_side_a`)."""
+    if flipped:
+        return X_a[world, row, k]
+    return X_b[world, row, k]
+
+
+@wp.func
+def _mf_patch_jacobi_step(
+    J_a: wp.array3d[float],
+    J_b: wp.array3d[float],
+    MiJt_a: wp.array3d[float],
+    MiJt_b: wp.array3d[float],
+    eff_mass_inv: wp.array2d[float],
+    rhs: wp.array2d[float],
+    parents: wp.array2d[int],
+    row_dof_a: wp.array2d[int],
+    row_dof_b: wp.array2d[int],
+    impulses: wp.array2d[float],
+    v: wp.array2d[float],
+    world: int,
+    head: int,
+    dof_a: int,
+    dof_b: int,
+):
+    """One order-free projected Jacobi step on a friction patch's normal rows; return whether an impulse changed.
+
+    Every row of the ring takes its own projected row update from the same velocity,
+    ``d_r = max(lambda_r - g_r / A_rr, 0) - lambda_r``, and the patch moves by the exact line-search step
+    ``t = min(1, -g.d / d^T A d)`` of ``A = J M^-1 J^T`` along ``d``. The update does not depend on the order
+    of the ring's rows, and rows of equal response get equal changes, so a statically indeterminate face keeps
+    an even split. A row whose impulse is infeasible on entry (negative, after momentum extrapolation) takes its
+    whole update, as the row-by-row sweep would.
+
+    ``dof_a`` and ``dof_b`` are the head's body DOFs; a row that lists the two bodies the other way round adds its
+    Jacobians and responses to the other side.
+    """
+    gd = float(0.0)
+    jfa = wp.spatial_vector()
+    jfb = wp.spatial_vector()
+    yfa = wp.spatial_vector()
+    yfb = wp.spatial_vector()
+    jea = wp.spatial_vector()
+    jeb = wp.spatial_vector()
+    yea = wp.spatial_vector()
+    yeb = wp.spatial_vector()
+    moved = int(0)
+    r = int(head)
+    while True:
+        g = _mf_dot(J_a, J_b, world, r, row_dof_a[world, r], row_dof_b[world, r], v) + rhs[world, r]
+        old = impulses[world, r]
+        d = wp.max(old - g * eff_mass_inv[world, r], 0.0) - old
+        if d != 0.0:
+            moved = 1
+        fl = row_dof_a[world, r] != dof_a
+        if old < 0.0:
+            for k in range(6):
+                jea[k] = jea[k] + _mf_row_side_a(J_a, J_b, world, r, k, fl) * d
+                jeb[k] = jeb[k] + _mf_row_side_b(J_a, J_b, world, r, k, fl) * d
+                yea[k] = yea[k] + _mf_row_side_a(MiJt_a, MiJt_b, world, r, k, fl) * d
+                yeb[k] = yeb[k] + _mf_row_side_b(MiJt_a, MiJt_b, world, r, k, fl) * d
+        else:
+            gd += g * d
+            for k in range(6):
+                jfa[k] = jfa[k] + _mf_row_side_a(J_a, J_b, world, r, k, fl) * d
+                jfb[k] = jfb[k] + _mf_row_side_b(J_a, J_b, world, r, k, fl) * d
+                yfa[k] = yfa[k] + _mf_row_side_a(MiJt_a, MiJt_b, world, r, k, fl) * d
+                yfb[k] = yfb[k] + _mf_row_side_b(MiJt_a, MiJt_b, world, r, k, fl) * d
+        r = parents[world, r]
+        if r == head:
+            break
+    if moved == 0:
+        return int(0)
+    dad = float(0.0)
+    cross = float(0.0)
+    for k in range(6):
+        if dof_a >= 0:
+            dad += jfa[k] * yfa[k]
+            cross += jea[k] * yfa[k]
+        if dof_b >= 0:
+            dad += jfb[k] * yfb[k]
+            cross += jeb[k] * yfb[k]
+    t = _patch_line_step(gd, dad, cross)
+    changed = int(0)
+    r = int(head)
+    while True:
+        g = _mf_dot(J_a, J_b, world, r, row_dof_a[world, r], row_dof_b[world, r], v) + rhs[world, r]
+        old = impulses[world, r]
+        d = wp.max(old - g * eff_mass_inv[world, r], 0.0) - old
+        s = t
+        if old < 0.0:
+            s = 1.0
+        if s * d != 0.0:
+            changed = 1
+            impulses[world, r] = old + s * d
+        r = parents[world, r]
+        if r == head:
+            break
+    for k in range(6):
+        if dof_a >= 0:
+            v[world, dof_a + k] = v[world, dof_a + k] + t * yfa[k] + yea[k]
+        if dof_b >= 0:
+            v[world, dof_b + k] = v[world, dof_b + k] + t * yfb[k] + yeb[k]
+    return changed
+
+
+@wp.func
+def _mf_patch_anchor_rows(
+    parents: wp.array2d[int], row_type: wp.array2d[int], mu: wp.array2d[float], world: int, r: int, end: int
+):
+    """Return whether normal row ``r`` carries a sliding friction pair that the order-free patch step solves.
+
+    ``end`` is the world's live free-body row count: rows past it hold what an earlier step left there.
+    """
+    if r + 2 >= end:
+        return False
+    if row_type[world, r + 1] != PGS_CONSTRAINT_TYPE_FRICTION or parents[world, r + 1] != r:
+        return False
+    # Coupled ellipsoid anchors keep their joint solve.
+    return mu[world, r + 2] >= 0.0
+
+
+@wp.func
+def _mf_patch_friction_step(
+    J_a: wp.array3d[float],
+    J_b: wp.array3d[float],
+    MiJt_a: wp.array3d[float],
+    MiJt_b: wp.array3d[float],
+    eff_mass_inv: wp.array2d[float],
+    rhs: wp.array2d[float],
+    parents: wp.array2d[int],
+    row_type: wp.array2d[int],
+    mu: wp.array2d[float],
+    row_dof_a: wp.array2d[int],
+    row_dof_b: wp.array2d[int],
+    impulses: wp.array2d[float],
+    v: wp.array2d[float],
+    world: int,
+    head: int,
+    dof_a: int,
+    dof_b: int,
+    omega: float,
+    end: int,
+):
+    """One order-free step on the sliding friction pairs of a patch's anchors; return whether an impulse changed.
+
+    Each anchor's candidate is its usual pair solve on its disk from the same velocity; the anchors then move
+    together along the candidates by the exact line-search step (the disks are convex, so a feasible anchor stays
+    on its disk). An anchor outside its disk on entry takes its whole update. The row-by-row sweep loads the
+    anchor it visits first more, up to its disk, which then slips below the friction limit of the patch.
+    An anchor that lists the two bodies the other way round from the head (``dof_a``, ``dof_b``) adds its
+    Jacobians and responses to the other side.
+    """
+    load = patch_normal_load(parents, impulses, world, head)
+    gd = float(0.0)
+    jfa = wp.spatial_vector()
+    jfb = wp.spatial_vector()
+    yfa = wp.spatial_vector()
+    yfb = wp.spatial_vector()
+    jea = wp.spatial_vector()
+    jeb = wp.spatial_vector()
+    yea = wp.spatial_vector()
+    yeb = wp.spatial_vector()
+    moved = int(0)
+    changed = int(0)
+    t = float(0.0)
+    for pass_ in range(2):
+        if pass_ == 1:
+            if moved == 0:
+                return int(0)
+            dad = float(0.0)
+            cross = float(0.0)
+            for k in range(6):
+                if dof_a >= 0:
+                    dad += jfa[k] * yfa[k]
+                    cross += jea[k] * yfa[k]
+                if dof_b >= 0:
+                    dad += jfb[k] * yfb[k]
+                    cross += jeb[k] * yfb[k]
+            t = _patch_line_step(gd, dad, cross)
+        r = int(head)
+        while True:
+            if _mf_patch_anchor_rows(parents, row_type, mu, world, r, end):
+                i = r + 1
+                sib = r + 2
+                radius = wp.max(mu[world, i] * load, 0.0)
+                old = wp.vec2(impulses[world, i], impulses[world, sib])
+                if radius > 0.0 or old[0] != 0.0 or old[1] != 0.0:
+                    # The pair's own residuals and coupling, on its own bodies.
+                    rda = row_dof_a[world, i]
+                    rdb = row_dof_b[world, i]
+                    fl = rda != dof_a
+                    res = wp.vec2(rhs[world, i], rhs[world, sib])
+                    cross_ = float(0.0)
+                    for k in range(6):
+                        if rda >= 0:
+                            res[0] = res[0] + J_a[world, i, k] * v[world, rda + k]
+                            res[1] = res[1] + J_a[world, sib, k] * v[world, rda + k]
+                            cross_ += J_a[world, i, k] * MiJt_a[world, sib, k]
+                        if rdb >= 0:
+                            res[0] = res[0] + J_b[world, i, k] * v[world, rdb + k]
+                            res[1] = res[1] + J_b[world, sib, k] * v[world, rdb + k]
+                            cross_ += J_b[world, i, k] * MiJt_b[world, sib, k]
+                    inv_i = eff_mass_inv[world, i]
+                    inv_s = eff_mass_inv[world, sib]
+                    da = float(0.0)
+                    ds = float(0.0)
+                    if inv_i > 0.0:
+                        da = 1.0 / inv_i
+                    if inv_s > 0.0:
+                        ds = 1.0 / inv_s
+                    pair = wp.vec2(0.0)
+                    if radius > 0.0:
+                        pair = friction_pair_candidate(da, cross_, ds, res, old, radius, omega)
+                    mag = wp.length(pair)
+                    if mag > radius:
+                        pair = pair * (radius / mag)
+                    d = pair - old
+                    outside = wp.length(old) > radius
+                    if pass_ == 0:
+                        if d[0] != 0.0 or d[1] != 0.0:
+                            moved = 1
+                        if outside:
+                            for k in range(6):
+                                jea[k] = (
+                                    jea[k]
+                                    + _mf_row_side_a(J_a, J_b, world, i, k, fl) * d[0]
+                                    + _mf_row_side_a(J_a, J_b, world, sib, k, fl) * d[1]
+                                )
+                                jeb[k] = (
+                                    jeb[k]
+                                    + _mf_row_side_b(J_a, J_b, world, i, k, fl) * d[0]
+                                    + _mf_row_side_b(J_a, J_b, world, sib, k, fl) * d[1]
+                                )
+                                yea[k] = (
+                                    yea[k]
+                                    + _mf_row_side_a(MiJt_a, MiJt_b, world, i, k, fl) * d[0]
+                                    + _mf_row_side_a(MiJt_a, MiJt_b, world, sib, k, fl) * d[1]
+                                )
+                                yeb[k] = (
+                                    yeb[k]
+                                    + _mf_row_side_b(MiJt_a, MiJt_b, world, i, k, fl) * d[0]
+                                    + _mf_row_side_b(MiJt_a, MiJt_b, world, sib, k, fl) * d[1]
+                                )
+                        else:
+                            gd += res[0] * d[0] + res[1] * d[1]
+                            for k in range(6):
+                                jfa[k] = (
+                                    jfa[k]
+                                    + _mf_row_side_a(J_a, J_b, world, i, k, fl) * d[0]
+                                    + _mf_row_side_a(J_a, J_b, world, sib, k, fl) * d[1]
+                                )
+                                jfb[k] = (
+                                    jfb[k]
+                                    + _mf_row_side_b(J_a, J_b, world, i, k, fl) * d[0]
+                                    + _mf_row_side_b(J_a, J_b, world, sib, k, fl) * d[1]
+                                )
+                                yfa[k] = (
+                                    yfa[k]
+                                    + _mf_row_side_a(MiJt_a, MiJt_b, world, i, k, fl) * d[0]
+                                    + _mf_row_side_a(MiJt_a, MiJt_b, world, sib, k, fl) * d[1]
+                                )
+                                yfb[k] = (
+                                    yfb[k]
+                                    + _mf_row_side_b(MiJt_a, MiJt_b, world, i, k, fl) * d[0]
+                                    + _mf_row_side_b(MiJt_a, MiJt_b, world, sib, k, fl) * d[1]
+                                )
+                    else:
+                        s = t
+                        if outside:
+                            s = 1.0
+                        if s * d[0] != 0.0 or s * d[1] != 0.0:
+                            changed = 1
+                            impulses[world, i] = old[0] + s * d[0]
+                            impulses[world, sib] = old[1] + s * d[1]
+            r = parents[world, r]
+            if r == head:
+                break
+    for k in range(6):
+        if dof_a >= 0:
+            v[world, dof_a + k] = v[world, dof_a + k] + t * yfa[k] + yea[k]
+        if dof_b >= 0:
+            v[world, dof_b + k] = v[world, dof_b + k] + t * yfb[k] + yeb[k]
+    return changed
+
+
+@wp.func
 def _dense_patch_ellipsoid(
     J_world: wp.array3d[float],
     Y_world: wp.array3d[float],
@@ -149,37 +463,78 @@ def _dense_patch_ellipsoid(
 
 
 @wp.func
+def _mf_cross(
+    J_a: wp.array3d[float],
+    J_b: wp.array3d[float],
+    MiJt_a: wp.array3d[float],
+    MiJt_b: wp.array3d[float],
+    world: int,
+    row: int,
+    dof_a: int,
+    dof_b: int,
+    other: int,
+    other_dof_a: int,
+    other_dof_b: int,
+):
+    """Return ``J[row] . M^-1 J[other]^T`` of two free-body rows, matching their endpoints by body DOF offset.
+
+    The two anchors of a patch may list its bodies in opposite orders, so side A of one row can be side B of the other.
+    """
+    s = float(0.0)
+    for k in range(6):
+        if dof_a >= 0:
+            if other_dof_a == dof_a:
+                s += J_a[world, row, k] * MiJt_a[world, other, k]
+            elif other_dof_b == dof_a:
+                s += J_a[world, row, k] * MiJt_b[world, other, k]
+        if dof_b >= 0:
+            if other_dof_b == dof_b:
+                s += J_b[world, row, k] * MiJt_b[world, other, k]
+            elif other_dof_a == dof_b:
+                s += J_b[world, row, k] * MiJt_a[world, other, k]
+    return s
+
+
+@wp.func
 def _mf_patch_ellipsoid(
     J_a: wp.array3d[float],
     J_b: wp.array3d[float],
     MiJt_a: wp.array3d[float],
     MiJt_b: wp.array3d[float],
+    dof_a: wp.array2d[int],
+    dof_b: wp.array2d[int],
     rhs: wp.array2d[float],
     mu: wp.array2d[float],
     impulses: wp.array2d[float],
     v: wp.array2d[float],
     world: int,
     rows: wp.vec4i,
-    dof_a: int,
-    dof_b: int,
     load: float,
     omega: float,
 ):
-    """Solve a coupled patch's four free-body tangent rows on its ellipsoid; return whether an impulse changed."""
+    """Solve a coupled patch's four free-body tangent rows on its ellipsoid; return whether an impulse changed.
+
+    The two anchors may list the patch's bodies in opposite orders (a body with several shapes, the other body's shape
+    index between them). Each row then acts on its own anchor's DOFs, and the partner's second tangent, whose basis is
+    that of the opposite normal, changes sign in the patch frame (``contact_tangent_basis(-n) = (-t0, t1)`` and the
+    force acts on the other side).
+    """
+    sign = wp.vec4(1.0)
+    if mf_anchor_reversed(dof_a, dof_b, world, rows[0], rows[2]):
+        sign[3] = -1.0
     A = wp.mat44(0.0)
     r = wp.vec4(0.0)
     x = wp.vec4(0.0)
     for a in range(4):
-        r[a] = rhs[world, rows[a]] + _mf_dot(J_a, J_b, world, rows[a], dof_a, dof_b, v)
-        x[a] = impulses[world, rows[a]]
+        ra = rows[a]
+        da = dof_a[world, ra]
+        db = dof_b[world, ra]
+        r[a] = sign[a] * (rhs[world, ra] + _mf_dot(J_a, J_b, world, ra, da, db, v))
+        x[a] = sign[a] * impulses[world, ra]
         for b in range(4):
-            s = float(0.0)
-            for k in range(6):
-                if dof_a >= 0:
-                    s += J_a[world, rows[a], k] * MiJt_a[world, rows[b], k]
-                if dof_b >= 0:
-                    s += J_b[world, rows[a], k] * MiJt_b[world, rows[b], k]
-            A[a, b] = s
+            rb = rows[b]
+            cross = _mf_cross(J_a, J_b, MiJt_a, MiJt_b, world, ra, da, db, rb, dof_a[world, rb], dof_b[world, rb])
+            A[a, b] = sign[a] * sign[b] * cross
     total = mu[world, rows[0]] + mu[world, rows[2]]
     share = float(0.5)
     if total > 0.0:
@@ -187,11 +542,12 @@ def _mf_patch_ellipsoid(
     out = patch_ellipsoid_solve(A, r, x, share, 1.0 - share, -mu[world, rows[1]], wp.max(total * load, 0.0), omega)
     changed = int(0)
     for a in range(4):
-        delta = out[a] - x[a]
-        impulses[world, rows[a]] = out[a]
+        ra = rows[a]
+        delta = sign[a] * (out[a] - x[a])
+        impulses[world, ra] = sign[a] * out[a]
         if delta != 0.0:
             changed = 1
-            _mf_apply(MiJt_a, MiJt_b, world, rows[a], dof_a, dof_b, delta, v)
+            _mf_apply(MiJt_a, MiJt_b, world, ra, dof_a[world, ra], dof_b[world, ra], delta, v)
     return changed
 
 
@@ -237,6 +593,7 @@ def pgs_solve_mf_gs_cpu(
     row_phase: int,
     friction_start_iteration: int,
     iteration_offset: int,
+    patch_jacobi: int,
     # in/out
     world_impulses: wp.array2d[float],
     mf_impulses: wp.array2d[float],
@@ -435,19 +792,78 @@ def pgs_solve_mf_gs_cpu(
                             mf_J_b,
                             mf_MiJt_a,
                             mf_MiJt_b,
+                            mf_dof_a,
+                            mf_dof_b,
                             mf_rhs,
                             mf_row_mu,
                             mf_impulses,
                             v_scratch,
                             world,
                             rows,
-                            mf_dof_a[world, cur],
-                            mf_dof_b[world, cur],
                             load,
                             omega,
                         ):
                             changed = 1
                     continue
+            if patch_jacobi != 0 and regularize == 0 and rt == PGS_CONSTRAINT_TYPE_CONTACT and parent >= 0:
+                # A patch's rows take order-free steps together at the ring's head. A ring's rows lie on one body
+                # pair (regions grow per body pair), but not always in the same A/B order; the steps orient each
+                # row by the head's DOFs. The head is the row whose successor has a lower index (the ring wraps
+                # there).
+                if parent != cur:
+                    if parent < cur:
+                        if 0 != _mf_patch_jacobi_step(
+                            mf_J_a,
+                            mf_J_b,
+                            mf_MiJt_a,
+                            mf_MiJt_b,
+                            mf_eff_mass_inv,
+                            mf_rhs,
+                            mf_row_parent,
+                            mf_dof_a,
+                            mf_dof_b,
+                            mf_impulses,
+                            v_scratch,
+                            world,
+                            cur,
+                            mf_dof_a[world, cur],
+                            mf_dof_b[world, cur],
+                        ):
+                            changed = 1
+                        if patch_jacobi != 0 and global_iter >= friction_start_iteration:
+                            if 0 != _mf_patch_friction_step(
+                                mf_J_a,
+                                mf_J_b,
+                                mf_MiJt_a,
+                                mf_MiJt_b,
+                                mf_eff_mass_inv,
+                                mf_rhs,
+                                mf_row_parent,
+                                mf_row_type,
+                                mf_row_mu,
+                                mf_dof_a,
+                                mf_dof_b,
+                                mf_impulses,
+                                v_scratch,
+                                world,
+                                cur,
+                                mf_dof_a[world, cur],
+                                mf_dof_b[world, cur],
+                                omega,
+                                mf_main_end,
+                            ):
+                                changed = 1
+                    continue
+            if (
+                patch_jacobi != 0
+                and regularize == 0
+                and rt == PGS_CONSTRAINT_TYPE_FRICTION
+                and mf_row_parent[world, parent] >= 0
+                and mf_row_parent[world, parent] != parent
+                and _mf_patch_anchor_rows(mf_row_parent, mf_row_type, mf_row_mu, world, parent, mf_main_end)
+            ):
+                # The anchor's pair moves with its patch at the ring's head.
+                continue
             mf_diag = mf_eff_mass_inv[world, cur]
             if mf_diag <= 0.0 and rt != PGS_CONSTRAINT_TYPE_FRICTION:
                 continue

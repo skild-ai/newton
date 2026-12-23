@@ -430,6 +430,19 @@ def test_compliance_warns_once_on_constant_speculative_stiffness(test, device):
                 test.assertEqual(hits[0].filename, __file__)
 
 
+def test_constant_speculative_warning_names_the_fix(test, device):
+    """Name the pipeline argument and both config fields that remove the constant speculative stiffness warning."""
+    solver = SimpleNamespace(_warned_constant_speculative=False)
+    contacts = SimpleNamespace(_hydroelastic_speculative_stiffness=HydroelasticSDF.SpeculativeStiffness.CONSTANT)
+    with test.assertWarns(newton.NewtonWarning) as caught:
+        SolverSteel._warn_constant_speculative(solver, contacts)
+    message = str(caught.warning)
+    test.assertIn("sdf_hydroelastic_config", message)
+    test.assertIn("SpeculativeStiffness.PATCH", message)
+    test.assertIn("reduce_contacts=True", message)
+    test.assertTrue(solver._warned_constant_speculative)
+
+
 devices = get_cuda_test_devices()
 
 
@@ -580,6 +593,7 @@ for _fn in (
     test_no_dashpot_force_across_open_gap,
     test_coupled_rows_match_independent_linear_solve,
     test_area_partition_preserves_normal_load,
+    test_constant_speculative_warning_names_the_fix,
 ):
     add_function_test(TestContactComplianceLaw, _fn.__name__, _fn, devices=law_devices)
 

@@ -23,8 +23,9 @@ from ...geometry.flags import ShapeFlags
 from ...geometry.utils import scan_with_total
 from ...sim import Contacts, Control, Model, State
 from ...sim.articulation import eval_fk
-from ...sim.enums import FRICTION_ROLLING_BIT, BodyFlags, JointType
+from ...sim.enums import FRICTION_ROLLING_BIT, BodyFlags, JointType, ShapeFrictionMode
 from ..featherstone.kernels import spatial_cross
+from ..solver import contact_friction_mode
 from . import differentiable_implicit_mf as implicit_mf
 from . import differentiable_rows_adjoint as rows_adjoint
 from .contact_angular_friction import free_rigid_friction_modes
@@ -45,15 +46,19 @@ from .differentiable_implicit import (
     cholesky_adjoint_scatter,
     pgs_implicit_adjoint,
 )
-from .friction import contact_tangent_basis
+from .friction import contact_tangent_basis, patch_ellipsoid_root, patch_ellipsoid_solve
 from .friction_patches import (
     FrictionPatches,
     _PatchFrame,
     _world_point,
+    coupled_patch_partner,
     finish_patch_impulses,
     link_patch_rows,
 )
 from .kernels import (
+    MATERIAL_COMBINE_MAX,
+    MATERIAL_COMBINE_MIN,
+    MATERIAL_COMBINE_MULTIPLY,
     PGS_CONSTRAINT_TYPE_CONNECT,
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
@@ -82,6 +87,7 @@ from .kernels import (
     allocate_world_contact_slots,
     apply_free_root_transport_to_predictor,
     assign_world_contact_slots,
+    combine_coefficient_pair,
     compute_contact_spatial_force_from_impulses,
     compute_link_transform,
     compute_physx_pgs_drive_desc,
@@ -180,14 +186,13 @@ def validate_differentiable_options(model: Model, production_forward: bool, opti
         (options["enable_joint_friction"], "enable_joint_friction=False"),
         (options["row_schedule"] != "interleaved", 'row_schedule="interleaved"'),
         (options["friction_mode"] != "fixed_normal", 'friction_mode="fixed_normal"'),
-        # The backward bounds each patch anchor by its own friction disk, not by the patch ellipsoid.
-        (options["friction_patch_limit_surface"] == "ellipsoid", 'friction_patch_limit_surface="anchors"'),
         (options["velocity_iterations"] != 0, "velocity_iterations=0"),
         (mirrored and options["parallel_tree"], "parallel_tree=False"),
         (mirrored and options["nesterov_momentum"], "nesterov_momentum=False"),
         (production_forward and options["reuse_kinematics"], "reuse_kinematics=False"),
         # The lagged velocity-product correction carries the solved velocity into the next step off the tape.
         (options["velocity_terms_theta"] != 0.0, "velocity_terms_theta=0"),
+        (options["free_rigid_rotation"] != "end", 'free_rigid_rotation="end"'),
         # The step's buffers are sized for the full capacities, which virtual-memory pools map on demand.
         (options["virtual_memory_buffers"], "virtual_memory_buffers=False"),
     )
@@ -245,6 +250,20 @@ def validate_differentiable_model(solver: SolverSteel) -> None:
             and options.implicit_regularization > 1.0e-4,
             "implicit_regularization<=1e-4 with free-body rolling friction and an articulated body",
         ),
+        # The coefficient adjoint assumes separate friction disks for the anchors.
+        (
+            solver._friction_patch_ellipsoid and options.friction_gradients,
+            'friction_patch_limit_surface="anchors" with friction_gradients=True',
+        ),
+        # The barrier's cones and the torsion budget bound each anchor by its own friction disk.
+        (
+            solver._friction_patch_ellipsoid and options.pgs_adjoint == "barrier",
+            'friction_patch_limit_surface="anchors" with pgs_adjoint="barrier"',
+        ),
+        (
+            solver._friction_patch_ellipsoid and solver._contact_torsion_enabled,
+            'friction_patch_limit_surface="anchors" with contact torsion',
+        ),
         (
             free_rolling and long_chain and options.pgs_adjoint == "barrier",
             'no free-body rolling friction with pgs_adjoint="barrier" and an articulation of four or more links',
@@ -281,13 +300,17 @@ class DifferentiableOptions:
     them as constant. ``"implicit"`` differentiates the complementarity conditions at the final impulses with one
     dense solve per world, so its cost does not grow with the iteration count; it assumes a converged solve, treats
     friction coefficients as constant, and requires no PhysX drive rows. Friction patches pool each region's normal
-    load in the friction cone. Mimic rows are held as equalities, and joint and rigid-body velocity-limit rows while
-    their impulse is positive. Under ``velocity_limit_mode="stateless"`` a velocity-limit impulse only grows during
-    the solve, so on coupled DOFs it can stay positive with the row's velocity inside the limit; that value depends
-    on the sweep history. The production forward holds such an impulse constant and, with :attr:`world_diagnostics`,
-    flags the world ``VELOCITY_LIMIT_HISTORY``; its gradient misses the history. Under the mirrored forward a world
-    with such a row, or with rows it cannot otherwise linearize, or whose system is singular, gets NaN input
-    adjoints.
+    load in the friction cone; with ``friction_patch_limit_surface="ellipsoid"`` a region's two anchors are held on
+    its ellipsoid, with the shares and the span ratio constant. The implicit adjoint includes the change in the
+    ellipsoid's twist direction in the velocity equations but omits the matching rotation of the applied impulse
+    couple, which can bias gradients when the two anchors differ in height along the contact normal. Mimic rows are
+    held as equalities, and joint and
+    rigid-body velocity-limit rows while their impulse is positive. Under ``velocity_limit_mode="stateless"`` a
+    velocity-limit impulse only grows during the solve, so on coupled DOFs it can stay positive with the row's velocity
+    inside the limit; that value depends on the sweep history. The production forward holds such an impulse constant
+    and, with :attr:`world_diagnostics`, flags the world ``VELOCITY_LIMIT_HISTORY``; its gradient misses the history.
+    Under the mirrored forward a world with such a row, or with rows it cannot otherwise linearize, or whose system is
+    singular, gets NaN input adjoints.
     ``"barrier"`` keeps the hard forward and differentiates a log-barrier problem on the same rows instead (see
     :attr:`barrier_energy`); it has the same requirements as ``"implicit"``, and worlds with rows other than contacts,
     point or patch friction, free-body rolling and spin rows, contact torsion, joint and velocity limits and mimic rows
@@ -312,8 +335,9 @@ class DifferentiableOptions:
     """Barrier energy ``e`` [J] per shape pair of ``pgs_adjoint="barrier"``, split evenly across the pair's witnesses.
     Each witness's backward normal impulse ``n`` and slack ``s`` satisfy ``n s = e``; larger values smooth more and
     reach farther into positive gaps. The smoothing biases the gradient where ``e`` is not small against a witness's
-    ``n^2 C_nn``: on light contacts, such as the links of a cable lying on the ground, the default is off by tens of
-    percent, and ``1e-9`` matches differences of the forward."""
+    ``n^2 C_nn``, as on light contacts. Against differences of the forward, the default was off by up to 71% on a
+    10-link cable lying on the ground and by up to 44% on a three-link arm holding a part, where ``1e-9`` was within
+    1.3% on both. Lower it where gradient accuracy matters."""
     barrier_iterations: int = 24
     """Maximum interior-point iterations of ``pgs_adjoint="barrier"`` per world and step."""
     barrier_damped_residual: float = 1.0e-4
@@ -347,7 +371,9 @@ class DifferentiableOptions:
     ``body_q``. Requires ``pgs_adjoint="implicit"``. Skipped automatically for models without a supported pair."""
     zero_nonfinite_adjoints: bool = False
     """Drop a step's contribution to a world's input-state and control adjoints when the backward leaves it with a
-    non-finite one, so one diverged world cannot spread NaN to the batch. Requires :attr:`world_diagnostics`."""
+    non-finite one, so one diverged world cannot spread NaN to the batch. With :attr:`friction_gradients`, the world's
+    contribution to ``model.shape_material_mu.grad`` is dropped too; a shape shared by several worlds keeps the other
+    worlds' sum. Requires :attr:`world_diagnostics`."""
     forward: Literal["mirrored", "production"] | None = None
     """``"production"`` runs the default Steel step as the forward, so from the same input state and contacts its
     output equals the default step's bitwise for every option it accepts, while no island sleeps (the differentiable
@@ -365,13 +391,24 @@ class DifferentiableOptions:
     below it can still be far from its fixed point relative to its velocities."""
     forward_residual_policy: Literal["flag", "zero", "refine"] = "flag"
     """What an unconverged production-forward world gets: ``"flag"`` keeps its adjoint, ``"zero"`` drops the step's
-    contribution to its input-state and control adjoints (gradients reaching them by other paths are kept),
+    contribution to its input-state and control adjoints, and to ``shape_material_mu.grad`` with
+    :attr:`friction_gradients` (gradients reaching them by other paths are kept),
     ``"refine"`` linearizes at the impulses after :attr:`forward_refine_sweeps` more plain sweeps (the forward is
     unchanged) and drops the step of worlds still unconverged.
     Refining moves the linearization away from the impulses the forward applied, so it does not make the adjoint
     match differences of the forward more closely."""
     forward_refine_sweeps: int = 16
     """Plain sweeps of ``forward_residual_policy="refine"``."""
+    friction_gradients: bool = False
+    """Differentiate the Coulomb friction coefficients: the backward accumulates the gradient of each contact row's
+    coefficient into ``model.shape_material_mu.grad``, through ``contact_friction_scale`` and the solver's
+    ``friction_combine``. The unrolled and truncated adjoints differentiate the cone bound of every taped sweep. The
+    implicit adjoint adds ``load * u_i`` for each sliding pair, whose radial equation ``d^T lambda_t = mu * load``
+    moves with ``mu`` (sticking pairs do not depend on it). A sliding pair's adjoint is exact on its active set; a pair
+    at the stick-slip boundary takes the one-sided derivative of the side the solve ended on. Contact torsion's spin
+    budget ``r mu L`` is differentiated too; free-body torsional and rolling coefficients stay constant. Requires
+    ``pgs_adjoint`` other than ``"barrier"`` and excludes ellipsoid friction patches.
+    With ``False``, friction coefficients are constant, as before."""
     retain_y_per_step: bool = False
     """Retain per-step ``Y = H^-1 J^T`` buffers to skip backward recomputation (~11 KiB/world/step at 184 rows x 15 DOFs; 4 * rows * sum_dof bytes/world/step)."""
 
@@ -403,6 +440,8 @@ class DifferentiableOptions:
             raise ValueError(f"barrier_band_rows must be >= 0, got {self.barrier_band_rows}")
         if self.zero_nonfinite_adjoints and not self.world_diagnostics:
             raise ValueError("zero_nonfinite_adjoints requires world_diagnostics=True")
+        if self.friction_gradients and self.pgs_adjoint == "barrier":
+            raise ValueError("friction_gradients requires pgs_adjoint other than 'barrier'")
         if self.forward is None:
             # Frozen: resolve the default in place.
             production = self.pgs_adjoint in ("implicit", "barrier")
@@ -487,6 +526,11 @@ class DifferentiableDiagnostics:
 
 class DifferentiableStep:
     """Fixed-selection Steel step whose intermediates are owned by the output state."""
+
+    # Set from DifferentiableOptions in __init__; the class default keeps friction coefficients constant.
+    friction_gradients = False
+    # The current step's coefficient scatters, run after its world-adjoint check; None while no world can be rejected.
+    _deferred_mu_scatter = None
 
     def __init__(self, solver: SolverSteel, options: DifferentiableOptions | None = None):
         options = DifferentiableOptions() if options is None else options
@@ -635,6 +679,7 @@ class DifferentiableStep:
         self._guard_scratch = None
         self._velocity_limit_scratch = None
         self._patch_history_kept = None
+        self._ellipsoid_scratch = None
         # The step whose patches the solver's carried history holds, so the next step can chain to its buffers.
         self._patch_history_buffers = None
         self.barrier_energy = options.barrier_energy
@@ -666,6 +711,7 @@ class DifferentiableStep:
             model
         )
         self.zero_nonfinite_adjoints = options.zero_nonfinite_adjoints
+        self.friction_gradients = options.friction_gradients
         self.production_forward = options.forward == "production"
         # The production forward gathers the default step's final impulses and differentiates no sweep.
         self.stored_sweeps = 0 if self.production_forward else solver._iterations
@@ -823,6 +869,7 @@ class DifferentiableStep:
                 diagnostics.band_dropped,
             ):
                 array.zero_()
+            self._record_deferred_mu_scatter()
             self._record_world_adjoint(b, state_in, state_out, control, leaving=True)
         # The wrench recursion accumulates into body_ft_s; buffers are reused when a state is stepped into again.
         b.body_ft_s.zero_()
@@ -1232,6 +1279,33 @@ class DifferentiableStep:
             self._record_world_adjoint(b, state_in, state_out, control, leaving=False)
         return state_out
 
+    def _rejected_world_flags(self) -> int:
+        """Flag bits that make the leaving world-adjoint check reject a world's step (zero when none can)."""
+        bits = int(_FORWARD_UNCONVERGED) if self.zero_unconverged else 0
+        if self.zero_nonfinite_adjoints:
+            bits |= int(_NONFINITE_ADJOINT)
+        return bits
+
+    def _record_deferred_mu_scatter(self) -> None:
+        """Record where this step's ``shape_material_mu`` scatter runs when worlds can be rejected.
+
+        Recorded just before the leaving world-adjoint check, the scatter runs right after it in the backward, once the
+        check has flagged the step's rejected worlds; the scatter then skips their contacts. A shape shared by several
+        worlds, such as the ground, keeps the accepted worlds' sum.
+        """
+        self._deferred_mu_scatter = None
+        tape = wp._src.context.runtime.tape
+        if not self.friction_gradients or tape is None or not self._rejected_world_flags():
+            return
+        launches = []
+        self._deferred_mu_scatter = launches
+
+        def scatter():
+            for launch in launches:
+                launch()
+
+        tape.record_func(scatter, [self.solver.model.shape_material_mu])
+
     def _record_world_adjoint(
         self, b: _StepBuffers, state_in: State, state_out: State, control: Control, leaving: bool
     ) -> None:
@@ -1312,7 +1386,7 @@ class DifferentiableStep:
         from .solver_steel import (  # noqa: PLC0415
             _CONTACT_BUILD_THREAD_CAP,
             _ROW_SLOT_UNBOUNDED,
-            _clear_dense_row_state,
+            _clear_row_allocation,
             _finalize_constraint_status,
         )
 
@@ -1343,24 +1417,28 @@ class DifferentiableStep:
         ):
             wp.copy(dst, src)
         threads = min(c.capacity, _CONTACT_BUILD_THREAD_CAP)
-        self.status.cross_world_contacts.zero_()
 
         # Topology: integer bookkeeping, frozen for the derivative and kept off the tape.
         wp.launch(
-            _clear_dense_row_state,
+            _clear_row_allocation,
             dim=solver._world_count,
-            inputs=[c.slot_counter, c.dense_world_flag, self.status.row_dropped_all],
+            outputs=[
+                c.slot_counter,
+                c.dense_world_flag,
+                self.status.row_dropped_all,
+                self.status.dense_first_rejected_slot,
+                c.mf_slot_counter,
+                c.mf_first_rejected,
+                c.propagation_slot_counter,
+                c.propagation_first_rejected,
+                self.status.cross_world_contacts,
+            ],
             device=device,
             record_tape=False,
         )
-        self.status.dense_first_rejected_slot.fill_(_ROW_SLOT_UNBOUNDED)
         # Free-body contacts reserve matrix-free slots first and take dense rows after the articulated ones,
         # the order in which the matrix-free kernel sweeps the two families.
         free_rows = int(solver._has_free_rigid_bodies)
-        c.mf_slot_counter.zero_()
-        c.mf_first_rejected.fill_(_ROW_SLOT_UNBOUNDED)
-        c.propagation_slot_counter.zero_()
-        c.propagation_first_rejected.fill_(_ROW_SLOT_UNBOUNDED)
         ordered = int(solver._ordered_rows)
         rows = c.rows
         for size in solver._size_groups:
@@ -1428,6 +1506,7 @@ class DifferentiableStep:
                 free_rows,
                 0,
                 0,
+                None,
                 0,
                 max_rows,
                 solver._free_body_constraint_max,
@@ -1523,7 +1602,9 @@ class DifferentiableStep:
                 solver._free_body_constraint_max,
                 solver._free_body_constraint_max,
                 solver._propagation_max_constraints,
+                solver._propagation_max_constraints,
                 contacts.rigid_contact_max if has_contacts else 0,
+                int(contacts.rigid_contact_shape0.shape[0]) if has_contacts else 0,
                 contacts.rigid_contact_max if has_contacts else 0,
                 int(solver._has_responding_global),
                 solver.constraint_overflow,
@@ -1799,7 +1880,7 @@ class DifferentiableStep:
                     int(solver._regularization_enabled),
                     solver._relaxation,
                     int(k < friction_start),
-                    int(patches),
+                    _sweep_patches(solver, patches),
                     c.ring,
                     c.drive_bias,
                     c.drive_velocity_scale,
@@ -2417,9 +2498,18 @@ class DifferentiableStep:
         return scratch
 
     def _mf_matvec_C_add(
-        self, c: _ContactBuffers, all_rows: wp.array, vec: wp.array, out_row: wp.array, scratch: dict
+        self,
+        c: _ContactBuffers,
+        all_rows: wp.array,
+        vec: wp.array,
+        out_row: wp.array,
+        scratch: dict,
+        J: dict | None = None,
+        Y: dict | None = None,
     ) -> None:
-        """out_row += C vec = sum_g J_g (Y_g^T vec), matrix-free in O(m * n_dofs)."""
+        """out_row += C vec = sum_g J_g (Y_g^T vec), matrix-free in O(m * n_dofs); ``J``, ``Y`` default to ``c``'s."""
+        J = c.J if J is None else J
+        Y = c.Y if Y is None else Y
         solver = self.solver
         device = solver.model.device
         worlds, rows = solver._world_count, c.rows
@@ -2431,7 +2521,7 @@ class DifferentiableStep:
                 implicit_mf.mf_art_dot_rows,
                 dim=(n_arts, size),
                 inputs=[
-                    c.Y[size],
+                    Y[size],
                     vec,
                     solver._group_to_art[size],
                     solver._art_to_world,
@@ -2447,7 +2537,7 @@ class DifferentiableStep:
                 implicit_mf.mf_row_dot_art_add,
                 dim=(worlds, rows),
                 inputs=[
-                    c.J[size],
+                    J[size],
                     art_vec,
                     world_group_start,
                     world_groups,
@@ -2482,6 +2572,15 @@ class DifferentiableStep:
         patches = int(solver._friction_anchors_enabled)
         freeze_stuck = int(self.production_forward)
         compact_m = scratch["compact_m"]
+        # Coupled patches solve in their own basis: the solve reads rewritten copies of the rows (see implicit_mf).
+        ellipsoid = solver._friction_patch_ellipsoid and b.contacts is not None
+        if ellipsoid:
+            basis = self._ensure_ellipsoid_scratch(rows)
+            J_s, Y_s, lam_s = basis["J"], basis["Y"], basis["lam"]
+            mu_s, diag_raw_s = basis["mu"], basis["diag_raw"]
+        else:
+            basis = None
+            J_s, Y_s, lam_s, mu_s, diag_raw_s = c.J, c.Y, lam, c.row_mu, c.diag_raw
 
         def _apply_mt_large(x_in: wp.array, y_out: wp.array) -> None:
             """y_out = (M_AA)^T x_in on worlds routed to GMRES, matrix-free."""
@@ -2491,7 +2590,7 @@ class DifferentiableStep:
                 inputs=[
                     all_rows,
                     scratch["row_class"],
-                    lam,
+                    lam_s,
                     scratch["gmres_active_count"],
                     scratch["unsupported_flag"],
                     scratch["converged"],
@@ -2508,7 +2607,7 @@ class DifferentiableStep:
                     implicit_mf.mf_art_dot_rows,
                     dim=(n_arts, size),
                     inputs=[
-                        c.J[size],
+                        J_s[size],
                         scratch["q_tmp"],
                         solver._group_to_art[size],
                         solver._art_to_world,
@@ -2523,7 +2622,7 @@ class DifferentiableStep:
                     implicit_mf.mf_row_dot_art_add,
                     dim=(worlds, rows),
                     inputs=[
-                        c.Y[size],
+                        Y_s[size],
                         art_vec,
                         world_group_start,
                         world_groups,
@@ -2543,8 +2642,8 @@ class DifferentiableStep:
                     all_rows,
                     c.row_type,
                     c.row_parent,
-                    c.row_mu,
-                    c.diag_raw,
+                    mu_s,
+                    diag_raw_s,
                     c.diag,
                     row_w,
                     regularize,
@@ -2554,7 +2653,7 @@ class DifferentiableStep:
                     c.torsion_radius,
                     patches,
                     c.ring,
-                    lam,
+                    lam_s,
                     scratch["row_class"],
                     scratch["alpha_buf"],
                     scratch["active_rows"],
@@ -2582,6 +2681,10 @@ class DifferentiableStep:
                 device=device,
             )
             self._mf_matvec_C_add(c, all_rows, lam, scratch["w"], scratch)
+            lam_bar_s = lam.grad
+            if ellipsoid:
+                self._rewrite_coupled_patches(c, all_rows, lam, scratch["w"], basis, regularization, tolerance)
+                lam_bar_s = basis["lam_bar"]
 
             # 2. Classify rows in parallel across (worlds, rows) and compact active set.
             scratch["unsupported_flag"].zero_()
@@ -2593,11 +2696,11 @@ class DifferentiableStep:
                     all_rows,
                     c.row_type,
                     c.row_parent,
-                    c.row_mu,
-                    c.diag_raw,
+                    mu_s,
+                    diag_raw_s,
                     rhs,
                     scratch["w"],
-                    lam,
+                    lam_s,
                     torsion,
                     c.torsion_group,
                     c.torsion_radius,
@@ -2606,6 +2709,8 @@ class DifferentiableStep:
                     regularization,
                     tolerance,
                     freeze_stuck,
+                    basis["class"] if ellipsoid else None,
+                    basis["alpha"] if ellipsoid else None,
                 ],
                 outputs=[
                     scratch["row_class"],
@@ -2651,8 +2756,8 @@ class DifferentiableStep:
                     implicit_mf.mf_compact_accum_C,
                     dim=(worlds, compact_m),
                     inputs=[
-                        c.J[size],
-                        c.Y[size],
+                        J_s[size],
+                        Y_s[size],
                         world_group_start,
                         world_groups,
                         scratch["active_count"],
@@ -2672,10 +2777,10 @@ class DifferentiableStep:
                     all_rows,
                     c.row_type,
                     c.row_parent,
-                    c.row_mu,
-                    c.diag_raw,
-                    lam,
-                    lam.grad,
+                    mu_s,
+                    diag_raw_s,
+                    lam_s,
+                    lam_bar_s,
                     c.diag,
                     row_w,
                     regularize,
@@ -2721,8 +2826,8 @@ class DifferentiableStep:
                         implicit_mf.mf_islands_union_dofs,
                         dim=worlds,
                         inputs=[
-                            c.J[size],
-                            c.Y[size],
+                            J_s[size],
+                            Y_s[size],
                             world_group_start,
                             world_groups,
                             scratch["active_count"],
@@ -2765,23 +2870,23 @@ class DifferentiableStep:
                 if can_island_qr:
                     s0 = solver._size_groups[0]
                     wg_s0, wg_g0 = self.world_groups_by_size[s0]
-                    j0, y0, n0 = c.J[s0], c.Y[s0], s0
+                    j0, y0, n0 = J_s[s0], Y_s[s0], s0
                     if len(solver._size_groups) >= 2:
                         s1 = solver._size_groups[1]
                         wg_s1, wg_g1 = self.world_groups_by_size[s1]
-                        j1, y1, n1 = c.J[s1], c.Y[s1], s1
+                        j1, y1, n1 = J_s[s1], Y_s[s1], s1
                     else:
                         wg_s1, wg_g1, j1, y1, n1 = wg_s0, wg_g0, j0, y0, 0
                     if len(solver._size_groups) >= 3:
                         s2 = solver._size_groups[2]
                         wg_s2, wg_g2 = self.world_groups_by_size[s2]
-                        j2, y2, n2 = c.J[s2], c.Y[s2], s2
+                        j2, y2, n2 = J_s[s2], Y_s[s2], s2
                     else:
                         wg_s2, wg_g2, j2, y2, n2 = wg_s0, wg_g0, j0, y0, 0
                     if len(solver._size_groups) >= 4:
                         s3 = solver._size_groups[3]
                         wg_s3, wg_g3 = self.world_groups_by_size[s3]
-                        j3, y3, n3 = c.J[s3], c.Y[s3], s3
+                        j3, y3, n3 = J_s[s3], Y_s[s3], s3
                     else:
                         wg_s3, wg_g3, j3, y3, n3 = wg_s0, wg_g0, j0, y0, 0
                     wp.launch(
@@ -2792,10 +2897,10 @@ class DifferentiableStep:
                             all_rows,
                             c.row_type,
                             c.row_parent,
-                            c.row_mu,
-                            c.diag_raw,
-                            lam,
-                            lam.grad,
+                            mu_s,
+                            diag_raw_s,
+                            lam_s,
+                            lam_bar_s,
                             c.diag,
                             row_w,
                             regularize,
@@ -2864,9 +2969,9 @@ class DifferentiableStep:
                         if len(solver._size_groups) == 2:
                             s1 = solver._size_groups[1]
                             wg_s1, wg_g1 = self.world_groups_by_size[s1]
-                            j1, y1, dv1, n1 = c.J[s1], c.Y[s1], scratch["art_vec"][s1], s1
+                            j1, y1, dv1, n1 = J_s[s1], Y_s[s1], scratch["art_vec"][s1], s1
                         else:
-                            wg_s1, wg_g1, j1, y1, dv1, n1 = wg_s0, wg_g0, c.J[s0], c.Y[s0], scratch["art_vec"][s0], 0
+                            wg_s1, wg_g1, j1, y1, dv1, n1 = wg_s0, wg_g0, J_s[s0], Y_s[s0], scratch["art_vec"][s0], 0
                         wp.launch(
                             implicit_mf.mf_gmres_solve_large,
                             dim=worlds,
@@ -2874,8 +2979,8 @@ class DifferentiableStep:
                                 all_rows,
                                 c.row_type,
                                 c.row_parent,
-                                c.row_mu,
-                                c.diag_raw,
+                                mu_s,
+                                diag_raw_s,
                                 c.diag,
                                 row_w,
                                 regularize,
@@ -2885,15 +2990,15 @@ class DifferentiableStep:
                                 c.torsion_radius,
                                 patches,
                                 c.ring,
-                                lam,
+                                lam_s,
                                 scratch["row_class"],
                                 scratch["alpha_buf"],
                                 scratch["active_rows"],
                                 scratch["row_to_active"],
                                 scratch["gmres_active_count"],
                                 scratch["unsupported_flag"],
-                                c.J[s0],
-                                c.Y[s0],
+                                J_s[s0],
+                                Y_s[s0],
                                 wg_s0,
                                 wg_g0,
                                 s0,
@@ -2946,12 +3051,12 @@ class DifferentiableStep:
                                     all_rows,
                                     c.row_type,
                                     scratch["row_class"],
-                                    c.diag_raw,
+                                    diag_raw_s,
                                     c.diag,
                                     row_w,
                                     regularize,
                                     regularization,
-                                    lam,
+                                    lam_s,
                                     scratch["alpha_buf"],
                                     scratch["gmres_active_count"],
                                     scratch["unsupported_flag"],
@@ -2970,7 +3075,7 @@ class DifferentiableStep:
                                     implicit_mf.mf_art_dot_rows,
                                     dim=(n_arts, size),
                                     inputs=[
-                                        c.J[size],
+                                        J_s[size],
                                         scratch["q_tmp"],
                                         solver._group_to_art[size],
                                         solver._art_to_world,
@@ -2985,7 +3090,7 @@ class DifferentiableStep:
                                     implicit_mf.mf_row_dot_art_add,
                                     dim=(worlds, rows),
                                     inputs=[
-                                        c.Y[size],
+                                        Y_s[size],
                                         art_vec,
                                         world_group_start,
                                         world_groups,
@@ -3005,8 +3110,8 @@ class DifferentiableStep:
                                     all_rows,
                                     c.row_type,
                                     c.row_parent,
-                                    c.row_mu,
-                                    c.diag_raw,
+                                    mu_s,
+                                    diag_raw_s,
                                     c.diag,
                                     row_w,
                                     regularize,
@@ -3016,7 +3121,7 @@ class DifferentiableStep:
                                     c.torsion_radius,
                                     patches,
                                     c.ring,
-                                    lam,
+                                    lam_s,
                                     scratch["row_class"],
                                     scratch["alpha_buf"],
                                     scratch["active_rows"],
@@ -3068,12 +3173,12 @@ class DifferentiableStep:
                                 all_rows,
                                 c.row_type,
                                 scratch["row_class"],
-                                c.diag_raw,
+                                diag_raw_s,
                                 c.diag,
                                 row_w,
                                 regularize,
                                 regularization,
-                                lam,
+                                lam_s,
                                 scratch["alpha_buf"],
                                 scratch["gmres_active_count"],
                                 scratch["unsupported_flag"],
@@ -3112,7 +3217,7 @@ class DifferentiableStep:
                         device=device,
                     )
 
-                _gmres_solve(lam.grad, scratch["u_full"])
+                _gmres_solve(lam_bar_s, scratch["u_full"])
 
                 corrections = self.implicit_refinement + (1 if error is not None else 0)
                 if corrections > 0:
@@ -3142,8 +3247,8 @@ class DifferentiableStep:
                                 scratch["singular_flag"],
                                 regularization,
                                 scratch["row_class"],
-                                c.diag_raw,
-                                lam,
+                                diag_raw_s,
+                                lam_s,
                                 scratch["r_large"],
                             ],
                             outputs=[scratch["w"]],
@@ -3182,9 +3287,11 @@ class DifferentiableStep:
                             )
                         else:
                             scratch["x_tmp"].zero_()
-                            self._mf_matvec_C_add(c, all_rows, scratch["delta_large"], scratch["x_tmp"], scratch)
+                            self._mf_matvec_C_add(
+                                c, all_rows, scratch["delta_large"], scratch["x_tmp"], scratch, J_s, Y_s
+                            )
                             scratch["z_tmp"].zero_()
-                            self._mf_matvec_C_add(c, all_rows, scratch["u_full"], scratch["z_tmp"], scratch)
+                            self._mf_matvec_C_add(c, all_rows, scratch["u_full"], scratch["z_tmp"], scratch, J_s, Y_s)
                             wp.launch(
                                 implicit_mf.gmres_compute_c_norm_error,
                                 dim=worlds,
@@ -3211,7 +3318,7 @@ class DifferentiableStep:
                     c.row_type,
                     row_w,
                     regularize,
-                    lam,
+                    lam_s,
                     scratch["row_class"],
                     scratch["u_full"],
                     scratch["unsupported_flag"],
@@ -3229,6 +3336,38 @@ class DifferentiableStep:
                 ],
                 device=device,
             )
+
+            if self.friction_gradients:
+                wp.launch(
+                    implicit_mf.mf_row_mu_bar,
+                    dim=(worlds, rows),
+                    inputs=[
+                        all_rows,
+                        c.row_type,
+                        c.row_parent,
+                        patches,
+                        c.ring,
+                        torsion,
+                        c.torsion_group,
+                        c.torsion_radius,
+                        lam,
+                        scratch["row_class"],
+                        scratch["u_full"],
+                        scratch["unsupported_flag"],
+                        scratch["singular_flag"],
+                    ],
+                    outputs=[c.row_mu.grad],
+                    device=device,
+                )
+
+            if ellipsoid:
+                wp.launch(
+                    implicit_mf.mf_ellipsoid_restore,
+                    dim=(worlds, rows),
+                    inputs=[all_rows, c.ellipsoid_partner, basis["T"], basis["axis_term"], basis["twist_row"]],
+                    outputs=[scratch["b_bar"], rhs.grad, basis["block_bar"]],
+                    device=device,
+                )
 
             # 5. Rank-1 C_bar = b_bar lam^T scatter directly into J.grad and Y.grad.
             for size in solver._size_groups:
@@ -3266,8 +3405,134 @@ class DifferentiableStep:
                     outputs=[c.J[size].grad, c.Y[size].grad],
                     device=device,
                 )
+                if ellipsoid:
+                    wp.launch(
+                        implicit_mf.mf_ellipsoid_block_scatter,
+                        dim=(n_arts, rows, size),
+                        inputs=[
+                            c.J[size],
+                            c.Y[size],
+                            solver._group_to_art[size],
+                            solver._art_to_world,
+                            all_rows,
+                            c.ellipsoid_partner,
+                            basis["block_bar"],
+                            size,
+                        ],
+                        outputs=[c.J[size].grad, c.Y[size].grad],
+                        device=device,
+                    )
 
         tape.record_func(backward, [*c.J.values(), *c.Y.values(), rhs, lam, c.diag])
+
+    def _ensure_ellipsoid_scratch(self, rows: int) -> dict:
+        """The implicit adjoint's rewritten rows and per-patch bases for coupled patches."""
+        scratch = self._ellipsoid_scratch
+        if scratch is not None and scratch["lam"].shape[1] == rows:
+            return scratch
+        solver = self.solver
+        device = solver.model.device
+        worlds = solver._world_count
+        scratch = {
+            "J": {},
+            "Y": {},
+            "class": wp.zeros((worlds, rows), dtype=wp.int32, device=device),
+            "twist_row": wp.zeros((worlds, rows), dtype=wp.vec3, device=device),
+        }
+        for name in ("lam", "lam_bar", "mu", "diag_raw", "alpha"):
+            scratch[name] = wp.zeros((worlds, rows), dtype=wp.float32, device=device)
+        for name in ("block", "T", "axis_term", "block_bar"):
+            scratch[name] = wp.zeros((worlds, rows, 16), dtype=wp.float32, device=device)
+        for size in solver._size_groups:
+            shape = (solver._n_arts_by_size[size], rows, size)
+            scratch["J"][size] = wp.zeros(shape, dtype=wp.float32, device=device)
+            scratch["Y"][size] = wp.zeros(shape, dtype=wp.float32, device=device)
+        self._ellipsoid_scratch = scratch
+        return scratch
+
+    def _rewrite_coupled_patches(
+        self,
+        c: _ContactBuffers,
+        all_rows: wp.array,
+        lam: wp.array,
+        w: wp.array,
+        basis: dict,
+        regularization: float,
+        tolerance: float,
+    ) -> None:
+        """Copy the rows the implicit solve reads, then rewrite each coupled patch's rows in its basis."""
+        solver = self.solver
+        device = solver.model.device
+        worlds, rows = solver._world_count, c.rows
+        for source, target in ((lam, "lam"), (lam.grad, "lam_bar"), (c.row_mu, "mu"), (c.diag_raw, "diag_raw")):
+            wp.copy(basis[target], source)
+        basis["class"].fill_(-1)
+        for g_idx, size in enumerate(solver._size_groups):
+            world_group_start, world_groups = self.world_groups_by_size[size]
+            wp.launch(
+                implicit_mf.mf_ellipsoid_accum_block,
+                dim=(worlds, rows),
+                inputs=[
+                    c.J[size],
+                    c.Y[size],
+                    world_group_start,
+                    world_groups,
+                    all_rows,
+                    c.ellipsoid_partner,
+                    size,
+                    1 if g_idx == 0 else 0,
+                ],
+                outputs=[basis["block"]],
+                device=device,
+            )
+        wp.launch(
+            implicit_mf.mf_ellipsoid_basis,
+            dim=(worlds, rows),
+            inputs=[
+                all_rows,
+                c.row_type,
+                c.row_mu,
+                c.ring,
+                c.ellipsoid_partner,
+                basis["block"],
+                lam,
+                lam.grad,
+                regularization,
+                tolerance,
+            ],
+            outputs=[
+                basis["T"],
+                basis["axis_term"],
+                basis["twist_row"],
+                w,
+                basis["lam"],
+                basis["lam_bar"],
+                basis["mu"],
+                basis["diag_raw"],
+                basis["class"],
+                basis["alpha"],
+            ],
+            device=device,
+        )
+        for size in solver._size_groups:
+            wp.copy(basis["J"][size], c.J[size])
+            wp.copy(basis["Y"][size], c.Y[size])
+            wp.launch(
+                implicit_mf.mf_ellipsoid_rotate_rows,
+                dim=(solver._n_arts_by_size[size], rows, size),
+                inputs=[
+                    c.J[size],
+                    c.Y[size],
+                    solver._group_to_art[size],
+                    solver._art_to_world,
+                    all_rows,
+                    c.ellipsoid_partner,
+                    basis["T"],
+                    size,
+                ],
+                outputs=[basis["J"][size], basis["Y"][size]],
+                device=device,
+            )
 
     def _row_law_inputs(self, c: _ContactBuffers, row_w: wp.array) -> list:
         """diag, row_w, regularize, torsion, torsion_group, torsion_radius of the adjoint kernels."""
@@ -3763,6 +4028,8 @@ class DifferentiableStep:
                     int(solver._regularization_enabled),
                     int(patches),
                     c.ring,
+                    int(patches and solver._friction_patch_ellipsoid),
+                    c.ellipsoid_partner,
                     lam,
                     c.J[s0],
                     c.Y[s0],
@@ -3830,7 +4097,7 @@ class DifferentiableStep:
                     int(solver._regularization_enabled),
                     1.0,
                     0,
-                    int(patches),
+                    _sweep_patches(solver, patches),
                     c.ring,
                     c.drive_bias,
                     c.drive_velocity_scale,
@@ -4055,6 +4322,7 @@ class DifferentiableStep:
                     model.joint_target_ke,
                     model.joint_target_kd,
                     solver._art_to_world,
+                    solver._constraint_art_active,
                     c.max_rows,
                 ],
                 outputs=[c.drive_slot, c.slot_counter, mode, solver._row_cursor],
@@ -4401,6 +4669,15 @@ class DifferentiableStep:
             device=device,
             record_tape=False,
         )
+        if solver._friction_patch_ellipsoid:
+            wp.launch(
+                _ellipsoid_partners,
+                dim=solver._world_count,
+                inputs=[c.row_count, c.row_type, c.row_parent, c.row_mu],
+                outputs=[c.ellipsoid_partner, c.ring],
+                device=device,
+                record_tape=False,
+            )
 
     def _publish_observables(
         self,
@@ -4594,6 +4871,7 @@ class DifferentiableStep:
                     model.body_flags,
                     b.body_q,
                     model.body_com,
+                    None,
                     model.body_mass,
                     model.body_inertia,
                     b.articulation_origin,
@@ -4908,6 +5186,49 @@ class DifferentiableStep:
             device=device,
             record_tape=False,
         )
+        tape = wp._src.context.runtime.tape
+        mu_grad = model.shape_material_mu.grad if model.shape_material_mu is not None else None
+        if self.friction_gradients and tape is not None and mu_grad is not None:
+            scatter_inputs = [
+                c.count,
+                c.normal,
+                c.shape0,
+                c.shape1,
+                route.world,
+                route.slot,
+                route.path,
+                route.slots_needed,
+                solver._shape_mu,
+                model.shape_material_friction_mode,
+                solver._friction_combine_id,
+                float(solver._contact_friction_scale),
+                c.row_mu,
+                c.row_mu.grad,
+                int(solver._contact_torsion_enabled),
+                c.torsion_group,
+                c.row_parent,
+            ]
+            deferred = self._deferred_mu_scatter
+            if deferred is not None:
+                # Runs after the leaving world-adjoint check (_record_deferred_mu_scatter), which flags the worlds
+                # whose step it rejects; their coefficient adjoints are dropped with their other input adjoints.
+                scatter_inputs += [b.diagnostics().flags, self._rejected_world_flags()]
+            else:
+                scatter_inputs += [None, 0]
+
+            def scatter_row_mu_grad():
+                wp.launch(
+                    _scatter_contact_row_mu_grad,
+                    dim=c.capacity,
+                    inputs=scatter_inputs,
+                    outputs=[mu_grad],
+                    device=device,
+                )
+
+            if deferred is not None:
+                deferred.append(scatter_row_mu_grad)
+            else:
+                tape.record_func(scatter_row_mu_grad, [model.shape_material_mu])
         wp.launch(
             self._ordered(_dense_contact_rows),
             dim=c.capacity,
@@ -4919,6 +5240,8 @@ class DifferentiableStep:
                 model.shape_body,
                 b.body_q,
                 b.body_v_s,
+                None if contacts is None else contacts.rigid_contact_surface_velocity,
+                solver._contact_surface_normal_velocity,
                 solver._prescribed_articulation,
                 b.articulation_origin,
                 solver._shape_restitution,
@@ -5593,7 +5916,11 @@ class _ContactBuffers:
         self.patch_local_a = zeros(capacity, wp.vec3, False)
         self.patch_local_b = zeros(capacity, wp.vec3, False)
         self.patch_phi_unused = zeros(capacity, wp.vec2, False)
+        # Region labels on normal rows; under the ellipsoid, _ellipsoid_partners' marks on first tangent rows.
         self.ring = zeros((worlds, rows), wp.int32, False)
+        # Coupled patches: each lower anchor's partner rows (upper anchors -2, else -1).
+        ellipsoid_shape = (worlds, rows) if solver._friction_patch_ellipsoid else (1, 1)
+        self.ellipsoid_partner = wp.full(ellipsoid_shape, -1, dtype=wp.int32, device=device)
         patch_view = solver._friction_patches.view
         self.patch_view = FrictionPatches()
         self.patch_view.enabled = patch_view.enabled
@@ -5744,6 +6071,8 @@ class _GradientPool:
                 capacity=array.capacity,
                 device=self.device,
             )
+            # A tape can hold an array past its buffer set; its gradient view then keeps the pool's storage alive.
+            array.grad._ref = self.buffer
 
     def zero(self) -> None:
         self.buffer.zero_()
@@ -7042,6 +7371,105 @@ def _dense_contact_row_kinds(
         row_mu[world, slot + row_offset] = angular_mu
 
 
+@wp.func
+def _combine_partial(value: float, other: float, has_other: bool, combine: int) -> float:
+    """d/d value of ``combine_coefficient_pair(value, True, other, has_other, combine)``; ties split evenly."""
+    if not has_other:
+        return 1.0
+    if combine == MATERIAL_COMBINE_MIN or combine == MATERIAL_COMBINE_MAX:
+        if value == other:
+            return 0.5
+        if (value < other) == (combine == MATERIAL_COMBINE_MIN):
+            return 1.0
+        return 0.0
+    if combine == MATERIAL_COMBINE_MULTIPLY:
+        return other
+    return 0.5
+
+
+@wp.kernel
+def _scatter_contact_row_mu_grad(
+    contact_count: wp.array[int],
+    contact_normal: wp.array[wp.vec3],
+    shape0: wp.array[int],
+    shape1: wp.array[int],
+    contact_world: wp.array[int],
+    contact_slot: wp.array[int],
+    contact_path: wp.array[int],
+    slots_needed: wp.array[int],
+    shape_mu: wp.array[float],
+    shape_material_friction_mode: wp.array[wp.int32],
+    friction_combine: int,
+    friction_scale: float,
+    row_mu: wp.array2d[float],
+    row_mu_grad: wp.array2d[float],
+    torsion: int,
+    torsion_group: wp.array2d[int],
+    row_parent: wp.array2d[int],
+    world_flags: wp.array[int],
+    rejected_flags: int,
+    # outputs, accumulated
+    shape_material_mu_grad: wp.array[float],
+):
+    """Chain each contact's row coefficient adjoints to its shapes' ``shape_material_mu`` (_dense_contact_row_kinds).
+
+    A contact's normal and two tangent rows hold its pair coefficient ``mu`` times a constant: one, or a friction
+    patch anchor's share of the region's budget (link_patch_rows), so ``d row_mu / d mu = row_mu / mu``. A pair with
+    ``mu = 0`` takes a factor of one. ``shape_mu`` is the solver's scaled copy, ``friction_scale *
+    shape_material_mu``; a shape whose scaled coefficient was not finite holds zero there and gets no gradient.
+    A contact-torsion spin row carries its group's coefficient; the group's lead contact (the row's parent) adds it.
+    A world with a ``rejected_flags`` bit in ``world_flags`` adds nothing: its step was rejected
+    (``zero_nonfinite_adjoints`` or ``forward_residual_policy``), as for its input-state and control adjoints.
+    """
+    c = wp.tid()
+    if c >= wp.min(contact_count[0], contact_normal.shape[0]):
+        return
+    slot = contact_slot[c]
+    if contact_path[c] < 0 or contact_path[c] > 1 or slot < 0:
+        return
+    if world_flags:
+        if (world_flags[contact_world[c]] & rejected_flags) != 0:
+            return
+    a = shape0[c]
+    b = shape1[c]
+    if contact_friction_mode(shape_material_friction_mode, a, b) == int(ShapeFrictionMode.NONE):
+        return
+    world = contact_world[c]
+    value_a = float(0.0)
+    value_b = float(0.0)
+    if a >= 0:
+        value_a = shape_mu[a]
+    if b >= 0:
+        value_b = shape_mu[b]
+    mu = combine_coefficient_pair(value_a, a >= 0, value_b, b >= 0, friction_combine)
+    rows = int(1)
+    if slots_needed[c] >= 3:
+        rows = 3
+    g = float(0.0)
+    for t in range(rows):
+        if mu > 0.0:
+            g += row_mu_grad[world, slot + t] * (row_mu[world, slot + t] / mu)
+        else:
+            g += row_mu_grad[world, slot + t]
+    if torsion != 0:
+        spin = torsion_group[world, slot]
+        if spin >= 0 and row_parent[world, spin] == slot:
+            if mu > 0.0:
+                g += row_mu_grad[world, spin] * (row_mu[world, spin] / mu)
+            else:
+                g += row_mu_grad[world, spin]
+    if g == 0.0:
+        return
+    if a >= 0:
+        wp.atomic_add(
+            shape_material_mu_grad, a, g * friction_scale * _combine_partial(value_a, value_b, b >= 0, friction_combine)
+        )
+    if b >= 0:
+        wp.atomic_add(
+            shape_material_mu_grad, b, g * friction_scale * _combine_partial(value_b, value_a, a >= 0, friction_combine)
+        )
+
+
 # The taped row kernels stay apart: one kernel's adjoint would pass more than the 4 KB of launch parameters that a
 # CUDA graph capture takes on older drivers.
 @wp.kernel
@@ -7062,6 +7490,8 @@ def _dense_contact_rows(
     shape_body: wp.array[int],
     body_q: wp.array[wp.transform],
     body_v_s: wp.array[wp.spatial_vector],
+    contact_surface_velocity: wp.array[wp.vec3],
+    contact_surface_normal_velocity: bool,
     prescribed_articulation: wp.array[int],
     articulation_origin: wp.array[wp.vec3],
     shape_material_restitution: wp.array[float],
@@ -7103,6 +7533,9 @@ def _dense_contact_rows(
             restitution = mixed_contact_restitution(
                 shape0[c], shape1[c], shape_material_restitution, restitution_combine
             )
+            normal_target = (
+                surface_contact_target(contact_surface_velocity, c, normal) if contact_surface_normal_velocity else 0.0
+            )
             row_rebound_velocity[world, slot] = contact_rebound_velocity(
                 restitution,
                 body_a,
@@ -7115,12 +7548,13 @@ def _dense_contact_rows(
                 articulation_origin,
                 body_v_s,
                 restitution_velocity_threshold,
+                normal_target,
             )
             row_max_depenetration[world, slot] = contact_max_depenetration_velocity(
                 body_a, body_b, max_depenetration_velocity
             )
             row_phi[world, slot] = wp.dot(normal, point_a - point_b)
-            row_target_velocity[world, slot] = prescribed_relative_contact_target(
+            row_target_velocity[world, slot] = normal_target + prescribed_relative_contact_target(
                 body_a,
                 contact_art_a[c],
                 body_b,
@@ -7842,6 +8276,13 @@ def _delassus_dense_ordered(
         world_diag[world, i] = diagonal
 
 
+def _sweep_patches(solver: SolverSteel, patches: bool) -> int:
+    """The dense sweeps' ``patches`` flag: 0 without patches, 1 with anchors, 2 with the patch ellipsoid."""
+    if not patches:
+        return 0
+    return 2 if solver._friction_patch_ellipsoid else 1
+
+
 @wp.kernel
 def _dense_pgs_sweep(
     row_count: wp.array[int],
@@ -7881,6 +8322,92 @@ def _dense_pgs_sweep(
             impulses_out[world, i] = impulses_in[world, i]
         elif _is_friction_row(kind) and skip_friction != 0:
             impulses_out[world, i] = 0.0
+        elif _coupled_first(patches, row_type, row_parent, ring, world, i) != -1:
+            # A coupled patch: the lower anchor solves both anchors' rows on the patch ellipsoid, the upper one skips.
+            first = _coupled_first(patches, row_type, row_parent, ring, world, i)
+            if first >= 0:
+                load = _ring_load(
+                    row_type, ring, impulses_in, impulses_out, world, row_parent[world, i], i, m, pair_load
+                )
+                w_a = rhs[world, i]
+                for ja in range(m):
+                    impulse_a = impulses_in[world, ja]
+                    if ja < i:
+                        impulse_a = impulses_out[world, ja]
+                    w_a += C[world, i, ja] * impulse_a
+                w_a += _early_rows(
+                    patches, skip_friction, row_type, row_parent, ring, C, impulses_in, impulses_out, world, i, i
+                )
+                residuals[world, i] = w_a
+                w_b = rhs[world, i + 1]
+                for jb in range(m):
+                    impulse_b = impulses_in[world, jb]
+                    if jb < i:
+                        impulse_b = impulses_out[world, jb]
+                    w_b += C[world, i + 1, jb] * impulse_b
+                w_b += _early_rows(
+                    patches, skip_friction, row_type, row_parent, ring, C, impulses_in, impulses_out, world, i + 1, i
+                )
+                residuals[world, i + 1] = w_b
+                w_c = rhs[world, first]
+                for jc in range(m):
+                    impulse_c = impulses_in[world, jc]
+                    if jc < i:
+                        impulse_c = impulses_out[world, jc]
+                    w_c += C[world, first, jc] * impulse_c
+                w_c += _early_rows(
+                    patches, skip_friction, row_type, row_parent, ring, C, impulses_in, impulses_out, world, first, i
+                )
+                residuals[world, first] = w_c
+                w_d = rhs[world, first + 1]
+                for jd in range(m):
+                    impulse_d = impulses_in[world, jd]
+                    if jd < i:
+                        impulse_d = impulses_out[world, jd]
+                    w_d += C[world, first + 1, jd] * impulse_d
+                w_d += _early_rows(
+                    patches,
+                    skip_friction,
+                    row_type,
+                    row_parent,
+                    ring,
+                    C,
+                    impulses_in,
+                    impulses_out,
+                    world,
+                    first + 1,
+                    i,
+                )
+                residuals[world, first + 1] = w_d
+                rows = wp.vec4i(i, i + 1, first, first + 1)
+                total = row_mu[world, i] + row_mu[world, first]
+                share = float(0.5)
+                if total > 0.0:
+                    share = row_mu[world, i] / total
+                solved = _patch_ellipsoid(
+                    _coupled_block(C, world, rows),
+                    wp.vec4(
+                        residuals[world, i],
+                        residuals[world, i + 1],
+                        residuals[world, first],
+                        residuals[world, first + 1],
+                    ),
+                    wp.vec4(
+                        impulses_in[world, i],
+                        impulses_in[world, i + 1],
+                        impulses_in[world, first],
+                        impulses_in[world, first + 1],
+                    ),
+                    share,
+                    1.0 - share,
+                    -row_mu[world, i + 1],
+                    wp.max(total * load, 0.0),
+                    omega,
+                )
+                impulses_out[world, i] = solved[0]
+                impulses_out[world, i + 1] = solved[1]
+                impulses_out[world, first] = solved[2]
+                impulses_out[world, first + 1] = solved[3]
         elif not _is_pair_row(kind) or i == _pair_first_row(kind, row_parent[world, i]):
             w = rhs[world, i]
             for j in range(m):
@@ -7888,6 +8415,9 @@ def _dense_pgs_sweep(
                 if j < i:
                     impulse = impulses_out[world, j]
                 w += C[world, i, j] * impulse
+            w += _early_rows(
+                patches, skip_friction, row_type, row_parent, ring, C, impulses_in, impulses_out, world, i, i
+            )
             residuals[world, i] = w
             residual = residuals[world, i]
             denom = diag[world, i]
@@ -7945,6 +8475,19 @@ def _dense_pgs_sweep(
                         if k < i:
                             impulse_k = impulses_out[world, k]
                         w_sibling += C[world, sibling, k] * impulse_k
+                    w_sibling += _early_rows(
+                        patches,
+                        skip_friction,
+                        row_type,
+                        row_parent,
+                        ring,
+                        C,
+                        impulses_in,
+                        impulses_out,
+                        world,
+                        sibling,
+                        i,
+                    )
                     residuals[world, sibling] = w_sibling
                     trial = _friction_pair(
                         denom,
@@ -8005,6 +8548,59 @@ def _dense_pgs_sweep_tiled(
             impulses_out[world, i] = impulses_in[world, i]
         elif _is_friction_row(kind) and skip_friction != 0:
             impulses_out[world, i] = 0.0
+        elif _coupled_first(patches, row_type, row_parent, ring, world, i) != -1:
+            first = _coupled_first(patches, row_type, row_parent, ring, world, i)
+            if first >= 0:
+                load = _ring_load(
+                    row_type, ring, impulses_in, impulses_out, world, row_parent[world, i], i, m, pair_load
+                )
+                rows = wp.vec4i(i, i + 1, first, first + 1)
+                r = wp.vec4(0.0)
+                for block_row in range(4):
+                    partial_a = float(0.0)
+                    for ja in range(lane, m, TILE_LANES):
+                        impulse_a = impulses_in[world, ja]
+                        if ja < i:
+                            impulse_a = impulses_out[world, ja]
+                        partial_a += C[world, rows[block_row], ja] * impulse_a
+                    early = _early_rows(
+                        patches,
+                        skip_friction,
+                        row_type,
+                        row_parent,
+                        ring,
+                        C,
+                        impulses_in,
+                        impulses_out,
+                        world,
+                        rows[block_row],
+                        i,
+                    )
+                    r[block_row] = rhs[world, rows[block_row]] + wp.tile_extract(wp.tile_sum(wp.tile(partial_a)), 0)
+                    r[block_row] = r[block_row] + early
+                    residuals[world, rows[block_row]] = r[block_row]
+                total = row_mu[world, i] + row_mu[world, first]
+                share = float(0.5)
+                if total > 0.0:
+                    share = row_mu[world, i] / total
+                x = wp.vec4(
+                    impulses_in[world, i],
+                    impulses_in[world, i + 1],
+                    impulses_in[world, first],
+                    impulses_in[world, first + 1],
+                )
+                solved = patch_ellipsoid_solve(
+                    _coupled_block(C, world, rows),
+                    r,
+                    x,
+                    share,
+                    1.0 - share,
+                    -row_mu[world, i + 1],
+                    wp.max(total * load, 0.0),
+                    omega,
+                )
+                for block_row in range(4):
+                    impulses_out[world, rows[block_row]] = solved[block_row]
         elif not _is_pair_row(kind) or i == _pair_first_row(kind, row_parent[world, i]):
             partial = float(0.0)
             for j in range(lane, m, TILE_LANES):
@@ -8013,6 +8609,9 @@ def _dense_pgs_sweep_tiled(
                     impulse = impulses_out[world, j]
                 partial += C[world, i, j] * impulse
             residual = rhs[world, i] + wp.tile_extract(wp.tile_sum(wp.tile(partial)), 0)
+            residual += _early_rows(
+                patches, skip_friction, row_type, row_parent, ring, C, impulses_in, impulses_out, world, i, i
+            )
             residuals[world, i] = residual
             denom = diag[world, i]
             if kind == PGS_CONSTRAINT_TYPE_JOINT_TARGET:
@@ -8069,6 +8668,19 @@ def _dense_pgs_sweep_tiled(
                             impulse_k = impulses_out[world, k]
                         partial_sibling += C[world, sibling, k] * impulse_k
                     w_sibling = rhs[world, sibling] + wp.tile_extract(wp.tile_sum(wp.tile(partial_sibling)), 0)
+                    w_sibling += _early_rows(
+                        patches,
+                        skip_friction,
+                        row_type,
+                        row_parent,
+                        ring,
+                        C,
+                        impulses_in,
+                        impulses_out,
+                        world,
+                        sibling,
+                        i,
+                    )
                     residuals[world, sibling] = w_sibling
                     trial = _friction_pair(
                         denom,
@@ -8306,6 +8918,189 @@ def _adj_friction_pair(
             wp.adjoint[old] += wp.mat22(a, c, c, d) * p
             wp.adjoint[residual] -= p
             wp.adjoint[radius] += q * radius
+
+
+@wp.func
+def _coupled_first(
+    patches: int, row_type: wp.array2d[int], row_parent: wp.array2d[int], ring: wp.array2d[int], world: int, i: int
+):
+    """Row ``i``'s coupled-patch mark when ``patches`` is 2: the partner's first tangent row on a lower anchor's first
+    tangent row, -2 on an upper anchor's, else -1."""
+    mark = int(-1)
+    if patches == 2 and i > 0:
+        if row_type[world, i] == PGS_CONSTRAINT_TYPE_FRICTION and row_parent[world, i] == i - 1:
+            mark = ring[world, i]
+    return mark
+
+
+@wp.func
+def _early_rows(
+    patches: int,
+    skip_friction: int,
+    row_type: wp.array2d[int],
+    row_parent: wp.array2d[int],
+    ring: wp.array2d[int],
+    C: wp.array3d[float],
+    impulses_in: wp.array2d[float],
+    impulses_out: wp.array2d[float],
+    world: int,
+    row: int,
+    i: int,
+):
+    """Residual of ``row`` from upper-anchor rows after ``i`` that a coupled patch before ``i`` already wrote.
+
+    A sweep that skips friction writes no upper-anchor rows early, so it reads none."""
+    total = float(0.0)
+    if patches == 2 and skip_friction == 0:
+        for lower in range(i):
+            upper = _coupled_first(patches, row_type, row_parent, ring, world, lower)
+            if upper > i:
+                total += C[world, row, upper] * (impulses_out[world, upper] - impulses_in[world, upper])
+                total += C[world, row, upper + 1] * (impulses_out[world, upper + 1] - impulses_in[world, upper + 1])
+    return total
+
+
+@wp.func
+def _coupled_block(C: wp.array3d[float], world: int, rows: wp.vec4i) -> wp.mat44:
+    """The anchors' 4x4 operator from its upper triangle, as the solve forms it."""
+    a00 = C[world, rows[0], rows[0]]
+    a01 = C[world, rows[0], rows[1]]
+    a02 = C[world, rows[0], rows[2]]
+    a03 = C[world, rows[0], rows[3]]
+    a11 = C[world, rows[1], rows[1]]
+    a12 = C[world, rows[1], rows[2]]
+    a13 = C[world, rows[1], rows[3]]
+    a22 = C[world, rows[2], rows[2]]
+    a23 = C[world, rows[2], rows[3]]
+    a33 = C[world, rows[3], rows[3]]
+    return wp.mat44(a00, a01, a02, a03, a01, a11, a12, a13, a02, a12, a22, a23, a03, a13, a23, a33)
+
+
+# Defined ahead of _patch_ellipsoid: its custom adjoint is built when it is declared.
+_ELLIPSOID_ZERO = wp.constant(0)
+_ELLIPSOID_STICK = wp.constant(1)
+_ELLIPSOID_SLIDE = wp.constant(2)
+
+
+@wp.func
+def _patch_ellipsoid_parts(A: wp.mat44, r: wp.vec4, x: wp.vec4, s1: float, s2: float, kappa: float, bound: float):
+    """patch_ellipsoid_solve's unrelaxed root, its shift and mode, and the reduction it ran, for the adjoint."""
+    if bound <= 0.0 or kappa <= 0.0:
+        return wp.vec3(0.0), 0.0, _ELLIPSOID_ZERO, wp.vec2(1.0, 0.0), wp.identity(3, dtype=float), 1.0, wp.vec3(0.0)
+    y, nu, slides, e, shifted, scale, y_old = patch_ellipsoid_root(A, r, x, s1, s2, kappa, bound)
+    mode = _ELLIPSOID_STICK
+    if slides:
+        mode = _ELLIPSOID_SLIDE
+    return y, nu, mode, e, shifted, scale, y_old
+
+
+@wp.func
+def _patch_ellipsoid(
+    A: wp.mat44, r: wp.vec4, x: wp.vec4, s1: float, s2: float, kappa: float, bound: float, omega: float
+) -> wp.vec4:
+    """patch_ellipsoid_solve, differentiated by the closed-form adjoint below."""
+    return patch_ellipsoid_solve(A, r, x, s1, s2, kappa, bound, omega)
+
+
+@wp.func_grad(_patch_ellipsoid)
+def _adj_patch_ellipsoid(
+    A: wp.mat44,
+    r: wp.vec4,
+    x: wp.vec4,
+    s1: float,
+    s2: float,
+    kappa: float,
+    bound: float,
+    omega: float,
+    adj_ret: wp.vec4,
+):
+    """Derivative of the patch map with the shares and ``kappa`` held; the twist axis follows the operator.
+
+    Sticking differentiates ``S^-1 c``; sliding the computed root of ``(S + nu I) y = c``, ``|y| = bound``, with
+    ``S`` the scaled reduced operator and ``c = S y_old - r_y / scale``.
+    """
+    y, nu, mode, e, shifted, scale, y_old = _patch_ellipsoid_parts(A, r, x, s1, s2, kappa, bound)
+    if mode != _ELLIPSOID_ZERO:
+        q = 1.0 / kappa
+        # out = M Q(e) y_out with y_out the relaxed root, projected on the ball.
+        adj_y = wp.vec3(s1 * adj_ret[0] + s2 * adj_ret[2], s1 * adj_ret[1] + s2 * adj_ret[3], 0.0)
+        adj_g = wp.vec2(adj_ret[2] - adj_ret[0], adj_ret[3] - adj_ret[1])
+        adj_y[2] = q * wp.dot(e, adj_g)
+        y_relaxed = y_old + omega * (y - y_old)
+        y_out = y_relaxed
+        relaxed_norm = wp.length(y_relaxed)
+        if relaxed_norm > bound:
+            y_out = y_relaxed * (bound / relaxed_norm)
+        adj_e = (q * y_out[2]) * adj_g
+        adj_relaxed = adj_y
+        adj_bound = float(0.0)
+        if relaxed_norm > bound:
+            unit = y_relaxed / relaxed_norm
+            adj_bound += wp.dot(unit, adj_y)
+            adj_relaxed = (bound / relaxed_norm) * (adj_y - wp.dot(unit, adj_y) * unit)
+        adj_old = (1.0 - omega) * adj_relaxed
+        adj_root = omega * adj_relaxed
+        # (S + nu I) p + y s = adj_root, y^T p = 0; s = 0 while sticking.
+        K = shifted + nu * wp.identity(3, dtype=float)
+        K_inv = wp.inverse(K)
+        p = K_inv * adj_root
+        if mode == _ELLIPSOID_SLIDE:
+            v = K_inv * y
+            y_v = wp.dot(y, v)
+            if y_v > 0.0:
+                s = wp.dot(y, p) / y_v
+                p = p - s * v
+                adj_bound += s * bound
+        adj_c = p
+        adj_shifted = -wp.outer(p, y) + wp.outer(adj_c, y_old)
+        adj_old += wp.transpose(shifted) * adj_c
+        # Rebuild the reduction's intermediates.
+        M = wp.mat44(s1, 0.0, -1.0, 0.0, 0.0, s1, 0.0, -1.0, s2, 0.0, 1.0, 0.0, 0.0, s2, 0.0, 1.0)
+        Az = wp.transpose(M) * A * M
+        rz = wp.transpose(M) * r
+        Q = wp.matrix(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, q * e[0], 0.0, 0.0, q * e[1], shape=(4, 3), dtype=float)
+        Ay = wp.transpose(Q) * Az * Q
+        ry = wp.transpose(Q) * rz
+        adj_ry = -adj_c / scale
+        adj_scale = wp.dot(adj_c, ry) / (scale * scale)
+        adj_Ay = adj_shifted / scale
+        adj_scale -= wp.ddot(adj_shifted, Ay) / (scale * scale)
+        if scale == Ay[0, 0]:
+            adj_Ay[0, 0] = adj_Ay[0, 0] + adj_scale
+        elif scale == Ay[1, 1]:
+            adj_Ay[1, 1] = adj_Ay[1, 1] + adj_scale
+        elif scale == Ay[2, 2]:
+            adj_Ay[2, 2] = adj_Ay[2, 2] + adj_scale
+        adj_Az = Q * adj_Ay * wp.transpose(Q)
+        adj_Q = Az * Q * wp.transpose(adj_Ay) + wp.transpose(Az) * Q * adj_Ay + wp.outer(rz, adj_ry)
+        adj_rz = Q * adj_ry
+        adj_e[0] = adj_e[0] + q * adj_Q[2, 2]
+        adj_e[1] = adj_e[1] + q * adj_Q[3, 2]
+        # y_old = (x0 + x2, x1 + x3, kappa e.g), g = s1 x_2 - s2 x_1 per tangent.
+        g_old = wp.vec2(s1 * x[2] - s2 * x[0], s1 * x[3] - s2 * x[1])
+        adj_e += (kappa * adj_old[2]) * g_old
+        adj_gold = (kappa * adj_old[2]) * e
+        adj_x = wp.vec4(
+            adj_old[0] - s2 * adj_gold[0],
+            adj_old[1] - s2 * adj_gold[1],
+            adj_old[0] + s1 * adj_gold[0],
+            adj_old[1] + s1 * adj_gold[1],
+        )
+        # The twist axis e is the top eigenvector of the couple's 2x2 block: de = e_perp (e_perp^T dG e) / gap.
+        ga = Az[2, 2]
+        gc = Az[2, 3]
+        gd = Az[3, 3]
+        gap = wp.sqrt((ga - gd) * (ga - gd) + 4.0 * gc * gc)
+        if gap > 0.0:
+            perp = wp.vec2(-e[1], e[0])
+            h = wp.dot(adj_e, perp) / gap
+            adj_Az[2, 2] = adj_Az[2, 2] + h * perp[0] * e[0]
+            adj_Az[3, 3] = adj_Az[3, 3] + h * perp[1] * e[1]
+            adj_Az[2, 3] = adj_Az[2, 3] + h * (perp[0] * e[1] + perp[1] * e[0])
+        wp.adjoint[A] += M * adj_Az * wp.transpose(M)
+        wp.adjoint[r] += M * adj_rz
+        wp.adjoint[x] += adj_x
+        wp.adjoint[bound] += adj_bound
 
 
 @wp.kernel
@@ -9113,6 +9908,36 @@ def _patch_rings(
                 row = row_parent[world, row]
                 steps += 1
             ring[world, s] = label
+
+
+@wp.kernel(enable_backward=False)
+def _ellipsoid_partners(
+    row_count: wp.array[int],
+    row_type: wp.array2d[int],
+    row_parent: wp.array2d[int],
+    row_mu: wp.array2d[float],
+    # outputs
+    partner: wp.array2d[int],
+    ring: wp.array2d[int],
+):
+    """Mark each coupled patch's lower anchor with its partner's first tangent row (coupled_patch_partner).
+
+    The dense sweeps read the marks from the ring's friction rows, which carry no region label.
+    """
+    world = wp.tid()
+    m = row_count[world]
+    for i in range(m):
+        partner[world, i] = -1
+        if row_type[world, i] != PGS_CONSTRAINT_TYPE_CONTACT:
+            ring[world, i] = -1
+    for n in range(m):
+        if row_type[world, n] == PGS_CONSTRAINT_TYPE_CONTACT and n + 2 < m:
+            other = coupled_patch_partner(row_parent, row_mu, world, n)
+            if other > n and other + 2 < m:
+                partner[world, n + 1] = other + 1
+                partner[world, other + 1] = -2
+                ring[world, n + 1] = other + 1
+                ring[world, other + 1] = -2
 
 
 @wp.func
