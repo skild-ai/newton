@@ -268,6 +268,7 @@ from .kernels import (
     compute_propagation_body_split_weight,
     compute_propagation_cache_world_flag,
     compute_propagation_effective_mass_and_rhs,
+    compute_propagation_effective_mass_and_rhs_dense,
     compute_propagation_tree_body_response_for_size,
     compute_propagation_velocity_rhs,
     compute_spatial_inertia,
@@ -419,6 +420,26 @@ from .sparse_mass_matrix import (
 )
 from .sparse_pgs import _get_pgs_solve_sparse_kernel
 from .step_history import StepHistory
+from .tendon import (
+    TENDON_ROW_FRICTION,
+    TendonPlan,
+    accumulate_tendon_mass_terms_for_size,
+    allocate_tendon_free_root_velocity_limit_slots,
+    allocate_tendon_slots,
+    apply_tendon_mass_inverse_for_size,
+    apply_tendon_mass_terms_for_size,
+    clear_tendon_armature_history,
+    compute_tendon_link_response_for_size,
+    gate_fixed_tendon_limit_rows,
+    gate_tendon_limit_rows,
+    gather_tendon_forces,
+    invert_tendon_mass_factor_for_size,
+    model_declares_tendons,
+    populate_tendon_free_root_velocity_limit_rows_for_size,
+    populate_tendon_rows_for_size,
+    project_tendon_link_impulses_for_size,
+    spatial_tendon_body_mask,
+)
 
 if TYPE_CHECKING:
     from ...sim.collide import CollisionPipeline
@@ -1407,7 +1428,7 @@ def _warn_constraint_row_overflow(
         if deterministic != 0:
             wp.printf(
                 "Warning: Steel dense constraint-row overflow in world %d: requested %d rows, limit %d; "
-                "dropped %d contact, friction, mimic or connect rows. Increase articulation_constraint_max. "
+                "dropped %d contact, friction, mimic, connect or tendon rows. Increase articulation_constraint_max. "
                 "Deterministic mode: each world keeps the rows of its earliest contacts in contact-buffer order. "
                 "While its contacts and joint rows are unchanged it drops the same contacts every step; "
                 "otherwise it drops the tail of the new contact order.\n",
@@ -1419,7 +1440,7 @@ def _warn_constraint_row_overflow(
         else:
             wp.printf(
                 "Warning: Steel dense constraint-row overflow in world %d: requested %d rows, limit %d; "
-                "dropped %d contact, friction, mimic or connect rows. Increase articulation_constraint_max.\n",
+                "dropped %d contact, friction, mimic, connect or tendon rows. Increase articulation_constraint_max.\n",
                 world,
                 dense_requested,
                 dense_capacity,
@@ -1497,6 +1518,9 @@ class _SteelModelPlan:
     response_dof_count: np.ndarray
     articulation_joint_end: np.ndarray
     loop_joint_articulation: np.ndarray
+    tendon_free_root_articulation: np.ndarray
+    """Single-joint FREE root articulations kept off the free-rigid path because an enforced spatial tendon moves
+    their body (see :func:`~.tendon.spatial_tendon_body_mask`); their velocity limits are dense rows."""
     world_count: int
 
     @classmethod
@@ -1516,6 +1540,7 @@ class _SteelModelPlan:
         articulation_world = np.zeros(articulation_count, dtype=np.int32)
         is_free_rigid = np.zeros(articulation_count, dtype=np.int32)
         free_rigid_body_indices = np.zeros(0, dtype=np.int32)
+        tendon_free_root = np.zeros(0, dtype=np.int64)
 
         model_articulation_world = np.zeros(articulation_count, dtype=np.int32)
         if articulation_count:
@@ -1567,7 +1592,13 @@ class _SteelModelPlan:
             articulation_dof_count[:] = joint_qd_start[tree_ends] - joint_qd_start[first_joints]
             single = np.flatnonzero(tree_count == 1)
             single_joint = first_joints[single]
-            free_rigid = single[(joint_type[single_joint] == int(JointType.FREE)) & (joint_parent[single_joint] == -1)]
+            free_root = single[(joint_type[single_joint] == int(JointType.FREE)) & (joint_parent[single_joint] == -1)]
+            # A tendon's mass terms enter the articulation's mass matrix, which free rigid bodies bypass, so a free
+            # body moved by an enforced spatial tendon stays on the articulation path.
+            tendon_body = spatial_tendon_body_mask(model, body_articulation, articulation_dof_count)
+            tendon_carrier = tendon_body[joint_child[first_joints[free_root]]]
+            free_rigid = free_root[~tendon_carrier]
+            tendon_free_root = free_root[tendon_carrier]
             if dense_response:
                 # A provider can change every entry of L, including coupling
                 # between rotation and translation of a single free root.
@@ -1599,6 +1630,10 @@ class _SteelModelPlan:
         free_bodies = np.asarray(free_rigid_body_indices, dtype=np.int32)
         response_free_rigid_body_indices = free_bodies[prescribed[free_articulations] == 0]
         world_count = max(int(model.world_count), 1)
+        tendon_free_root_articulation = np.asarray(tendon_free_root, dtype=np.int32)
+        tendon_free_root_articulation = tendon_free_root_articulation[
+            response_dof_count[tendon_free_root_articulation] > 0
+        ]
 
         arrays = (
             articulation_dof_count,
@@ -1610,6 +1645,7 @@ class _SteelModelPlan:
             response_dof_count,
             articulation_joint_end,
             loop_joint_articulation,
+            tendon_free_root_articulation,
         )
         for array in arrays:
             array.setflags(write=False)
@@ -2939,6 +2975,8 @@ class SolverSteel(SolverBase, CouplingInterface):
     velocity_limit_activation_fraction = _ConstructionOption()
     velocity_limit_mode = _ConstructionOption()
     enable_joint_friction = _ConstructionOption()
+    tendon_passive_mode = _ConstructionOption()
+    tendon_limit_activation_gap = _ConstructionOption()
     articulation_constraint_max = _ConstructionOption()
     free_body_constraint_max = _ConstructionOption()
     propagation_constraint_max = _ConstructionOption()
@@ -3277,6 +3315,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         velocity_limit_activation_fraction: float = 0.0,
         velocity_limit_mode: Literal["releasable", "stateless"] = "releasable",
         enable_joint_friction: bool | None = None,
+        tendon_passive_mode: Literal["implicit_damping", "implicit"] = "implicit_damping",
+        tendon_limit_activation_gap: float | None = None,
         articulation_constraint_max: int | None = None,
         free_body_constraint_max: int | None = None,
         propagation_constraint_max: int | None = None,
@@ -3539,6 +3579,38 @@ class SolverSteel(SolverBase, CouplingInterface):
 
                     ``enable_joint_friction`` and its supported combinations may change without
                     the normal deprecation period.
+            tendon_passive_mode: How the spring-dampers of MuJoCo-style tendons
+                (``mujoco:tendon_stiffness``, ``mujoco:tendon_damping``) are integrated. Both modes fold
+                them into the mass matrix along the tendon Jacobian ``J``, as Steel does for joint drives:
+                the damping is implicit (``dt b J^T J``). ``"implicit"`` makes the stiffness implicit too
+                (``dt^2 k J^T J``), which stays stable for stiff tendons; ``"implicit_damping"`` (the
+                default) keeps the spring force explicit, the scheme of MuJoCo's ``implicitfast``
+                integrator. Tendon actuators are always folded in like joint drives, with their force
+                range applied as an effort limit. Tendon range limits and friction loss are dense rows.
+                Contacts see these mass terms under either ``articulated_contact_response``.
+
+                .. experimental::
+
+                    ``tendon_passive_mode`` and Steel's MuJoCo-style tendon support may change without
+                    the normal deprecation period.
+            tendon_limit_activation_gap: Distance from a tendon range bound [m or rad, the tendon
+                length's unit] at which its limit row is created, the tendon counterpart of
+                ``joint_limit_activation_gap``. ``inf`` creates both limit rows of every limited tendon
+                each step; a smaller gap creates a bound's row only when ``L <= lower + gap`` or
+                ``L >= upper - gap``. ``None`` (the default) uses a speed-aware gap of
+                ``0.05 + 2 * dt * |dL/dt|`` per tendon, with the rate taken at the joints' unconstrained
+                end-of-step velocity, and ``inf`` for tendons that move a joint coupled by mimic or
+                loop-closure rows (see ``joint_limit_activation_gap``) or, with ``drive_mode="rows"``,
+                for every tendon. Limit rows are speculative, so a skipped row is a no-op unless
+                impulses inside the solve (contacts, other tendons' limit rows, mimic or loop rows)
+                move the tendon toward the bound by more than the gap in one step; it then overshoots
+                for that step and is corrected the next. A gated tendon whose range is wider than twice
+                its gap reserves one limit row instead of two and keeps only the bound nearer its
+                predicted length, which saves dense-row memory. Friction-loss rows are always created.
+
+                .. experimental::
+
+                    ``tendon_limit_activation_gap`` may change without the normal deprecation period.
             articulation_constraint_max: Capacity of rows involving articulated bodies (mimic and
                 connect rows, contacts, enabled joint limits, joint velocity limits, joint friction
                 and, with ``drive_mode="rows"``, joint drives) per world. Rows beyond it are
@@ -3560,7 +3632,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 the resolved capacity. An explicit value is used as given. On CUDA the matrix-free
                 sweep keeps these rows and the world's response DOFs (six per free body) in 48 KiB
                 of shared memory, about 12,000 together; a larger shape raises :class:`ValueError`
-                unless ``iterations`` and ``velocity_iterations`` are both 0.
+                unless ``iterations`` and ``velocity_iterations`` are both 0. The limit and
+                friction-loss rows of MuJoCo-style tendons are reserved on top of this capacity; the
+                ``articulation`` counts of :meth:`constraint_row_watermarks` include them, so subtract
+                the tendon rows when sizing this option from a watermark.
             free_body_constraint_max: Capacity of free-body rows per world: free-body contact rows
                 and free-body velocity-limit rows. Under the ``"propagation"`` response free-body
                 contacts use the propagation rows, so it sizes only the velocity-limit rows, and the solver
@@ -4103,6 +4178,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 velocity-limit rows dense, and contacts between two links of the same
                 articulation dense as ``propagation_same_articulation_rows`` describes. The
                 tree factorization is rebuilt every step, independently of
+                ``update_mass_matrix_interval``. Articulations with tendon mass terms (armature,
+                stiffness, damping or tendon actuators) keep their propagation rows, but those
+                terms couple DOFs across the tree, so their link impulses are applied with ``H^-1``
+                of the dense mass matrix instead of the tree pass and each row's response is
+                scaled to the link's dense-matrix response; that inverse follows
                 ``update_mass_matrix_interval``.
 
                 Both responses solve a grasp (a gripper's contacts on what it holds, such as jaws on a
@@ -4139,7 +4219,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 to articulation groups with 0- or 1-DOF joints (optionally under a free root);
                 other groups, and worlds with more cache-eligible active bodies than
                 ``propagation_cached_response_body_max``, keep the tree walk, selected per
-                world on the device. Which is faster depends on the model.
+                world on the device. Articulations with tendon mass terms are not cached. Which is
+                faster depends on the model.
             propagation_cached_response_body_max: Capacity of the cached responses in
                 contact-active bodies of cache-eligible articulations per world; free bodies
                 do not count. At least 1.
@@ -4228,6 +4309,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 contact set. ``GPU_TO_GPU`` is not supported: passing it raises :class:`ValueError`, and an
                 inherited one emits a :class:`~newton.NewtonWarning` and runs ``RUN_TO_RUN``.
                 :attr:`deterministic` reports the mode that runs, after any fallback.
+                The mass-matrix terms and joint forces of an articulation's tendons are added in a fixed
+                order, in a second launch with one thread per mass-matrix row; its cost grows with the
+                number of tendons that share a DOF.
                 ``BODY_PARENT_F`` is covered too: on articulated models it sums each body's contact and
                 loop-closure wrenches in contact and closure order, which takes a per-step sort of the contact
                 and closure sides by body and 80 more bytes per contact slot.
@@ -4434,9 +4518,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 steps a 187-DOF cable in 1.4 ms per frame instead of 37 ms and a 360-DOF Hoberman flower in
                 2.4 ms instead of 199 ms; on a 37-DOF cable the two are within 4%, and on small mechanisms in
                 large batches the dense factor can be faster. Measure the full step before switching.
-                Articulation groups that hold a free rigid body or use the diagonal or sparse mass matrix keep
-                the dense factor, and ``"articulated_body"`` turns off the automatic choice of sparse mass
-                matrices. It requires every tree joint to follow its parent joint in index order and raises
+                Articulation groups that hold a free rigid body, carry tendon mass terms (MuJoCo-style tendon
+                armature, spring-dampers or actuators) or use the diagonal or sparse mass matrix keep the dense
+                factor; a notification that adds tendon mass terms to a group on the articulated-body solve
+                raises :class:`NotImplementedError`. ``"articulated_body"`` turns off the automatic choice of
+                sparse mass matrices. It requires every tree joint to follow its parent joint in index order and raises
                 :class:`NotImplementedError` otherwise. With ``parallel_tree=True`` its factor and solve
                 traverse independent branches in parallel. Construction-only.
             parallel_tree_ab_factor_max_articulations: With ``mass_solve="articulated_body"`` and
@@ -4464,8 +4550,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 (a free rigid body counts as six). Contacts, joint limits and mimic rows need
                 ``closure_direct_contacts`` (or ``closure_direct_mimic="factor"``); free rigid bodies, contact
                 warm start, PGS drive rows, distance limits and ``velocity_iterations`` need
-                ``closure_direct_contacts="sweep"``; rod joints, bilateral pre-elimination and
-                ``articulated_contact_response="propagation"`` are unsupported. Unsupported combinations raise
+                ``closure_direct_contacts="sweep"``, as do MuJoCo-style tendon limit and friction-loss rows on the
+                mechanism; rod joints, bilateral pre-elimination, ``articulated_contact_response="propagation"``
+                and tendon mass terms (armature, spring-dampers, actuators) on the mechanism, which the factor's
+                own mass matrix leaves out, are unsupported. Unsupported combinations raise
                 :class:`NotImplementedError` at construction, or at the first step for contacts without
                 ``closure_direct_contacts``. Construction-only.
             closure_direct_eps: Compliance of the closure rows in the sparse direct solve, relative to each
@@ -4825,6 +4913,22 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Compile-time switch of every sweep that visits velocity-limit rows.
         self._stateless_velocity_limits = velocity_limit_mode == "stateless"
         self._enable_joint_friction = bool(enable_joint_friction)
+        if tendon_passive_mode not in ("implicit_damping", "implicit"):
+            raise ValueError(
+                f"tendon_passive_mode must be 'implicit_damping' or 'implicit', got {tendon_passive_mode!r}"
+            )
+        self._tendon_passive_mode = tendon_passive_mode
+        if tendon_limit_activation_gap is None:
+            self._tendon_limit_activation_gap = None
+            rows = drive_mode == "rows"
+            self._tendon_limit_gap_base = float("inf") if rows else _AUTO_JOINT_LIMIT_ACTIVATION_GAP
+            self._tendon_limit_activation_speed_scale = 0.0 if rows else _AUTO_JOINT_LIMIT_ACTIVATION_SPEED_SCALE
+        else:
+            self._tendon_limit_activation_gap = float(tendon_limit_activation_gap)
+            if np.isnan(self._tendon_limit_activation_gap) or self._tendon_limit_activation_gap < 0.0:
+                raise ValueError("tendon_limit_activation_gap must be None, non-negative or inf")
+            self._tendon_limit_gap_base = self._tendon_limit_activation_gap
+            self._tendon_limit_activation_speed_scale = 0.0
         self._velocity_limit_activation_fraction = float(velocity_limit_activation_fraction)
         frac = self._velocity_limit_activation_fraction
         if np.isnan(frac) or not (0.0 <= frac <= 1.0 or frac == np.inf):
@@ -5444,6 +5548,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                     ),
                     "loop-closing rods",
                 ),
+                # A provider may replace the factor that holds the tendon mass terms.
+                (model_declares_tendons(model), "MuJoCo tendons"),
             ):
                 if condition:
                     raise ValueError(f"response_provider is incompatible with {option}")
@@ -5574,6 +5680,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._build_connect_plan(model)
         if self._local_d6_child_trees and self._local_joints is None:
             raise ValueError("local_d6_child_trees requires standalone joints and local_d6 enabled")
+        self._build_tendon_plan(model)
+        if self._local_joints is not None and self._tendon_count:
+            raise ValueError("local_d6 is incompatible with MuJoCo tendons")
         # Root-relative body positions for the loop-closure geometry (see _launch_body_relative_poses).
         self._body_rel_t = None
         self._articulation_ref_t = None
@@ -5682,7 +5791,17 @@ class SolverSteel(SolverBase, CouplingInterface):
             world_dofs=0,
             free_body_rows=self._mf_row_capacity if self._mf_rows_possible else 1,
         )
-        self._articulation_constraint_max = self._requested_dense_max_constraints
+        # Tendon rows are reserved on top of the requested budget: they are allocated before contacts, so
+        # sharing it would starve the contacts, and a tendon that does not fit is dropped whole.
+        self._articulation_constraint_max = self._requested_dense_max_constraints + self._tendon_dense_rows_per_world()
+        # Friction-loss rows share the joint-friction row type, which widens the packed row metadata.
+        type_bits = _dense_meta_type_bits(self._dense_joint_friction_rows or bool(self._articulated_rolling))
+        max_parent = ((2**31 - 1) >> type_bits) - 1
+        if self._articulation_constraint_max - 1 > max_parent:
+            raise ValueError(
+                f"articulation_constraint_max plus the {self._tendon_dense_rows_per_world()} tendon rows per world "
+                f"must be at most {max_parent + 1}"
+            )
         self._setup_diagonal_mass(model)
         self._setup_sparse_diagonal(model)
         self._setup_sparse_mass_matrix(model)
@@ -5925,6 +6044,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 raise NotImplementedError("closure_direct_factor='sparse' requires a CUDA device")
             self._check_ds_sweep_support()
             self._closure_direct_sparse = closure_direct_sparse.DirectSparseBuffers(self)
+            self._check_ds_tendon_support()
             buf = self._closure_direct_sparse
             self._ds_joint_rows = bool(
                 (self._enable_joint_limits and self._joint_limit_sizes) or (buf.n_mimic and not buf.mimic_factor)
@@ -5959,6 +6079,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     "distance limits"
                 )
             self._closure_direct_sparse = closure_direct_sparse.DirectSparseBuffers(self)
+            self._check_ds_tendon_support()
             buf = self._closure_direct_sparse
             self._ds_joint_rows = bool(
                 (self._enable_joint_limits and self._joint_limit_sizes) or (buf.n_mimic and not buf.mimic_factor)
@@ -6817,6 +6938,22 @@ class SolverSteel(SolverBase, CouplingInterface):
         :class:`NotImplementedError`. Capacity status in
         :attr:`constraint_overflow` is not cleared, see :meth:`reset`.
 
+        Tendon and actuator changes re-derive the MuJoCo-style tendon tables: which tendons have mass
+        terms, the spring rest bands, the ``dampratio`` gains and the control and force-limit flags, and
+        request a mass-matrix refresh. Joint DOF and reference-pose changes re-read the joint references in
+        fixed tendon lengths and resolve automatic ``springlength`` rest lengths again. Joint, joint DOF, DOF
+        inertial, reference-pose and body inertial changes resolve the ``dampratio`` gains of tendon position
+        actuators again, from the new reflected inertia. A friction-loss row or mass term once present keeps its
+        slot when its value returns to zero. A tendon or actuator change that would add or remove tendon rows (a
+        limit switched on or off, friction loss on a tendon without a friction row), or add tendon mass terms to
+        an articulation size whose mass matrix is diagonal, sparse-factored, solved by articulated-body passes or
+        replaced by the sparse direct closure factor, raises :class:`NotImplementedError`; reconstruct the solver
+        instead. Tendon and actuator notifications, and the ``springlength`` and ``dampratio`` refreshes above,
+        read the model on the host: under CUDA graph capture they raise :class:`RuntimeError` before changing
+        anything, so issue them outside capture and capture again afterwards. A graph captured while a tendon
+        stiffness, damping, armature or actuator was zero replays without that term, so switching one on from
+        zero also needs a new capture; changes between nonzero values reach a captured graph.
+
         With ``nesterov_momentum``, an eager joint, joint DOF, DOF inertial, body, body inertial or constraint
         notification compares the mimic row coupling's inputs that those flags cover on the device, in every world
         whatever ``world_mask`` selects, and recounts on the host only the articulations whose inputs changed; a
@@ -6836,9 +6973,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         the model arrays are edited in place. A captured
         notification reads the arrays it was captured with; after replacing a model array,
         notify eagerly or recapture. Body notifications read ``body_flags`` on the host.
-        The positive-restitution check of sparse mass factors (with restitution
-        enabled) also reads model data on the host, so issue those
-        notifications outside CUDA graph capture.
+        The positive-restitution check of sparse mass factors (with restitution enabled), the
+        ``dampratio`` gains of tendon position actuators and the automatic spring lengths of tendons
+        with stiffness also read model data on the host, so issue those notifications outside CUDA
+        graph capture.
 
         With ``enable_joint_friction``, an eager joint DOF or DOF force notification also reads
         :attr:`~newton.Model.joint_friction` and ``steel:joint_friction_load_coefficient`` on the host and
@@ -6879,6 +7017,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             | ModelFlags.CONSTRAINT_PROPERTIES
         )
         capturing = self.model.device.is_capturing
+        if capturing:
+            self._check_tendon_notification_capturable(flags)
         if self._differentiable_step is not None and flags & ModelFlags.SHAPE_PROPERTIES:
             if capturing:
                 # The checks below read the model on the host, which a replay would skip.
@@ -6898,9 +7038,15 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._check_mimic_coupling_sources()
         if (
             flags & ModelFlags.BODY_PROPERTIES
-            and not self._has_rigid_body_velocity_limits
             and not np.isinf(self._velocity_limit_activation_fraction)
-            and self._free_rigid_bodies_have_velocity_limits()
+            and (
+                (not self._has_rigid_body_velocity_limits and self._free_rigid_bodies_have_velocity_limits())
+                or (
+                    not self._has_tendon_free_root_velocity_limits
+                    and self._tendon_free_root_count
+                    and self._bodies_have_velocity_limits(self._tendon_free_root_bodies.numpy())
+                )
+            )
         ):
             raise ValueError(_RIGID_BODY_VLIM_RECONSTRUCT_ERROR)
         if flags & ModelFlags.CONSTRAINT_PROPERTIES:
@@ -6937,6 +7083,22 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._mass_update_requested.fill_(1)
         if flags & (ModelFlags.JOINT_DOF_PROPERTIES | ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES):
             self._refresh_passive_spring_rest_q()
+            # Fixed tendon lengths add sum(c * ref) for the joint references (mujoco:dof_ref), and the rest length of
+            # a tendon spring with an automatic springlength is taken at the joints' rest pose (joint_rest_q).
+            self._tendon.refresh_length_offset(self.model)
+            if self._tendon.auto_spring:
+                self._tendon.resolve_spring_lengths(self.model)
+        if flags & (ModelFlags.TENDON_PROPERTIES | ModelFlags.ACTUATOR_PROPERTIES):
+            self._refresh_tendon_plan()
+        elif flags & (
+            ModelFlags.JOINT_PROPERTIES
+            | dof_inertial
+            | ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES
+            | ModelFlags.BODY_INERTIAL_PROPERTIES
+        ):
+            # A dampratio gain follows the tendon's reflected inertia at the reference pose.
+            if self._tendon.refresh_dampratio(self.model):
+                self._mass_update_requested.fill_(1)
         if flags & ModelFlags.SHAPE_PROPERTIES:
             self._refresh_shape_materials()
         if flags & ModelFlags.JOINT_PROPERTIES:
@@ -7239,8 +7401,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         With ``reuse_kinematics`` on, the solver keeps the kinematics and inverse-dynamics terms it
         formed when publishing a step, for the next step's input state. Overwriting or replacing
         that state's ``joint_q``, ``joint_qd`` or ``body_q`` makes them stale; call this so the next
-        step re-derives them for the selected worlds. :meth:`reset` does the same for its worlds
-        beside its other clears. Without the carry this is a no-op.
+        step re-derives them for the selected worlds. It also restarts the ``dJ/dt`` history of their
+        spatial-tendon armature, which a teleport would otherwise turn into an impulse. :meth:`reset`
+        does the same for its worlds beside its other clears.
 
         Args:
             state: The state the next step reads, whose joint or body arrays were written.
@@ -7253,6 +7416,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._vmm_closed:
             raise RuntimeError("Cannot notify a closed SolverSteel.")
         world_mask = self._normalize_reset_world_mask(world_mask)
+        self._clear_tendon_armature_history(world_mask)
         if not self._reuse_kinematics_enabled:
             return
         if world_mask is None:
@@ -7346,7 +7510,8 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         The simulation state is not modified. For the selected worlds this clears the
         capacity status in :attr:`constraint_overflow`, discards the warm-start impulses
-        and the friction-patch anchors, requests a mass-matrix refresh on the next step and,
+        and the friction-patch anchors, requests a mass-matrix refresh on the next step, restarts
+        the ``dJ/dt`` history of spatial-tendon armature and,
         with ``reuse_kinematics`` on, drops their carried kinematics, so a teleported
         articulation does not reuse a stale factorization, anchor or pose;
         other worlds keep their refresh cadence and history. An anchor between bodies of
@@ -7407,6 +7572,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._device_torsion.clear_status()
         self._unnotified_rigid_body_velocity_limit.zero_()
         world_mask = self._normalize_reset_world_mask(world_mask)
+        self._clear_tendon_armature_history(world_mask)
         if self._rod_material is not None:
             self._rod_material.reset(self.model, world_mask)
         if self._connect_count and self._articulated_contact_response != "immediate":
@@ -7659,7 +7825,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         iteration_restart: bool = False,
         dt: float = 0.0,
     ) -> None:
-        """Schedule a save or rewind of friction-patch and rod-material history for the next step.
+        """Schedule a save or rewind of the friction-patch, rod and tendon-armature history for the next step.
 
         A kinematic write (joint or body state flags) also drops the carried kinematics of every
         articulation with ``reuse_kinematics`` on. When the coupler may restart a step, the next step
@@ -7680,7 +7846,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._fk_id_valid.zero_()
         if not self._coupling_iteration_restarts:
             return
-        if not self._friction_anchors_enabled and not (self._rod_material and self._rod_material.has_history):
+        tendon_history = getattr(self._tendon, "mass_J_prev_dt", None) is not None
+        rod_history = self._rod_material is not None and self._rod_material.has_history
+        if not (self._friction_anchors_enabled or rod_history or tendon_history):
             return
         # step() runs both, so a graph captured from the coupled step records them; a reset cancels both.
         if iteration_restart:
@@ -7707,6 +7875,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if enabled:
             # Reserve outside graph capture; the coupled step saves the history, possibly while capturing.
             self._friction_patches.reserve_history_snapshot()
+            self._tendon.reserve_history_snapshot()
             if self._rod_material is not None:
                 self._rod_material.reserve_history_snapshot()
 
@@ -8782,6 +8951,299 @@ class SolverSteel(SolverBase, CouplingInterface):
                     weight[factored] = np.rint(np.minimum(cosine, 1.0) * MIMIC_COUPLING_SCALE)
                 yield members[batch], weight
 
+    def _build_tendon_plan(self, model) -> None:
+        """Build the static tables of the MuJoCo-style tendons (see :mod:`.tendon`).
+
+        Tendons come from the ``mujoco:tendon_*`` custom attributes. Their limit and friction-loss rows follow
+        the connect rows; their armature, spring-dampers and actuators are mass-matrix terms. Lengths and
+        Jacobians are rebuilt every step.
+        """
+        self._tendon = self._new_tendon_plan(model)
+        self._tendon_count = self._tendon.count
+        # Fast paths that exclude tendons stay off while any tendon exists, so a notify can switch its terms on.
+        tendon_type = getattr(getattr(model, "mujoco", None), "tendon_type", None)
+        self._model_has_tendons = tendon_type is not None and tendon_type.shape[0] > 0
+        if model.tendon_count:
+            warnings.warn(
+                f"SolverSteel: the model's {model.tendon_count} routed tendons (ModelBuilder.add_tendon) are not "
+                "simulated; Steel supports MuJoCo-style tendons from the mujoco:tendon_* attributes only.",
+                NewtonWarning,
+                stacklevel=4,
+            )
+        self._tendon_mass_sizes = frozenset(self._tendon.mass_sizes)
+        # Tendon friction loss uses the joint-friction row type and its box projection.
+        self._dense_joint_friction_rows = bool(self._joint_friction_warp_kernels) or self._tendon.has_friction_rows
+
+    def _new_tendon_plan(self, model, keep: TendonPlan | None = None) -> TendonPlan:
+        """Build a tendon plan from the model's current attributes, with its rest values and limit gate resolved.
+
+        ``keep`` is the plan being replaced; its friction-loss rows and mass terms carry over (see
+        :meth:`TendonPlan.build`).
+        """
+        plan = TendonPlan.build(
+            model,
+            body_to_articulation=(
+                self._body_to_articulation.numpy() if self._body_to_articulation is not None else None
+            ),
+            art_to_world=self._model_plan.articulation_world,
+            response_dof_count=self._model_plan.response_dof_count,
+            keep=keep,
+        )
+        plan.resolve_spring_lengths(model)
+        plan.resolve_dampratio(model)
+        if self._ordered_rows:
+            plan.build_mass_order(model)
+        if plan.has_rows:
+            gap = np.full(plan.count, self._tendon_limit_gap_base, dtype=np.float64)
+            if self._tendon_limit_activation_speed_scale > 0.0:
+                coupled = self._closure_coupled_joints(model)
+                if coupled:
+                    for k in np.flatnonzero(plan.limited_np()):
+                        if not coupled.isdisjoint(plan.touched_joints(model, int(k))):
+                            gap[k] = np.inf
+            plan.configure_limit_gate(gap, model.device)
+        return plan
+
+    def _check_tendon_notification_capturable(self, flags: ModelFlags | int) -> None:
+        """Raise before a notification under CUDA graph capture would re-derive tendon tables on the host.
+
+        Tendon and actuator notifications rebuild the tables; joint DOF and reference-pose notifications resolve the
+        rest length of a tendon spring with an automatic ``springlength`` again, and inertia notifications the
+        ``dampratio`` gains of tendon position actuators. All of these read the model on the host, which a capture
+        cannot record.
+        """
+        tendon = self._tendon
+        if not self._model_has_tendons:
+            return
+        dof_inertial = ModelFlags.JOINT_DOF_PROPERTIES | ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES
+        reason = None
+        if flags & (ModelFlags.TENDON_PROPERTIES | ModelFlags.ACTUATOR_PROPERTIES):
+            reason = "tendon and actuator notifications rebuild the tendon tables on the host"
+        elif flags & (ModelFlags.JOINT_DOF_PROPERTIES | ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES) and (
+            tendon.auto_spring
+        ):
+            reason = (
+                f"the spring of tendon '{tendon.first_auto_spring_label}' has an automatic springlength, whose rest "
+                "length joint DOF and reference-pose notifications resolve again on the host; give it an explicit "
+                "springlength to notify under capture"
+            )
+        elif (
+            flags
+            & (
+                ModelFlags.JOINT_PROPERTIES
+                | dof_inertial
+                | ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES
+                | ModelFlags.BODY_INERTIAL_PROPERTIES
+            )
+            and tendon.biasprm is not None
+        ):
+            reason = "the dampratio gains of tendon position actuators are resolved again on the host"
+        if reason is not None:
+            raise RuntimeError(
+                f"SolverSteel.notify_model_changed() must run outside CUDA graph capture for these flags: {reason}. "
+                "Notify before capturing, then capture again."
+            )
+
+    def _refresh_tendon_plan(self) -> None:
+        """Re-read the tendon and tendon-actuator properties after a ``TENDON_PROPERTIES`` or ``ACTUATOR_PROPERTIES``
+        notification.
+
+        Values the kernels read every step (gains, ranges, stiffness, damping, armature, friction loss) need no
+        refresh; this rebuilds what construction derives from them: which tendons have mass terms, the spring
+        rest bands, the resolved ``dampratio`` gains, the control and force-limit flags and the joint-reference
+        offsets. A friction-loss row or mass term once present keeps its slot when its value returns to zero.
+
+        New tendon mass terms on an articulation size without them move that size onto the unfused CRBA path
+        the tendon kernels add to (:meth:`_add_tendon_mass_sizes`). Edits that change the tendon rows (a limit
+        switched on or off, friction loss on a tendon without a friction row, a limit range narrowed or widened
+        across twice its activation gap, which changes the rows it reserves), or that add mass terms to a size
+        whose mass matrix is diagonal or sparse-factored, raise :class:`NotImplementedError`; reconstruct the
+        solver for those.
+        """
+        model = self.model
+        old = self._tendon
+        with warnings.catch_warnings():
+            # Construction already reported the tendons and actuators this solver ignores.
+            warnings.simplefilter("ignore", NewtonWarning)
+            new = self._new_tendon_plan(model, keep=old if old.count else None)
+        if not old.count and not new.count:
+            return
+        changed = []
+        if old.has_rows != new.has_rows or (new.has_rows and not np.array_equal(new.flags_np, old.flags_np)):
+            changed.append("which tendons have limit or friction-loss rows")
+        elif new.has_rows and not np.array_equal(new.reserve_np, old.reserve_np):
+            # A gated tendon reserves one limit row while its range is wider than twice its activation gap, two
+            # otherwise, so a range edit across that width changes the reserved row capacity.
+            changed.append(
+                "how many limit rows a tendon reserves (its range crossed twice tendon_limit_activation_gap)"
+            )
+        added_sizes = frozenset(new.mass_sizes) - self._tendon_mass_sizes
+        if not self._can_add_tendon_mass_sizes(added_sizes, first_tendons=not old.count):
+            changed.append(
+                "mass terms on articulations whose mass matrix is diagonal, sparse, solved by articulated-body passes "
+                "or replaced by the sparse direct closure factor"
+            )
+        if changed:
+            raise NotImplementedError(
+                f"SolverSteel: this tendon or actuator change alters {', '.join(changed)}; reconstruct the solver."
+            )
+        # Keep the spatial-armature history when the scratch layout is unchanged.
+        old_index = getattr(old, "mass_scratch_index", None)
+        new_index = getattr(new, "mass_scratch_index", None)
+        if (
+            old_index is not None
+            and new_index is not None
+            and np.array_equal(old_index.numpy(), new_index.numpy())
+            and old.mass_J_prev.shape == new.mass_J_prev.shape
+        ):
+            wp.copy(new.mass_J_prev, old.mass_J_prev)
+            wp.copy(new.mass_J_prev_dt, old.mass_J_prev_dt)
+        if getattr(old, "_history_snapshot", None) is not None:
+            new.reserve_history_snapshot()
+        if (
+            new.has_rows
+            and self._tendon_world_index is not None
+            and not np.array_equal(new.art_np >= 0, old.art_np >= 0)
+        ):
+            # Ordered row reservations walk each world's enforced tendons.
+            self._tendon_world_index = WorldRowSchedule(
+                np.where(new.art_np >= 0, new.world_np, -1), world_count=self._world_count, device=model.device
+            )
+        self._tendon = new
+        self._tendon_count = new.count
+        if added_sizes:
+            self._add_tendon_mass_sizes(added_sizes)
+        if self._sleeping is not None and new.count:
+            self._sleeping.pin_articulations(new.art_np[new.art_np >= 0])
+        # Tendon armature, springs and actuator gains enter the factored mass matrix.
+        self._mass_update_requested.fill_(1)
+
+    def _can_add_tendon_mass_sizes(self, sizes: frozenset[int], *, first_tendons: bool) -> bool:
+        """Whether tendon mass terms can join ``sizes`` without reconstructing the solver.
+
+        A size qualifies when its mass matrix is assembled densely and factored by Cholesky: not structurally
+        diagonal, not sparse-factored and not the sparse-diagonal response. A model gaining its first enforced
+        tendons must also not run a fast path that construction enables only without tendons.
+        """
+        if first_tendons and (
+            self._sparse_mass_matrix_size is not None
+            or self._sparse_diagonal_contact_solve
+            or self._latency_fused
+            or self._skip_split_factor
+            or self._local_joints is not None
+        ):
+            return False
+        ds_size = self._closure_direct_sparse.size if self._closure_direct_sparse is not None else None
+        return not any(
+            size in self._diagonal_mass_sizes
+            or size == self._sparse_mass_matrix_size
+            or size == self._sparse_diagonal_response_size
+            or size in self._articulated_body_sizes
+            or size == ds_size
+            for size in sizes
+        )
+
+    def _add_tendon_mass_sizes(self, sizes: frozenset[int]) -> None:
+        """Let tendon mass terms enter the dense mass matrices of ``sizes``.
+
+        The tendon kernels add to ``H`` after CRBA, so a size whose CRBA was fused with its Cholesky factor
+        (which never stores ``H``) switches to the separate CRBA fill and factor kernels, as construction picks
+        for sizes with tendon mass terms; :meth:`_stage1_crba` then zeroes ``H`` before every fill.
+        """
+        self._tendon_mass_sizes = self._tendon_mass_sizes | sizes
+        if self._propagation_active:
+            self._allocate_tendon_dense_response(sizes)
+        device_arch = self.model.device.arch
+        for size in sizes:
+            if (
+                self._crba_cholesky_kernels_by_size[size] is None
+                and self._crba_cholesky_warp_kernels_by_size[size] is None
+            ):
+                continue
+            self._crba_cholesky_kernels_by_size[size] = None
+            self._crba_cholesky_warp_kernels_by_size[size] = None
+            if self._execution_plan.use_tiled_cholesky(size):
+                self._cholesky_kernels_by_size[size] = _get_cholesky_kernel(size, device_arch, self._tile_threads)
+
+    def _tendon_dense_rows_per_world(self) -> int:
+        """Most dense rows any world's tendons, and the velocity limits of the free bodies they move, can take in one
+        step (0 without either)."""
+        per_world = self._tendon_free_root_limit_rows_per_world()
+        if self._tendon.has_rows:
+            np.add.at(per_world, self._tendon.world_np, self._tendon.reserve_np)
+        return int(per_world.max())
+
+    def _clear_tendon_armature_history(self, world_mask: "wp.array[wp.bool] | None") -> None:
+        """Restart the spatial-tendon armature ``dJ/dt`` history of the selected worlds (``None``: all)."""
+        J_prev_dt = getattr(self._tendon, "mass_J_prev_dt", None)
+        if J_prev_dt is None:
+            return
+        if world_mask is None:
+            J_prev_dt.zero_()
+            return
+        wp.launch(
+            clear_tendon_armature_history,
+            dim=J_prev_dt.shape[0],
+            inputs=[world_mask, int(self.model.world_count), self._tendon.art, self._articulation_model_world],
+            outputs=[J_prev_dt],
+            device=self.model.device,
+        )
+
+    def tendon_lengths(self) -> wp.array | None:
+        """Tendon lengths [m or rad] evaluated at the input state of the last :meth:`step`.
+
+        One entry per ``mujoco:tendon`` attribute row, including tendons without a limit, spring,
+        friction loss, or actuator; tendons this solver ignores read 0. Returns ``None`` when the model
+        has no tendon this solver can evaluate.
+
+        .. experimental::
+
+            This method may change without the normal deprecation period.
+        """
+        return self._tendon.length
+
+    def tendon_actuator_forces(self) -> wp.array | None:
+        """Forces [N or N·m] of the actuators driving tendons in the last :meth:`step`, one per ``mujoco:actuator``.
+
+        Each is MuJoCo's ``actuator_force`` at the step's input state: the force on its actuator coordinate
+        (``gear`` times the tendon length), scaled by the tendon's ``actuatorfrcrange`` and then clamped
+        to its own force range. The force applied during the step also carries the implicit stiffness term
+        ``-k dt dx/dt``, so the two differ while the coordinate moves. Actuators with other transmissions, or
+        that this solver ignores, read 0. Returns ``None`` when no tendon actuator is enforced.
+
+        .. experimental::
+
+            This method may change without the normal deprecation period.
+        """
+        if not self._tendon_count or not self._tendon.actuator_count:
+            return None
+        return self._tendon.actuator_force
+
+    def tendon_forces(self, dt: float) -> wp.array | None:
+        """Tendon forces [N or N·m] of the last :meth:`step`, shape ``[tendon_count, 3]``.
+
+        Columns are the range-limit force (positive when the lower limit pushes the tendon longer,
+        negative when the upper limit pulls it shorter), the spring-damper force, and the friction-loss
+        force, each conjugate to the tendon length. Actuator forces are reported by
+        :meth:`tendon_actuator_forces`. ``dt`` must be the step size [s] of that step.
+        Returns ``None`` when the model has no enforced tendon.
+
+        .. experimental::
+
+            This method, its ``dt`` argument and its column layout may change without the normal
+            deprecation period.
+        """
+        if not self._tendon_count:
+            return None
+        wp.launch(
+            gather_tendon_forces,
+            dim=self._tendon_count,
+            inputs=[self._tendon.slot, self._tendon.world, self._tendon.step_flags, self._impulses, 1.0 / dt],
+            outputs=[self._tendon.force],
+            device=self.model.device,
+        )
+        return self._tendon.force
+
     def _build_joint_limit_gap(self, model) -> None:
         """Build the per-DOF limit-row activation gap.
 
@@ -8790,8 +9252,23 @@ class SolverSteel(SolverBase, CouplingInterface):
         cannot see.
         """
         gap = np.full(model.joint_dof_count, self._joint_limit_gap_base, dtype=np.float32)
-        coupled = self._mimic_count or self._connect_count
-        if self._joint_limit_activation_speed_scale > 0.0 and model.joint_count and coupled:
+        if self._joint_limit_activation_speed_scale > 0.0:
+            joint_qd_start = model.joint_qd_start.numpy()
+            for joint in self._closure_coupled_joints(model):
+                gap[joint_qd_start[joint] : joint_qd_start[joint + 1]] = np.inf
+        self._joint_limit_gap = wp.array(gap, dtype=float, device=model.device)
+
+    def _closure_coupled_joints(self, model) -> set[int]:
+        """Tree joints that mimic or connect rows move inside the solve, which the speed-aware limit gates cannot see.
+
+        These are both mimic ends, the tree joints between the two ends of each mimic or loop closure, and every
+        joint below them. Joints above a closure's common ancestor carry both ends and are not included.
+        """
+        cached = getattr(self, "_closure_coupled_joint_set", None)
+        if cached is not None:
+            return cached
+        coupled = set()
+        if model.joint_count and (self._mimic_count or self._connect_count):
             joint_parent = model.joint_parent.numpy()
             joint_child = model.joint_child.numpy()
             joint_qd_start = model.joint_qd_start.numpy()
@@ -8821,10 +9298,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             seeds = {int(j) for end in ends for j in end.tolist()} if self._mimic_count else set()
             for a, b in pairs:
                 seeds |= path(int(a)) ^ path(int(b))
-            for joint in tree.tolist():
-                if not seeds.isdisjoint(path(int(joint_child[joint]))):
-                    gap[joint_qd_start[joint] : joint_qd_start[joint + 1]] = np.inf
-        self._joint_limit_gap = wp.array(gap, dtype=float, device=model.device)
+            coupled = {joint for joint in tree.tolist() if not seeds.isdisjoint(path(int(joint_child[joint])))}
+        self._closure_coupled_joint_set = coupled
+        return coupled
 
     def _build_distance_limit_plan(self, model) -> None:
         """Index the responding root DISTANCE joints by articulation; their bounds are read every step.
@@ -9814,6 +10290,217 @@ class SolverSteel(SolverBase, CouplingInterface):
             block_dim=self._serial_block_dim(model.articulation_count),
         )
 
+    def _stage4_build_tendon_rows(self, state_in: State, state_aug: State, dt: float) -> None:
+        """Allocate and fill the tendon limit and friction-loss rows; they follow the connect rows."""
+        model = self.model
+        tendon = self._tendon
+        max_constraints = self._articulation_constraint_max
+        m = model.mujoco
+        if tendon.gate_fixed_index is not None:
+            joint_adr, joint_num, tendon_joint, tendon_coef = tendon.model_inputs(model)[1:5]
+            wp.launch(
+                gate_fixed_tendon_limit_rows,
+                dim=tendon.gate_fixed_index.shape[0],
+                inputs=[
+                    tendon.gate_fixed_index,
+                    tendon.flags,
+                    tendon.gap,
+                    tendon.one_side,
+                    self._tendon_limit_activation_speed_scale,
+                    dt,
+                    m.tendon_range,
+                    joint_adr,
+                    joint_num,
+                    tendon_joint,
+                    tendon_coef,
+                    tendon.length_offset,
+                    model.joint_q_start,
+                    model.joint_qd_start,
+                    state_in.joint_q,
+                    self._v_hat,
+                ],
+                outputs=[tendon.step_flags, tendon.step_rows, tendon.length],
+                device=model.device,
+            )
+        if tendon.gate_spatial_index is not None:
+            wp.launch(
+                gate_tendon_limit_rows,
+                dim=tendon.gate_spatial_index.shape[0],
+                inputs=[
+                    tendon.gate_spatial_index,
+                    tendon.art,
+                    tendon.flags,
+                    tendon.gap,
+                    tendon.one_side,
+                    self._tendon_limit_activation_speed_scale,
+                    dt,
+                    m.tendon_range,
+                    self._articulation_origin,
+                    *tendon.model_inputs(model),
+                    model.joint_q_start,
+                    model.joint_qd_start,
+                    model.shape_body,
+                    model.shape_transform,
+                    model.shape_type,
+                    model.shape_scale,
+                    model.body_com,
+                    self._body_to_articulation,
+                    self._body_to_joint,
+                    model.joint_ancestor,
+                    state_aug._joint_S_s,
+                    state_in.joint_q,
+                    state_in.body_q,
+                    state_in.body_qd,
+                    self._v_hat,
+                    tendon.no_J,
+                ],
+                outputs=[tendon.step_flags, tendon.step_rows, tendon.length],
+                device=model.device,
+            )
+
+        def launch_tendon(mode):
+            wp.launch(
+                allocate_tendon_slots,
+                dim=self._tendon_count,
+                inputs=[tendon.step_rows, tendon.world, max_constraints],
+                outputs=[
+                    tendon.slot,
+                    self._slot_counter,
+                    self._dense_first_rejected_slot,
+                    self._row_dropped_dense,
+                    mode,
+                    self._row_cursor,
+                ],
+                device=model.device,
+            )
+
+        self._reserve_rows(self._tendon_world_index, self._slot_counter, launch_tendon)
+        for size, tendon_list in tendon.sizes.items():
+            wp.launch(
+                populate_tendon_rows_for_size,
+                dim=tendon_list.shape[0],
+                inputs=[
+                    tendon_list,
+                    tendon.art,
+                    tendon.slot,
+                    tendon.step_flags,
+                    self._art_group_idx,
+                    self._art_to_world,
+                    self._articulation_dof_start,
+                    self._articulation_origin,
+                    size,
+                    *tendon.model_inputs(model),
+                    m.tendon_range,
+                    m.tendon_frictionloss,
+                    model.joint_q_start,
+                    model.joint_qd_start,
+                    model.shape_body,
+                    model.shape_transform,
+                    model.shape_type,
+                    model.shape_scale,
+                    model.body_com,
+                    self._body_to_articulation,
+                    self._body_to_joint,
+                    model.joint_ancestor,
+                    state_aug._joint_S_s,
+                    state_in.joint_q,
+                    state_in.body_q,
+                    state_in.body_qd,
+                    dt,
+                ],
+                outputs=[
+                    self._J_by_size[size],
+                    self._row_type,
+                    self._row_parent,
+                    self._row_mu,
+                    self._phi,
+                    self._target_velocity,
+                    tendon.length,
+                ],
+                device=model.device,
+            )
+
+    def _stage4_build_tendon_free_root_velocity_limit_rows(self, state_in: State, state_aug: State) -> None:
+        """Allocate and fill the velocity-limit rows of the free bodies tendons keep on the articulation path.
+
+        Each limited world axis of a body's COM linear or angular velocity gets a lower and an upper one-sided row,
+        like the free-body rows of :func:`allocate_rigid_velocity_limit_slots`, but in the generalized coordinates
+        of its articulation, so the tendon terms in ``H`` enter their response.
+        """
+        model = self.model
+        count = self._tendon_free_root_count
+        linear = self._rigid_body_max_linear_velocity
+        angular = self._rigid_body_max_angular_velocity
+
+        def launch(mode):
+            wp.launch(
+                allocate_tendon_free_root_velocity_limit_slots,
+                dim=count,
+                inputs=[
+                    self._tendon_free_root_bodies,
+                    self._tendon_free_root_arts,
+                    self._art_to_world,
+                    model.body_flags,
+                    linear,
+                    angular,
+                    model.articulation_start,
+                    model.joint_qd_start,
+                    self._articulation_origin,
+                    model.body_com,
+                    state_aug._joint_S_s,
+                    state_in.body_q,
+                    self._v_hat,
+                    self._velocity_limit_activation_fraction,
+                    self._articulation_constraint_max,
+                    self._constraint_art_active,
+                ],
+                outputs=[
+                    self._tendon_free_root_slot,
+                    self._tendon_free_root_sign,
+                    self._slot_counter,
+                    self._dense_first_rejected_slot,
+                    self._row_dropped_dense,
+                    mode,
+                    self._row_cursor,
+                ],
+                device=model.device,
+            )
+
+        self._reserve_rows(self._tendon_free_root_world_index, self._slot_counter, launch)
+        for size, members in self._tendon_free_root_by_size.items():
+            wp.launch(
+                populate_tendon_free_root_velocity_limit_rows_for_size,
+                dim=members.shape[0],
+                inputs=[
+                    members,
+                    self._tendon_free_root_bodies,
+                    self._tendon_free_root_arts,
+                    self._art_group_idx,
+                    self._art_to_world,
+                    self._articulation_dof_start,
+                    size,
+                    linear,
+                    angular,
+                    model.articulation_start,
+                    model.joint_qd_start,
+                    self._articulation_origin,
+                    model.body_com,
+                    state_aug._joint_S_s,
+                    state_in.body_q,
+                    self._tendon_free_root_slot,
+                    self._tendon_free_root_sign,
+                ],
+                outputs=[
+                    self._J_by_size[size],
+                    self._row_type,
+                    self._row_parent,
+                    self._row_mu,
+                    self._phi,
+                    self._target_velocity,
+                ],
+                device=model.device,
+            )
+
     def _stage4_bilateral_preelim(self) -> None:
         """Form and factor each bilateral block and correct the other rows' responses.
 
@@ -10119,6 +10806,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 or self._has_drive_rows
                 or self._joint_friction_warp_kernels
                 or self._distance_limit_count
+                or self._tendon.has_rows
+                or self._has_tendon_free_root_velocity_limits
             )
             and self._row_schedule == "interleaved"
         )
@@ -10177,9 +10866,14 @@ class SolverSteel(SolverBase, CouplingInterface):
         joint_ancestor = model.joint_ancestor.numpy()
         joint_qd_start = model.joint_qd_start.numpy()
         free_rigid = plan.is_free_rigid != 0
+        # A TENDON_PROPERTIES notification can give any tendon mass terms, which propagation takes only on a dense
+        # factor.
+        dense_propagation = self._articulated_contact_response == "propagation" and model_declares_tendons(model)
         diagonal_sizes: set[int] = set()
         for size in self._size_groups:
-            if self._articulated_contact_response == "propagation" and not 1 < size <= self._small_dof_threshold:
+            if self._articulated_contact_response == "propagation" and (
+                not 1 < size <= self._small_dof_threshold or dense_propagation
+            ):
                 continue
             arts = np.flatnonzero(plan.response_dof_count == size)
             if not arts.size or np.any(free_rigid[arts]):
@@ -10226,7 +10920,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                     break
             if not coupled:
                 diagonal_sizes.add(int(size))
-        self._diagonal_mass_sizes = frozenset(diagonal_sizes)
+        # Tendon mass terms (armature, spring-damper, actuators) couple DOFs in H.
+        self._diagonal_mass_sizes = frozenset(diagonal_sizes) - self._tendon_mass_sizes
 
     def _sparse_supports_contact_options(self, model: Model) -> bool:
         """Whether the sparse factor kernels implement the configured contact law.
@@ -10350,6 +11045,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             and self._friction_mode == "fixed_normal"
             and not self._enable_joint_velocity_limits
             and not self._enable_joint_friction
+            # Nor the box projection of tendon friction-loss rows, which share the joint-friction row type.
+            and not self._tendon.has_friction_rows
             # The factor-coordinate solve owns no torsion rows.
             and not self._contact_torsion_enabled
             and not self._free_rigid_angular_rows
@@ -10468,6 +11165,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._contact_torsion_enabled
             and self._mimic_count == 0
             and self._connect_count == 0
+            and not self._model_has_tendons
             and self._distance_limit_count == 0
             and self._has_owned_dof_topology(model)
         )
@@ -10603,6 +11301,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             # Nor do they add the compliant residual term, and they rebuild the diagonal that compliance replaces.
             and not self._contact_compliance
             and not self._sparse_mass_matrix_active
+            # Nor the tendon limit and friction-loss rows, or the velocity limits of the free bodies tendons move.
+            and not self._tendon.has_rows
+            and not self._has_tendon_free_root_velocity_limits
         )
         plan = self._model_plan
         local_primary_articulation = np.full(self._world_count, -1, dtype=np.int32)
@@ -10866,6 +11567,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             or not self._kernel_overrides.get("sparse_mass_matrix", True)
             or self._mass_solve == "articulated_body"
             or self._sparse_diagonal_contact_solve
+            or self._model_has_tendons
         ):
             return
         if self._rod_material is not None or _model_has_bilateral_constraints(model) or self._distance_limit_count:
@@ -11322,6 +12024,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._max_free_rigid_bodies_per_world = 0
             self._free_root_anchor = None
             self._has_rigid_body_velocity_limits = False
+            self._init_tendon_free_roots(model)
             return
         if self._model_plan is None:
             raise RuntimeError("Steel model plan must be built before free-body classification")
@@ -11335,6 +12038,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._model_plan.response_free_rigid_body_indices, dtype=wp.int32, device=model.device
         )
         self._has_rigid_body_velocity_limits = self._free_rigid_bodies_have_velocity_limits()
+        self._init_tendon_free_roots(model)
         free_bodies = np.asarray(self._model_plan.response_free_rigid_body_indices, dtype=np.int64)
         self._free_dofs_in_body_order = False
         if free_bodies.size:
@@ -11365,14 +12069,61 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     def _free_rigid_bodies_have_velocity_limits(self) -> bool:
         """Return whether a dynamic free rigid body has a finite positive linear or angular velocity limit (host read)."""
+        if not self._has_free_rigid_bodies:
+            return False
+        return self._bodies_have_velocity_limits(self._free_rigid_body_indices.numpy())
+
+    def _bodies_have_velocity_limits(self, bodies: np.ndarray) -> bool:
+        """Return whether a dynamic body of ``bodies`` has a finite positive rigid-body velocity limit (host read)."""
         linear = self._namespaced_attribute("rigid_body_max_linear_velocity")
         angular = self._namespaced_attribute("rigid_body_max_angular_velocity")
-        if not self._has_free_rigid_bodies or linear is None or angular is None:
+        if linear is None or angular is None or bodies.size == 0:
             return False
-        bodies = self._free_rigid_body_indices.numpy()
         bodies = bodies[(self.model.body_flags.numpy()[bodies] & int(BodyFlags.KINEMATIC)) == 0]
         limits = np.concatenate((linear.numpy()[bodies], angular.numpy()[bodies]))
         return bool(np.any(np.isfinite(limits) & (limits > 0.0)))
+
+    def _init_tendon_free_roots(self, model) -> None:
+        """Set up the velocity-limit rows of the free bodies an enforced spatial tendon keeps on the articulation path.
+
+        These bodies are not free rigid bodies (see :attr:`_SteelModelPlan.tendon_free_root_articulation`), so
+        ``steel:rigid_body_max_linear_velocity`` and ``steel:rigid_body_max_angular_velocity`` reach them as dense
+        rows of their articulation, two per limited world axis, under the same rules as the free-body rows: the
+        rows exist only when such a body has a finite positive limit at construction.
+        """
+        plan = self._model_plan
+        arts = plan.tendon_free_root_articulation if plan is not None else np.zeros(0, dtype=np.int32)
+        self._tendon_free_root_count = int(arts.size)
+        self._tendon_free_root_bodies = None
+        self._has_tendon_free_root_velocity_limits = False
+        self._tendon_free_root_slot = None
+        self._tendon_free_root_sign = None
+        self._tendon_free_root_by_size = {}
+        if not arts.size:
+            return
+        device = model.device
+        bodies = model.joint_child.numpy()[model.articulation_start.numpy()[arts]].astype(np.int32)
+        self._tendon_free_root_bodies = wp.array(bodies, dtype=wp.int32, device=device)
+        self._tendon_free_root_arts = wp.array(arts, dtype=wp.int32, device=device)
+        self._has_tendon_free_root_velocity_limits = self._bodies_have_velocity_limits(bodies)
+        if not self._has_tendon_free_root_velocity_limits:
+            return
+        # Lower/upper rows for the three linear and three angular world axes of each body.
+        self._tendon_free_root_slot = wp.full(12 * arts.size, -1, dtype=wp.int32, device=device)
+        self._tendon_free_root_sign = wp.zeros(12 * arts.size, dtype=wp.float32, device=device)
+        sizes = plan.response_dof_count[arts]
+        for size in np.unique(sizes):
+            self._tendon_free_root_by_size[int(size)] = wp.array(
+                np.flatnonzero(sizes == size).astype(np.int32), dtype=wp.int32, device=device
+            )
+
+    def _tendon_free_root_limit_rows_per_world(self) -> np.ndarray:
+        """Velocity-limit rows the tendon-carrying free bodies of each world can take in one step."""
+        per_world = np.zeros(max(int(self._world_count), 1), dtype=np.int64)
+        if self._has_tendon_free_root_velocity_limits:
+            arts = self._model_plan.tendon_free_root_articulation
+            np.add.at(per_world, self._model_plan.articulation_world[arts], 12)
+        return per_world
 
     def _refresh_free_root_anchors(self) -> None:
         """Gather each free rigid body's FREE-joint parent-anchor rotation, the frame of its ``joint_qd``."""
@@ -11731,6 +12482,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._ds_row_offset
             and not self._paired_factor_coordinates
             and not (self._contact_torsion_enabled and not self._contact_torsion_device)
+            # Tendon rows and the speed-limit rows of tendon-carrying free bodies sit outside the pre-contact row
+            # bound that sizes the mapping, and their builders write grouped J before any growth.
+            and not self._tendon.has_rows
+            and not self._has_tendon_free_root_velocity_limits
             and self._rod_material is None
             and not any(128 < s <= _dense_trisolve.MAX_DOFS for s in self._size_groups)
             and not (
@@ -12970,6 +13725,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     or (size not in self._rod_material.layout and size not in self._rod_material.loop_groups)
                 )
                 and size in self._crba_source_dof_by_size
+                and size not in self._tendon_mass_sizes
                 and (size != self._paired_response_primary_size or self._paired_factor_coordinates)
             )
             use_tiled_cholesky = self._execution_plan.use_tiled_cholesky(size)
@@ -13203,7 +13959,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 friction_mode=self._friction_mode,
                 factor_coordinates=self._paired_factor_coordinates,
                 skip_local_internal_worlds=self._mf_gs_world_mask,
-                joint_friction=bool(self._joint_friction_warp_kernels),
+                joint_friction=self._dense_joint_friction_rows,
                 contact_compliance=self._contact_compliance,
                 free_rigid_angular_friction=self._free_rigid_angular_rows,
                 articulated_rolling=self._articulated_rolling,
@@ -14187,17 +14943,22 @@ class SolverSteel(SolverBase, CouplingInterface):
             or (self._enable_joint_limits and self._joint_limit_sizes)
             or self._distance_limit_count
             or self._mimic_count
+            or self._tendon.has_rows
+            or self._has_tendon_free_root_velocity_limits
             # The propagation response solves loop closures as propagation rows, not internal rows.
             or (self._connect_count and self._articulated_contact_response == "immediate")
         )
-        has_velocity_limits = bool(
-            (
-                self._enable_joint_velocity_limits
-                or self._velocity_limits_fused
-                or self._rigid_velocity_limit_slot is not None
+        has_velocity_limits = (
+            bool(
+                (
+                    self._enable_joint_velocity_limits
+                    or self._velocity_limits_fused
+                    or self._rigid_velocity_limit_slot is not None
+                )
+                and not np.isinf(self._velocity_limit_activation_fraction)
             )
-            and not np.isinf(self._velocity_limit_activation_fraction)
-        ) or bool(self._joint_friction_warp_kernels)
+            or self._dense_joint_friction_rows
+        )
         return has_internal_rows, has_velocity_limits
 
     def _launch_sparse_diagonal_solve(
@@ -14520,23 +15281,27 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     def _check_rigid_body_velocity_limit_slots(self) -> None:
         """Latch a device flag if a finite rigid-body velocity limit appears on a solver without limit slots."""
-        if (
-            not self._has_free_rigid_bodies
-            or self._has_rigid_body_velocity_limits
-            or np.isinf(self._velocity_limit_activation_fraction)
-        ):
+        if np.isinf(self._velocity_limit_activation_fraction):
+            return
+        unslotted = []
+        if self._has_free_rigid_bodies and not self._has_rigid_body_velocity_limits:
+            unslotted.append(self._free_rigid_body_indices)
+        if self._tendon_free_root_count and not self._has_tendon_free_root_velocity_limits:
+            unslotted.append(self._tendon_free_root_bodies)
+        if not unslotted:
             return
         linear = self._namespaced_attribute("rigid_body_max_linear_velocity")
         angular = self._namespaced_attribute("rigid_body_max_angular_velocity")
         if linear is None or angular is None:
             return
-        wp.launch(
-            _flag_unnotified_rigid_body_velocity_limits,
-            dim=self._free_rigid_body_count,
-            inputs=[self._free_rigid_body_indices, self.model.body_flags, linear, angular],
-            outputs=[self._unnotified_rigid_body_velocity_limit],
-            device=self.model.device,
-        )
+        for bodies in unslotted:
+            wp.launch(
+                _flag_unnotified_rigid_body_velocity_limits,
+                dim=bodies.shape[0],
+                inputs=[bodies, self.model.body_flags, linear, angular],
+                outputs=[self._unnotified_rigid_body_velocity_limit],
+                device=self.model.device,
+            )
 
     def _advance(
         self,
@@ -14630,10 +15395,12 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._check_rigid_body_velocity_limit_slots()
         if self._coupling_history_restore_pending:
             self._friction_patches.restore_history()
+            self._tendon.restore_history()
             if self._rod_material is not None and self._rod_material.has_history:
                 self._rod_material.transfer_history(restore=True)
         elif self._coupling_history_snapshot_pending:
             self._friction_patches.snapshot_history()
+            self._tendon.snapshot_history()
             if self._rod_material is not None and self._rod_material.has_history:
                 self._rod_material.transfer_history(restore=False)
         self._coupling_history_restore_pending = False
@@ -14778,9 +15545,13 @@ class SolverSteel(SolverBase, CouplingInterface):
             and self._rod_material is None
             and self._sleeping is None
             and not self._double_buffered
+            # Tendon mass terms also add joint forces, so they run every substep.
+            and not self._tendon_mass_sizes
         )
         if not self._skip_split_factor and (not shared_mass or state_in is batch_input):
-            self._factor_mass(state_aug, dt, shared_mass)
+            self._factor_mass(state_in, state_aug, control, dt, shared_mass)
+        if self._tendon.length_index is not None:
+            self._tendon.eval_lengths(model, state_in.joint_q, state_in.body_q, self._tendon.length_index)
 
         # Stage 3: unconstrained acceleration and velocity prediction.
         self._profile_stage("unconstrained_velocity")
@@ -17143,6 +17914,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             and size != self._sparse_diagonal_response_size
             and not self._execution_plan.use_diagonal_mass(size)
             and not np.any(is_free_rigid[self._group_to_art[size].numpy()] != 0)
+            # Tendon mass terms (K J^T J, coupling DOFs across the tree) enter the assembled H only.
+            and size not in self._tendon_mass_sizes
         )
         if not self._articulated_body_sizes:
             return
@@ -17470,10 +18243,12 @@ class SolverSteel(SolverBase, CouplingInterface):
             block_dim=32,
         )
 
-    def _factor_mass(self, state_aug: State, dt: float, shared_mass: bool):
+    def _factor_mass(self, state_in: State, state_aug: State, control: Control, dt: float, shared_mass: bool):
         """Assemble and factor the augmented mass matrices."""
         model = self.model
         self._stage1_crba(state_aug, dt, shared_mass=shared_mass)
+        if self._tendon_mass_sizes:
+            self._stage1_tendon_mass_terms(state_in, state_aug, control, dt)
         self._profile_stage("factor")
         for size in self._for_sizes():
             if size in self._sparse_mass_matrix_sizes or size == self._sparse_diagonal_response_size:
@@ -17508,6 +18283,20 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._stage2_cholesky_loop(size)
             if size in self._Linv_by_size:
                 self._stage2_invert_lower_factor(size)
+            if size in self._tendon_Hinv_by_size:
+                wp.launch(
+                    invert_tendon_mass_factor_for_size,
+                    dim=(self._n_arts_by_size[size], size),
+                    inputs=[
+                        self._group_to_art[size],
+                        self._mass_update_mask,
+                        self._tendon_dense_response_art,
+                        self._L_by_size[size],
+                        size,
+                    ],
+                    outputs=[self._tendon_Hinv_by_size[size]],
+                    device=model.device,
+                )
             if self._inverse_cholesky_kernels_by_size[size] is not None:
                 wp.launch(
                     self._inverse_cholesky_kernels_by_size[size],
@@ -17639,7 +18428,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 continue
             if self._launch_fused_crba_cholesky(state_aug, size):
                 continue
-            if global_flag and not self._double_buffered:
+            # Tendon mass terms add to entries CRBA does not store, so those sizes always start from zero (in
+            # either buffer: the current one is the one CRBA is about to write).
+            if size in self._tendon_mass_sizes or (global_flag and not self._double_buffered):
                 self._H_by_size[size].zero_()
             wp.launch(
                 crba_fill_par_dof,
@@ -17779,6 +18570,86 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._articulation_response_dof_count,
                 ],
                 outputs=[self._sparse_diagonal_row_dof],
+                device=model.device,
+            )
+
+    def _stage1_tendon_mass_terms(self, state_in: State, state_aug: State, control: Control, dt: float) -> None:
+        """Fold tendon armature, spring-dampers and actuators into the rebuilt mass matrices and joint forces."""
+        model = self.model
+        tendon = self._tendon
+        m = model.mujoco
+        actuators = tendon.actuator_inputs(model, control)
+        for size, tendon_list in tendon.mass_sizes.items():
+            wp.launch(
+                apply_tendon_mass_terms_for_size,
+                dim=tendon_list.shape[0],
+                inputs=[
+                    tendon_list,
+                    tendon.art,
+                    m.tendon_armature,
+                    m.tendon_stiffness,
+                    m.tendon_damping,
+                    tendon.spring_length,
+                    actuators,
+                    self._art_group_idx,
+                    self._articulation_dof_start,
+                    self._articulation_origin,
+                    self._mass_update_mask,
+                    size,
+                    *tendon.model_inputs(model),
+                    model.joint_q_start,
+                    model.joint_qd_start,
+                    model.shape_body,
+                    model.shape_transform,
+                    model.shape_type,
+                    model.shape_scale,
+                    model.body_com,
+                    self._body_to_articulation,
+                    self._body_to_joint,
+                    model.joint_ancestor,
+                    state_aug._joint_S_s,
+                    state_in.joint_q,
+                    state_in.joint_qd,
+                    state_in.body_q,
+                    state_in.body_qd,
+                    dt,
+                    int(self._tendon_passive_mode == "implicit"),
+                    tendon.mass_scratch_index,
+                    int(self._ordered_rows),
+                ],
+                outputs=[
+                    tendon.mass_J,
+                    tendon.mass_J_prev,
+                    tendon.mass_J_prev_dt,
+                    self._H_by_size[size],
+                    state_aug._joint_tau,
+                    tendon.length,
+                    tendon.force,
+                    tendon.actuator_force,
+                    tendon.mass_term if self._ordered_rows else tendon._placeholder(model.device, 1, wp.vec2),
+                ],
+                device=model.device,
+            )
+            if not self._ordered_rows:
+                continue
+            # deterministic=RUN_TO_RUN: add the stored terms in a fixed order, one thread per mass-matrix row.
+            order = tendon.mass_order[size]
+            wp.launch(
+                accumulate_tendon_mass_terms_for_size,
+                dim=(order[0].shape[0], size),
+                inputs=[
+                    *order,
+                    tendon.mass_term,
+                    self._art_group_idx,
+                    self._articulation_dof_start,
+                    self._mass_update_mask,
+                    size,
+                    *tendon.model_inputs(model)[1:5],
+                    model.joint_qd_start,
+                    tendon.mass_scratch_index,
+                    tendon.mass_J,
+                ],
+                outputs=[self._H_by_size[size], state_aug._joint_tau],
                 device=model.device,
             )
 
@@ -18529,7 +19400,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._limit_ends = None
         self._mimic_world_index = None
         self._connect_world_index = None
+        self._tendon_world_index = None
         self._rigid_velocity_limit_world_index = None
+        self._tendon_free_root_world_index = None
         if self._art_to_world is None:
             return
 
@@ -18563,12 +19436,19 @@ class SolverSteel(SolverBase, CouplingInterface):
         if not self._ordered_rows:
             self._row_cursor = wp.zeros(cursor_size, dtype=wp.int32, device=device)
             return
+        cursor_size = max(cursor_size, self._tendon_count)
+        if self._tendon.has_rows:
+            self._tendon_world_index = world_index(np.where(self._tendon.art_np >= 0, self._tendon.world_np, -1))
         if self._free_rigid_body_count:
             body_art = self._body_to_articulation.numpy()[self._free_rigid_body_indices.numpy()]
             self._rigid_velocity_limit_world_index = world_index(
                 np.where(body_art >= 0, art_world[np.maximum(body_art, 0)], -1)
             )
             cursor_size = max(cursor_size, self._free_rigid_body_count)
+        if self._has_tendon_free_root_velocity_limits:
+            arts = self._model_plan.tendon_free_root_articulation
+            self._tendon_free_root_world_index = world_index(art_world[arts])
+            cursor_size = max(cursor_size, self._tendon_free_root_count)
         self._row_cursor = wp.zeros(cursor_size, dtype=wp.int32, device=device)
 
         sort_capacity = 2 * self._max_contacts_alloc
@@ -18760,7 +19640,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         """Allocate and fill the drive, bilateral, joint-limit, velocity-limit, contact and friction rows.
 
         Dense rows (rows touching an articulated body) are laid out per world as
-        ``[joint drives][mimic][connect][joint limits][joint friction][joint velocity limits][contacts
+        ``[joint drives][mimic][connect][tendons][joint limits][joint friction][joint velocity limits][contacts
         and friction]``, where drive rows exist only with ``drive_mode="rows"`` and were
         reserved by :meth:`_begin_dense_rows`; free-body rows hold ``[contacts and
         friction][free-body velocity limits]``. Rows past a capacity are dropped, counted and
@@ -18880,6 +19760,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 )
 
         self._stage4_build_bilateral_rows(state_in, state_aug)
+        if self._tendon.has_rows:
+            self._stage4_build_tendon_rows(state_in, state_aug, dt)
+        if self._has_tendon_free_root_velocity_limits:
+            self._stage4_build_tendon_free_root_velocity_limit_rows(state_in, state_aug)
 
         # Disabled joint limits create no rows (and use no capacity), as in the reference solver.
         limit_sizes = self._joint_limit_sizes if self._enable_joint_limits else frozenset()
@@ -20372,6 +21256,12 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Tree groups whose responses are cached, with the warps of their extraction kernel.
         self._propagation_cached_warps: dict[int, int] = {}
         self._propagation_cache_max_bodies = 0
+        # Tree sizes with tendon mass terms respond through H^-1; see _allocate_tendon_dense_response.
+        self._tendon_Hinv_by_size: dict[int, wp.array] = {}
+        self._tendon_link_response_scratch: dict[int, wp.array] = {}
+        self._tendon_dense_response_art = None
+        self._tendon_joint_impulse = None
+        self._propagation_body_response_dense = None
         if self._articulated_contact_response == "immediate" or not self._size_groups or self._model_plan is None:
             return
 
@@ -20564,6 +21454,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             for size in self._propagation_tree_sizes:
                 # The cached-response setup kernel covers 0/1-DOF and free-root trees only.
                 if not self._propagation_native_tree[size] or self._propagation_multidof_tree[size]:
+                    continue
+                # The cache holds tree responses, which miss the tendon mass terms.
+                if size in self._tendon_mass_sizes:
                     continue
                 warps = _cached_response_extraction_warps(
                     self._propagation_max_joints[size],
@@ -21159,6 +22052,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             if self._propagation_cached_warps
             else None
         )
+        self._allocate_tendon_dense_response(self._tendon_mass_sizes)
         if self._propagation_colored:
             self._init_colored_kernels(model)
         else:
@@ -22593,8 +23487,33 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=model.device,
             )
         self._propagation_refresh_twists(force=True)
+        for size, scratch in self._tendon_link_response_scratch.items():
+            wp.launch(
+                compute_tendon_link_response_for_size,
+                dim=(self._n_arts_by_size[size], self._propagation_max_joints[size]),
+                inputs=[
+                    self._group_to_art[size],
+                    self._tendon_dense_response_art,
+                    model.articulation_start,
+                    self._articulation_dof_start,
+                    model.joint_parent,
+                    model.joint_child,
+                    model.joint_qd_start,
+                    self._body_to_joint,
+                    self._propagation_joint_S_flat,
+                    self._propagation_body_com_rel,
+                    self._propagation_body_split_seen,
+                    self._L_by_size[size],
+                    size,
+                    self._propagation_max_joints[size],
+                ],
+                outputs=[scratch, self._propagation_body_response_dense],
+                device=model.device,
+            )
         wp.launch(
-            compute_propagation_effective_mass_and_rhs,
+            compute_propagation_effective_mass_and_rhs_dense
+            if self._tendon_Hinv_by_size
+            else compute_propagation_effective_mass_and_rhs,
             dim=(self._world_count, self._propagation_row_lanes),
             inputs=[
                 self._propagation_constraint_count,
@@ -22604,6 +23523,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._propagation_J_b,
                 self._propagation_body_response,
                 self._propagation_body_response_split,
+                self._body_to_articulation,
+                self._tendon_dense_response_art if self._tendon_Hinv_by_size else None,
+                self._propagation_body_response_dense,
                 self._propagation_phi,
                 self._propagation_row_type,
                 self._propagation_row_mu,
@@ -22801,52 +23723,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                             device=model.device,
                         )
                 continue
-            if size in self._propagation_refresh_kernels:
-                wp.launch_tiled(
-                    self._propagation_refresh_kernels[size],
-                    dim=[n_arts],
-                    inputs=[
-                        arts,
-                        self._propagation_tree_activity,
-                        self._art_to_world,
-                        self._dense_contact_world_flag,
-                        int(force),
-                        self._propagation_joint_range,
-                        model.joint_parent,
-                        model.joint_child,
-                        model.joint_qd_start,
-                        self._propagation_joint_parent_slot,
-                        *self._propagation_refresh_level_args(size),
-                        self._propagation_joint_S_flat,
-                        self._propagation_body_com_rel,
-                        self._v_out,
-                    ],
-                    outputs=[self._propagation_body_qd],
-                    block_dim=32,
-                    device=model.device,
-                )
-            else:
-                wp.launch(
-                    refresh_propagation_tree_body_qd_for_size,
-                    dim=n_arts,
-                    inputs=[
-                        arts,
-                        self._propagation_tree_activity,
-                        self._art_to_world,
-                        self._dense_contact_world_flag,
-                        int(force),
-                        self._propagation_joint_range,
-                        model.joint_parent,
-                        model.joint_child,
-                        model.joint_qd_start,
-                        self._propagation_joint_S_flat,
-                        self._propagation_body_com_rel,
-                        self._v_out,
-                    ],
-                    outputs=[self._propagation_body_qd],
-                    device=model.device,
-                    block_dim=self._serial_block_dim(n_arts),
-                )
+            self._propagation_refresh_tree_twists(size, arts, force=force)
         if self._has_free_rigid_bodies and not self._share_free_twists:
             wp.launch(
                 refresh_propagation_free_body_qd_from_vout,
@@ -22859,6 +23736,57 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ],
                 outputs=[self._propagation_body_qd],
                 device=model.device,
+            )
+
+    def _propagation_refresh_tree_twists(self, size: int, arts: wp.array, *, force: bool) -> None:
+        """Recompute the link twists of the articulations ``arts`` of one tree size group from ``v_out``."""
+        model = self.model
+        n_arts = len(arts)
+        if size in self._propagation_refresh_kernels:
+            wp.launch_tiled(
+                self._propagation_refresh_kernels[size],
+                dim=[n_arts],
+                inputs=[
+                    arts,
+                    self._propagation_tree_activity,
+                    self._art_to_world,
+                    self._dense_contact_world_flag,
+                    int(force),
+                    self._propagation_joint_range,
+                    model.joint_parent,
+                    model.joint_child,
+                    model.joint_qd_start,
+                    self._propagation_joint_parent_slot,
+                    *self._propagation_refresh_level_args(size),
+                    self._propagation_joint_S_flat,
+                    self._propagation_body_com_rel,
+                    self._v_out,
+                ],
+                outputs=[self._propagation_body_qd],
+                block_dim=32,
+                device=model.device,
+            )
+        else:
+            wp.launch(
+                refresh_propagation_tree_body_qd_for_size,
+                dim=n_arts,
+                inputs=[
+                    arts,
+                    self._propagation_tree_activity,
+                    self._art_to_world,
+                    self._dense_contact_world_flag,
+                    int(force),
+                    self._propagation_joint_range,
+                    model.joint_parent,
+                    model.joint_child,
+                    model.joint_qd_start,
+                    self._propagation_joint_S_flat,
+                    self._propagation_body_com_rel,
+                    self._v_out,
+                ],
+                outputs=[self._propagation_body_qd],
+                device=model.device,
+                block_dim=self._serial_block_dim(n_arts),
             )
 
     def _propagation_propagate_impulses(self, rods: bool = True, *, tree_groups=None, flush_free=True) -> None:
@@ -22898,6 +23826,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         groups = (self._mixed_impulse_arts or self._propagation_tree_arts) if tree_groups is None else tree_groups
         for size, arts in groups.items():
             if not rods and size in self._rod_tree_sizes:
+                continue
+            if size in self._tendon_Hinv_by_size:
+                self._propagation_propagate_impulses_dense(size)
                 continue
             n_arts = len(arts)
             tree_inputs = [
@@ -23002,6 +23933,82 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=model.device,
             )
 
+    def _allocate_tendon_dense_response(self, sizes: frozenset[int]) -> None:
+        """Route the propagation response of the tree sizes in ``sizes`` through the dense mass matrix.
+
+        Tendon armature, spring-dampers and actuator gains add ``K J^T J`` to ``H``, which couples DOFs across
+        the tree, so the articulated-body factorization cannot hold them. These sizes keep their propagation
+        rows but apply the accumulated link impulses with ``H^-1`` instead of the tree pass, and scale each row's
+        response by the link's exact self-response (:func:`compute_propagation_effective_mass_and_rhs`). Their
+        responses are not cached.
+        """
+        model = self.model
+        device = model.device
+        if self._propagation_body_response_dense is None and self._propagation_active:
+            # Stand-ins until a size needs them; the kernels read neither without a flagged articulation.
+            self._propagation_body_response_dense = self._propagation_body_response
+        added = [s for s in sorted(sizes) if s in self._propagation_tree_sizes and s not in self._tendon_Hinv_by_size]
+        if not added:
+            return
+        if self._tendon_dense_response_art is None:
+            self._tendon_dense_response_art = wp.zeros(model.articulation_count, dtype=wp.int32, device=device)
+            self._tendon_joint_impulse = wp.zeros(model.joint_dof_count, dtype=wp.float32, device=device)
+            self._propagation_body_response_dense = wp.zeros_like(self._propagation_body_response)
+        flags = self._tendon_dense_response_art.numpy()
+        eligible = self._propagation_cache_art_eligible.numpy()
+        for size in added:
+            n_arts = self._n_arts_by_size[size]
+            self._tendon_Hinv_by_size[size] = wp.zeros((n_arts, size, size), dtype=wp.float32, device=device)
+            self._tendon_link_response_scratch[size] = wp.zeros(
+                (n_arts * self._propagation_max_joints[size], size, 6), dtype=wp.float32, device=device
+            )
+            arts = self._propagation_tree_arts[size].numpy()
+            flags[arts] = 1
+            # A size that gains its first tendon mass term after construction leaves the response cache.
+            eligible[arts] = 0
+            self._propagation_cached_warps.pop(size, None)
+            self._propagation_cached_kernels.pop(size, None)
+        self._tendon_dense_response_art.assign(flags)
+        self._propagation_cache_art_eligible.assign(eligible)
+
+    def _propagation_propagate_impulses_dense(self, size: int) -> None:
+        """Apply a size group's link impulses through ``H^-1``, which holds the tendon mass terms the trees miss."""
+        model = self.model
+        n_arts = self._n_arts_by_size[size]
+        wp.launch(
+            project_tendon_link_impulses_for_size,
+            dim=n_arts,
+            inputs=[
+                self._group_to_art[size],
+                self._tendon_dense_response_art,
+                self._propagation_tree_activity,
+                model.articulation_start,
+                model.joint_parent,
+                model.joint_child,
+                model.joint_qd_start,
+                self._body_to_joint,
+                self._propagation_joint_S_flat,
+                self._propagation_body_com_rel,
+            ],
+            outputs=[self._tendon_joint_impulse, self._propagation_body_impulses],
+            device=model.device,
+        )
+        wp.launch(
+            apply_tendon_mass_inverse_for_size,
+            dim=(n_arts, size),
+            inputs=[
+                self._group_to_art[size],
+                self._tendon_dense_response_art,
+                self._articulation_dof_start,
+                self._tendon_Hinv_by_size[size],
+                size,
+                self._tendon_joint_impulse,
+            ],
+            outputs=[self._v_out],
+            device=model.device,
+        )
+        self._propagation_refresh_tree_twists(size, self._propagation_tree_arts[size], force=True)
+
     def _check_ds_sweep_support(self) -> None:
         """Reject what ``closure_direct_contacts="sweep"`` does not run: other response paths and solve schedules.
 
@@ -23054,6 +24061,33 @@ class SolverSteel(SolverBase, CouplingInterface):
         ]
         if unsupported:
             raise NotImplementedError(f"closure_direct_contacts='sweep' does not support {'; '.join(unsupported)}")
+
+    def _check_ds_tendon_support(self) -> None:
+        """Reject the tendon terms the sparse direct closure solve would leave out of its mechanism.
+
+        The closure factor assembles its own mass matrix (CRBA, armature and implicit drive terms), so tendon mass
+        terms (armature, spring-dampers and actuators) on the mechanism never enter its solve, also when a
+        notification switches them on later (:meth:`_can_add_tendon_mass_sizes`). Tendon limit and friction-loss rows
+        are regular dense rows, which only ``closure_direct_contacts="sweep"`` sweeps.
+        """
+        tendon = self._tendon
+        size = self._closure_direct_sparse.size
+        unsupported = []
+        if size in self._tendon_mass_sizes:
+            unsupported.append("tendon armature, spring-dampers and actuators (tendon mass terms)")
+        if not self._closure_ds_sweep and tendon.has_rows:
+            art = tendon.art_np
+            on_mechanism = (art >= 0) & (self._model_plan.response_dof_count[np.maximum(art, 0)] == size)
+            if np.any(tendon.limited_np() & on_mechanism):
+                unsupported.append("tendon limit rows")
+            if np.any(on_mechanism & ((tendon.flags_np & int(TENDON_ROW_FRICTION)) != 0)):
+                unsupported.append("tendon friction-loss rows")
+        if unsupported:
+            sweeps_rows = self._closure_ds_sweep or size in self._tendon_mass_sizes
+            hint = "" if sweeps_rows else "; closure_direct_contacts='sweep' sweeps tendon rows"
+            raise NotImplementedError(
+                f"closure_direct_factor='sparse' does not support {', '.join(unsupported)} on the looped mechanism{hint}"
+            )
 
     def _check_ds_compact_support(self) -> None:
         """Reject the contact options the sparse direct solve's compact contact rows do not implement.
@@ -23945,6 +24979,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._paired_factor_coordinates
             and not self._sparse_mass_matrix_active
             and not self._sparse_diagonal_contact_solve
+            and not self._model_has_tendons
             # Its row passes take no global torsion lists.
             and self._mfgs_torsion_link_rows is None
             and self._provider_propagation is None  # The fused tree walk assumes the original inertia.

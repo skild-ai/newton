@@ -6758,6 +6758,97 @@ def test_sparse_direct_closure_solve_rejects_mimic_rows(test, device):
                 SolverSteel(model, iterations=2, update_mass_matrix_interval=1)
 
 
+def test_sparse_direct_elim_rejects_tendon_friction_rows(test, device):
+    """A tendon friction-loss row on the closure ladder raises with the elim compact rows, which do not sweep it."""
+    template = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    newton.solvers.SolverMuJoCo.register_custom_attributes(template)
+    _add_closure_ladder(template, units=2)
+    # Joint 0 is the first spine hinge, joint 5 the second one.
+    newton.solvers.mujoco.add_tendon_fixed(template, [(0, 1.0), (5, -1.0)], frictionloss=0.5)
+    builder = newton.ModelBuilder()
+    builder.replicate(template, 2, xforms=[wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity()) for x in (0.0, 1.0)])
+    model = builder.finalize(device=device)
+    with kernel_overrides(_SPARSE_ELIM), test.assertRaisesRegex(NotImplementedError, "tendon friction-loss rows"):
+        SolverSteel(model, iterations=2, update_mass_matrix_interval=1)
+
+
+def _tendon_ladder(device, **tendon):
+    """The two-world closure ladder (two units) with a fixed tendon on its first spine hinge (joint 0)."""
+    template = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    newton.solvers.SolverMuJoCo.register_custom_attributes(template)
+    _add_closure_ladder(template, units=2)
+    newton.solvers.mujoco.add_tendon_fixed(template, [(0, 1.0)], **tendon)
+    builder = newton.ModelBuilder()
+    builder.replicate(template, 2, xforms=[wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity()) for x in (0.0, 1.0)])
+    return builder.finalize(device=device)
+
+
+def test_sparse_direct_rejects_the_tendon_terms_it_leaves_out(test, device):
+    """The sparse direct closure solve refuses tendon terms on its mechanism that it would drop, by name.
+
+    Its factor assembles its own mass matrix, so tendon armature (like spring-dampers and actuators) never enters it,
+    in every contact mode, also when a notification switches it on later. Tendon limit and friction-loss rows are
+    regular dense rows: without ``closure_direct_contacts`` nothing sweeps them, and the elim compact rows do not
+    take them; ``"sweep"`` sweeps them (:func:`test_sparse_direct_sweep_sweeps_tendon_friction_rows`).
+    """
+    cases = (
+        ({"frictionloss": 2.0}, "tendon friction-loss rows", ("off", "elim")),
+        ({"limited": True, "limit_range": (-0.5, 0.5)}, "tendon limit rows", ("off", "elim")),
+        ({"armature": 0.5}, "tendon mass terms", ("off", "elim", "sweep")),
+    )
+    for tendon, message, modes in cases:
+        for contacts in modes:
+            with test.subTest(message=message, contacts=contacts):
+                model = _tendon_ladder(device, **tendon)
+                options = {**_SPARSE_SWEEP, "closure_direct_contacts": contacts}
+                if contacts == "off":
+                    options = dict(_SPARSE_DIRECT)
+                with test.assertRaisesRegex(NotImplementedError, message):
+                    SolverSteel(model, iterations=2, update_mass_matrix_interval=1, **options)
+    for contacts in ("off", "sweep"):
+        with test.subTest(notify="armature", contacts=contacts):
+            model = _tendon_ladder(device)
+            options = dict(_SPARSE_DIRECT) if contacts == "off" else dict(_SPARSE_SWEEP)
+            solver = SolverSteel(model, iterations=2, update_mass_matrix_interval=1, **options)
+            model.mujoco.tendon_armature.fill_(0.5)
+            with test.assertRaisesRegex(NotImplementedError, "sparse direct closure factor"):
+                solver.notify_model_changed(newton.ModelFlags.TENDON_PROPERTIES)
+
+
+def test_sparse_direct_sweep_sweeps_tendon_friction_rows(test, device):
+    """``closure_direct_contacts="sweep"`` sweeps a tendon friction-loss row on the mechanism like any other row.
+
+    The first spine hinge of the hanging ladder starts at 1 rad/s; a fixed tendon with friction loss 2 N m on it
+    brakes the swing. After 30 steps the sweep mode (64 sweeps) puts the hinge where 256 serial iterations of the
+    default solve do, 9 mrad short of where it gets without the friction. (Without
+    ``closure_direct_contacts``, or with ``"elim"``, the row was dropped and the hinge got as far as without it.)
+    """
+
+    def spine_angle(model, **options):
+        solver = SolverSteel(
+            model, update_mass_matrix_interval=1, deterministic=wp.DeterministicMode.RUN_TO_RUN, **options
+        )
+        state_0, state_1, control = model.state(), model.state(), model.control()
+        qd_start, q_start = model.joint_qd_start.numpy(), model.joint_q_start.numpy()
+        spines = [0, model.joint_count // 2]
+        qd = state_0.joint_qd.numpy()
+        qd[qd_start[spines]] = 1.0
+        state_0.joint_qd.assign(qd)
+        newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+        for _ in range(30):
+            solver.step(state_0, state_1, control, None, 1.0 / 120.0)
+            state_0, state_1 = state_1, state_0
+        return state_0.joint_q.numpy()[q_start[spines]]
+
+    friction = _tendon_ladder(device, frictionloss=2.0)
+    serial = spine_angle(friction, iterations=256)
+    swept = spine_angle(friction, iterations=2, **_SPARSE_SWEEP)
+    free = spine_angle(_tendon_ladder(device), iterations=256)
+    msg = f"swept {swept}, serial {serial}, without friction {free}"
+    np.testing.assert_allclose(swept, serial, atol=2.0e-4, err_msg=msg)
+    test.assertGreater(float(np.min(free - serial)), 5.0e-3, msg=msg)
+
+
 _SPARSE_ELIM = {
     **_SPARSE_DIRECT,
     "closure_direct_eps": 1.0e-4,
@@ -9892,6 +9983,9 @@ for _name in (
     "test_sparse_direct_closure_solve_keeps_folded_scissors_unshifted",
     "test_sparse_direct_closure_solve_sizes_shared_memory_from_the_device",
     "test_sparse_direct_closure_solve_rejects_mimic_rows",
+    "test_sparse_direct_elim_rejects_tendon_friction_rows",
+    "test_sparse_direct_rejects_the_tendon_terms_it_leaves_out",
+    "test_sparse_direct_sweep_sweeps_tendon_friction_rows",
     "test_sparse_direct_contact_elim_matches_the_serial_sweep",
     "test_sparse_direct_contact_elim_with_nesterov_converges_faster_per_step",
     "test_sparse_direct_joint_rows_match_the_serial_sweep",

@@ -572,6 +572,11 @@ def _history_buffers(solver: SolverSteel):
     if rod is not None and rod.has_history:
         for name in ("strain", "stress", "initialized"):
             yield f"rod.dahl_{name}", attrgetter(f"_rod_material.history.{name}"), _ROWS_SHARED, None
+    tendon = solver._tendon
+    if tendon.count and getattr(tendon, "mass_J_prev_dt", None) is not None:
+        # The spatial-tendon armature differentiates each step's Jacobian against the last step's.
+        for name in ("mass_J_prev", "mass_J_prev_dt"):
+            yield f"tendon.{name}", attrgetter(f"_tendon.{name}"), _ROWS_SHARED, None
     if rod is not None and rod.carried:
         yield "rod.carried_q", attrgetter("_rod_material.carried_q"), _ROWS_COORD, None
         yield "rod.carried_qd", attrgetter("_rod_material.carried_qd"), _ROWS_DOF, None
@@ -667,6 +672,8 @@ def _mass_factor_buffers(solver: SolverSteel):
     if solver._sparse_mass_matrix_active:
         for name in _SPARSE_MASS_FACTOR_ARRAYS:
             yield name.lstrip("_"), attrgetter(name)
+    for size in sorted(solver._tendon_Hinv_by_size):
+        yield f"tendon_Hinv[{size}]", (lambda s, n=size: s._tendon_Hinv_by_size[n])
     if solver._closure_direct_sparse is not None:
         # The sparse closure solve's mass matrix, rebuilt only for articulations due a refresh.
         yield "closure_direct_sparse.Ha", attrgetter("_closure_direct_sparse.Ha")
