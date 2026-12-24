@@ -3108,15 +3108,20 @@ def test_propagation_contacts_that_cannot_host_a_group_reserve_no_spare(test, de
         for mesh_pad in (False, True):
             with test.subTest(patches=bool(options), mesh_pad=mesh_pad):
                 model = _mesh_pad_scene(device, mesh_pad)
-                solver = SolverSteel(
-                    model,
-                    iterations=8,
-                    velocity_iterations=0,
-                    articulation_constraint_max=64,
-                    free_body_constraint_max=16,
-                    **{"friction_anchor_beta": 0.0, **options},
-                    **_PROPAGATION_TORSION,
+                # The solver reports the box-mesh pair as torsional friction it cannot supply.
+                unsupplied = test.assertWarnsRegex(
+                    newton.NewtonWarning, "torsional friction to articulated contacts only"
                 )
+                with unsupplied if mesh_pad else contextlib.nullcontext():
+                    solver = SolverSteel(
+                        model,
+                        iterations=8,
+                        velocity_iterations=0,
+                        articulation_constraint_max=64,
+                        free_body_constraint_max=16,
+                        **{"friction_anchor_beta": 0.0, **options},
+                        **_PROPAGATION_TORSION,
+                    )
                 pipeline = newton.CollisionPipeline(
                     model, reduce_contacts=False, broad_phase="nxn", rigid_contact_max=64
                 )
