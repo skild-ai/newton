@@ -132,38 +132,8 @@ def configure_contact_torsion(solver):
             )
     solver._contact_torsion_enabled = enabled
     solver._torsion_stats = {}
-    solver._torsion_supported_types = wp.array([int(t) for t in _SUPPORTED_TYPES], dtype=int, device=model.device)
-    solver._torsion_spare_host = wp.zeros(max(model.shape_count, 1), dtype=int, device=model.device)
-    if enabled and model.shape_count > 0:
-        update_torsion_spare_hosts(solver)
     if enabled:
         _validate_torsion_mode(solver)
-
-
-@wp.kernel
-def _mark_torsion_spare_hosts(
-    shape_type: wp.array[int], shape_flags: wp.array[wp.int32], supported_types: wp.array[int], host: wp.array[int]
-):
-    shape = wp.tid()
-    flag = int(0)
-    for k in range(supported_types.shape[0]):
-        if shape_type[shape] == supported_types[k]:
-            flag = 1
-    if (shape_flags[shape] & int(ShapeFlags.HYDROELASTIC)) != 0:
-        flag = flag | 2
-    host[shape] = flag
-
-
-def update_torsion_spare_hosts(solver):
-    """Mark which shapes can host a device torsion group: bit 0 a supported type, bit 1 hydroelastic."""
-    model = solver.model
-    wp.launch(
-        _mark_torsion_spare_hosts,
-        dim=model.shape_count,
-        inputs=[model.shape_type, model.shape_flags, solver._torsion_supported_types],
-        outputs=[solver._torsion_spare_host],
-        device=model.device,
-    )
 
 
 def _validate_torsion_mode(solver):

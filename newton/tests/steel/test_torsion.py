@@ -3144,6 +3144,52 @@ def test_propagation_contacts_that_cannot_host_a_group_reserve_no_spare(test, de
                     test.assertTrue(_propagation_torsion_rows(solver))
 
 
+def test_propagation_measured_contacts_reserve_a_spare(test, device):
+    """Reserve a spare for a box-mesh contact with positive stiffness, whose measured footprint hosts a group."""
+    for options in ({}, PATCH_OPTIONS):
+        with test.subTest(patches=bool(options)):
+            model = _mesh_pad_scene(device, True)
+            with test.assertWarnsRegex(newton.NewtonWarning, "torsional friction to articulated contacts only"):
+                solver = SolverSteel(
+                    model,
+                    iterations=8,
+                    velocity_iterations=0,
+                    articulation_constraint_max=64,
+                    free_body_constraint_max=16,
+                    **{"friction_anchor_beta": 0.0, **options},
+                    **_PROPAGATION_TORSION,
+                )
+            pipeline = newton.CollisionPipeline(model, reduce_contacts=False, broad_phase="nxn", rigid_contact_max=64)
+            contacts = pipeline.contacts()
+            state = model.state()
+            # The same contacts step without and then with stiffness, so only the contact input changes.
+            for stiffness in (0.0, 1.0e4):
+                pipeline.collide(state, contacts)
+                contacts.rigid_contact_stiffness = wp.full(contacts.rigid_contact_max, stiffness, device=model.device)
+                solver.step(state, model.state(), model.control(), contacts, 0.0025)
+                count = int(contacts.rigid_contact_count.numpy()[0])
+                test.assertGreater(count, 0)
+                rows = int(solver._propagation_constraint_count.numpy()[0])
+                test.assertEqual(rows, int(solver._contact_slots_needed.numpy()[:count].sum()))
+                spares = _spare_rows(solver, count)
+                groups = _propagation_torsion_rows(solver)
+                if stiffness == 0.0:
+                    test.assertEqual(spares, {})
+                    test.assertEqual(groups, {})
+                    continue
+                test.assertEqual(len(spares), count)
+                test.assertTrue(groups)
+                # Each group's spin row is one of its own members' spares, and its members' rows stay contact rows.
+                row_type = solver._propagation_row_type.numpy()[0]
+                slots = solver._contact_slot.numpy()[:count]
+                by_slot = {int(slots[c]): c for c in range(count)}
+                for spin, members in groups.items():
+                    test.assertEqual(row_type[spin], PGS_CONSTRAINT_TYPE_TORSION)
+                    test.assertIn(spin, [spares[by_slot[m]] for m in members])
+                    for m in members:
+                        test.assertEqual(row_type[m], PGS_CONSTRAINT_TYPE_CONTACT)
+
+
 def test_propagation_budget_holds_after_every_sweep(test, device):
     """Keep each torsion impulse within its group's residual sliding budget after every plain sweep."""
     for patches in ({}, PATCH_OPTIONS):
@@ -3477,6 +3523,7 @@ for _fn in (
     test_propagation_rows_host_groups_in_spares,
     test_propagation_free_body_contacts_reserve_no_spare,
     test_propagation_contacts_that_cannot_host_a_group_reserve_no_spare,
+    test_propagation_measured_contacts_reserve_a_spare,
     test_propagation_budget_holds_after_every_sweep,
     test_propagation_spin_decelerates_at_the_coulomb_rate_and_sticks,
     test_propagation_friction_keeps_its_rows_with_a_spare,

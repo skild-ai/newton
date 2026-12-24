@@ -260,7 +260,7 @@ def _gather(
             or not free_body_contact(contact_art_a[c], contact_art_b[c], articulation_response_dof_count, is_free_rigid)
         )
     ):
-        # A contact without a spare (no radius, or shapes that cannot host a group) still rejects its patch.
+        # A contact without a spare (no radius, or nothing it can host a group on) still rejects its patch.
         family = _PROPAGATION
     # The surviving dense rows of a world that dropped some cannot prove complete groups.
     if family < 0 or (family == _DENSE and row_dropped[world] != 0):
@@ -273,6 +273,9 @@ def _gather(
     if patch_mode != 0:
         work.owner[c] = owner[c]
     work.eligible[c] = -1
+    # A propagation contact without a spare can reject its patch but never hosts a group.
+    if family == _PROPAGATION and articulated_contact_torsion_spare(rows) < 0:
+        return
     a = shape_a[c]
     b = shape_b[c]
     if a < 0 or b < 0 or a >= shape_body.shape[0] or b >= shape_body.shape[0]:
