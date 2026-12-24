@@ -252,8 +252,15 @@ def _gather(
         and not free_body_contact(contact_art_a[c], contact_art_b[c], articulation_response_dof_count, is_free_rigid)
     ):
         family = _PROPAGATION
-    elif paths[c] == 2 and patch_mode != 0 and not _has_torsion_radius(shape_a[c], shape_b[c], shape_radius):
-        # A contact without a radius reserves no spare, but it still rejects its patch, as on dense rows.
+    elif (
+        paths[c] == 2
+        and patch_mode != 0
+        and (
+            not _has_torsion_radius(shape_a[c], shape_b[c], shape_radius)
+            or not free_body_contact(contact_art_a[c], contact_art_b[c], articulation_response_dof_count, is_free_rigid)
+        )
+    ):
+        # A contact without a spare (no radius, or shapes that cannot host a group) still rejects its patch.
         family = _PROPAGATION
     # The surviving dense rows of a world that dropped some cannot prove complete groups.
     if family < 0 or (family == _DENSE and row_dropped[world] != 0):

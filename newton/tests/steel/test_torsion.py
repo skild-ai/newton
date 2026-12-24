@@ -3079,6 +3079,66 @@ def test_propagation_free_body_contacts_reserve_no_spare(test, device):
     test.assertEqual(int(solver._propagation_torsion_head.numpy()[0]), -1)
 
 
+def _mesh_pad_scene(device, mesh_pad):
+    """Two articulated pads pressed face to face, the upper one a plain triangle mesh with ``mesh_pad``."""
+    b = newton.ModelBuilder(gravity=(0, 0, 0))
+    shapes = []
+    for side in (-1, 1):
+        pose = wp.transform(wp.vec3(0, 0, side * 0.0249), wp.quat_identity())
+        body = b.add_link(
+            xform=pose, mass=0.3, inertia=wp.mat33(np.diag([0.00012, 0.00012, 0.00008]).astype(np.float32))
+        )
+        axes = [newton.ModelBuilder.JointDofConfig(axis=wp.vec3(*a)) for a in ((1, 0, 0), (0, 1, 0), (0, 0, 1))]
+        b.add_articulation([b.add_joint_d6(-1, body, parent_xform=pose, linear_axes=axes, angular_axes=axes)])
+        cfg = newton.ModelBuilder.ShapeConfig(density=0, mu=0.5)
+        if side > 0 and mesh_pad:
+            mesh = newton.Mesh.create_box(0.02, 0.015, 0.025, duplicate_vertices=False, compute_inertia=False)
+            shapes.append(b.add_shape_mesh(body, mesh=mesh, cfg=cfg))
+        else:
+            shapes.append(b.add_shape_box(body, hx=0.02, hy=0.015, hz=0.025, cfg=cfg))
+    model = b.finalize(device=device)
+    # Only the box has a radius: every contact has one, but a mesh without hydroelastic contacts hosts no group.
+    set_torsion_radius(model, 0.01, shapes=[shapes[0]])
+    return model
+
+
+def test_propagation_contacts_that_cannot_host_a_group_reserve_no_spare(test, device):
+    """Reserve no torsion spare for an articulated contact between a box and a plain mesh, which forms no group."""
+    for options in ({}, PATCH_OPTIONS):
+        for mesh_pad in (False, True):
+            with test.subTest(patches=bool(options), mesh_pad=mesh_pad):
+                model = _mesh_pad_scene(device, mesh_pad)
+                solver = SolverSteel(
+                    model,
+                    iterations=8,
+                    velocity_iterations=0,
+                    articulation_constraint_max=64,
+                    free_body_constraint_max=16,
+                    **{"friction_anchor_beta": 0.0, **options},
+                    **_PROPAGATION_TORSION,
+                )
+                pipeline = newton.CollisionPipeline(
+                    model, reduce_contacts=False, broad_phase="nxn", rigid_contact_max=64
+                )
+                contacts = pipeline.contacts()
+                state = model.state()
+                pipeline.collide(state, contacts)
+                solver.step(state, model.state(), model.control(), contacts, 0.0025)
+                count = int(contacts.rigid_contact_count.numpy()[0])
+                test.assertGreater(count, 0)
+                test.assertTrue(np.all(solver._contact_path.numpy()[:count] == 2))
+                rows = int(solver._propagation_constraint_count.numpy()[0])
+                test.assertEqual(rows, int(solver._contact_slots_needed.numpy()[:count].sum()))
+                torsion_rows = solver._propagation_row_type.numpy()[0, :rows] == PGS_CONSTRAINT_TYPE_TORSION
+                if mesh_pad:
+                    test.assertEqual(_spare_rows(solver, count), {})
+                    test.assertFalse(np.any(torsion_rows))
+                    test.assertEqual(int(solver._propagation_torsion_head.numpy()[0]), -1)
+                else:
+                    test.assertEqual(len(_spare_rows(solver, count)), count)
+                    test.assertTrue(_propagation_torsion_rows(solver))
+
+
 def test_propagation_budget_holds_after_every_sweep(test, device):
     """Keep each torsion impulse within its group's residual sliding budget after every plain sweep."""
     for patches in ({}, PATCH_OPTIONS):
@@ -3411,6 +3471,7 @@ class TestPropagationTorsion(unittest.TestCase):
 for _fn in (
     test_propagation_rows_host_groups_in_spares,
     test_propagation_free_body_contacts_reserve_no_spare,
+    test_propagation_contacts_that_cannot_host_a_group_reserve_no_spare,
     test_propagation_budget_holds_after_every_sweep,
     test_propagation_spin_decelerates_at_the_coulomb_rate_and_sticks,
     test_propagation_friction_keeps_its_rows_with_a_spare,

@@ -147,6 +147,7 @@ def _launch_contact_allocator(
             0,
             wp.zeros((1,), dtype=wp.float32, device=device),
             0,
+            wp.zeros((1,), dtype=int, device=device),
             None,
         ],
         outputs=[
@@ -229,6 +230,7 @@ def _launch_articulation_pair_contact_allocator(
             0,
             wp.zeros((1,), dtype=wp.float32, device=device),
             0,
+            wp.zeros((1,), dtype=int, device=device),
             None,
         ],
         outputs=[

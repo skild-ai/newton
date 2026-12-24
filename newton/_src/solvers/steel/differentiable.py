@@ -1520,6 +1520,7 @@ class DifferentiableStep:
                 ordered,
                 solver._no_torsion_radius,
                 0,
+                solver._torsion_spare_host,
                 None,
             ],
             outputs=[

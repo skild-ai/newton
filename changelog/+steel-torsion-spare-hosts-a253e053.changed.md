@@ -1,0 +1,1 @@
+Reserve a `SolverSteel` propagation torsion spare row only for an articulated contact whose two shapes can hold a torsion group (both of a type with a closed-form contact plane, or both hydroelastic). Contacts against a plain triangle mesh no longer leave an empty row in the live propagation rows.

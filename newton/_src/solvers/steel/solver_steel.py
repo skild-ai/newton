@@ -94,6 +94,7 @@ from .contact_torsion import (
     torque_links_shared_bytes,
     torque_links_source,
     torque_sweep_source,
+    update_torsion_spare_hosts,
     validate_torsion_step,
 )
 from .contact_unit_sweep import ContactUnitSweep
@@ -6967,6 +6968,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._refresh_shared_model_sources()
         if self._friction_anchors_enabled and flags & ModelFlags.SHAPE_PROPERTIES:
             self._friction_patches.update_geometry(self.model)
+        if self._contact_torsion_enabled and flags & ModelFlags.SHAPE_TYPE_AND_SOURCE:
+            update_torsion_spare_hosts(self)
         if self._device_torsion is not None and flags & ModelFlags.SHAPE_TYPE_AND_SOURCE:
             self._device_torsion.update_shape_types(self.model)
         if (
@@ -19310,6 +19313,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     int(self._ordered_rows),
                     self._contact_torsion_shape_radius if self._propagation_torsion_rows else self._no_torsion_radius,
                     int(self._propagation_torsion_rows),
+                    self._torsion_spare_host,
                     recovery_phi,
                 ],
                 outputs=[
