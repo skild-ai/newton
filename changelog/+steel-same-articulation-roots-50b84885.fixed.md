@@ -1,0 +1,1 @@
+Fix `SolverSteel` with `propagation_same_articulation_rows=True` on CUDA reading outside its body arrays for a contact between two trees of one articulation (an articulation with several root joints). Such a row now keeps the two trees' own responses, which do not couple.

@@ -16602,6 +16602,7 @@ def clear_propagation_rows(
 def collect_same_articulation_propagation_rows(
     is_free_rigid: wp.array[int],
     body_to_articulation: wp.array[int],
+    body_root: wp.array[int],
     propagation_constraint_count: wp.array[int],
     propagation_body_a: wp.array2d[int],
     propagation_body_b: wp.array2d[int],
@@ -16612,9 +16613,10 @@ def collect_same_articulation_propagation_rows(
     same_rows: wp.array[int],
     same_row_count: wp.array[int],
 ):
-    """List the rows whose two bodies are links of one responding articulation, as ``world * max + row``.
+    """List the rows whose two bodies are links of one tree of a responding articulation, as ``world * max + row``.
 
-    The list's order is arbitrary; every listed row is refined independently.
+    The list's order is arbitrary; every listed row is refined independently. Links of two trees (an articulation
+    with several roots) do not couple, so their row keeps its prepared response.
     """
     world, i = wp.tid()
     if i >= wp.min(propagation_constraint_count[world], propagation_max_constraints):
@@ -16624,7 +16626,7 @@ def collect_same_articulation_propagation_rows(
     if ba < 0 or bb < 0:
         return
     art = body_to_articulation[ba]
-    if art < 0 or art != body_to_articulation[bb] or is_free_rigid[art] != 0:
+    if art < 0 or art != body_to_articulation[bb] or is_free_rigid[art] != 0 or body_root[ba] != body_root[bb]:
         return
     # A contact unit without a response slot steps with the split responses: nothing to refine.
     rc = propagation_row_unit(propagation_row_contact, world, i)
@@ -16989,6 +16991,7 @@ def _refine_path_row(
         x = joint_parent[body_to_joint[x]]
         y = joint_parent[body_to_joint[y]]
     lca = x
+    assert lca >= 0  # the collector lists rows of one tree only
 
     # Leaf-to-root: branch a, then branch b, storing each joint's u.
     count = int(0)
