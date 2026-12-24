@@ -3162,8 +3162,10 @@ def test_propagation_measured_contacts_reserve_a_spare(test, device):
             pipeline = newton.CollisionPipeline(model, reduce_contacts=False, broad_phase="nxn", rigid_contact_max=64)
             contacts = pipeline.contacts()
             state = model.state()
+            collided = contacts.rigid_contact_stiffness
             # The same contacts step without and then with stiffness, so only the contact input changes.
             for stiffness in (0.0, 1.0e4):
+                contacts.rigid_contact_stiffness = collided  # the narrow phase owns this array
                 pipeline.collide(state, contacts)
                 contacts.rigid_contact_stiffness = wp.full(contacts.rigid_contact_max, stiffness, device=model.device)
                 solver.step(state, model.state(), model.control(), contacts, 0.0025)
