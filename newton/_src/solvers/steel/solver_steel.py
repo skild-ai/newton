@@ -4226,7 +4226,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 that persists latches it again on the next step. Grouping runs serially per world with
                 worst-case quadratic cost in the contacts of a world. No effect without
                 contact torsion. With ``articulated_contact_response="propagation"``, every
-                positive-radius contact on an articulated body that is routed to propagation
+                positive-radius contact on an articulated body that is routed to propagation and
+                can join a group (positive contact stiffness, or both shapes of a supported type)
                 reserves one more propagation row for torsion (same-articulation contacts stay
                 dense as ``propagation_same_articulation_rows`` describes), so size
                 ``propagation_constraint_max``, or ``articulation_constraint_max`` and
@@ -6278,6 +6279,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._propagation_torsion_first = wp.full(propagation_torsion_shape, -1, dtype=wp.int32, device=model.device)
         self._propagation_torsion_next = wp.full(propagation_torsion_shape, -1, dtype=wp.int32, device=model.device)
         self._no_torsion_radius = wp.zeros(1, dtype=wp.float32, device=model.device)
+        self._no_torsion_supported = wp.zeros(1, dtype=int, device=model.device)
+        self._no_contact_stiffness = wp.zeros(1, dtype=wp.float32, device=model.device)
         self._allocate_propagation_buffers(model)
         self._provider_propagation = None
         if self._propagation_active and response_provider is not None:
@@ -19500,6 +19503,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                     capturing=self._vmm_step_capturing,
                 )
 
+            # A torsion spare follows the device gather's host test: measured stiffness or supported shape types.
+            spare_stiffness = contacts.rigid_contact_stiffness if self._propagation_torsion_rows else None
             wp.launch(
                 allocate_world_contact_slots,
                 dim=contact_build_threads,
@@ -19541,6 +19546,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                     int(self._ordered_rows),
                     self._contact_torsion_shape_radius if self._propagation_torsion_rows else self._no_torsion_radius,
                     int(self._propagation_torsion_rows),
+                    self._device_torsion.supported if self._propagation_torsion_rows else self._no_torsion_supported,
+                    self._no_contact_stiffness if spare_stiffness is None else spare_stiffness,
+                    int(spare_stiffness is not None),
                     recovery_phi,
                 ],
                 outputs=[

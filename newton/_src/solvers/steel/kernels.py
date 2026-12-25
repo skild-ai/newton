@@ -8362,6 +8362,23 @@ def _has_torsion_radius(shape_a: int, shape_b: int, shape_torsion_radius: wp.arr
     return radius > 0.0
 
 
+@wp.func
+def torsion_spare_host(
+    c: int,
+    shape_a: int,
+    shape_b: int,
+    shape_torsion_supported: wp.array[int],
+    contact_stiffness: wp.array[float],
+    has_contact_stiffness: int,
+):
+    """Whether contact ``c`` can host a device torsion group: a measured footprint, or both shapes of a supported type."""
+    if has_contact_stiffness != 0 and contact_stiffness[c] > 0.0:
+        return True
+    if shape_a < 0 or shape_b < 0:
+        return False
+    return shape_torsion_supported[shape_a] != 0 and shape_torsion_supported[shape_b] != 0
+
+
 @wp.struct
 class AngularFrictionStatus:
     """Invalid material components and the worlds that could consume them."""
@@ -8426,6 +8443,9 @@ def _allocate_world_contact_slot(
     classify_only: int,
     shape_torsion_radius: wp.array[float],
     torsion_spares: int,
+    shape_torsion_supported: wp.array[int],
+    contact_stiffness: wp.array[float],
+    has_contact_stiffness: int,
     recovery_phi: wp.array[float],
     # outputs
     contact_world: wp.array[int],
@@ -8460,7 +8480,8 @@ def _allocate_world_contact_slot(
     friction also reserves a rolling pair and a spin row for its positive pair coefficients,
     on the first anchor of its patch, also when it routes to the propagation rows. With ``torsion_spares``,
     a propagation contact that is not
-    between free bodies and whose shapes have a torsion radius reserves one more row after them,
+    between free bodies, whose shapes have a torsion radius and that can host a group (positive contact stiffness, or both
+    shapes of a type the device torsion supports) reserves one more row after them,
     for its contact torsion group (see :func:`contact_base_rows`). ``contact_slots_needed`` records
     the reservation (1, 3, up to 6 with free-body angular rows, or 4 with a torsion spare), which
     every later row builder follows.
@@ -8620,6 +8641,7 @@ def _allocate_world_contact_slot(
         and is_propagation
         and not free_body_pair
         and _has_torsion_radius(shape_a, shape_b, shape_torsion_radius)
+        and torsion_spare_host(c, shape_a, shape_b, shape_torsion_supported, contact_stiffness, has_contact_stiffness)
     ):
         slots_needed += 1
     contact_slots_needed[c] = slots_needed
@@ -8713,6 +8735,9 @@ def allocate_world_contact_slots(
     classify_only: int,
     shape_torsion_radius: wp.array[float],
     torsion_spares: int,
+    shape_torsion_supported: wp.array[int],
+    contact_stiffness: wp.array[float],
+    has_contact_stiffness: int,
     recovery_phi: wp.array[float],
     # outputs
     contact_world: wp.array[int],
@@ -8791,6 +8816,9 @@ def allocate_world_contact_slots(
             classify_only,
             shape_torsion_radius,
             torsion_spares,
+            shape_torsion_supported,
+            contact_stiffness,
+            has_contact_stiffness,
             recovery_phi,
             contact_world,
             contact_slot,

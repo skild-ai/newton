@@ -1,0 +1,1 @@
+Reserve a `SolverSteel` propagation torsion spare row only for an articulated contact that can join a device torsion group: one with positive contact stiffness, or whose two shapes both have a type with a closed-form contact plane. A contact without stiffness against a plain triangle mesh no longer leaves an empty row in the live propagation rows.
