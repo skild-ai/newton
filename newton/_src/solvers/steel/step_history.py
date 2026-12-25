@@ -556,6 +556,9 @@ def _history_buffers(solver: SolverSteel):
                 live = attrgetter(f"_friction_patches.{frame}.{name}")
                 yield f"friction_patches.{frame}.{name}", live, _ROWS_CONTACT, capacity
         yield "friction_patches.previous_q", attrgetter("_friction_patches.previous_q"), _ROWS_CONTACT, None
+        if solver._stick_slip_active:
+            # Anchors released by slipping in the last step: the next step's new anchors on that pair slide.
+            yield "friction_patches.stick_slip_slipped", attrgetter("_stick_slip_slipped"), _ROWS_CONTACT, None
     if solver._sleeping is not None:
         names = _SLEEP_FIELDS
         if solver._sleeping.contact_force_history is not None:
