@@ -2364,8 +2364,9 @@ Shape material properties control contact resolution. Configure via :class:`~Mod
      - :attr:`~Model.shape_material_mu`
    * - ``mu_static``
      - Coefficient of static (break-away) friction. ``None`` uses ``mu``, and a
-       value below ``mu`` is rejected. Built-in solvers use ``mu`` for per-shape
-       friction. XPBD supports static friction through :ref:`Material pair friction`.
+       value below ``mu`` is rejected. :class:`~newton.solvers.SolverSteel`
+       uses this coefficient with ``stick_slip_friction=True``. XPBD supports
+       static friction through :ref:`Material pair friction`.
      - None
      - :attr:`~ModelBuilder.ShapeConfig.mu_static`
      - :attr:`~Model.shape_material_mu_static`
