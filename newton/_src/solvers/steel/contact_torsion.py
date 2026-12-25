@@ -357,17 +357,21 @@ def _group_budget(solver, group, row_mu):
     """Return the undivided Coulomb coefficient, anchor witnesses and touching witnesses of a group.
 
     Point friction gives every member the full coefficient on its own tangent
-    pair. Persistent patches divide the coefficient on each anchor's tangent pair
-    by the number of anchors that received rows, so the region's budget is that
-    coefficient multiplied back. Returns None when the group cannot carry spin.
+    pair. Persistent patches split the coefficient between the anchors that
+    received rows, equally or by the lever rule at the center of pressure, so the
+    region's budget is the sum of the anchors' first tangent coefficients. The sum
+    runs in float64, which is exact for float32 terms of one magnitude, so it does
+    not depend on contact order. Returns None when the group cannot carry spin.
     """
     anchors = [witness for witness in group if witness.anchor]
     touching = [witness for witness in group if witness.gap <= _TOUCH_TOLERANCE]
     if not anchors or not touching:
         return None
-    coefficient = float(row_mu[group[0].world, anchors[0].slot + 1])
+    world = group[0].world
     if solver._friction_anchors_enabled:
-        coefficient *= len(anchors)
+        coefficient = sum(float(row_mu[world, anchor.slot + 1]) for anchor in anchors)
+    else:
+        coefficient = float(row_mu[world, anchors[0].slot + 1])
     if coefficient <= 0:
         return None
     return coefficient, anchors, touching
@@ -509,7 +513,7 @@ def prepare_torsion_rows(solver, state, augmented_state, contacts):
         fields["row_type"][world, row] = PGS_CONSTRAINT_TYPE_TORSION
         fields["row_parent"][world, row] = lead.slot
         # The sweep reads the group's coefficient from its own row; anchor tangent
-        # rows carry it divided by the anchor count under persistent patches.
+        # rows carry their shares of it under persistent patches.
         fields["row_mu"][world, row] = coefficient
         # A patch can span shape pairs; it takes the largest radius, as one pair takes the larger of its two.
         radius = float(max(max(shape_radius[w.shape_a], shape_radius[w.shape_b]) for w in group))

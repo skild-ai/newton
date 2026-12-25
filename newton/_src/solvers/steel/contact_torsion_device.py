@@ -379,7 +379,8 @@ def _group_patches(
     if work.eligible[rep] != 1:
         return
     rejected = int(0)
-    anchor_count = int(0)
+    # The anchors' shares of the region's coefficient, summed exactly as the host oracle sums them.
+    pooled = wp.float64(0.0)
     first_anchor = int(-1)
     touching = int(-1)
     radius = float(0.0)
@@ -396,7 +397,9 @@ def _group_patches(
             work.tail[rep] = c
             radius = wp.max(radius, wp.max(shape_radius[work.shape_a[c]], shape_radius[work.shape_b[c]]))
             if work.anchor[c] != 0:
-                anchor_count += 1
+                pooled += wp.float64(
+                    _family_mu(work.family[rep], mu, propagation_mu, work.world[rep], work.slot[c] + 1)
+                )
                 if first_anchor < 0:
                     first_anchor = c
             if touching < 0 and work.gap[c] <= _TOUCH_TOLERANCE:
@@ -407,8 +410,7 @@ def _group_patches(
     work.rejected[rep] = rejected
     if rejected != 0 or first_anchor < 0 or touching < 0:
         return
-    coefficient = _family_mu(work.family[rep], mu, propagation_mu, work.world[rep], work.slot[first_anchor] + 1)
-    coefficient *= float(anchor_count)
+    coefficient = float(pooled)
     if coefficient <= 0.0:
         return
     work.coefficient[rep] = coefficient
@@ -756,7 +758,8 @@ def _group_world(
         if work.group[rep] != rep or work.pure[rep] != 0:
             continue
         rejected = bool(False)
-        anchor_count = int(0)
+        # Under patches, the anchors' shares of the region's coefficient, summed exactly as the host oracle sums them.
+        pooled = wp.float64(0.0)
         first_anchor = int(-1)
         touching = int(-1)
         radius = float(0.0)
@@ -768,7 +771,8 @@ def _group_world(
                 continue
             radius = wp.max(radius, wp.max(shape_radius[work.shape_a[c]], shape_radius[work.shape_b[c]]))
             if work.anchor[c] != 0:
-                anchor_count += 1
+                if patch_mode != 0:
+                    pooled += wp.float64(_family_mu(family, mu, propagation_mu, world, work.slot[c] + 1))
                 if first_anchor < 0:
                     first_anchor = c
             if touching < 0 and work.gap[c] <= _TOUCH_TOLERANCE:
@@ -792,7 +796,7 @@ def _group_world(
             continue
         coefficient = _family_mu(family, mu, propagation_mu, world, work.slot[first_anchor] + 1)
         if patch_mode != 0:
-            coefficient *= float(anchor_count)
+            coefficient = float(pooled)
         if coefficient <= 0.0:
             continue
         work.coefficient[rep] = coefficient

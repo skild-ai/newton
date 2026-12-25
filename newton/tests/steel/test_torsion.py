@@ -130,15 +130,33 @@ def held_box(radius, torque, *, device="cuda:0", steps=20, dt=0.0025, mu=0.5, ma
 
 
 def patch_rows(
-    points, *, device, slots, slots_needed, row_type, parents, mu, patches_enabled=True, shape_type=GeoType.BOX
+    points,
+    *,
+    device,
+    slots,
+    slots_needed,
+    row_type,
+    parents,
+    mu,
+    patches_enabled=True,
+    shape_type=GeoType.BOX,
+    shares=None,
+    kappa=None,
 ):
     """Link one patch region into dense rows and return the torsion host view of it.
 
     Rows follow the dense builder's layout: every contact keeps its normal, and only
     anchors receive an adjacent tangent pair. ``link_patch_rows`` then closes the
-    normal-parent load ring and divides the anchors' friction coefficient.
+    normal-parent load ring and divides the anchors' friction coefficient. ``shares``
+    replaces the lever-rule shares of the built patch; ``kappa`` turns on the
+    ellipsoid limit surface with that per-contact coupling.
     """
     model, state, contacts, patches = _patch_fixture(points, device=device)
+    if shares is not None:
+        patches.view.share.assign(np.asarray(shares, dtype=np.float32))
+    if kappa is not None:
+        patches.view.ellipsoid = 1
+        patches.view.kappa = wp.array(np.asarray(kappa, dtype=np.float32), dtype=float, device=device)
     model.shape_type = wp.full(3, int(shape_type), dtype=int, device=device)
     contacts.rigid_contact_max = len(points)
     contacts.rigid_contact_stiffness = None
@@ -198,6 +216,53 @@ def test_two_anchor_region_pools_the_undivided_coefficient(test, device):
     test.assertAlmostEqual(coefficient, 0.5)
     test.assertEqual(sorted(w.slot for w in anchors), [0, 4])
     test.assertEqual(len(touching), 3)
+
+
+def test_unequal_shares_pool_the_undivided_coefficient(test, device):
+    """Budget a two-anchor region by its whole coefficient when the lever rule splits it unequally.
+
+    The budget must not depend on which anchor comes first in contact order, and the
+    ellipsoid limit surface, which overwrites each anchor's second tangent coefficient,
+    must not change it either.
+    """
+    rows = {
+        "device": device,
+        "slots": [0, 3, 4],
+        "slots_needed": [3, 1, 3],
+        "row_type": [0, 2, 2, 0, 0, 2, 2],
+        "parents": [-1, 0, 0, -1, -1, 4, 4],
+        "mu": [0.5] * 7,
+    }
+    points = [[-0.1, 0, 0], [0, 0, 0], [0.1, 0, 0]]
+    budgets = {}
+    splits = []
+    for share in (0.8, 0.95, 1.0):
+        other = float(np.float32(1.0) - np.float32(share))
+        splits += [(share, other), (other, share)]
+    for (share0, share1), kappa in itertools.product(splits, (None, [0.3, 0.0, 0.3])):
+        with test.subTest(shares=(share0, share1), ellipsoid=kappa is not None):
+            solver, state, contacts = patch_rows(points, shares=[share0, 0.5, share1], kappa=kappa, **rows)
+            row_mu = solver._row_mu.numpy()
+            expected = [float(np.float32(0.5) * np.float32(share)) for share in (share0, share1)]
+            np.testing.assert_allclose(row_mu[0, [1, 5]], expected, rtol=1e-6, atol=1e-7)
+            groups = _contact_groups(solver, state, contacts)
+            test.assertEqual(len(groups), 1)
+            budget = _group_budget(solver, groups[0], row_mu)
+            test.assertIsNotNone(budget, "a region with one zero share still carries its whole budget")
+            coefficient, anchors, touching = budget
+            test.assertAlmostEqual(coefficient, 0.5, places=6)
+            test.assertEqual(sorted(w.slot for w in anchors), [0, 4])
+            test.assertEqual(len(touching), 3)
+            # The same region listed in the other contact order gets the same budget, bit for bit.
+            reverse = _group_budget(solver, list(reversed(groups[0])), row_mu)
+            test.assertIsNotNone(reverse)
+            test.assertEqual(reverse[0], coefficient)
+            budgets[share0, share1, kappa is not None] = coefficient
+    # Exchanging the two shares exchanges the anchors' roles only.
+    for share0, share1 in splits:
+        for ellipsoid in (False, True):
+            if (share0, share1, ellipsoid) in budgets and (share1, share0, ellipsoid) in budgets:
+                test.assertEqual(budgets[share0, share1, ellipsoid], budgets[share1, share0, ellipsoid])
 
 
 def test_single_anchor_region_keeps_the_coefficient(test, device):
@@ -890,6 +955,7 @@ class TestContactTorsionWithPatches(unittest.TestCase):
 
 for _fn in (
     test_two_anchor_region_pools_the_undivided_coefficient,
+    test_unequal_shares_pool_the_undivided_coefficient,
     test_single_anchor_region_keeps_the_coefficient,
     test_point_friction_grouping_is_unchanged,
     test_region_without_anchor_rows_carries_no_spin,
@@ -1673,6 +1739,62 @@ def test_patch_segments_match_world_scan(test, device):
                 np.testing.assert_array_equal(segmented, legacy)
 
 
+def _split_region_shares(solver, shares):
+    """Split every two-anchor region's coefficient by ``shares``, the first share to the contact-order first anchor.
+
+    The coefficient is the synthetic fixture's undivided 0.7; rows round as ``link_patch_rows`` rounds them.
+    """
+    worlds = solver._contact_world.numpy()
+    slots = solver._contact_slot.numpy()
+    mu = solver._row_mu.numpy()
+    regions = {}
+    for c, slot in enumerate(slots):
+        if slot >= 0:
+            regions.setdefault((int(worlds[c]), int(slot // 3) % 2), []).append(c)
+    for members in regions.values():
+        assert len(members) == 2
+        for c, share in zip(members, shares, strict=True):
+            mu[worlds[c], slots[c] + 1 : slots[c] + 3] = np.float32(0.7) * np.float32(share)
+    solver._row_mu.assign(mu)
+    return len(regions)
+
+
+def test_unequal_patch_shares_keep_the_region_coefficient(test, device):
+    """Budget every two-anchor region by its whole coefficient on the host and on both device scans.
+
+    Lever-rule shares split a region's coefficient unequally between its anchors. The region's spin
+    budget is still the whole coefficient, whichever anchor comes first in contact order.
+    """
+    splits = []
+    for share in (0.8, 1.0):
+        other = float(np.float32(1.0) - np.float32(share))
+        splits += [(share, other), (other, share)]
+    coefficients = {}
+    for shares in splits:
+        for preparation in ("host", "world", "segments"):
+            with test.subTest(shares=shares, preparation=preparation):
+                solver, state, augmented, contacts = synthetic_fixture(witnesses=4, device=device)
+                regions = _split_region_shares(solver, shares)
+                if preparation == "host":
+                    run_oracle(solver, state, augmented, contacts)
+                    groups = solver._torsion_stats["groups"]
+                else:
+                    preparer = DeviceTorsionPreparation(solver, patch_segments=preparation == "segments")
+                    preparer.prepare(state, augmented, contacts)
+                    groups = preparer.read_stats()["groups"]
+                test.assertEqual(len(groups), regions)
+                values = np.array([group["mu"] for group in groups], dtype=np.float32)
+                np.testing.assert_allclose(values, 0.7, rtol=5e-7, atol=0.0)
+                coefficients[shares, preparation] = sorted(
+                    (group["world"], group["row"], np.float32(group["mu"])) for group in groups
+                )
+    # Which anchor comes first does not change any region's budget, on any preparation, bit for bit.
+    for (first, second), preparation in itertools.product(splits, ("host", "world", "segments")):
+        test.assertEqual(coefficients[(first, second), preparation], coefficients[(second, first), preparation])
+    for shares, preparation in itertools.product(splits, ("world", "segments")):
+        test.assertEqual(coefficients[shares, preparation], coefficients[shares, "host"])
+
+
 def test_patch_eligibility_and_point_cluster_edges(test, device):
     """Match mixed-anchor patches, selector rejection and nontransitive clusters."""
     for scenario in ("nonanchor", "positive_gap", "selector", "nontransitive"):
@@ -2321,6 +2443,7 @@ for _fn in (
     test_capacity_losses_drop_rows_of_their_world_only,
     test_torsion_row_loss_sets_the_dense_cause,
     test_patch_segments_match_world_scan,
+    test_unequal_patch_shares_keep_the_region_coefficient,
     test_patch_eligibility_and_point_cluster_edges,
     test_hydroelastic_groups_match_host,
     test_touching_threshold_preserves_host_rounding,
