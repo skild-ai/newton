@@ -3053,6 +3053,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         With ``enable_sleeping``, :attr:`SolverSteel.Observables.body_awake` reports per-body sleep
         flags; see :ref:`steel_sleep_observable`.
 
+    See Also:
+        Steel's manual, tutorials, option reference and changelog are at
+        https://steel.skild.ai/ and are not shipped in this package.
+
     Example:
 
         .. code-block:: python
