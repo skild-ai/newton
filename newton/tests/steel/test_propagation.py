@@ -2082,6 +2082,58 @@ def _closing_gripper_model(device, world_count):
     return scene.finalize(device=device)
 
 
+def _two_root_boxes(device, one_articulation):
+    """Two free boxes pressed side by side, as two trees of one articulation or as two articulations."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    joints = []
+    for x in (-0.0495, 0.0495):
+        box = builder.add_link(xform=wp.transform(wp.vec3(x, 0.0, 0.5), wp.quat_identity()))
+        builder.add_shape_box(box, hx=0.05, hy=0.05, hz=0.05)
+        joints.append(builder.add_joint_free(box))
+        if not one_articulation:
+            builder.add_articulation([joints.pop()])
+    if one_articulation:
+        builder.add_articulation(joints)
+    return builder.finalize(device=device)
+
+
+def test_rows_across_tree_roots_keep_independent_responses(test, device):
+    """Give a row between two trees of one articulation the two trees' own responses, on every refinement."""
+    diagonals = {}
+    for label, one_articulation, refine_paths in (
+        ("separate", False, True),
+        ("paths", True, True),
+        ("serial", True, False),
+    ):
+        model = _two_root_boxes(device, one_articulation)
+        overrides = {"propagation_split_same_articulation_rows": False, "propagation_refine_paths": refine_paths}
+        with kernel_overrides(overrides):
+            solver = SolverSteel(
+                model, iterations=0, cfm=PGS_CFM, **_response("propagation"), propagation_same_articulation_rows=True
+            )
+        _, contact_count = _step_once(model, solver)
+        test.assertGreater(contact_count, 0)
+        count = int(solver._propagation_constraint_count.numpy()[0])
+        test.assertGreater(count, 0)
+        pairs = {
+            tuple(sorted(p))
+            for p in zip(
+                solver._propagation_body_a.numpy()[0, :count],
+                solver._propagation_body_b.numpy()[0, :count],
+                strict=True,
+            )
+        }
+        test.assertEqual(pairs, {(0, 1)}, label)
+        if label == "paths":
+            # The trees share no ancestor for the paths refinement to walk to.
+            test.assertEqual(int(solver._propagation_same_row_count.numpy()[0]), 0)
+        eff_mass_inv = solver._propagation_eff_mass_inv.numpy()[0, :count].astype(np.float64)
+        test.assertTrue(np.all(np.isfinite(eff_mass_inv)), label)
+        diagonals[label] = np.sort(1.0 / eff_mass_inv)
+    np.testing.assert_allclose(diagonals["paths"], diagonals["separate"], rtol=1.0e-5)
+    np.testing.assert_allclose(diagonals["serial"], diagonals["separate"], rtol=1.0e-5)
+
+
 class TestPropagationSameArticulation(unittest.TestCase):
     pass
 
@@ -2098,6 +2150,7 @@ for _name in (
     "test_cross_response_effective_mass_matches_reference_operator",
     "test_same_articulation_torsion_rows_carry_the_cross_response",
     "test_closing_gripper_stops_at_finger_contact",
+    "test_rows_across_tree_roots_keep_independent_responses",
 ):
     add_function_test(TestPropagationSameArticulation, _name, globals()[_name], devices=devices)
 

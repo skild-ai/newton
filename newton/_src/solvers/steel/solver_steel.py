@@ -21114,12 +21114,18 @@ class SolverSteel(SolverBase, CouplingInterface):
                 for offset, node in enumerate(reversed(path)):
                     depth[node] = base + offset + 1
             depth[depth < 0] = 0
+            # Each body's tree root, the topmost body up its inbound tree joints.
+            up = np.where(inbound >= 0, parents[np.maximum(inbound, 0)], -1)
+            root = np.arange(model.body_count, dtype=np.int32)
+            while np.any(up[root] >= 0):
+                root = np.where(up[root] >= 0, up[root], root)
             capacity = 2 * int(depth.max(initial=1)) + 1
             # The rows to refine are listed first; one scratch path per thread, slot-major, and the kernel
             # strides over the list. Threads are bounded by a 64 MiB scratch budget.
             all_rows = max(self._world_count * self._propagation_max_constraints, 1)
             threads = max(min(all_rows, 65536, (64 << 20) // (capacity * 28)), 32)
             self._propagation_body_depth = wp.array(depth, dtype=wp.int32, device=device)
+            self._propagation_body_root = wp.array(root, dtype=wp.int32, device=device)
             # Contact units refine only the rows of the units with a response slot (three rows each).
             listed = all_rows
             if self._contact_units_on and self._propagation_same_articulation_contact_max is not None:
@@ -22876,6 +22882,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 inputs=[
                     self._is_free_rigid,
                     self._body_to_articulation,
+                    self._propagation_body_root,
                     self._propagation_constraint_count,
                     self._propagation_body_a,
                     self._propagation_body_b,
