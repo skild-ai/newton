@@ -8,7 +8,7 @@ import functools
 import warp as wp
 
 from .friction import friction_pair_candidate
-from .friction_patches import WARP_DETERMINISM_OFF, patch_normal_load
+from .friction_patches import WARP_DETERMINISM_OFF, patch_contact_reversed, patch_normal_load
 from .kernels import contact_restitution_fires
 
 wp.set_module_options(WARP_DETERMINISM_OFF)
@@ -40,6 +40,8 @@ def _collect(
     size: wp.array[int],
     art_a: wp.array[int],
     art_b: wp.array[int],
+    patch_owner: wp.array[int],
+    patch_flipped: wp.array[int],
     dense_capacity: int,
     units: wp.array2d[int],
     sides: wp.array2d[wp.vec2i],
@@ -48,11 +50,15 @@ def _collect(
     if c >= count[0] or slot[c] < 0 or path[c] < 0:
         return
     i = slot[c]
+    side = wp.vec2i(art_a[c], art_b[c])
     if path[c] == 1:
         i += dense_capacity
+        # orient_mf_patch_rows exchanged this contact's free-body row sides.
+        if patch_contact_reversed(patch_owner, patch_flipped, c):
+            side = wp.vec2i(art_b[c], art_a[c])
     w = world[c]
     units[w, i] = size[c]
-    sides[w, i] = wp.vec2i(art_a[c], art_b[c])
+    sides[w, i] = side
 
 
 @wp.kernel
@@ -627,6 +633,7 @@ class ImmediateColoring:
         self.offsets = wp.empty((self.worlds, capacity + 1), dtype=int, device=self.device)
         self.last = wp.empty(solver.model.articulation_count, dtype=int, device=self.device)
         self.count = wp.empty(self.worlds, dtype=int, device=self.device)
+        self._no_patches = wp.zeros(0, dtype=int, device=self.device)
         # Worlds whose velocities fit shared memory sweep there, each lane unrolling its share of the widest row.
         widest = int(solver._articulation_response_dof_count.numpy().max(initial=0))
         self.lane_steps = max((widest + 31) // 32, 1)
@@ -636,6 +643,13 @@ class ImmediateColoring:
             and getattr(solver, "_world_dof_indices", None) is not None
             and bool(solver._kernel_overrides.get("immediate_shared_sweep", True))
         )
+
+    def patch_frame(self, solver):
+        """The patch frame's ``owner`` and ``flipped`` arrays (empty without friction patches)."""
+        if solver._friction_anchors_enabled:
+            frame = solver._friction_patches.current
+            return frame.owner, frame.flipped
+        return self._no_patches, self._no_patches
 
     def prepare(self, solver, contacts):
         self.units.zero_()
@@ -653,6 +667,7 @@ class ImmediateColoring:
                     solver._contact_slots_needed,
                     solver._contact_art_a,
                     solver._contact_art_b,
+                    *self.patch_frame(solver),
                     self.dense_capacity,
                     self.units,
                     self.sides,

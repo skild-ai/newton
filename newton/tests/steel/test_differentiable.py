@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import contextlib
+import functools
 import gc
 import math
 import unittest
@@ -2922,6 +2923,91 @@ def test_friction_patch_ellipsoid_gradient_matches_finite_difference(test, devic
                     test.assertAlmostEqual(float(gradient @ direction), fd, delta=3.0e-4 + 2.0e-3 * abs(fd))
 
 
+def _build_split_patch_box(device, support_between, *, requires_grad=True):
+    """:func:`_build_patch_box` made of two half boxes on a static support box, whose shape is added first or between
+    the halves; between them, the patch's two anchors list the box and the support in opposite orders."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.5, restitution=0.0)
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.0495), wp.quat_rpy(0.0, 0.0, 0.3)))
+
+    def add_support():
+        xform = wp.transform(wp.vec3(0.0, 0.0, -0.1), wp.quat_identity())
+        builder.add_shape_box(-1, xform=xform, hx=1.0, hy=1.0, hz=0.1, cfg=cfg)
+
+    if not support_between:
+        add_support()
+    builder.add_shape_box(
+        body, xform=wp.transform((-0.075, 0.0, 0.0), wp.quat_identity()), hx=0.075, hy=0.08, hz=0.05, cfg=cfg
+    )
+    if support_between:
+        add_support()
+    builder.add_shape_box(
+        body, xform=wp.transform((0.075, 0.0, 0.0), wp.quat_identity()), hx=0.075, hy=0.08, hz=0.05, cfg=cfg
+    )
+    return builder.finalize(device=device, requires_grad=requires_grad)
+
+
+def test_friction_patch_ellipsoid_with_mixed_body_orders(test, device):
+    """A coupled patch whose anchors list its bodies in opposite orders: the forwards match the single-order scene
+    and the tape matches central differences.
+
+    The support's shape lies between the box's two halves, so one anchor's normal is the other's negation. Steps and
+    collisions repeat bitwise (``RUN_TO_RUN``), so the central differences see no CUDA run-to-run noise.
+    """
+    rng = np.random.default_rng(11)
+    first = _build_split_patch_box(device, False)
+    between = _build_split_patch_box(device, True)
+    weights = (rng.normal(size=first.joint_coord_count), rng.normal(size=first.joint_dof_count))
+    force = np.array([32.0, 8.0, 0.0, 0.0, 0.0, 2.4], np.float32)
+    precise = {"implicit_regularization": 1.0e-4, "implicit_refinement": 2}
+    adjoints = {
+        "unrolled": steel.DifferentiableOptions(pgs_adjoint="unrolled"),
+        "implicit_mirrored": steel.DifferentiableOptions(pgs_adjoint="implicit", forward="mirrored", **precise),
+        "implicit_production": steel.DifferentiableOptions(pgs_adjoint="implicit", **precise),
+    }
+    direction = rng.normal(size=first.joint_dof_count)
+    direction /= np.linalg.norm(direction)
+    differences = {}
+    loss = functools.partial(_patch_box_loss, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+    for name, differentiable_options in adjoints.items():
+        options = {
+            **_ELLIPSOID_OPTIONS,
+            "iterations": 64,
+            "nesterov_momentum": False,
+            "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+            "differentiable": True,
+            "differentiable_options": differentiable_options,
+        }
+        reference = loss(first, options, force, weights)[1]
+        tape = wp.Tape()
+        _, final, control, _ = loss(between, options, force, weights, tape=tape)
+        with test.subTest(adjoint=name, check="forward"):
+            test.assertGreaterEqual(
+                int(np.max(final._steel_differentiable_buffers.contacts.ellipsoid_partner.numpy())), 0
+            )
+            for attribute in ("joint_q", "joint_qd"):
+                np.testing.assert_allclose(
+                    getattr(final, attribute).numpy(), getattr(reference, attribute).numpy(), rtol=0.0, atol=2.0e-4
+                )
+        tape.backward(
+            grads={
+                final.joint_q: wp.array(weights[0].astype(np.float32), dtype=float, device=device),
+                final.joint_qd: wp.array(weights[1].astype(np.float32), dtype=float, device=device),
+            }
+        )
+        gradient = control.joint_f.grad.numpy().astype(np.float64)
+        forward = differentiable_options.forward
+        for eps in (1.0e-1, 5.0e-2):
+            key = (forward, eps)
+            if key not in differences:
+                plus = loss(between, options, (force + eps * direction).astype(np.float32), weights)[0]
+                minus = loss(between, options, (force - eps * direction).astype(np.float32), weights)[0]
+                differences[key] = (plus - minus) / (2.0 * eps)
+            fd = differences[key]
+            with test.subTest(adjoint=name, eps=eps):
+                test.assertAlmostEqual(float(gradient @ direction), fd, delta=3.0e-4 + 2.0e-3 * abs(fd))
+
+
 def _build_stretching_sheet_box(device, *, requires_grad=True):
     """The patch box on a static mesh sheet whose surface stretches along x about the box's center."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
@@ -3967,6 +4053,7 @@ for _device in get_test_devices():
             test_friction_patches_backward_ignores_later_steps,
             test_friction_patch_ellipsoid_matches_default,
             test_friction_patch_ellipsoid_gradient_matches_finite_difference,
+            test_friction_patch_ellipsoid_with_mixed_body_orders,
             test_friction_patch_ellipsoid_twist_axis_gradient,
             test_friction_patch_ellipsoid_forward_residual,
             test_friction_patch_ellipsoid_skipped_sweep_reads_no_stale_output,

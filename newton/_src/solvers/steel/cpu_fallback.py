@@ -17,7 +17,7 @@ free-rigid angular friction or Nesterov momentum.
 import warp as wp
 
 from .friction import friction_pair_candidate, patch_ellipsoid_solve
-from .friction_patches import WARP_DETERMINISM_OFF, coupled_patch_partner, mf_anchor_reversed, patch_normal_load
+from .friction_patches import WARP_DETERMINISM_OFF, coupled_patch_partner, patch_normal_load
 from .kernels import (
     PGS_CONSTRAINT_TYPE_CONNECT,
     PGS_CONSTRAINT_TYPE_CONTACT,
@@ -462,78 +462,37 @@ def _dense_patch_ellipsoid(
 
 
 @wp.func
-def _mf_cross(
-    J_a: wp.array3d[float],
-    J_b: wp.array3d[float],
-    MiJt_a: wp.array3d[float],
-    MiJt_b: wp.array3d[float],
-    world: int,
-    row: int,
-    dof_a: int,
-    dof_b: int,
-    other: int,
-    other_dof_a: int,
-    other_dof_b: int,
-):
-    """Return ``J[row] . M^-1 J[other]^T`` of two free-body rows, matching their endpoints by body DOF offset.
-
-    The two anchors of a patch may list its bodies in opposite orders, so side A of one row can be side B of the other.
-    """
-    s = float(0.0)
-    for k in range(6):
-        if dof_a >= 0:
-            if other_dof_a == dof_a:
-                s += J_a[world, row, k] * MiJt_a[world, other, k]
-            elif other_dof_b == dof_a:
-                s += J_a[world, row, k] * MiJt_b[world, other, k]
-        if dof_b >= 0:
-            if other_dof_b == dof_b:
-                s += J_b[world, row, k] * MiJt_b[world, other, k]
-            elif other_dof_a == dof_b:
-                s += J_b[world, row, k] * MiJt_a[world, other, k]
-    return s
-
-
-@wp.func
 def _mf_patch_ellipsoid(
     J_a: wp.array3d[float],
     J_b: wp.array3d[float],
     MiJt_a: wp.array3d[float],
     MiJt_b: wp.array3d[float],
-    dof_a: wp.array2d[int],
-    dof_b: wp.array2d[int],
     rhs: wp.array2d[float],
     mu: wp.array2d[float],
     impulses: wp.array2d[float],
     v: wp.array2d[float],
     world: int,
     rows: wp.vec4i,
+    dof_a: int,
+    dof_b: int,
     load: float,
     omega: float,
 ):
-    """Solve a coupled patch's four free-body tangent rows on its ellipsoid; return whether an impulse changed.
-
-    The two anchors may list the patch's bodies in opposite orders (a body with several shapes, the other body's shape
-    index between them). Each row then acts on its own anchor's DOFs, and the partner's second tangent, whose basis is
-    that of the opposite normal, changes sign in the patch frame (``contact_tangent_basis(-n) = (-t0, t1)`` and the
-    force acts on the other side).
-    """
-    sign = wp.vec4(1.0)
-    if mf_anchor_reversed(dof_a, dof_b, world, rows[0], rows[2]):
-        sign[3] = -1.0
+    """Solve a coupled patch's four free-body tangent rows on its ellipsoid; return whether an impulse changed."""
     A = wp.mat44(0.0)
     r = wp.vec4(0.0)
     x = wp.vec4(0.0)
     for a in range(4):
-        ra = rows[a]
-        da = dof_a[world, ra]
-        db = dof_b[world, ra]
-        r[a] = sign[a] * (rhs[world, ra] + _mf_dot(J_a, J_b, world, ra, da, db, v))
-        x[a] = sign[a] * impulses[world, ra]
+        r[a] = rhs[world, rows[a]] + _mf_dot(J_a, J_b, world, rows[a], dof_a, dof_b, v)
+        x[a] = impulses[world, rows[a]]
         for b in range(4):
-            rb = rows[b]
-            cross = _mf_cross(J_a, J_b, MiJt_a, MiJt_b, world, ra, da, db, rb, dof_a[world, rb], dof_b[world, rb])
-            A[a, b] = sign[a] * sign[b] * cross
+            s = float(0.0)
+            for k in range(6):
+                if dof_a >= 0:
+                    s += J_a[world, rows[a], k] * MiJt_a[world, rows[b], k]
+                if dof_b >= 0:
+                    s += J_b[world, rows[a], k] * MiJt_b[world, rows[b], k]
+            A[a, b] = s
     total = mu[world, rows[0]] + mu[world, rows[2]]
     share = float(0.5)
     if total > 0.0:
@@ -541,12 +500,11 @@ def _mf_patch_ellipsoid(
     out = patch_ellipsoid_solve(A, r, x, share, 1.0 - share, -mu[world, rows[1]], wp.max(total * load, 0.0), omega)
     changed = int(0)
     for a in range(4):
-        ra = rows[a]
-        delta = sign[a] * (out[a] - x[a])
-        impulses[world, ra] = sign[a] * out[a]
+        delta = out[a] - x[a]
+        impulses[world, rows[a]] = out[a]
         if delta != 0.0:
             changed = 1
-            _mf_apply(MiJt_a, MiJt_b, world, ra, dof_a[world, ra], dof_b[world, ra], delta, v)
+            _mf_apply(MiJt_a, MiJt_b, world, rows[a], dof_a, dof_b, delta, v)
     return changed
 
 
@@ -776,7 +734,8 @@ def pgs_solve_mf_gs_cpu(
             if rt == PGS_CONSTRAINT_TYPE_FRICTION and cur != parent + 1:
                 continue
             if rt == PGS_CONSTRAINT_TYPE_FRICTION:
-                # Coupled patch anchors: the lower one solves both anchors' rows on the patch ellipsoid.
+                # Coupled patch anchors: the lower one solves both anchors' rows on the patch ellipsoid. A patch's rows
+                # list its bodies in one order (orient_mf_patch_rows), so this row's DOFs serve all four.
                 partner = coupled_patch_partner(mf_row_parent, mf_row_mu, world, parent)
                 if partner >= 0:
                     if partner > parent:
@@ -787,14 +746,14 @@ def pgs_solve_mf_gs_cpu(
                             mf_J_b,
                             mf_MiJt_a,
                             mf_MiJt_b,
-                            mf_dof_a,
-                            mf_dof_b,
                             mf_rhs,
                             mf_row_mu,
                             mf_impulses,
                             v_scratch,
                             world,
                             rows,
+                            mf_dof_a[world, cur],
+                            mf_dof_b[world, cur],
                             load,
                             omega,
                         ):

@@ -16,13 +16,40 @@ import warp as wp
 
 
 @wp.func
-def contact_tangent_basis(n: wp.vec3):
-    """Return the deterministic tangent pair every Steel friction row uses for ``n``."""
+def contact_plane_basis(n: wp.vec3):
+    """Return a right-handed tangent pair ``(t0, t1)`` of the plane normal to ``n``, with ``t0 x t1 = n``.
+
+    Geometry that only needs axes in the contact plane (a footprint's principal extent) uses this pair. Friction rows
+    use :func:`contact_tangent_basis`.
+    """
     tangent0 = wp.cross(n, wp.vec3(1.0, 0.0, 0.0))
     if wp.length_sq(tangent0) < 1.0e-12:
         tangent0 = wp.cross(n, wp.vec3(0.0, 1.0, 0.0))
     tangent0 = wp.normalize(tangent0)
     tangent1 = wp.normalize(wp.cross(n, tangent0))
+    return tangent0, tangent1
+
+
+@wp.func
+def contact_tangent_basis(n: wp.vec3):
+    """Return the deterministic tangent pair every Steel friction row uses for ``n``.
+
+    The pair is odd in ``n``: ``contact_tangent_basis(-n)`` is ``(-t0, -t1)``. A contact row pushes its
+    body A along ``+d`` and its body B along ``-d``, so two rows that list the same two bodies in opposite orders,
+    and therefore have opposite normals, give their tangent impulses in one frame: impulse ``x`` on either row is the
+    same force on each body. Friction patches mix such rows (one body with several shapes, the other body's shape
+    index between them) and add their anchors' impulses together.
+
+    It is :func:`contact_plane_basis` with ``t1`` negated for a normal in the lower half space (``z < 0``; on
+    ``z = 0``, ``y < 0``; then ``x <= 0``), since ``contact_plane_basis(-n) = (-t0, t1)``. No row's solve depends on
+    the sign of ``t1``: the row and its impulse change sign together. Negating ``t1`` of the plane basis of ``n``
+    itself, rather than negating the basis of ``-n``, keeps every result bitwise that of the plane basis up to that
+    sign, however a compiler contracts the products; the two bases of ``n`` and ``-n`` then agree to rounding.
+    """
+    tangent0, tangent1 = contact_plane_basis(n)
+    upper = n[2] > 0.0 or (n[2] == 0.0 and (n[1] > 0.0 or (n[1] == 0.0 and n[0] > 0.0)))
+    if not upper:
+        tangent1 = -tangent1
     return tangent0, tangent1
 
 

@@ -90,7 +90,7 @@ from ...math.spatial import velocity_at_point
 from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT, JointType, ShapeFrictionMode
 from ..solver import contact_friction_mode
 from . import vmm as _vmm
-from .friction import contact_tangent_basis, patch_ellipsoid_measure
+from .friction import contact_plane_basis, contact_tangent_basis, patch_ellipsoid_measure
 
 # Steel orders its own order-dependent atomics; Warp's deterministic lowering would overflow on its loops.
 # Every Steel kernel module sets this option.
@@ -1230,7 +1230,7 @@ def _build(
             # opposite corners of a narrow rectangle introduces an artificial
             # diagonal friction couple even when the footprint is symmetric.
             origin = location0
-            t0, t1 = contact_tangent_basis(frame.normal[seed])
+            t0, t1 = contact_plane_basis(frame.normal[seed])
             # Accumulate moments in double precision: contact-order roundoff
             # must not give an isotropic footprint a spurious principal axis.
             # Raw moments also avoid a separate pass to compute the centroid.
@@ -2930,6 +2930,57 @@ def patch_normal_load(parents: wp.array2d[int], impulses: wp.array2d[float], wor
     return load
 
 
+@wp.func
+def patch_contact_reversed(owner: wp.array[int], flipped: wp.array[int], c: int):
+    """Whether contact ``c`` lists its friction region's two bodies in the other order than the region's seed.
+
+    A region's contacts join one body pair, but each takes its own shape order, so the pair is listed both ways when
+    one body has several shapes and the other body's shape index lies between them. ``owner`` and ``flipped`` are the
+    current patch frame's; empty arrays (no friction patches) reverse nothing.
+    """
+    reversed = False
+    if c < owner.shape[0]:
+        seed = owner[c]
+        reversed = seed >= 0 and seed != c and flipped[c] != flipped[seed]
+    return reversed
+
+
+@wp.kernel(enable_backward=False)
+def orient_mf_patch_rows(
+    count: wp.array[int],
+    owner: wp.array[int],
+    flipped: wp.array[int],
+    world: wp.array[int],
+    slot: wp.array[int],
+    path: wp.array[int],
+    slots_needed: wp.array[int],
+    mf_body_a: wp.array2d[int],
+    mf_body_b: wp.array2d[int],
+    mf_J_a: wp.array3d[float],
+    mf_J_b: wp.array3d[float],
+):
+    """List every free-body row of a friction region with the region's bodies in one order: its seed contact's.
+
+    Exchanging a row's sides (bodies and Jacobian halves) leaves the row itself, its impulse and its bias unchanged,
+    so this applies to the rows of each :func:`patch_contact_reversed` contact. Patch sweeps then read the bodies of
+    any one row of a region for all of them; with
+    :func:`~newton._src.solvers.steel.friction.contact_tangent_basis` odd in the normal, the region's tangent
+    impulses are also in one frame. A region listed one way is left unchanged.
+    """
+    c = wp.tid()
+    if c >= count[0] or path[c] != 1 or slot[c] < 0 or not patch_contact_reversed(owner, flipped, c):
+        return
+    w = world[c]
+    for row in range(slot[c], slot[c] + slots_needed[c]):
+        body = mf_body_a[w, row]
+        mf_body_a[w, row] = mf_body_b[w, row]
+        mf_body_b[w, row] = body
+        for k in range(6):
+            value = mf_J_a[w, row, k]
+            mf_J_a[w, row, k] = mf_J_b[w, row, k]
+            mf_J_b[w, row, k] = value
+
+
 @wp.kernel(enable_backward=False)
 def link_patch_rows(
     count: wp.array[int],
@@ -2999,16 +3050,6 @@ def coupled_patch_partner(parents: wp.array2d[int], mu: wp.array2d[float], world
             return row
         row = parents[world, row]
     return int(-1)
-
-
-@wp.func
-def mf_anchor_reversed(dof_a: wp.array2d[int], dof_b: wp.array2d[int], world: int, row: int, other: int):
-    """Whether free-body row ``other`` lists its two bodies in the opposite order of ``row`` (the same pair).
-
-    Both anchors of a patch join the same two bodies, but each takes its contact's shape order: when one body has
-    several shapes and the other body's shape index lies between them, the anchors' orders differ.
-    """
-    return dof_a[world, other] != dof_a[world, row] or dof_b[world, other] != dof_b[world, row]
 
 
 @wp.kernel(enable_backward=False)

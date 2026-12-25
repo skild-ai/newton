@@ -18,6 +18,8 @@ from newton._src.solvers.steel._testing import kernel_overrides
 from newton._src.solvers.steel.friction import (
     FRICTION_PAIR_CUDA,
     PATCH_ELLIPSOID_CUDA,
+    contact_plane_basis,
+    contact_tangent_basis,
     coupled_contact_cuda,
     patch_ellipsoid_solve,
 )
@@ -4113,6 +4115,191 @@ def test_patch_ellipsoid_solve_matches_a_reference(test, device):
     np.testing.assert_array_less(np.abs(out.numpy() - expected) / bounds, 1.0e-4)
 
 
+def _split_box(device, limit_surface, support_between, support="static", jointed=False, spin=True, **options):
+    """A 10 cm box made of two half boxes on a support box, sliding and spinning (1 m/s, 6 rad/s) or at rest.
+
+    The support is a static box, or a free box on the ground. Its shape is added before both halves, or between them:
+    then the box's contacts list the two bodies in opposite orders inside one friction region. ``jointed`` holds the
+    box on a D6 joint (x, y, z, yaw), so its rows take the articulated (dense) route. mu 0.5, 12 iterations,
+    ``rigid_gap`` 5 mm, 60 steps at 60 Hz. Returns the final ``body_q`` and the peak velocity component of the box.
+    """
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.rigid_gap = 0.005
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.5, mu_torsional=0.0, mu_rolling=0.0, density=1000.0)
+    if support == "free":
+        builder.add_ground_plane(cfg=cfg)
+    xform = wp.transform(wp.vec3(0.0, 0.0, 0.05 if support == "static" else 0.15), wp.quat_identity())
+    if jointed:
+        body = builder.add_link(xform=xform)
+        axes = [newton.ModelBuilder.JointDofConfig(axis=axis) for axis in (newton.Axis.X, newton.Axis.Y)]
+        joint = builder.add_joint_d6(
+            parent=-1,
+            child=body,
+            parent_xform=xform,
+            linear_axes=[*axes, newton.ModelBuilder.JointDofConfig(axis=newton.Axis.Z)],
+            angular_axes=[newton.ModelBuilder.JointDofConfig(axis=newton.Axis.Z)],
+        )
+        builder.add_articulation([joint])
+    else:
+        body = builder.add_body(xform=xform)
+    base = -1
+    if support == "free":
+        base = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.05), wp.quat_identity()))
+
+    def add_half(x):
+        builder.add_shape_box(body, xform=wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity()), **half)
+
+    def add_support():
+        if support == "static":
+            xform = wp.transform(wp.vec3(0.0, 0.0, -0.1), wp.quat_identity())
+            builder.add_shape_box(-1, xform=xform, hx=1.0, hy=1.0, hz=0.1, cfg=cfg)
+        else:
+            heavy = newton.ModelBuilder.ShapeConfig(mu=0.5, mu_torsional=0.0, mu_rolling=0.0, density=4000.0)
+            builder.add_shape_box(base, hx=0.3, hy=0.3, hz=0.05, cfg=heavy)
+
+    half = {"hx": 0.025, "hy": 0.05, "hz": 0.05, "cfg": cfg}
+    if not support_between:
+        add_support()
+    add_half(-0.025)
+    if support_between:
+        add_support()
+    add_half(0.025)
+    model = builder.finalize(device=device)
+    solver = SolverSteel(model, friction_patch_limit_surface=limit_surface, iterations=12, **options)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    states = [model.state(), model.state()]
+    control = model.control()
+    if spin:
+        qd = states[0].joint_qd.numpy()
+        qd[:4] = [1.0, 0.0, 0.0, 6.0] if jointed else [1.0, 0.0, 0.0, 0.0]
+        if not jointed:
+            qd[5] = 6.0
+        states[0].joint_qd.assign(qd)
+    newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+    peak = 0.0
+    for _ in range(60):
+        pipeline.collide(states[0], contacts)
+        states[0].clear_forces()
+        solver.step(states[0], states[1], control, contacts, 1.0 / 60.0)
+        states.reverse()
+        peak = max(peak, float(np.abs(states[0].body_qd.numpy()[body]).max()))
+    return states[0].body_q.numpy(), peak, solver
+
+
+def test_patch_rows_share_one_body_order(test, device):
+    """Every free-body row of a friction region lists the bodies in one order, whatever the shape order.
+
+    The support's shape index between the box's two halves makes the region's contacts list the bodies both ways; the
+    rows of each region (normals, sliding pairs) still share one ``(body A, body B)``, and a coupled patch forms.
+    """
+    for support_between in (False, True):
+        with test.subTest(support_between=support_between):
+            _, _, solver = _split_box(device, "ellipsoid", support_between, spin=False)
+            count = int(solver._mf_constraint_count.numpy()[0])
+            body_a = solver._mf_body_a.numpy()[0, :count]
+            body_b = solver._mf_body_b.numpy()[0, :count]
+            row_type = solver._mf_row_type.numpy()[0, :count]
+            parent = solver._mf_row_parent.numpy()[0, :count]
+            mu = solver._mf_row_mu.numpy()[0, :count]
+            normals = [row for row in range(count) if row_type[row] == PGS_CONSTRAINT_TYPE_CONTACT]
+            test.assertGreater(len(normals), 1)
+            test.assertTrue(np.any(mu[row_type == PGS_CONSTRAINT_TYPE_FRICTION] < 0.0))
+            for normal in normals:
+                ring = [normal]
+                row = parent[normal]
+                while row >= 0 and row != normal:
+                    ring.append(row)
+                    row = parent[row]
+                rows = ring + [
+                    r for r in range(count) if row_type[r] == PGS_CONSTRAINT_TYPE_FRICTION and parent[r] in ring
+                ]
+                test.assertEqual(len({(int(body_a[r]), int(body_b[r])) for r in rows}), 1)
+
+
+def test_split_box_moves_as_with_one_shape_order(test, device):
+    """A box of two half boxes slides and spins on a static or free support as when the support is added first.
+
+    With the support's shape between the halves, one friction region lists the two bodies in both orders. Each limit
+    surface, on the free-body and the articulated route, must give the motion of the single-order scene; the
+    ellipsoid spun the box up past its initial 6 rad/s (free body) or depended on the order (articulated).
+    """
+    cases = [("static", False), ("free", False), ("static", True)]
+    for (support, jointed), limit_surface in itertools.product(cases, ("anchors", "ellipsoid")):
+        with test.subTest(support=support, jointed=jointed, limit_surface=limit_surface):
+            first, peak_first, _ = _split_box(device, limit_surface, False, support, jointed)
+            between, peak_between, _ = _split_box(device, limit_surface, True, support, jointed)
+            test.assertLessEqual(peak_first, 6.0 + 1.0e-3)
+            test.assertLessEqual(peak_between, 6.0 + 1.0e-3)
+            test.assertAlmostEqual(_yaw(between[0]), _yaw(first[0]), delta=1.0e-2)
+            np.testing.assert_allclose(between[:, :3], first[:, :3], atol=1.0e-3)
+
+
+def test_colored_split_box_moves_as_with_one_shape_order(test, device):
+    """The colored sweep reads each free-body contact's sides in the order of its rows, which a friction region with
+    both body orders lists one way (``orient_mf_patch_rows``)."""
+    for support in ("static", "free"):
+        with test.subTest(support=support):
+            first, _, _ = _split_box(device, "anchors", False, support, solve_mode="colored")
+            between, peak, _ = _split_box(device, "anchors", True, support, solve_mode="colored")
+            test.assertLessEqual(peak, 6.0 + 1.0e-3)
+            test.assertAlmostEqual(_yaw(between[0]), _yaw(first[0]), delta=1.0e-2)
+            np.testing.assert_allclose(between[:, :3], first[:, :3], atol=1.0e-3)
+
+
+def test_split_box_rests_with_either_shape_order(test, device):
+    """The two-half box rests on a static or free support with either shape order (the reviewer's scene of #207)."""
+    for support, limit_surface, support_between in itertools.product(
+        ("static", "free"), ("anchors", "ellipsoid"), (False, True)
+    ):
+        with test.subTest(support=support, limit_surface=limit_surface, support_between=support_between):
+            q, peak, _ = _split_box(device, limit_surface, support_between, support, spin=False)
+            start = 0.05 if support == "static" else 0.15
+            test.assertLess(abs(float(q[0, 2]) - start), 5.0e-5)
+            test.assertLess(peak, 1.0e-2)
+
+
+def test_contact_tangent_basis_is_odd_in_the_normal(test, device):
+    """``contact_tangent_basis(-n) == -contact_tangent_basis(n)``; it is the plane basis for an upper normal.
+
+    For a lower normal the two bases share ``t0`` and differ in the sign of ``t1``, bitwise. The CUDA compiler may
+    contract the two calls for ``n`` and ``-n`` differently, so they agree to float rounding there.
+    """
+
+    @wp.kernel
+    def bases(normals: wp.array[wp.vec3], out: wp.array2d[wp.vec3]):
+        i = wp.tid()
+        n = normals[i]
+        t0, t1 = contact_tangent_basis(n)
+        m0, m1 = contact_tangent_basis(-n)
+        p0, p1 = contact_plane_basis(n)
+        out[i, 0] = t0
+        out[i, 1] = t1
+        out[i, 2] = m0
+        out[i, 3] = m1
+        out[i, 4] = p0
+        out[i, 5] = p1
+
+    rng = np.random.default_rng(7)
+    normals = rng.normal(size=(512, 3))
+    normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+    axes = np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 0], [1, 0, 1e-9], [0, 1, -1e-9]], dtype=np.float64)
+    normals = np.concatenate([normals, axes, -axes]).astype(np.float32)
+    out = wp.zeros((len(normals), 6), dtype=wp.vec3, device=device)
+    wp.launch(bases, len(normals), [wp.array(normals, dtype=wp.vec3, device=device)], [out], device=device)
+    t0, t1, m0, m1, p0, p1 = (out.numpy()[:, k] for k in range(6))
+    atol = 0.0 if device.is_cpu else 1.0e-6
+    np.testing.assert_allclose(m0, -t0, rtol=0.0, atol=atol)
+    np.testing.assert_allclose(m1, -t1, rtol=0.0, atol=atol)
+    n = normals
+    upper = (n[:, 2] > 0) | ((n[:, 2] == 0) & ((n[:, 1] > 0) | ((n[:, 1] == 0) & (n[:, 0] > 0))))
+    np.testing.assert_array_equal(t0, p0)
+    np.testing.assert_array_equal(t1[upper], p1[upper])
+    np.testing.assert_array_equal(t1[~upper], -p1[~upper])
+    np.testing.assert_allclose(np.einsum("ij,ij->i", t0, t1), 0.0, atol=1.0e-6)
+    np.testing.assert_allclose(np.einsum("ij,ij->i", t0, n), 0.0, atol=1.0e-6)
+
+
 class TestSteelFrictionPatchEllipsoid(unittest.TestCase):
     pass
 
@@ -4126,6 +4313,10 @@ for _fn in (
     test_ellipsoid_without_anchors_warns,
     test_patch_ellipsoid_solve_bounds_friction_with_a_null_direction,
     test_patch_ellipsoid_solve_matches_a_reference,
+    test_patch_rows_share_one_body_order,
+    test_split_box_moves_as_with_one_shape_order,
+    test_split_box_rests_with_either_shape_order,
+    test_contact_tangent_basis_is_odd_in_the_normal,
 ):
     add_function_test(TestSteelFrictionPatchEllipsoid, _fn.__name__, _fn, devices=get_test_devices())
 
@@ -4233,6 +4424,7 @@ for _fn in (
     test_native_patch_ellipsoid_solve_matches_warp,
     test_patch_ellipsoid_sweep_compiles_in_every_shape,
     test_patch_ellipsoid_sweep_keeps_one_world_per_warp,
+    test_colored_split_box_moves_as_with_one_shape_order,
 ):
     add_function_test(TestSteelFrictionPatchEllipsoid, _fn.__name__, _fn, devices=get_cuda_test_devices())
 

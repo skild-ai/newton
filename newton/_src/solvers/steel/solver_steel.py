@@ -115,6 +115,7 @@ from .friction_patches import (
     finish_patch_impulses,
     finish_patch_impulses_solved_pressure,
     link_patch_rows,
+    orient_mf_patch_rows,
     seed_patch_impulses,
     store_pressure_centers,
 )
@@ -19807,6 +19808,23 @@ class SolverSteel(SolverBase, CouplingInterface):
                 )
                 if self._free_rigid_angular_rows:
                     launch_free_rigid_angular_friction_rows(self, state_aug, contacts, contact_build_threads)
+                if self._friction_anchors_enabled:
+                    # Patch sweeps read one row's side bodies for the whole region.
+                    wp.launch(
+                        orient_mf_patch_rows,
+                        dim=contacts.rigid_contact_max,
+                        inputs=[
+                            self._vmm_step_contact_count(contacts),
+                            self._friction_patches.current.owner,
+                            self._friction_patches.current.flipped,
+                            self._contact_world,
+                            self._contact_slot,
+                            self._contact_path,
+                            self._contact_slots_needed,
+                        ],
+                        outputs=[self._mf_body_a, self._mf_body_b, self._mf_J_a, self._mf_J_b],
+                        device=model.device,
+                    )
                 wp.launch(
                     finalize_mf_constraint_counts,
                     dim=self._world_count,
@@ -28757,6 +28775,7 @@ def _get_pgs_solve_mf_gs_kernel(
             }}"""
 
         if patch_ellipsoid:
+            # A patch's rows list its bodies in one order (orient_mf_patch_rows): this row's dof_a/dof_b serve all four.
             mf_joint = f"""                int ell_partner = -1;
                 if (mf_row_mu.data[off_mf + i + 1] < 0.0f) {{
                     for (int pr = (mf_meta.data[off_meta + mf_par * 4 + 3] >> {MF_META_ROW_TYPE_BITS}); pr >= 0 && pr != mf_par;
@@ -28776,48 +28795,25 @@ def _get_pgs_solve_mf_gs_kernel(
                         new_impulse = old_impulse;
                     }} else {{
                         const int ell_rows[4] = {{i, i + 1, ell_partner + 1, ell_partner + 2}};
-                        // The anchors may list the bodies in opposite orders: each row acts on its own anchor's DOFs,
-                        // and a reversed partner's second tangent changes sign in the patch frame (cpu_fallback's
-                        // _mf_patch_ellipsoid).
-                        int ell_da[4], ell_db[4];
-                        #pragma unroll
-                        for (int a = 0; a < 4; ++a) {{
-                            const int packed = mf_meta.data[off_meta + ell_rows[a] * 4];
-                            ell_da[a] = packed >> 16;
-                            ell_db[a] = (packed << 16) >> 16;
-                        }}
-                        const float ell_sign[4] = {{1.0f, 1.0f, 1.0f,
-                            (ell_da[2] != ell_da[0] || ell_db[2] != ell_db[0]) ? -1.0f : 1.0f}};
                         float ell_A[10], ell_r[4], ell_x[4], ell_out[4];
                         #pragma unroll
                         for (int a = 0; a < 4; ++a) {{
                             const int row_a = ell_rows[a];
                             const long long ra = mf6_base + (long long)ell_rows[a] * mf6_row_stride;
-                            // Lanes 0..5 hold the row's side A on body DOFs ell_da[a], lanes 6..11 side B on ell_db[a].
-                            const int lane_dof = lane < 6 ? ell_da[a] : (lane < 12 ? ell_db[a] : -1);
-                            const int lane_k = lane < 6 ? lane : lane - 6;
-                            float lane_J = 0.0f;
-                            if (lane_dof >= 0) lane_J = (lane < 6 ? mf_J_a.data : mf_J_b.data)[ra + lane_k];
                             float part = 0.0f;
-                            if (lane_dof >= 0) part = lane_J * s_v[lane_dof + lane_k];
-                            ell_r[a] = ell_sign[a] * (warp_sum(part) + __int_as_float(mf_meta.data[off_meta + ell_rows[a] * 4 + 2]));
-                            ell_x[a] = ell_sign[a] * s_lam_mf[row_a];
+                            if (lane < 6 && dof_a >= 0) part = mf_J_a.data[ra + lane] * s_v[dof_a + lane];
+                            if (lane >= 6 && lane < 12 && dof_b >= 0) part = mf_J_b.data[ra + lane - 6] * s_v[dof_b + lane - 6];
+                            ell_r[a] = warp_sum(part) + __int_as_float(mf_meta.data[off_meta + ell_rows[a] * 4 + 2]);
+                            ell_x[a] = s_lam_mf[row_a];
                             #pragma unroll
                             for (int b = a; b < 4; ++b) {{
                                 const long long rb = mf6_base + (long long)ell_rows[b] * mf6_row_stride;
                                 float cross_ab = 0.0f;
-                                if (lane_dof >= 0) {{
-                                    // Row b's response on the same body: its same side if that holds the body, else its
-                                    // other side.
-                                    const int same = lane < 6 ? ell_da[b] : ell_db[b];
-                                    const int other = lane < 6 ? ell_db[b] : ell_da[b];
-                                    const float* same_MiJt = lane < 6 ? mf_MiJt_a.data : mf_MiJt_b.data;
-                                    const float* other_MiJt = lane < 6 ? mf_MiJt_b.data : mf_MiJt_a.data;
-                                    if (same == lane_dof) cross_ab = lane_J * same_MiJt[rb + lane_k];
-                                    else if (other == lane_dof) cross_ab = lane_J * other_MiJt[rb + lane_k];
-                                }}
+                                if (lane < 6 && dof_a >= 0) cross_ab = mf_J_a.data[ra + lane] * mf_MiJt_a.data[rb + lane];
+                                if (lane >= 6 && lane < 12 && dof_b >= 0)
+                                    cross_ab = mf_J_b.data[ra + lane - 6] * mf_MiJt_b.data[rb + lane - 6];
                                 cross_ab = warp_sum(cross_ab);
-                                ell_A[a * 4 + b - a * (a + 1) / 2] = ell_sign[a] * ell_sign[b] * cross_ab;
+                                ell_A[a * 4 + b - a * (a + 1) / 2] = cross_ab;
                             }}
                         }}
                         const float mu_own = mf_row_mu.data[off_mf + i];
@@ -28829,16 +28825,15 @@ def _get_pgs_solve_mf_gs_kernel(
                         #pragma unroll
                         for (int a = 1; a < 4; ++a) {{
                             const int row_a = ell_rows[a];
-                            const float ell_new = ell_sign[a] * ell_out[a];
-                            const float ell_delta = ell_new - s_lam_mf[row_a];
+                            const float ell_delta = ell_out[a] - s_lam_mf[row_a];
                             __syncwarp();
-                            s_lam_mf[row_a] = ell_new;
+                            s_lam_mf[row_a] = ell_out[a];
                             if (ell_delta != 0.0f) {{
                                 iteration_changed = 1;
                                 const long long ra = mf6_base + (long long)ell_rows[a] * mf6_row_stride;
-                                if (lane < 6 && ell_da[a] >= 0) s_v[ell_da[a] + lane] += mf_MiJt_a.data[ra + lane] * ell_delta;
-                                if (lane >= 6 && lane < 12 && ell_db[a] >= 0)
-                                    s_v[ell_db[a] + lane - 6] += mf_MiJt_b.data[ra + lane - 6] * ell_delta;
+                                if (lane < 6 && dof_a >= 0) s_v[dof_a + lane] += mf_MiJt_a.data[ra + lane] * ell_delta;
+                                if (lane >= 6 && lane < 12 && dof_b >= 0)
+                                    s_v[dof_b + lane - 6] += mf_MiJt_b.data[ra + lane - 6] * ell_delta;
                             }}
                             __syncwarp();
                         }}

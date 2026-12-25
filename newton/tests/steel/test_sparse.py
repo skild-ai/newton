@@ -90,6 +90,10 @@ def _contact_directions(normal):
     tangent0 /= np.linalg.norm(tangent0)
     tangent1 = np.cross(normal, tangent0)
     tangent1 /= np.linalg.norm(tangent1)
+    # Both friction directions reverse when the bodies swap. The cross product above is even in
+    # the normal, so orient its sign by the first nonzero component in z, y, x order.
+    if tuple(normal[::-1]) < (0.0, 0.0, 0.0):
+        tangent1 = -tangent1
     return normal, tangent0, tangent1
 
 
