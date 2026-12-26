@@ -4,15 +4,20 @@
 """Static support seed of the SolverSteel contact warm start (``contact_warmstart_support_sweeps``)."""
 
 import unittest
+import warnings
 
 import numpy as np
 import warp as wp
 
 import newton
+from newton import NewtonWarning
 from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_CONTACT, PGS_CONSTRAINT_TYPE_FRICTION
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 _G = 9.81
+# The constructor warning of a support seed that cannot reach free-body contacts (propagation rows). Tests that build
+# that configuration on purpose expect it around the constructor only.
+_UNREACHED_SUPPORT_WARNING = "SolverSteel: contact_warmstart_support_sweeps does not reach free-body contacts"
 
 
 def _tall_stack(device, n=6):
@@ -70,6 +75,28 @@ def test_support_sweeps_validation(test, device):
     test.assertEqual([seeded._warmstart_route_decay(r) for r in (0, 1, 2)], [1.0, 0.5, 1.0])
     plain = newton.solvers.SolverSteel(model, contact_warmstart=True, contact_warmstart_decay=0.5)
     test.assertEqual([plain._warmstart_route_decay(r) for r in (0, 1, 2)], [0.5, 0.5, 0.5])
+
+
+def test_support_seed_warns_when_it_cannot_reach_free_bodies(test, device):
+    """Under the propagation response the seed cannot reach free-body contacts (propagation rows), so the
+    constructor warns instead of accepting the option silently; the immediate response, and no sweeps, do not warn."""
+    model = _tall_stack(device, n=1)
+
+    def support_warnings(**options):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            newton.solvers.SolverSteel(model, contact_warmstart=True, **options)
+        return [
+            w
+            for w in caught
+            if issubclass(w.category, NewtonWarning) and "contact_warmstart_support_sweeps" in str(w.message)
+        ]
+
+    test.assertEqual(
+        len(support_warnings(articulated_contact_response="propagation", contact_warmstart_support_sweeps=4)), 1
+    )
+    test.assertEqual(support_warnings(contact_warmstart_support_sweeps=4), [])
+    test.assertEqual(support_warnings(articulated_contact_response="propagation"), [])
 
 
 def test_support_estimate_holds_the_weight(test, device):
@@ -271,13 +298,14 @@ def test_support_seed_skips_reused_substep_rows(test, device):
     # Free-body velocity limits keep free-body rows (and so the support seed) under the propagation response.
     for name in ("rigid_body_max_linear_velocity", "rigid_body_max_angular_velocity"):
         getattr(model.steel, name).fill_(50.0)
-    solver = newton.solvers.SolverSteel(
-        model,
-        substeps=4,
-        contact_warmstart=True,
-        contact_warmstart_support_sweeps=2,
-        articulated_contact_response="propagation",
-    )
+    with test.assertWarnsRegex(NewtonWarning, _UNREACHED_SUPPORT_WARNING):
+        solver = newton.solvers.SolverSteel(
+            model,
+            substeps=4,
+            contact_warmstart=True,
+            contact_warmstart_support_sweeps=2,
+            articulated_contact_response="propagation",
+        )
     test.assertTrue(solver._support_warmstart_active)
     reused, seeded = [], []
     begin, seed = solver._begin_dense_rows, solver._seed_support_warmstart
@@ -325,7 +353,8 @@ def test_support_seed_keeps_decay_on_propagation_rows(test, device):
                 "deterministic": det,
             }
             plain = newton.solvers.SolverSteel(model, **options)
-            seeded = newton.solvers.SolverSteel(model, **options, contact_warmstart_support_sweeps=4)
+            with test.assertWarnsRegex(NewtonWarning, _UNREACHED_SUPPORT_WARNING):
+                seeded = newton.solvers.SolverSteel(model, **options, contact_warmstart_support_sweeps=4)
             test.assertEqual(seeded._support_warmstart_active, velocity_limits)
             sa, _, _ = _run(model, plain, dt, 60, deterministic=det)
             sb, _, _ = _run(model, seeded, dt, 60, deterministic=det)
@@ -382,15 +411,16 @@ def test_support_seed_decays_per_contact_under_propagation(test, device):
                 builder.end_world()
                 model = builder.finalize(device=device)
                 model.set_gravity((3.0, 0.0, -_G))
-                solver = newton.solvers.SolverSteel(
-                    model,
-                    iterations=12,
-                    contact_warmstart=True,
-                    contact_warmstart_decay=0.5,
-                    contact_warmstart_support_sweeps=4,
-                    articulated_contact_response="propagation",
-                    deterministic=det,
-                )
+                with test.assertWarnsRegex(NewtonWarning, _UNREACHED_SUPPORT_WARNING):
+                    solver = newton.solvers.SolverSteel(
+                        model,
+                        iterations=12,
+                        contact_warmstart=True,
+                        contact_warmstart_decay=0.5,
+                        contact_warmstart_support_sweeps=4,
+                        articulated_contact_response="propagation",
+                        deterministic=det,
+                    )
                 pipeline = _pipeline(model, det)
                 contacts = pipeline.contacts()
                 state_0, state_1 = model.state(), model.state()
@@ -427,6 +457,7 @@ class TestSteelWarmstartSupport(unittest.TestCase):
 
 for _fn in (
     test_support_sweeps_validation,
+    test_support_seed_warns_when_it_cannot_reach_free_bodies,
     test_support_estimate_holds_the_weight,
     test_support_estimate_survives_history_restore,
     test_support_seed_settles_a_tall_stack,

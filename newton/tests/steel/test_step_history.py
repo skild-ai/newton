@@ -990,6 +990,93 @@ def test_world_source_rejects_other_candidate_trees(test, device):
     solver.restore_step_history(history, world_source=wp.array([-1, -1, 0], dtype=wp.int32, device=device))
 
 
+def test_world_source_rejects_other_free_bodies(test, device):
+    """Worlds whose bodies of one rank differ in being dynamic free bodies do not pair.
+
+    World 0's D6 child may move to its body of rank 2, which is kinematic in world 2; set_local_joint_endpoints
+    refuses that edit there, so a restore that would carry it over must be refused too.
+    """
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    for world in range(3):
+        env = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        for i in range(3):
+            body = env.add_body(xform=wp.transform(wp.vec3(0.3 * i, 0.0, 0.0)), is_kinematic=world == 2 and i == 2)
+            env.add_shape_sphere(body, radius=0.1)
+        env.add_joint_d6(0, 1, collision_filter_parent=False)
+        builder.add_world(env)
+    model = builder.finalize(device=device)
+    options = {"local_d6": "ordered", "articulated_contact_response": "propagation", "friction_anchor_beta": 0.0}
+    _refused_restore(test, model, device, options, [-1, -1, 0], "dynamic free bodies")
+    _refused_restore(test, model, device, options, [2, -1, -1], "dynamic free bodies")
+    # Worlds 0 and 1 have the same free bodies, so they still pair.
+    solver = SolverSteel(model, **options)
+    history = solver.step_history()
+    solver.save_step_history(history)
+    solver.restore_step_history(history, world_source=wp.array([-1, 0, -1], dtype=wp.int32, device=device))
+
+
+def test_world_source_rebuilds_split_batches_and_runs(test, device):
+    """After a world_source restore the split factors and island runs follow the restored endpoints.
+
+    Per world, three D6 joints hang free spheres on a two-link chain, so islands batching puts the last two in one
+    batch that reaches the chain through both links. World 0 detaches the second joint and moves the third joint's
+    parent to the second joint's sphere. A world 2 that takes world 0's history must end with the split factors and
+    runs of a solver given that edit directly.
+    """
+    env = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    links, joints = [], []
+    for i in range(2):
+        links.append(env.add_link(xform=wp.transform(wp.vec3(0.0, 0.3 * i, 0.0))))
+        env.add_shape_box(links[-1], hx=0.1, hy=0.1, hz=0.1)
+        joints.append(env.add_joint_revolute(links[-2] if i else -1, links[-1], axis=(0.0, 0.0, 1.0)))
+    env.add_articulation(joints)
+    for i, link in enumerate((links[0], links[1], links[0])):
+        sphere = env.add_body(xform=wp.transform(wp.vec3(0.4 * (i + 1), 0.0, 0.0)))
+        env.add_shape_sphere(sphere, radius=0.05)
+        env.add_joint_d6(sphere, link, collision_filter_parent=False)
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    builder.replicate(env, 3)
+    model = builder.finalize(device=device)
+    body_world = model.body_world.numpy()
+    joint_world = model.joint_world.numpy()
+    d6 = np.flatnonzero(model.joint_type.numpy() == newton.JointType.D6)
+    parents, children = model.joint_parent.numpy(), model.joint_child.numpy()
+
+    def endpoints(worlds):
+        pairs = np.zeros((model.joint_count, 2), dtype=np.int32)
+        pairs[d6, 0], pairs[d6, 1] = parents[d6], children[d6]
+        for world in worlds:
+            _, second, third = d6[joint_world[d6] == world]
+            # The second joint asks for another world's link, which is refused and detaches it.
+            pairs[second, 1] = np.flatnonzero(body_world == (world + 1) % 3)[0]
+            pairs[third, 0] = parents[second]
+        return wp.array(pairs, dtype=wp.vec2i, device=device)
+
+    def edited(worlds):
+        solver = SolverSteel(
+            model, local_d6="islands", articulated_contact_response="propagation", friction_anchor_beta=0.0
+        )
+        state = model.state()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+        solver.set_local_joint_endpoints(state, endpoints(worlds))
+        return solver
+
+    reference = edited((0, 2))._local_joints
+    test.assertTrue(reference.split_batches)
+    for selection in (np.array([-1, -1, 0], dtype=np.int32), wp.array([-1, -1, 0], dtype=wp.int32, device=device)):
+        solver = edited((0,))
+        local = solver._local_joints
+        # Before the restore, world 2's split factors and runs still follow its authored endpoints.
+        test.assertFalse(np.array_equal(local.split.numpy(), reference.split.numpy()))
+        test.assertFalse(np.array_equal(local.runs.parent.numpy(), reference.runs.parent.numpy()))
+        history = solver.step_history()
+        solver.save_step_history(history)
+        solver.restore_step_history(history, world_source=selection)
+        for name in ("parents", "children", "attached", "split"):
+            np.testing.assert_array_equal(getattr(local, name).numpy(), getattr(reference, name).numpy(), name)
+        np.testing.assert_array_equal(local.runs.parent.numpy(), reference.runs.parent.numpy())
+
+
 def _world_forces(model, per_world):
     """Body wrenches: per world, an x force on the first body and a z torque on every second one."""
     body_world = model.body_world.numpy()
@@ -1870,6 +1957,8 @@ for _fn in (
     test_world_source_rejects_other_local_joint_topology,
     test_world_source_rejects_other_joint_layout,
     test_world_source_rejects_other_candidate_trees,
+    test_world_source_rejects_other_free_bodies,
+    test_world_source_rebuilds_split_batches_and_runs,
     test_world_source_pairs_local_rows_by_joint_rank,
     test_world_source_replays_retargeted_candidate_trees,
     test_world_source_restores_contact_history_of_selected_worlds,

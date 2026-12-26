@@ -169,7 +169,8 @@ class WorldLayout:
             t = int(targets[np.argmax(differ)])
             raise ValueError(
                 f"world_source maps world {int(source[t])} to world {t}, whose joints of the same rank differ in "
-                "type, axis counts, articulation, authored parent or child body, or local_d6 child candidate trees."
+                "type, axis counts, articulation, authored parent or child body, or local_d6 child candidate trees, "
+                "or whose bodies differ in which ones are dynamic free bodies or share a tree."
             )
 
     def _signatures(self) -> np.ndarray:
@@ -219,9 +220,15 @@ class WorldLayout:
         count = world.shape[0]
         local = np.zeros(count, dtype=np.int64)
         candidates: dict[int, np.ndarray] = {}
+        endpoints = None
         if solver._local_joints is not None:
             local[solver._local_joints.joints.numpy()] = 1
             owner = solver._body_to_articulation.numpy()
+            # Per body: whether a retarget may move an endpoint onto it (a dynamic free body), and the first body of
+            # its tree, so a moved endpoint lands on a body the target world's set_local_joint_endpoints accepts.
+            free = solver._local_joints.free.numpy()
+            body_owner = owner[: self.body.world.shape[0]].astype(np.int64)
+            endpoints = (np.where(body_owner < 0, -1, free[np.maximum(body_owner, 0)]), body_owner)
             child = model.joint_child.numpy()
             for joint, trees in (solver._local_d6_child_trees or {}).items():
                 choices = np.array(list(dict.fromkeys((int(owner[child[joint]]), *trees))), dtype=np.int64)
@@ -244,6 +251,13 @@ class WorldLayout:
         for w in range(self.world_count):
             members = joints.order[joints.start[w] : joints.start[w] + joints.counts[w]]
             parts = [[members.shape[0]], rows[members].reshape(-1)]
+            if endpoints is not None:
+                bodies = self.body.order[self.body.start[w] : self.body.start[w] + self.body.counts[w]]
+                owners = endpoints[1][bodies]
+                # The rank of the first world body in each body's tree, -1 without a tree.
+                _, first, tree = np.unique(owners, return_index=True, return_inverse=True)
+                leader = np.where(owners < 0, -1, first[tree.reshape(-1)])
+                parts.append([bodies.shape[0], *endpoints[0][bodies], *leader])
             for k, joint in enumerate(members.tolist()):
                 if joint in candidates:
                     parts.append([k, candidates[joint].shape[0], *candidates[joint]])

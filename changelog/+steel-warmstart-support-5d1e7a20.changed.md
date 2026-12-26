@@ -1,0 +1,1 @@
+Warn when `SolverSteel(contact_warmstart_support_sweeps=...)` is set with free bodies under `articulated_contact_response="propagation"`: free-body contacts are then propagation rows, which the support estimate does not reach, so their carried impulses still decay toward zero. Use the default `articulated_contact_response="immediate"` to seed free-body contacts with the estimate.

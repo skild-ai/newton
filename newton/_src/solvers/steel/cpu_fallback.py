@@ -10,8 +10,12 @@ with the same update math, so a CPU solve tracks the CUDA one to float
 round-off (the CUDA kernels reduce dot products in a different order).
 
 Only the configurations the CPU accepts are mirrored: ``friction_mode=
-"fixed_normal"`` without contact torsion, contact compliance, joint friction,
-free-rigid angular friction or Nesterov momentum.
+"fixed_normal"`` without contact torsion, contact compliance, joint friction
+or free-rigid angular friction. Nesterov momentum is mirrored for the sweeps
+that run whole in one launch (the fused kernel's inner momentum: its restart,
+cosine-scaled step, patch-anchor seed, roundoff reapply and dense rebuild);
+the split momentum of phased and propagation solves and the alternating sweeps
+of mimic-star worlds stay CUDA-only.
 """
 
 import warp as wp
@@ -25,6 +29,8 @@ from .kernels import (
     PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
     PGS_CONSTRAINT_TYPE_JOINT_TARGET,
     PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT,
+    momentum_beta,
+    next_momentum_age,
 )
 
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
@@ -36,8 +42,6 @@ def reject_cpu_unsupported_features(solver, *, enable_sleeping: bool) -> None:
     Contact torsion rejects CPU devices when it is configured, so it is not repeated here.
     """
     unsupported = []
-    if solver._nesterov_momentum:
-        unsupported.append("nesterov_momentum=True")
     if solver._contact_compliance:
         unsupported.append("contact_compliance=True")
     if solver._friction_mode != "fixed_normal":
@@ -550,6 +554,169 @@ def _mf_patch_ellipsoid(
     return changed
 
 
+# Velocity change, in float32 epsilons of the world's largest velocity, at or below which a momentum sweep is at the
+# rounding floor; the fused kernel's ``_MOMENTUM_FLOOR_EPSILONS``.
+_MOMENTUM_FLOOR = 1.1920929e-7
+# Sweeps between refreshes of a deferred dense rebuild; the fused kernel's ``_MOMENTUM_REBUILD_INTERVAL``.
+_MOMENTUM_REBUILD_INTERVAL = 32
+# Rows and responses one warp covers; the fused kernel's ``_MOMENTUM_WARP_WIDTH``.
+_MOMENTUM_WARP_WIDTH = 32
+
+
+@wp.func
+def _momentum_movable(stateless_velocity_limits: int, row_type: int):
+    # A stateless velocity-limit row stores only its last clamp; releasable ones are extrapolated.
+    return stateless_velocity_limits == 0 or row_type != PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT
+
+
+@wp.func
+def _momentum_anchor_load(
+    row_type: wp.array2d[int], row_parent: wp.array2d[int], impulses: wp.array2d[float], world: int, count: int
+):
+    """Squared tangential impulse the friction-patch anchors carry into the solve (point contacts link to -1)."""
+    load = float(0.0)
+    for i in range(count):
+        if row_type[world, i] == PGS_CONSTRAINT_TYPE_FRICTION:
+            normal = row_parent[world, i]
+            if normal >= 0:
+                if row_parent[world, normal] >= 0:
+                    x = impulses[world, i]
+                    load += x * x
+    return load
+
+
+@wp.func
+def _momentum_progress(
+    row_type: wp.array2d[int],
+    impulses: wp.array2d[float],
+    scratch: wp.array2d[float],
+    world: int,
+    count: int,
+    prev_base: int,
+    extrap_base: int,
+    stateless_velocity_limits: int,
+):
+    """Return the projected correction dotted with the last lookahead, its square and the lookahead's square."""
+    sums = wp.vec3(0.0)
+    for i in range(count):
+        if not _momentum_movable(stateless_velocity_limits, row_type[world, i]):
+            continue
+        e = scratch[world, extrap_base + i]
+        correction = (impulses[world, i] - scratch[world, prev_base + i]) - e
+        sums[0] += correction * e
+        sums[1] += correction * correction
+        sums[2] += e * e
+    return sums
+
+
+@wp.func
+def _momentum_extrapolate(
+    row_type: wp.array2d[int],
+    impulses: wp.array2d[float],
+    scratch: wp.array2d[float],
+    world: int,
+    count: int,
+    prev_base: int,
+    extrap_base: int,
+    stateless_velocity_limits: int,
+    beta: float,
+):
+    """Extrapolate the impulses by ``beta`` and record them; return whether rounding lost an increment."""
+    reapply = int(0)
+    for i in range(count):
+        x = impulses[world, i]
+        previous = scratch[world, prev_base + i]
+        movable = _momentum_movable(stateless_velocity_limits, row_type[world, i])
+        y = x
+        if beta != 0.0 and movable:
+            y = x + beta * (x - previous)
+            move = x - previous
+            lost = (y - x) - beta * move
+            if (y == x and move != 0.0) or wp.abs(lost) > wp.abs(move - scratch[world, extrap_base + i]):
+                reapply = 1
+        scratch[world, prev_base + i] = x
+        scratch[world, extrap_base + i] = y - x
+        if beta != 0.0:
+            impulses[world, i] = y
+    return reapply
+
+
+@wp.func
+def _momentum_dense_rebuild(
+    world: int,
+    D: int,
+    m_dense: int,
+    stateless_velocity_limits: int,
+    world_dof_indices: wp.array2d[int],
+    world_row_type: wp.array2d[int],
+    Y_world: wp.array3d[float],
+    world_impulses: wp.array2d[float],
+    v_out: wp.array[float],
+    scratch: wp.array2d[float],
+    velocity_base: int,
+    entry_base: int,
+    eager: int,
+    v: wp.array2d[float],
+):
+    """Rebuild the velocity from the launch's entry velocity and impulse change in double; return whether it moved."""
+    moved = int(0)
+    for d in range(D):
+        dof = world_dof_indices[world, d]
+        if dof < 0:
+            continue
+        acc = wp.float64(v_out[dof])
+        for i in range(m_dense):
+            if not _momentum_movable(stateless_velocity_limits, world_row_type[world, i]):
+                continue
+            e = wp.float64(world_impulses[world, i]) - wp.float64(scratch[world, entry_base + i])
+            acc += wp.float64(Y_world[world, i, d]) * e
+        rebuilt = wp.float32(acc)
+        if v[world, d] != rebuilt:
+            moved = 1
+        if eager == 0:
+            # A deferred rebuild shifts the velocity history so only sweep motion is extrapolated.
+            scratch[world, velocity_base + d] = rebuilt - (v[world, d] - scratch[world, velocity_base + d])
+        v[world, d] = rebuilt
+    return moved
+
+
+@wp.func
+def _momentum_reapply_mixed(
+    world: int,
+    D: int,
+    m_dense: int,
+    mf_moved_end: int,
+    Y_world: wp.array3d[float],
+    mf_dof_a: wp.array2d[int],
+    mf_dof_b: wp.array2d[int],
+    mf_MiJt_a: wp.array3d[float],
+    mf_MiJt_b: wp.array3d[float],
+    scratch: wp.array2d[float],
+    dense_extrap_base: int,
+    mf_extrap_base: int,
+    velocity_base: int,
+    v: wp.array2d[float],
+):
+    """Advance the velocity from its stored row increments, dense rows then free-body rows in row order."""
+    for d in range(D):
+        x = scratch[world, velocity_base + d]
+        for i in range(m_dense):
+            e = scratch[world, dense_extrap_base + i]
+            if e != 0.0:
+                x += Y_world[world, i, d] * e
+        v[world, d] = x
+    for i in range(mf_moved_end):
+        e = scratch[world, mf_extrap_base + i]
+        if e != 0.0:
+            dof_a = mf_dof_a[world, i]
+            dof_b = mf_dof_b[world, i]
+            for k in range(6):
+                if dof_a >= 0:
+                    v[world, dof_a + k] = v[world, dof_a + k] + mf_MiJt_a[world, i, k] * e
+                if dof_b >= 0:
+                    v[world, dof_b + k] = v[world, dof_b + k] + mf_MiJt_b[world, i, k] * e
+
+
 @wp.kernel(enable_backward=False)
 def pgs_solve_mf_gs_cpu(
     max_world_dofs: int,
@@ -593,11 +760,15 @@ def pgs_solve_mf_gs_cpu(
     friction_start_iteration: int,
     iteration_offset: int,
     patch_jacobi: int,
+    nesterov: int,
+    patch_anchors: int,
+    deferred_rebuild: int,
     # in/out
     world_impulses: wp.array2d[float],
     mf_impulses: wp.array2d[float],
     v_scratch: wp.array2d[float],
     v_out: wp.array[float],
+    momentum_scratch: wp.array2d[float],
 ):
     """World-serial twin of ``_get_pgs_solve_mf_gs_kernel`` (fixed-normal friction).
 
@@ -608,6 +779,16 @@ def pgs_solve_mf_gs_cpu(
     contact rows, ``2`` the internal rows and velocity limits, ``3`` the internal rows,
     ``5`` the velocity limits and ``0`` every family. The world velocity is staged in
     ``v_scratch`` as the CUDA kernel stages it in shared memory.
+
+    ``nesterov`` mirrors the fused kernel's inner momentum (``SolverSteel(nesterov_momentum=True)``) for row
+    phases 0 through 2: each sweep first extrapolates the impulses and the velocity with the restarted,
+    cosine-scaled Nesterov step, then rebuilds the velocity from the impulses (a dense world without
+    projected velocity clamps) or, when rounding lost an increment, re-applies the stored increments.
+    ``patch_anchors`` seeds the step with the friction-patch anchors' carried traction, and
+    ``deferred_rebuild`` (``D`` and the dense row capacity both above a warp) lets a world whose rows have
+    wide responses rebuild on the fused kernel's cadence. ``momentum_scratch`` holds per world
+    ``[previous dense][previous free][lookahead dense][lookahead free][previous velocity]
+    [velocity before limits][entry dense impulses]``.
     """
     world = wp.tid()
     m_dense = world_constraint_count[world]
@@ -645,9 +826,180 @@ def pgs_solve_mf_gs_cpu(
         else:
             v_scratch[world, d] = 0.0
 
+    # Nesterov momentum (the fused kernel's inner momentum; phases 3 to 5 split theirs across launches).
+    MD = world_impulses.shape[1]
+    MM = mf_impulses.shape[1]
+    prev_d = int(0)
+    prev_m = MD
+    extrap_d = MD + MM
+    extrap_m = 2 * MD + MM
+    prev_v = 2 * MD + 2 * MM
+    before_v = prev_v + D
+    entry_d = before_v + D
+    momentum = nesterov != 0 and row_phase <= 2
+    mf_moved_end = m_mf
+    if stateless_velocity_limits != 0:
+        mf_moved_end = mf_contact_end
+    momentum_age = int(0)
+    anchor_sq = float(0.0)
+    projected_limit = int(0)
+    affine_pending = int(0)
+    rebuild_each_sweep = int(0)
+    eager = int(1)
+    has_limits = int(0)
+    if momentum:
+        for i in range(m_dense):
+            momentum_scratch[world, entry_d + i] = world_impulses[world, i]
+        affine_rows = int(0)
+        dense_limit_rows = int(0)
+        for i in range(m_dense):
+            if world_row_type[world, i] == PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT:
+                dense_limit_rows += 1
+            if _momentum_movable(stateless_velocity_limits, world_row_type[world, i]):
+                affine_rows += 1
+        # A dense world whose rows each reach at most a warp of DOFs keeps the eager rebuild.
+        if deferred_rebuild != 0 and affine_rows > _MOMENTUM_WARP_WIDTH and m_mf == 0:
+            for i in range(dense_main_end):
+                if eager != 0 and _momentum_movable(stateless_velocity_limits, world_row_type[world, i]):
+                    support = int(0)
+                    for d in range(D):
+                        if Y_world[world, i, d] != 0.0:
+                            support += 1
+                    if support > _MOMENTUM_WARP_WIDTH:
+                        eager = 0
+        # Clamps that store no accumulated impulse leave the velocity history (fused clamp, stateless limits).
+        if fuse_vel_limits != 0:
+            has_limits = 1
+        if stateless_velocity_limits != 0 and (m_mf > mf_contact_end or dense_limit_rows > 0):
+            has_limits = 1
+
     for it in range(iterations):
         global_iter = iteration_offset + it
         changed = int(0)
+
+        if momentum:
+            if it == 0 and patch_anchors != 0:
+                anchor_sq = _momentum_anchor_load(
+                    world_row_type, world_row_parent, world_impulses, world, m_dense
+                ) + _momentum_anchor_load(mf_row_type, mf_row_parent, mf_impulses, world, m_mf)
+            if eager == 0 and it > 0 and m_mf == 0 and rebuild_each_sweep == 0 and projected_limit == 0:
+                scale = float(0.0)
+                change = float(0.0)
+                for d in range(D):
+                    scale = wp.max(scale, wp.abs(v_scratch[world, d]))
+                    change = wp.max(change, wp.abs(v_scratch[world, d] - momentum_scratch[world, prev_v + d]))
+                if change <= _MOMENTUM_FLOOR * scale:
+                    rebuild_each_sweep = 1
+            beta = float(0.0)
+            if it > 0:
+                sums = wp.vec3(0.0)
+                if momentum_age > 1:
+                    sums = _momentum_progress(
+                        world_row_type,
+                        world_impulses,
+                        momentum_scratch,
+                        world,
+                        m_dense,
+                        prev_d,
+                        extrap_d,
+                        stateless_velocity_limits,
+                    ) + _momentum_progress(
+                        mf_row_type,
+                        mf_impulses,
+                        momentum_scratch,
+                        world,
+                        m_mf,
+                        prev_m,
+                        extrap_m,
+                        stateless_velocity_limits,
+                    )
+                # In a redundant system the impulses can still move in a null direction after every
+                # represented velocity has reached a fixed point.
+                moved = int(0)
+                for d in range(D):
+                    if v_scratch[world, d] != momentum_scratch[world, prev_v + d]:
+                        moved = 1
+                interrupted = global_iter == friction_start_iteration or moved == 0
+                age = next_momentum_age(momentum_age, sums[0], interrupted)
+                beta = momentum_beta(age, sums[0], sums[1], sums[2], 0.0, 0.0, anchor_sq)
+                momentum_age = age
+            reapply = _momentum_extrapolate(
+                world_row_type,
+                world_impulses,
+                momentum_scratch,
+                world,
+                m_dense,
+                prev_d,
+                extrap_d,
+                stateless_velocity_limits,
+                beta,
+            )
+            if _momentum_extrapolate(
+                mf_row_type,
+                mf_impulses,
+                momentum_scratch,
+                world,
+                m_mf,
+                prev_m,
+                extrap_m,
+                stateless_velocity_limits,
+                beta,
+            ):
+                reapply = 1
+            for d in range(D):
+                x = v_scratch[world, d]
+                if beta != 0.0:
+                    v_scratch[world, d] = x + beta * (x - momentum_scratch[world, prev_v + d])
+                momentum_scratch[world, prev_v + d] = x
+            dense_affine = m_mf == 0 and projected_limit == 0
+            rebuild = False
+            reapply_now = False
+            if eager != 0:
+                rebuild = beta != 0.0 and dense_affine
+                reapply_now = not rebuild and beta != 0.0 and reapply != 0
+            else:
+                reapply_now = beta != 0.0 and reapply != 0
+                if dense_affine and (affine_pending != 0 or beta != 0.0):
+                    affine_pending = 1
+                else:
+                    affine_pending = 0
+                refresh = reapply_now or it % _MOMENTUM_REBUILD_INTERVAL == 0 or it == iterations - 1
+                rebuild = dense_affine and (rebuild_each_sweep != 0 or (affine_pending != 0 and refresh))
+            if rebuild:
+                _momentum_dense_rebuild(
+                    world,
+                    D,
+                    m_dense,
+                    stateless_velocity_limits,
+                    world_dof_indices,
+                    world_row_type,
+                    Y_world,
+                    world_impulses,
+                    v_out,
+                    momentum_scratch,
+                    prev_v,
+                    entry_d,
+                    eager,
+                    v_scratch,
+                )
+                affine_pending = 0
+            elif reapply_now:
+                _momentum_reapply_mixed(
+                    world,
+                    D,
+                    m_dense,
+                    mf_moved_end,
+                    Y_world,
+                    mf_dof_a,
+                    mf_dof_b,
+                    mf_MiJt_a,
+                    mf_MiJt_b,
+                    momentum_scratch,
+                    extrap_d,
+                    extrap_m,
+                    prev_v,
+                    v_scratch,
+                )
 
         # Dense rows.
         for i in range(dense_main_end):
@@ -937,6 +1289,10 @@ def pgs_solve_mf_gs_cpu(
         # Velocity limits last: dense joint velocity limits, the fused clamp of driven DOFs,
         # then free-body velocity limits.
         if velocity_limit_pass != 0:
+            clamped = int(0)
+            if momentum and has_limits != 0:
+                for d in range(D):
+                    momentum_scratch[world, before_v + d] = v_scratch[world, d]
             for i in range(m_dense):
                 if world_row_type[world, i] != PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT:
                     continue
@@ -951,6 +1307,8 @@ def pgs_solve_mf_gs_cpu(
                     if residual < 0.0:
                         delta_impulse = -residual / denom
                     world_impulses[world, i] = delta_impulse
+                    if delta_impulse != 0.0:
+                        clamped = 1
                 else:
                     # Unrelaxed projection of the accumulated impulse, which a satisfied row releases.
                     old_impulse = world_impulses[world, i]
@@ -974,6 +1332,7 @@ def pgs_solve_mf_gs_cpu(
                         delta_clamp = (wp.min(wp.max(jv, -qdot_max), qdot_max) - jv) / denom
                         if delta_clamp != 0.0:
                             changed = 1
+                            clamped = 1
                             _dense_apply(Y_world, world, i, delta_clamp, v_scratch, D)
 
             for i in range(mf_contact_end, m_mf):
@@ -990,6 +1349,8 @@ def pgs_solve_mf_gs_cpu(
                     if residual < 0.0:
                         delta_impulse = -residual * mf_diag
                     mf_impulses[world, i] = delta_impulse
+                    if delta_impulse != 0.0:
+                        clamped = 1
                 else:
                     old_impulse = mf_impulses[world, i]
                     new_impulse = wp.max(old_impulse - residual * mf_diag, 0.0)
@@ -999,8 +1360,38 @@ def pgs_solve_mf_gs_cpu(
                     changed = 1
                     _mf_apply(mf_MiJt_a, mf_MiJt_b, world, i, dof_a, dof_b, delta_impulse, v_scratch)
 
+            # Exclude the stored-impulse-free clamps from the next velocity difference.
+            if momentum and has_limits != 0 and clamped != 0:
+                for d in range(D):
+                    change = v_scratch[world, d] - momentum_scratch[world, before_v + d]
+                    momentum_scratch[world, prev_v + d] = momentum_scratch[world, prev_v + d] + change
+                projected_limit = 1
+
         # An exactly stationary sweep is a fixed point once friction rows are active.
         if global_iter >= friction_start_iteration and changed == 0:
+            if momentum and affine_pending != 0 and projected_limit == 0:
+                # It ends the solve only if its velocity is also the rebuilt one; otherwise the sweep stalled on
+                # its own rounding, and every remaining sweep starts from a rebuilt velocity.
+                rebuild_moved = _momentum_dense_rebuild(
+                    world,
+                    D,
+                    m_dense,
+                    stateless_velocity_limits,
+                    world_dof_indices,
+                    world_row_type,
+                    Y_world,
+                    world_impulses,
+                    v_out,
+                    momentum_scratch,
+                    prev_v,
+                    entry_d,
+                    eager,
+                    v_scratch,
+                )
+                affine_pending = 0
+                if rebuild_moved != 0:
+                    rebuild_each_sweep = 1
+                    continue
             break
 
     for d in range(D):

@@ -15,7 +15,12 @@ from newton._src.solvers.steel.kernels import (
     gather_contact_warmstart,
     prepare_world_dense_rows,
 )
-from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_selected_cuda_test_devices
+from newton.tests.unittest_utils import (
+    add_function_test,
+    get_cuda_test_devices,
+    get_selected_cuda_test_devices,
+    get_test_devices,
+)
 
 _ROUTE_DENSE = 0
 
@@ -795,7 +800,8 @@ for _fn in (
     test_constructor_layout_and_decay_validation,
     test_contacts_none_is_valid,
 ):
-    add_function_test(TestSteelIdentityWarmstartKernel, _fn.__name__, _fn, devices=devices)
+    # Kernel-level checks of the warm-start gather: cheap, so CPU-only CI covers its signature too.
+    add_function_test(TestSteelIdentityWarmstartKernel, _fn.__name__, _fn, devices=get_test_devices())
 
 
 for _fn in (
@@ -1064,7 +1070,8 @@ add_function_test(
     TestSteelWarmstartDt,
     "test_warm_carry_kernel_scales_rows_exactly",
     test_warm_carry_kernel_scales_rows_exactly,
-    devices=get_selected_cuda_test_devices(),
+    # A single gather launch: the CPU device and up to one CUDA device.
+    devices=get_test_devices(mode="basic"),
 )
 
 
