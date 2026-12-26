@@ -52,6 +52,10 @@ from .pinch import (
 
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 
+# A separated contact whose sides move apart is no candidate (see ``_mark``). Module-level so a test can compare the
+# rule with the former search, which took every contact inside the contact gap.
+SKIP_OPENING = True
+
 
 @wp.kernel(enable_backward=False)
 def _mark(
@@ -73,6 +77,10 @@ def _mark(
     Y: wp.array3d[float],
     tau: float,
     owner: wp.array[int],
+    skip_opening: int,
+    rhs: wp.array2d[float],
+    velocity: wp.array[float],
+    world_dofs: wp.array2d[int],
     geometric: int,
     # outputs
     body_a: wp.array2d[int],
@@ -84,7 +92,16 @@ def _mark(
     """One thread per dense contact with its sliding pair: its normal row's diagonal parts g = J Y over each side's
     articulation DOFs, and the direction it pushes each side, for ``pinch.mark_row``. A world an articulation-local
     solve owns has no J Y; ``geometric`` (before J Y exists) marks every such contact on both sides, so the search
-    finds the worlds with an opposed grasp at all (``ImmediateBlock.claim``)."""
+    finds the worlds with an opposed grasp at all (``ImmediateBlock.claim``).
+
+    With ``skip_opening``, a contact that is separated (a positive velocity target ``rhs``: its gap is open, inside the
+    contact gap) and whose sides move apart at the step's predicted velocity (``J v > 0``) is no candidate. Such rows
+    are the pads of fingers that open after a release. As candidates they formed a block with the released body's
+    contacts on static geometry (``_attach``), and the body slid on the ground until the pads left the gap. A
+    separated contact that closes, or rests at a small gap, stays a candidate (speculative rows carry load), and so
+    does a touching contact whose sides separate. Measured on the bimanual cable tasks under the immediate response:
+    dropping every contact that cannot close at zero impulse instead (``rhs + J v >= 0``) lost the cable in twist, wrap
+    and knot: the predicted velocity alone does not show the load that the other contacts' impulses put on a row."""
     c = wp.tid()
     if c >= contact_count[0] or path[c] != 0 or slot[c] < 0:
         return
@@ -129,6 +146,18 @@ def _mark(
             gb += J[world, r, d] * Y[world, r, d]
     body_a[world, r] = ba
     body_b[world, r] = bb
+    if skip_opening != 0 and geometric == 0 and rhs[world, r] > 0.0:
+        jv = float(0.0)
+        for k in range(art_dofs[aa]):
+            d = world_dofs[world, art_offset[aa] + k]
+            if d >= 0:
+                jv += J[world, r, art_offset[aa] + k] * velocity[d]
+        for k in range(art_dofs[ab]):
+            d = world_dofs[world, art_offset[ab] + k]
+            if d >= 0:
+                jv += J[world, r, art_offset[ab] + k] * velocity[d]
+        if jv > 0.0:
+            return
     n = normal[c]
     mark_row(world, r, ba, bb, ga, gb, -n, n, tau, row_flag, side_n, box)
 
@@ -699,6 +728,10 @@ class ImmediateBlock:
                     solver._Y_world,
                     0.0 if geometric else float(sr.tau),
                     solver._local_solve_owner,
+                    int(SKIP_OPENING and not geometric),
+                    solver._rhs,
+                    solver._v_out if solver._v_out is not None else solver._rhs.flatten(),
+                    solver._world_dof_indices,
                     geometric,
                 ],
                 outputs=[self.body_a, self.body_b, sr.row_flag, sr.side_n, sr.box],

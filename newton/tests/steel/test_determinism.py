@@ -81,7 +81,7 @@ PROPAGATION_RESPONSES = {
 }
 
 # Sleeping needs a cold start; a short quiet time lets the undriven arms fall asleep within the rollout.
-SLEEPING_OPTIONS = {"enable_sleeping": True, "sleep_quiet_time": 0.05, "iterations": 16}
+SLEEPING_OPTIONS = {"enable_sleeping": True, "sleep_quiet_time": 0.05, "iterations": 16, "enable_joint_limits": False}
 
 # Ants alone select the sparse mass factors and their one-warp joint-limit builder.
 SPARSE_OPTIONS = {
@@ -118,12 +118,13 @@ def test_crba_fill_par_dof_is_batch_invariant(test, device):
         wp.array(np.tile(inertia, (n, 1, 1)), dtype=wp.spatial_matrix, device=device),
         wp.array(np.arange(n, dtype=np.int32), dtype=wp.int32, device=device),
         dof_count,
+        wp.zeros(n * dof_count, dtype=float, device=device),
     ]
 
     reference = None
     for _launch in range(CRBA_LAUNCHES):
         H = wp.zeros((n, dof_count, dof_count), dtype=wp.float32, device=device)
-        wp.launch(crba_fill_par_dof, dim=n * dof_count, inputs=inputs, outputs=[H], device=device, block_dim=128)
+        wp.launch(crba_fill_par_dof, dim=n * dof_count, inputs=inputs[:-1], outputs=[H], device=device, block_dim=128)
         H = H.numpy()
         np.testing.assert_array_equal(H, np.swapaxes(H, 1, 2), err_msg="H is not exactly symmetric")
         np.testing.assert_array_equal(H, np.broadcast_to(H[0], H.shape), err_msg="identical articulations differ")
@@ -280,11 +281,14 @@ def _actuate(model, control):
     control.joint_f.assign(torques)
 
 
-def _sample(state):
-    """Hash of the state and whether every value in it is finite."""
+def _sample(state, observables=None):
+    """Hash of the state, and of ``BODY_PARENT_F`` when observed, and whether every value in them is finite."""
     digest = hashlib.sha256()
     finite = True
-    for array in (state.body_q, state.body_qd, state.joint_q, state.joint_qd):
+    arrays = [state.body_q, state.body_qd, state.joint_q, state.joint_qd]
+    if observables is not None:
+        arrays.append(observables.body_parent_f)
+    for array in arrays:
         values = np.ascontiguousarray(array.numpy())
         digest.update(values.tobytes())
         finite = finite and bool(np.isfinite(values).all())
@@ -299,11 +303,15 @@ def _make_pipeline(model, options):
     )
 
 
-def _run_hashes(model, options, steps, graph=False):
-    """Simulate with deterministic collision and solver; return (hash, finite) per step or per graph replay."""
+def _run_hashes(model, options, steps, graph=False, parent_f=False):
+    """Simulate with deterministic collision and solver; return (hash, finite) per step or per graph replay.
+
+    With ``parent_f`` the hash covers the ``BODY_PARENT_F`` observable as well.
+    """
     solver = SolverSteel(model, deterministic=RUN_TO_RUN, **options)
     pipeline = _make_pipeline(model, options)
     contacts = pipeline.contacts()
+    observables = solver.observables({SolverSteel.ObservableKind.BODY_PARENT_F}) if parent_f else None
     state_0, state_1, control = model.state(), model.state(), model.control()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
     _actuate(model, control)
@@ -311,7 +319,7 @@ def _run_hashes(model, options, steps, graph=False):
     def step(state_in, state_out):
         state_in.clear_forces()
         pipeline.collide(state_in, contacts)
-        solver.step(state_in, state_out, control, contacts, 0.005)
+        solver.step(state_in, state_out, control, contacts, 0.005, observables=observables)
 
     hashes = []
     if graph:
@@ -320,17 +328,20 @@ def _run_hashes(model, options, steps, graph=False):
             step(state_1, state_0)
         for _ in range(steps // 2):
             wp.capture_launch(capture.graph)
-            hashes.append(_sample(state_0))
+            hashes.append(_sample(state_0, observables))
         return hashes
     for _ in range(steps):
         step(state_0, state_1)
         state_0, state_1 = state_1, state_0
-        hashes.append(_sample(state_0))
+        hashes.append(_sample(state_0, observables))
     return hashes
 
 
 def test_deterministic_runs_are_bitwise_identical(test, device):
-    """Produce identical finite states in two runs at every eager step and every two-step CUDA graph boundary."""
+    """Produce identical finite states in two runs at every eager step and every two-step CUDA graph boundary.
+
+    Graph runs also compare ``BODY_PARENT_F``; the eager runs keep the step without observables covered.
+    """
     model = _build_contact_scene(device)
     torsion_model = _build_contact_scene(device, torsion_radius=0.02)
     friction_model = _build_contact_scene(device, joint_friction=0.4)
@@ -345,14 +356,17 @@ def test_deterministic_runs_are_bitwise_identical(test, device):
     ]
     for name, scene, options, graph in configurations:
         with test.subTest(name):
-            first = _run_hashes(scene, options, 60, graph=graph)
-            second = _run_hashes(scene, options, 60, graph=graph)
+            first = _run_hashes(scene, options, 60, graph=graph, parent_f=graph)
+            second = _run_hashes(scene, options, 60, graph=graph, parent_f=graph)
             test.assertEqual(first, second)
             test.assertTrue(all(finite for _, finite in first))
 
 
 def test_deterministic_propagation_runs_are_bitwise_identical(test, device):
-    """Repeat warm-started rollouts of both propagation responses bitwise over a moving kinematic tray."""
+    """Repeat warm-started rollouts of both propagation responses bitwise over a moving kinematic tray.
+
+    The tray loads every ant through many contacts, so the runs also compare ``BODY_PARENT_F``.
+    """
     model = _build_contact_scene(device, kinematic_tray=True)
     for response, response_options in PROPAGATION_RESPONSES.items():
         for cached, graph in ((True, False), (False, False), (True, True)):
@@ -364,8 +378,8 @@ def test_deterministic_propagation_runs_are_bitwise_identical(test, device):
             with test.subTest(response=response, cached=cached, graph=graph):
                 if not graph:
                     _check_propagation_coverage(test, model, options)
-                first = _run_hashes(model, options, 40, graph=graph)
-                second = _run_hashes(model, options, 40, graph=graph)
+                first = _run_hashes(model, options, 40, graph=graph, parent_f=True)
+                second = _run_hashes(model, options, 40, graph=graph, parent_f=True)
                 test.assertEqual(first, second)
                 test.assertTrue(all(finite for _, finite in first))
 
@@ -640,6 +654,124 @@ def test_warm_started_full_reset_matches_fresh_solver(test, device):
     test.assertEqual(state_hash, fresh_hash)
     test.assertGreater(np.abs(contact_f).max(), 0.0)
     np.testing.assert_array_equal(contact_f, fresh_contact_f)
+
+
+def _world_values(model, state, world):
+    """Body and joint coordinates and velocities of one world, as one flat array."""
+    body = model.body_world.numpy() == world
+    coord = np.repeat(model.joint_world.numpy(), np.diff(model.joint_q_start.numpy())) == world
+    dof = np.repeat(model.joint_world.numpy(), np.diff(model.joint_qd_start.numpy())) == world
+    return np.concatenate(
+        [
+            state.body_q.numpy()[body].ravel(),
+            state.body_qd.numpy()[body].ravel(),
+            state.joint_q.numpy()[coord],
+            state.joint_qd.numpy()[dof],
+        ]
+    )
+
+
+def _masked_reset_rollout(model, options, pre_steps, post_steps, graph=False):
+    """Step, write world 0 back to its initial state, reset it alone and return per-world samples after the reset.
+
+    Without ``pre_steps`` nothing is reset, so the samples are those of a fresh solver. With ``graph`` the steps
+    run as replays of a captured two-step graph and the reset as a captured graph; a sample follows each replay.
+    Returns the solver and one ``(world 0, world 1)`` sample per step or replay.
+    """
+    solver = SolverSteel(model, deterministic=RUN_TO_RUN, **options)
+    pipeline = _make_pipeline(model, options)
+    contacts = pipeline.contacts()
+    state_0, state_1, control = model.state(), model.state(), model.control()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+    _actuate(model, control)
+    initial = model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, initial)
+    mask = wp.array([True] + [False] * model.world_count, dtype=wp.bool, device=model.device)
+
+    def step(state_in, state_out):
+        state_in.clear_forces()
+        pipeline.collide(state_in, contacts)
+        solver.step(state_in, state_out, control, contacts, 0.005)
+
+    def reset():
+        solver.reset(state_0, world_mask=mask)
+        solver.notify_state_changed(state_0, world_mask=mask)
+
+    if graph:
+        with wp.ScopedCapture(device=model.device) as capture:
+            step(state_0, state_1)
+            step(state_1, state_0)
+
+        def advance():
+            wp.capture_launch(capture.graph)
+
+        steps_per_sample = 2
+    else:
+
+        def advance():
+            nonlocal state_0, state_1
+            step(state_0, state_1)
+            state_0, state_1 = state_1, state_0
+
+        steps_per_sample = 1
+    for _ in range(pre_steps // steps_per_sample):
+        advance()
+    if pre_steps:
+        # An RL environment reset: the selected world's state is written back to its initial values.
+        body = model.body_world.numpy() == 0
+        coord = np.repeat(model.joint_world.numpy(), np.diff(model.joint_q_start.numpy())) == 0
+        dof = np.repeat(model.joint_world.numpy(), np.diff(model.joint_qd_start.numpy())) == 0
+        for name, selected in (("body_q", body), ("body_qd", body), ("joint_q", coord), ("joint_qd", dof)):
+            values = getattr(state_0, name).numpy()
+            values[selected] = getattr(initial, name).numpy()[selected]
+            getattr(state_0, name).assign(values)
+        if graph:
+            with wp.ScopedCapture(device=model.device) as reset_capture:
+                reset()
+            wp.capture_launch(reset_capture.graph)
+        else:
+            reset()
+    samples = []
+    for _ in range(post_steps // steps_per_sample):
+        advance()
+        samples.append((_world_values(model, state_0, 0), _world_values(model, state_0, 1)))
+    return solver, samples
+
+
+def _check_masked_reset_matches_fresh_world(test, device, graph, pre_steps, post_steps):
+    model = _build_contact_scene(device, worlds=2, boxes=3, ants=1)
+    for interval, double_buffer in itertools.product((1, 3), (False, True)):
+        options = {**WARMSTART_OPTIONS, "update_mass_matrix_interval": interval, "double_buffer": double_buffer}
+        with test.subTest(update_mass_matrix_interval=interval, double_buffer=double_buffer):
+            reused, after_reset = _masked_reset_rollout(model, options, pre_steps, post_steps, graph=graph)
+            _, fresh = _masked_reset_rollout(model, options, 0, post_steps, graph=graph)
+            _, unreset = _masked_reset_rollout(model, options, 0, pre_steps + post_steps, graph=graph)
+            # The double-buffer ping-pong runs on CUDA only; the pre-reset steps leave the other buffer set current.
+            test.assertEqual(reused._double_buffered, double_buffer and model.device.is_cuda)
+            for sample, ((world_0, world_1), (fresh_0, _)) in enumerate(zip(after_reset, fresh, strict=True)):
+                test.assertTrue(np.isfinite(world_0).all())
+                # The reset world restarts its mass-matrix refresh cadence, as a fresh solver does.
+                np.testing.assert_array_equal(world_0, fresh_0, err_msg=f"world 0, sample {sample}")
+                # The unselected world keeps its cadence and history.
+                unreset_1 = unreset[len(unreset) - len(after_reset) + sample][1]
+                np.testing.assert_array_equal(world_1, unreset_1, err_msg=f"world 1, sample {sample}")
+
+
+def test_masked_reset_matches_fresh_world(test, device):
+    """Replay a fresh solver's world bit for bit after a masked reset, whatever the step count before it.
+
+    Seven steps before the reset do not divide the refresh interval of three, so a selected world that kept the
+    solver's refresh phase would refresh its mass matrix on a different schedule from a fresh solver.
+    """
+    _check_masked_reset_matches_fresh_world(test, device, graph=False, pre_steps=7, post_steps=8)
+
+
+def test_captured_masked_reset_matches_fresh_world(test, device):
+    """Replay a fresh solver's world bit for bit after a masked reset captured in a CUDA graph.
+
+    Eight steps (four two-step replays) before the reset do not divide the refresh interval of three.
+    """
+    _check_masked_reset_matches_fresh_world(test, device, graph=True, pre_steps=8, post_steps=8)
 
 
 def _struct_arrays(value):
@@ -1230,9 +1362,9 @@ def _check_inherited_global_mode(device):
     _, unordered = run(wp.DeterministicMode.NOT_GUARANTEED)
     assert all(finite for _, finite in unordered)
     # Lazy module factories, and explicitly constructed modules, live outside Warp's module registry.
-    _get_tree_fk_kernel(2, "id")
-    _get_tree_fk_kernel(2, "public")
-    _get_tree_tau_kernel(2)
+    _get_tree_fk_kernel("id")
+    _get_tree_fk_kernel("public")
+    _get_tree_tau_kernel()
     modules = [m for m in gc.get_objects() if isinstance(m, Module) and _holds_steel_kernel(m)]
     assert len(modules) > len([m for m in user_modules.values() if _holds_steel_kernel(m)])
     lowered = [m.name for m in modules if m.options["deterministic"] != wp.DeterministicMode.NOT_GUARANTEED]
@@ -1272,7 +1404,11 @@ class TestSteelDeterminism(unittest.TestCase):
 
 devices = get_test_devices()
 cuda_devices = get_cuda_test_devices()
-for _fn in (test_full_reset_matches_fresh_solver, test_deterministic_overflow_keeps_earliest_contacts):
+for _fn in (
+    test_full_reset_matches_fresh_solver,
+    test_masked_reset_matches_fresh_world,
+    test_deterministic_overflow_keeps_earliest_contacts,
+):
     add_function_test(TestSteelDeterminism, _fn.__name__, _fn, devices=devices)
 add_function_test(
     TestSteelDeterminism,
@@ -1287,6 +1423,7 @@ for _fn in (
     test_deterministic_parent_wrenches_are_bitwise_identical,
     test_deterministic_step_runs_under_an_external_capture,
     test_warm_started_full_reset_matches_fresh_solver,
+    test_captured_masked_reset_matches_fresh_world,
     test_deterministic_launches_replay_identically,
     test_deterministic_joint_rows_follow_articulation_order,
     test_deterministic_joint_friction_rows_follow_dof_order,

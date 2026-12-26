@@ -73,7 +73,7 @@ def prepare_contact_adhesion(solver, contacts, dt: float, seed: bool) -> None:
         compute_contact_adhesion_impulse,
         dim=solver._contact_adhesion_impulse.shape[0],
         inputs=[
-            contacts.rigid_contact_count,
+            solver._view_checked_contact_count(contacts),
             contacts.rigid_contact_shape0,
             contacts.rigid_contact_shape1,
             solver._contact_world,

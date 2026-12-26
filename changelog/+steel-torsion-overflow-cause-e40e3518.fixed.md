@@ -1,0 +1,1 @@
+Name the capacity to raise when `SolverSteel` drops contact torsion rows for lack of dense rows. `check_constraint_capacity()` now asks for a larger `articulation_constraint_max`, or for more mapped dense virtual memory when the rows were dropped below that limit, instead of the generic "raise the row capacities", on the host and the device torsion preparation.

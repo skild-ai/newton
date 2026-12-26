@@ -162,7 +162,7 @@ class Example:
         self.frame_dt = 1.0 / self.fps
         self.sim_time = 0.0
         self.sim_substeps = 4
-        self.collide_every = 1 if args.solver == "xpbd" else 2  # re-collide every K substeps
+        self.collide_every = 1 if args.solver in ("xpbd", "steel") else 2  # re-collide every K substeps
         self.sim_dt = self.frame_dt / self.sim_substeps
 
         self.world_count = args.world_count
@@ -226,10 +226,16 @@ class Example:
         # surface vertex bias the clamp introduces.
         pressure_data = LinearPressureData()
         pressure_data.shape_kh = self.model.shape_material_kh
+        # Steel's compliant rows need PATCH so that the pressure field carries the load; PATCH requires
+        # reduce_contacts=True. The other solvers keep the default CONSTANT mode.
         sdf_hydroelastic_config = HydroelasticSDF.Config(
             pressure_func=linear_pressure,
             pressure_data=pressure_data,
             mc_edge_clamp_min=0.0,
+            reduce_contacts=True,
+            speculative_stiffness=HydroelasticSDF.SpeculativeStiffness.PATCH
+            if self.solver_type == "steel"
+            else HydroelasticSDF.SpeculativeStiffness.CONSTANT,
         )
 
         self.collision_pipeline = newton.CollisionPipeline(

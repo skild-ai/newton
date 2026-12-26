@@ -126,6 +126,11 @@ def _gather_rows(
             wp.full((1, 1), -1, dtype=wp.int32, device=device),
             wp.zeros(20, dtype=wp.float32, device=device),
             decay,
+            decay,
+            # Free-body contacts (no articulation on either side) take ``decay``.
+            wp.full(n, -1, dtype=wp.int32, device=device),
+            wp.full(n, -1, dtype=wp.int32, device=device),
+            wp.zeros(1, dtype=wp.int32, device=device),
             dt_scale,
             # The previous step is 1, so the step ratio is dt_scale; generation 1 of
             # stream 1 was matched against the solved generation 0, so match indices apply.
@@ -135,8 +140,11 @@ def _gather_rows(
             wp.zeros(1, dtype=wp.int32, device=device),
             wp.ones(1, dtype=wp.int32, device=device),
             max_c,
+            # No support estimate.
+            wp.zeros((1, 1), dtype=wp.float32, device=device),
+            0,
         ],
-        outputs=[impulses],
+        outputs=[impulses, wp.zeros((1, 1), dtype=wp.float32, device=device)],
         device=device,
     )
     return impulses.numpy()[0]
@@ -859,6 +867,7 @@ def test_warm_carry_kernel_scales_rows_exactly(test: unittest.TestCase, device):
         current_parents[0, 3:5] = 2
 
         impulses = wp.zeros((1, max_c), dtype=wp.float32)
+        support = wp.zeros((1, max_c), dtype=wp.float32)
         wp.launch(
             gather_contact_warmstart,
             dim=1,
@@ -883,6 +892,10 @@ def test_warm_carry_kernel_scales_rows_exactly(test: unittest.TestCase, device):
                 wp.full((1, 1), -1, dtype=wp.int32),  # no contact units
                 wp.zeros(20, dtype=wp.float32),
                 0.75,
+                0.75,
+                wp.full(1, -1, dtype=wp.int32),  # a free-body contact: no articulation on either side
+                wp.full(1, -1, dtype=wp.int32),
+                wp.zeros(1, dtype=wp.int32),
                 4.0,  # dt; the previous step below is 1, so the step ratio is 4
                 wp.ones(1, dtype=float),
                 wp.ones(1, dtype=wp.int32),  # contact generation 1 of stream 1
@@ -890,14 +903,20 @@ def test_warm_carry_kernel_scales_rows_exactly(test: unittest.TestCase, device):
                 wp.zeros(1, dtype=wp.int32),  # the solved generation 0
                 wp.ones(1, dtype=wp.int32),
                 max_c,
+                # The support estimate rides along: contact rows only, step ratio only.
+                wp.array(prev_impulses, dtype=wp.float32),
+                1,
             ],
-            outputs=[impulses],
+            outputs=[impulses, support],
             device=device,
         )
 
         carried = impulses.numpy()[0]
         np.testing.assert_allclose(carried[2:5], 3.0 * prev_impulses[0, 4:7], rtol=0.0, atol=1.0e-6)
         np.testing.assert_array_equal(carried[[0, 1, 5, 6, 7]], np.zeros(5, dtype=np.float32))
+        carried_support = support.numpy()[0]
+        test.assertEqual(float(carried_support[2]), float(np.float32(4.0) * prev_impulses[0, 4]))
+        np.testing.assert_array_equal(np.delete(carried_support, 2), np.zeros(max_c - 1, dtype=np.float32))
 
 
 def test_warm_carry_fixed_dt_identity(test: unittest.TestCase, device):

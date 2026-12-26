@@ -49,7 +49,6 @@ def _run(device, full_copy, enable_sleeping, frames=90):
         )
         patches = solver._friction_patches
         if full_copy:
-            # the pre-change behavior: reset and copy every capacity row, and sort 64-bit pair keys
             store = patches.store
             # drop the count so every capacity row is copied
             patches.store = lambda state, contacts=None, *, contact_count=None: store(state)
@@ -57,7 +56,7 @@ def _run(device, full_copy, enable_sleeping, frames=90):
             build = patches.build
 
             def full_build(*args, **kwargs):
-                patches._clean_from.fill_(patches.capacity)
+                patches._current_extent.fill_(patches.capacity)
                 build(*args, **kwargs)
 
             patches.build = full_build
@@ -85,6 +84,8 @@ def test_rows_bounded_by_count_match_full_reset(test, device):
         test.assertGreater(len(set(counts)), 1)
         test.assertLess(max(counts), patches.capacity)
         n = int(contacts.rigid_contact_count.numpy()[0])
+        test.assertEqual(int(patches._current_extent.numpy()[0]), n)
+        test.assertEqual(int(patches._previous_extent.numpy()[0]), n)
         keys = patches.previous.keys.numpy()
         test.assertTrue(np.all(keys[n : patches.capacity] == _SENTINEL))
         test.assertTrue(np.all(patches.previous.valid.numpy()[n:] == 0))

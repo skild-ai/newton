@@ -18,7 +18,10 @@ What the two responses share (this module):
   between a finger and the table, a cable between the table and a guide) failed pick-and-place on every seed tried
   (worlds missing the target at 256 and 1,024 worlds) and cost the cross-slide table 15% at 256 worlds, and no task
   gained. Contacts within one articulation keep their own
-  rows.
+  rows. Under the immediate response a separated contact whose sides move apart at the step's predicted velocity is
+  no candidate (``immediate_block._mark``): the pads of fingers that open after a release stay inside the contact gap
+  for a while, and as candidates they formed a block with the released body's ground rows, so the body slid on the
+  ground (a box set down at 5 cm/s kept 4-5 cm/s).
 - Members on static geometry (immediate response): once a free body is pinched, its contacts with static geometry join
   its block, though they are no candidates. Left on the sweep, a box held by fingers that press it onto a table had its
   table row converge against the exact finger block at the hand's mass ratio to the box, and sank (box turn at 4

@@ -345,6 +345,8 @@ class Example:
             self.solver = newton.solvers.SolverSteel(
                 self.model,
                 contact_compliance=True,
+                # The position drives dominate the FR3 URDF's joint friction, which contact_compliance cannot enforce.
+                enable_joint_friction=False,
                 friction_anchor_beta=0.0,
                 enable_restitution=False,
                 iterations=args.pgs_iterations,

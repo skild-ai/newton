@@ -1,0 +1,1 @@
+Add `free_rigid_rotation="midpoint"` to `SolverSteel`: single free rigid bodies turn by the gyroscopic step's midpoint rotation and publish the angular velocity of their angular momentum, so torque-free bodies keep their world angular momentum at any time step and a fast top on a plane no longer falls over. The default `"end"` keeps the current behavior.
