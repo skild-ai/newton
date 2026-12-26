@@ -6830,6 +6830,10 @@ _GEO_SPHERE = wp.constant(3)
 _GEO_CAPSULE = wp.constant(4)
 _GEO_BOX = wp.constant(7)
 _GEO_CONVEX_MESH = wp.constant(10)
+# Sine margin by which one box face must be closer to the contact normal than the other to own the normal. Faces
+# within about 0.06 deg of each other tie: the collider's choice between them is not stable, and turning the normal
+# with either one grows the damped backward of a held pinch.
+_BOX_FACE_OWNER_SIN_MARGIN = wp.constant(1.0e-3)
 
 
 def _model_supports_contact_geometry(model: Model) -> bool:
@@ -6890,23 +6894,6 @@ def _box_face_normal_local(
     else:
         n_face = wp.vec3(0.0, 0.0, 1.0 if n_box[2] >= 0.0 else -1.0)
     return int(1), wp.quat_rotate(wp.transform_get_rotation(S), n_face)
-
-
-@wp.func
-def _box_point_boundary_score(
-    s: int,
-    p_body: wp.vec3,
-    shape_scale: wp.array[wp.vec3],
-    shape_transform: wp.array[wp.transform],
-) -> float:
-    """Normalized L1 distance from box center; larger means closer to a corner/edge."""
-    p_loc = wp.transform_point(wp.transform_inverse(shape_transform[s]), p_body)
-    hb = shape_scale[s]
-    return (
-        wp.abs(p_loc[0]) / wp.max(hb[0], 1.0e-6)
-        + wp.abs(p_loc[1]) / wp.max(hb[1], 1.0e-6)
-        + wp.abs(p_loc[2]) / wp.max(hb[2], 1.0e-6)
-    )
 
 
 @wp.func
@@ -7145,12 +7132,17 @@ def _prepare_contact_geometry(
                 kind = 7
                 seg1 = n_loc1
             elif body_a >= 0 and body_b >= 0:
-                sc0 = _box_point_boundary_score(s0, point0[c], shape_scale, shape_transform)
-                sc1 = _box_point_boundary_score(s1, point1[c], shape_scale, shape_transform)
-                if sc0 < sc1 - 0.05:
+                # Turn the normal with the face the collider used: the one whose world normal is closest to
+                # contact_normal. On a tie (nearly parallel faces) the normal is a max over two faces, so it is not
+                # differentiated.
+                rot_a = wp.transform_get_rotation(_body_xform(body_a, body_q))
+                rot_b = wp.transform_get_rotation(_body_xform(body_b, body_q))
+                sin0 = wp.length(wp.cross(wp.quat_rotate(rot_a, n_loc0), contact_normal[c]))
+                sin1 = wp.length(wp.cross(wp.quat_rotate(rot_b, n_loc1), contact_normal[c]))
+                if sin0 < sin1 - _BOX_FACE_OWNER_SIN_MARGIN:
                     kind = 6
                     seg0 = n_loc0
-                elif sc1 < sc0 - 0.05:
+                elif sin1 < sin0 - _BOX_FACE_OWNER_SIN_MARGIN:
                     kind = 7
                     seg1 = n_loc1
     if kind == 0:

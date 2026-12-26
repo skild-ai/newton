@@ -5,11 +5,14 @@
 
 A ``world_source`` restore gives each target world ``d`` the saved history of a source world ``s``. World-local
 buffers (articulation, body, DOF, coordinate, closure and world rows) copy the ``k``-th row of world ``s`` into the
-``k``-th row of world ``d``. Contact history is indexed by the rows of the previous contact frame, which the contact
-matcher keeps sorted by shape-pair key and which mixes every world. The merge builds a new frame on the device: the
-live rows of the kept worlds and, for each target, the saved rows of its source with their shapes and bodies moved
-to the target's, sorted by key. A source world's rows keep their relative order in the target, so the target's next
-step sees the same rows in the same order as the source's next step would.
+``k``-th row of world ``d``; the rows of standalone (``local_d6``) joints are ranked by their joint. Two worlds pair
+only if their joints of each rank match in type, axis counts, articulation, authored bodies and child candidate
+trees, so a moved row means the same in the target and fits the coloring built for it. Contact history is indexed
+by the rows of the previous contact frame, which the contact matcher keeps sorted by shape-pair key and which mixes
+every world. The merge builds a new frame on the device: the live rows of the kept worlds and, for each target, the
+saved rows of its source with their shapes and bodies moved to the target's, sorted by key. A source world's rows
+keep their relative order in the target, so the target's next step sees the same rows in the same order as the
+source's next step would.
 
 Every step runs on the device from the ``world_source`` array, so the restore can be captured once its work
 buffers exist. A merge that does not fit (past the contact capacity, saved and live frames of different contact
@@ -69,14 +72,20 @@ _PATCH_FRAMES = ("friction_patches.previous.", "friction_patches.current.")
 
 
 class _Ranks:
-    """Entities of one kind grouped by world: ``order[start[w] + k]`` is the ``k``-th entity of world ``w``."""
+    """Entities of one kind grouped by world: ``order[start[w] + k]`` is the ``k``-th entity of world ``w``.
 
-    def __init__(self, world: np.ndarray, world_count: int, device):
+    Entities of a world are ranked in index order, or by ``key`` where given.
+    """
+
+    def __init__(self, world: np.ndarray, world_count: int, device, key: np.ndarray | None = None):
         world = np.asarray(world, dtype=np.int64)
         self.world = np.where((world >= 0) & (world < world_count), world, world_count)
         self.counts = np.bincount(self.world, minlength=world_count + 1)
         self.start = np.concatenate(([0], np.cumsum(self.counts)[:-1]))
-        self.order = np.argsort(self.world, kind="stable")
+        if key is None:
+            self.order = np.argsort(self.world, kind="stable")
+        else:
+            self.order = np.lexsort((np.arange(self.world.shape[0]), np.asarray(key, dtype=np.int64), self.world))
         self.rank = np.empty_like(self.order)
         self.rank[self.order] = np.arange(self.order.shape[0]) - self.start[self.world[self.order]]
         # (world, rank, order, start) on the device; a global entity's world is ``world_count``.
@@ -90,7 +99,7 @@ class WorldLayout:
     """The static per-world layout of a model, kept by a history for ``world_source`` restores."""
 
     def __init__(self, solver: SolverSteel, kinds):
-        from .step_history import _kind_worlds  # noqa: PLC0415
+        from .step_history import _kind_rank_keys, _kind_worlds  # noqa: PLC0415
 
         model = solver.model
         self.world_count = int(model.world_count)
@@ -99,13 +108,24 @@ class WorldLayout:
         self.shape = _Ranks(model.shape_world.numpy(), self.world_count, device)
         self.body = _Ranks(model.body_world.numpy(), self.world_count, device)
         self.shape_body = model.shape_body.numpy()
-        # Row kinds of the history's world-local buffers, plus world rows; no reference to the solver is kept.
-        self._kinds = {kind: _Ranks(_kind_worlds(solver, kind), self.world_count, device) for kind in {*kinds, "world"}}
+        # Articulations by world, for the contact rows' articulation ids (warm_start.contact_art_a/b).
+        self.articulation = _Ranks(model.articulation_world.numpy(), self.world_count, device)
+        # Row kinds of the history's world-local buffers, plus world and joint rows; no reference to the solver is
+        # kept. Local-joint rows pair by the rank of their joint, not by their color order.
+        self._kinds = {
+            kind: _Ranks(_kind_worlds(solver, kind), self.world_count, device, _kind_rank_keys(solver, kind))
+            for kind in sorted({*kinds, "world", "joint"})
+        }
         self.signature = self._signatures()
+        self.joint_signature = self._joint_signatures(solver)
         counts = [ranks.counts[: self.world_count] for ranks in (self.shape, self.body, *self._kinds.values())]
         # Every pair of worlds can exchange history, so a restore from a device array needs no host check.
         self.uniform = (
-            bool(np.all(self.signature == self.signature[0]) and all(np.all(c == c[0]) for c in counts))
+            bool(
+                np.all(self.signature == self.signature[0])
+                and np.all(self.joint_signature == self.joint_signature[0])
+                and all(np.all(c == c[0]) for c in counts)
+            )
             if self.world_count
             else True
         )
@@ -144,6 +164,14 @@ class WorldLayout:
                 f"world_source maps world {int(source[t])} to world {t}, whose shapes sit on bodies of other ranks "
                 "or are ordered differently against the global shapes and bodies."
             )
+        differ = self.joint_signature[targets] != self.joint_signature[sources]
+        if np.any(differ):
+            t = int(targets[np.argmax(differ)])
+            raise ValueError(
+                f"world_source maps world {int(source[t])} to world {t}, whose joints of the same rank differ in "
+                "type, axis counts, articulation, authored parent or child body, or local_d6 child candidate trees, "
+                "or whose bodies differ in which ones are dynamic free bodies or share a tree."
+            )
 
     def _signatures(self) -> np.ndarray:
         """Per world, an id of the body rank of each shape and of where the global shapes and bodies fall.
@@ -169,6 +197,73 @@ class WorldLayout:
             signature[world] = ids.setdefault(key, len(ids))
         return signature
 
+    def _joint_signatures(self, solver: SolverSteel) -> np.ndarray:
+        """Per world, an id of the topology of its joints, keyed by joint rank.
+
+        Two worlds with the same id pair joint by joint: the joints of each rank have the same type, linear and
+        angular axis counts, coordinate and DOF counts and articulation rank, link the bodies of the same ranks, and
+        are standalone (``local_d6``) joints with the same child candidate trees or not. Their history rows then mean
+        the same in either world, and the coloring built for the target's authored joints holds for the moved rows.
+        """
+        model = solver.model
+        joints = self.kind("joint")
+        world = joints.world
+
+        def code(index: np.ndarray, ranks: _Ranks, at: np.ndarray) -> np.ndarray:
+            # An entity of the joint's world by rank, a global or other world's one by index (as -2 - index), none -1.
+            index = np.asarray(index, dtype=np.int64)
+            safe = np.clip(index, 0, max(ranks.world.shape[0] - 1, 0))
+            local = (index >= 0) & (ranks.world[safe] == at) if ranks.world.shape[0] else np.zeros(index.shape, bool)
+            rank = ranks.rank[safe] if ranks.world.shape[0] else np.zeros(index.shape, np.int64)
+            return np.where(index < 0, -1, np.where(local, rank, -2 - index))
+
+        count = world.shape[0]
+        local = np.zeros(count, dtype=np.int64)
+        candidates: dict[int, np.ndarray] = {}
+        endpoints = None
+        if solver._local_joints is not None:
+            local[solver._local_joints.joints.numpy()] = 1
+            owner = solver._body_to_articulation.numpy()
+            # Per body: whether a retarget may move an endpoint onto it (a dynamic free body), and the first body of
+            # its tree, so a moved endpoint lands on a body the target world's set_local_joint_endpoints accepts.
+            free = solver._local_joints.free.numpy()
+            body_owner = owner[: self.body.world.shape[0]].astype(np.int64)
+            endpoints = (np.where(body_owner < 0, -1, free[np.maximum(body_owner, 0)]), body_owner)
+            child = model.joint_child.numpy()
+            for joint, trees in (solver._local_d6_child_trees or {}).items():
+                choices = np.array(list(dict.fromkeys((int(owner[child[joint]]), *trees))), dtype=np.int64)
+                candidates[int(joint)] = code(choices, self.articulation, np.full(choices.shape, world[joint]))
+        rows = np.zeros((count, 0), dtype=np.int64)
+        if count:
+            columns = (
+                model.joint_type.numpy(),
+                *model.joint_dof_dim.numpy().reshape(count, -1).T,
+                np.diff(model.joint_q_start.numpy()),
+                np.diff(model.joint_qd_start.numpy()),
+                code(model.joint_articulation.numpy(), self.articulation, world),
+                code(model.joint_parent.numpy(), self.body, world),
+                code(model.joint_child.numpy(), self.body, world),
+                local,
+            )
+            rows = np.stack([np.asarray(c, dtype=np.int64) for c in columns], axis=1)
+        ids: dict[bytes, int] = {}
+        signature = np.zeros(self.world_count, dtype=np.int64)
+        for w in range(self.world_count):
+            members = joints.order[joints.start[w] : joints.start[w] + joints.counts[w]]
+            parts = [[members.shape[0]], rows[members].reshape(-1)]
+            if endpoints is not None:
+                bodies = self.body.order[self.body.start[w] : self.body.start[w] + self.body.counts[w]]
+                owners = endpoints[1][bodies]
+                # The rank of the first world body in each body's tree, -1 without a tree.
+                _, first, tree = np.unique(owners, return_index=True, return_inverse=True)
+                leader = np.where(owners < 0, -1, first[tree.reshape(-1)])
+                parts.append([bodies.shape[0], *endpoints[0][bodies], *leader])
+            for k, joint in enumerate(members.tolist()):
+                if joint in candidates:
+                    parts.append([k, candidates[joint].shape[0], *candidates[joint]])
+            signature[w] = ids.setdefault(np.concatenate(parts).astype(np.int64).tobytes(), len(ids))
+        return signature
+
 
 def _units(array: wp.array) -> tuple[int, int]:
     """(unit size in bytes, units per row) of a buffer's rows: 4-byte words where they fit, bytes otherwise."""
@@ -184,12 +279,14 @@ def _words(array: wp.array, words: int) -> wp.array:
 
 
 # What the gather does to a contact row after moving it (see _gather_rows).
-_OP_COPY, _OP_KEYS, _OP_BODY, _OP_SHAPE, _OP_OWNER, _OP_VALID = range(6)
+_OP_COPY, _OP_KEYS, _OP_BODY, _OP_SHAPE, _OP_OWNER, _OP_VALID, _OP_ARTICULATION = range(7)
 
 
 def _gather_op(name: str) -> int:
     if name == "contact_matcher.prev_sorted_keys":
         return _OP_KEYS
+    if name in ("warm_start.contact_art_a", "warm_start.contact_art_b"):
+        return _OP_ARTICULATION
     if name.startswith(_PATCH_FRAMES):
         suffix = name.rsplit(".", 1)[1]
         if suffix in ("body_a", "body_b"):
@@ -212,6 +309,7 @@ class WorldMerge:
         # [merged contact count, merge status, kept count, empty live tags]
         self.status = self._buffer("status", 4, fill=0)
         self._world_copies = []
+        self._world_moves = []
         # Entries naming no world (or past world_count) keep the live history.
         self.source = self._buffer("source", layout.world_count)
         wp.launch(
@@ -275,15 +373,34 @@ class WorldMerge:
             array.fill_(fill)
         return array
 
-    def copy_world_rows(self, saved: wp.array, live: wp.array, ranks: _Ranks) -> None:
-        """Queue ``live[i] = saved[j]`` for each live row ``i`` of a target world, ``j`` its source world's row."""
+    def copy_world_rows(self, saved: wp.array, live: wp.array, ranks: _Ranks, values: _Ranks | None = None) -> None:
+        """Queue ``live[i] = saved[j]`` for each live row ``i`` of a target world, ``j`` its source world's row.
+
+        With ``values``, the buffer holds global indices of those entities: each copied one moves to the target's.
+        """
         rows = min(live.shape[0], ranks.world.shape[0])
         if rows:
             self._world_copies.append((saved, live, rows, ranks))
+            if values is not None:
+                if live.dtype != wp.int32 or live.ndim != 1:
+                    raise AssertionError("entity values must be one int32 per row")
+                self._world_moves.append((live, rows, ranks, values))
 
     def flush_world_rows(self) -> None:
-        """Copy every queued world-row buffer in one launch."""
+        """Copy every queued world-row buffer in one launch, then move the copied entity indices."""
         copies, self._world_copies = self._world_copies, []
+        moves, self._world_moves = self._world_moves, []
+        self._flush_copies(copies)
+        for live, rows, ranks, values in moves:
+            wp.launch(
+                _move_row_values,
+                dim=rows,
+                inputs=[ranks.arrays[0], self.source, self.layout.world_count, self.status, *values.arrays],
+                outputs=[live],
+                device=self.device,
+            )
+
+    def _flush_copies(self, copies) -> None:
         if not copies:
             return
         entries = []
@@ -522,7 +639,8 @@ class WorldMerge:
             for prefix in _PATCH_FRAMES:
                 self._rebuild_patch_order(prefix)
             # Rows past the merged count hold bytes of other frames; the next build resets them.
-            self.patches._clean_from.fill_(self.patches._active_capacity)
+            self.patches._current_extent.fill_(self.patches._active_capacity)
+            self.patches._previous_extent.fill_(self.patches._active_capacity)
 
     def adopt_saved_tags(self) -> None:
         """Take the saved frame tags if a live one names no frame (see the module docstring); after every write."""
@@ -570,6 +688,7 @@ class WorldMerge:
                 self.status,
                 *layout.body.arrays,
                 *layout.shape.arrays,
+                *layout.articulation.arrays,
             ],
             device=self.device,
         )
@@ -644,6 +763,28 @@ def _move_entity(
     if world[entity] >= start.shape[0] - 1:
         return entity
     return order[start[target] + rank[entity]]
+
+
+@wp.kernel(enable_backward=False)
+def _move_row_values(
+    row_world: wp.array[wp.int32],
+    source: wp.array[wp.int32],
+    world_count: int,
+    status: wp.array[wp.int32],
+    world: wp.array[wp.int32],
+    rank: wp.array[wp.int32],
+    order: wp.array[wp.int32],
+    start: wp.array[wp.int32],
+    values: wp.array[wp.int32],
+):
+    """A target world's copied row names its source's entity by global index; name the target's of that rank."""
+    i = wp.tid()
+    if _merge_failed(status):
+        return
+    w = row_world[i]
+    if w >= world_count or source[w] < 0:
+        return
+    values[i] = _move_entity(values[i], w, world, rank, order, start)
 
 
 @wp.kernel(enable_backward=False)
@@ -1088,6 +1229,10 @@ def _gather_rows(
     shape_rank: wp.array[wp.int32],
     shape_order: wp.array[wp.int32],
     shape_start: wp.array[wp.int32],
+    art_world: wp.array[wp.int32],
+    art_rank: wp.array[wp.int32],
+    art_order: wp.array[wp.int32],
+    art_start: wp.array[wp.int32],
 ):
     """Merged row ``j`` of buffer ``f`` into scratch: its entry's live or saved row, ids and owners moved.
 
@@ -1119,6 +1264,8 @@ def _gather_rows(
         value[0] = _move_entity(value[0], entry_target[e], body_world, body_rank, body_order, body_start)
     elif o == 3 and moved:
         value[0] = _move_entity(value[0], entry_target[e], shape_world, shape_rank, shape_order, shape_start)
+    elif o == 6 and moved:
+        value[0] = _move_entity(value[0], entry_target[e], art_world, art_rank, art_order, art_start)
     elif o == 4:
         # A patch row's owner names a row of its own frame and world; move it to that row's merged place.
         owner = value[0]

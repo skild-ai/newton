@@ -314,14 +314,27 @@ repository examples spend tuning effort, not a shared solver API.
        ``velocity_iterations`` remove the velocity that position correction
        adds, and ``contact_warmstart`` (with contact matching in the
        :class:`~newton.CollisionPipeline`) reuses the previous step's
-       impulses. A grasped object carried farther than the matching threshold per
+       impulses. With few sweeps, a carried impulse that the sweeps cannot correct
+       makes the contact reaction lag the motion, so tall stacks can rock;
+       ``contact_warmstart_decay`` below one shortens the lag but lets resting
+       bodies sink. ``contact_warmstart_support_sweeps`` (for example ``4`` with
+       ``contact_warmstart_decay=0.5``) decays the free-body normal impulses toward a
+       carried estimate of the static support instead of toward zero, which keeps
+       stacks resting on free bodies or static shapes from sinking; articulated
+       contacts such as a grasp then carry their impulses without decay. Friction
+       rows get no support, so contacts held by friction alone can still creep
+       with few sweeps, and under ``articulated_contact_response="propagation"``
+       the estimate does not reach free-body contacts at all. A grasped object carried farther than the matching threshold per
        step can lose its contact matches; ``contact_matching_body_frame=True`` on
        the pipeline also matches contacts in their bodies' frames. ``contact_gap_gate`` and ``contact_speculative_scale`` bound
        the work and the closing allowance of speculative contacts.
        Steel enables ``nesterov_momentum`` by default on CUDA. CPU uses
-       plain Gauss-Seidel sweeps. At a fixed iteration count the two defaults
+       plain Gauss-Seidel sweeps by default. At a fixed iteration count the two defaults
        can produce different trajectories. Set ``nesterov_momentum=False`` on
-       CUDA to compare plain sweeps across devices. The accelerated sweeps use
+       CUDA, or ``nesterov_momentum=True`` on CPU, to run the same sweeps on both devices. CPU momentum covers
+       only sweeps that run whole in one launch: with ``row_schedule="phased"``, propagation contact response or
+       mimic-star worlds, CUDA splits or alternates the momentum and the CPU raises ``NotImplementedError`` for
+       ``nesterov_momentum=True``, so set ``nesterov_momentum=False`` on both devices. The accelerated sweeps use
        Nesterov momentum and restart, which can reduce the ``iterations``
        needed on stacks, large mass ratios and long chains. Velocity-limit rows
        are not extrapolated, so measure convergence on the scene before

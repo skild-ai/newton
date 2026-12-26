@@ -305,7 +305,10 @@ class StepHistory:
         ]
         if shared:
             raise ValueError(f"A per-world restore cannot split these solver-wide buffers by world: {shared}")
-        kinds = sorted({field.rows for field in self._fields if field.rows in _WORLD_ROWS})
+        kinds = {field.rows for field in self._fields if field.rows in _WORLD_ROWS}
+        # Buffers whose values name entities by global index move them to the target world's entities.
+        kinds |= {_ENTITY_VALUES[field.name] for field in self._fields if field.name in _ENTITY_VALUES}
+        kinds = sorted(kinds)
         if self._layout is None:
             if capturing:
                 raise RuntimeError(
@@ -351,7 +354,13 @@ class StepHistory:
             merge.apply_contacts()
         for field in self._fields:
             if field.rows in _WORLD_ROWS and field.name not in _KINEMATICS_SOURCE:
-                merge.copy_world_rows(field.storage, field.live(solver), layout.kind(field.rows))
+                values = _ENTITY_VALUES.get(field.name)
+                merge.copy_world_rows(
+                    field.storage,
+                    field.live(solver),
+                    layout.kind(field.rows),
+                    None if values is None else layout.kind(values),
+                )
         merge.flush_world_rows()
         if contact:
             merge.adopt_saved_tags()
@@ -387,6 +396,10 @@ class StepHistory:
                     f"({int(color_step.live(solver).numpy()[0])}), as right after the save: it sets every world's "
                     "color walk. Restore every world instead; nothing was restored."
                 )
+        if solver._local_joints is not None:
+            # As after a full restore: the split batches and runs follow the restored endpoints.
+            solver._local_joints._build_split(solver)
+            solver._local_joints._build_runs()
         solver._coupling_history_snapshot_pending = False
         solver._coupling_history_restore_pending = False
 
@@ -527,6 +540,8 @@ def _history_buffers(solver: SolverSteel):
             yield f"local_d6.{name}", attrgetter(f"_local_joints.{name}"), _ROWS_JOINT, None
         yield "local_d6.accumulated", attrgetter("_local_joints.accumulated"), _ROWS_LOCAL, None
     if solver._contact_warmstart and solver._world_count:
+        if solver._support_warmstart_active:
+            yield "warm_start.prev_support_impulses", attrgetter("_ws_prev_support_impulses"), _ROWS_CONTACT, None
         # Membership edits use the last contact owners to invalidate stale warm starts.
         for name in ("contact_art_a", "contact_art_b"):
             yield f"warm_start.{name}", attrgetter(f"_{name}"), _ROWS_CONTACT, None
@@ -544,6 +559,8 @@ def _history_buffers(solver: SolverSteel):
             yield f"warm_start.history_{name}", attrgetter(f"_ws_history_{name}"), _ROWS_CONTACT, None
     if solver._friction_anchors_enabled:
         patches = solver._friction_patches
+        if patches.pressure:
+            yield "friction_patches.body_regions", attrgetter("_friction_patches.body_regions"), _ROWS_BODY, None
         # The next step stores its current frame into the previous one, including rows it does not rebuild,
         # such as patch members and frozen pairs, so both frames are history.
         for frame in ("previous", "current"):
@@ -707,51 +724,31 @@ def _row_worlds(solver: SolverSteel, fields: list[_Field]) -> list[wp.array | No
     """World index of each leading-axis row, ``world_count`` for global entities, per world-local field."""
     model = solver.model
     world_count = int(model.world_count)
-
-    def canonical(world):
-        world = np.asarray(world, dtype=np.int32)
-        return np.where((world >= 0) & (world < world_count), world, world_count).astype(np.int32)
-
     cache: dict[str, np.ndarray] = {}
-
-    def worlds(kind: str) -> np.ndarray:
-        if kind in cache:
-            return cache[kind]
-        if kind == _ROWS_WORLD:
-            values = np.arange(world_count + 1, dtype=np.int32)
-        elif kind == _ROWS_ARTICULATION:
-            values = canonical(model.articulation_world.numpy())
-        elif kind == _ROWS_BODY:
-            values = canonical(model.body_world.numpy())
-        elif kind == _ROWS_JOINT:
-            values = canonical(model.joint_world.numpy())
-            articulation = model.joint_articulation.numpy()
-            tree = articulation >= 0
-            values[tree] = worlds(_ROWS_ARTICULATION)[articulation[tree]]
-        elif kind == _ROWS_LOCAL:
-            values = worlds(_ROWS_JOINT)[solver._local_joints.joints.numpy()]
-        elif kind in (_ROWS_DOF, _ROWS_COORD):
-            starts = (model.joint_qd_start if kind == _ROWS_DOF else model.joint_q_start).numpy()
-            values = np.repeat(worlds(_ROWS_JOINT), np.diff(starts))
-        elif kind == _ROWS_CONNECT:
-            values = canonical(model.articulation_world.numpy()[solver._connect_art_np])
-        else:
-            raise AssertionError(kind)
-        cache[kind] = values
-        return values
-
     out = []
     for field in fields:
         if field.rows not in _WORLD_ROWS:
             out.append(None)
             continue
+        if field.rows not in cache:
+            cache[field.rows] = _kind_worlds(solver, field.rows)
+        values = cache[field.rows]
         rows = field.live(solver).shape[0]
-        values = worlds(field.rows)
         padded = np.full(rows, world_count, dtype=np.int32)
         padded[: min(rows, len(values))] = values[:rows]
         out.append(wp.array(padded, dtype=wp.int32, device=model.device))
     return out
 
+
+# Buffers whose values are global entity indices (or -1), by the kind of entity they name. A per-world restore
+# moves a source world's entity to the target world's entity of the same rank; global entities and -1 stay.
+_ENTITY_VALUES = {
+    "membership.limit_q_index": _ROWS_COORD,
+    "local_d6.parents": _ROWS_BODY,
+    "local_d6.children": _ROWS_BODY,
+    "warm_start.contact_art_a": _ROWS_ARTICULATION,
+    "warm_start.contact_art_b": _ROWS_ARTICULATION,
+}
 
 # Shared buffers that hold one solver-wide value rather than per-world data; a per-world restore keeps them live.
 # Under propagation_color_order="rotating" the color step sets every world's color walk, so a per-world restore
@@ -774,19 +771,36 @@ def _kind_worlds(solver: SolverSteel, kind: str) -> np.ndarray:
         return canonical(model.articulation_world.numpy())
     if kind == _ROWS_BODY:
         return canonical(model.body_world.numpy())
-    if kind in (_ROWS_DOF, _ROWS_COORD):
-        starts = (model.joint_qd_start if kind == _ROWS_DOF else model.joint_q_start).numpy()
+    if kind in (_ROWS_JOINT, _ROWS_LOCAL, _ROWS_DOF, _ROWS_COORD):
         joint_articulation = model.joint_articulation.numpy()
         articulation_world = model.articulation_world.numpy()
-        joint_world = np.where(
-            joint_articulation >= 0,
-            articulation_world[np.maximum(joint_articulation, 0)],
-            model.joint_world.numpy(),
+        joint_world = canonical(
+            np.where(
+                joint_articulation >= 0,
+                articulation_world[np.maximum(joint_articulation, 0)],
+                model.joint_world.numpy(),
+            )
         )
-        return canonical(np.repeat(joint_world, np.diff(starts)))
+        if kind == _ROWS_JOINT:
+            return joint_world
+        if kind == _ROWS_LOCAL:
+            return joint_world[solver._local_joints.joints.numpy()]
+        starts = (model.joint_qd_start if kind == _ROWS_DOF else model.joint_q_start).numpy()
+        return np.repeat(joint_world, np.diff(starts))
     if kind == _ROWS_CONNECT:
         return canonical(model.articulation_world.numpy()[solver._connect_art_np])
     raise AssertionError(kind)
+
+
+def _kind_rank_keys(solver: SolverSteel, kind: str) -> np.ndarray | None:
+    """Order of a kind's rows within their world, where it is not the row order; ``None`` otherwise.
+
+    The ``local`` rows follow the color order of the standalone joints, which need not agree between worlds, so a
+    per-world restore pairs them by the rank of their joint in its world instead.
+    """
+    if kind == _ROWS_LOCAL:
+        return solver._local_joints.joints.numpy()
+    return None
 
 
 def _require_state(state: State | None, method: str) -> State:

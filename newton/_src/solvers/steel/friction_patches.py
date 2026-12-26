@@ -46,6 +46,16 @@ uniformly pressed square, disk or bar (pressure-integrated Coulomb friction
 with maximum dissipation). The position correction of the locations is the
 same in both modes.
 
+With ``friction_patch_center_of_pressure="solved"`` every two-anchor region instead takes the center of pressure
+of the previous solve's normal impulses (their first moment, which the null-space split of redundant coplanar
+contacts does not move), carried in the frame of the pair's smaller body, wherever one body of the pair is held by
+contacts alone and had only that loaded region: its own balance then fixes the center, so the friction moment of a
+sliding body or a load above the face moves it toward the front edge. Other regions (a pinch, a body across two
+supports, an articulation link) keep the estimate above, since a common shift of their centers is a null mode of the
+rigid solve. With the ellipsoid, the radius becomes the mean distance from that center under the linear pressure
+centered there, and both anchors of a coupled region are released by the region's friction power, not each by its
+own impulse, so the result does not depend on which footprint diagonal holds the anchors.
+
 In a region that touches, only members separated by at most ``_TOUCH_TOLERANCE``
 times the smaller body's radius are friction locations, so a separated member
 never carries the region's pooled load. A region that is only speculatively in
@@ -69,6 +79,8 @@ strength is the only new user control.
 Sorting body pairs makes construction local to a pair and preserves CUDA graph
 capture: all buffers and the radix-sort workspace have fixed capacity.
 """
+
+import types
 
 import numpy as np
 import warp as wp
@@ -144,6 +156,13 @@ class _PatchFrame:
     carry_failed: wp.array[int]
     # Per anchor: the previous anchor its carried displacement was interpolated with, else -1.
     partner: wp.array[int]
+    # ``friction_patch_center_of_pressure="solved"`` only (empty otherwise): the region's center of pressure, in the
+    # frame of its pressure carrier (:func:`_pressure_carrier`). The build writes the center it used; after the solve,
+    # :func:`store_pressure_centers` replaces it with the first moment of the region's solved normal impulses.
+    pressure: wp.array[wp.vec3]
+    # With ``pressure``, current frame only: per anchor, the power of its region's friction (both anchors' impulses
+    # dotted with their slip velocities), written by :func:`store_pressure_centers` for coupled regions, else 0.
+    region_power: wp.array[float]
 
 
 @wp.func
@@ -777,6 +796,30 @@ def _flood_regions(
 
 
 @wp.func
+def _pressure_carrier(a: int, b: int, body_radius: wp.array[float]):
+    """Return the body whose frame carries a region's center of pressure: the smaller body, never the world.
+
+    A face pressed on a larger body moves with the face, so a sliding box keeps its front-loaded center in its own
+    frame. Both bodies of a pair get the same answer in every kernel.
+    """
+    if a < 0:
+        return b
+    if b < 0:
+        return a
+    if a < body_radius.shape[0] and b < body_radius.shape[0] and body_radius[b] < body_radius[a]:
+        return b
+    return a
+
+
+@wp.func
+def _pressure_determinate(body: int, split_bodies: wp.array[int], body_regions: wp.array[int]):
+    """Whether ``body`` is held by contacts alone and had exactly one loaded friction region last step."""
+    if body < 0 or body >= split_bodies.shape[0] or body >= body_regions.shape[0]:
+        return False
+    return split_bodies[body] != 0 and body_regions[body] == 1
+
+
+@wp.func
 def _rectangle_mean_radius(a: float, b: float):
     """Mean distance from the center of a uniformly pressed 2a x 2b rectangle [m]."""
     a = wp.max(a, 1.0e-6 * b)
@@ -785,6 +828,39 @@ def _rectangle_mean_radius(a: float, b: float):
         return float(0.0)
     d = wp.sqrt(a * a + b * b)
     return (2.0 * a * b * d + a * a * a * wp.log((b + d) / a) + b * b * b * wp.log((a + d) / b)) / (6.0 * a * b)
+
+
+_SOLVED_PRESSURE = False
+"""Compile-time switch of :func:`_build` and :func:`finish_patch_impulses`; True only in their
+``friction_patch_center_of_pressure="solved"`` copies (:func:`_solved_pressure_kernel`), so the default kernels hold
+none of that code."""
+
+_PRESSURE_QUADRATURE = wp.constant(12)
+"""Midpoints per side of the grid that integrates a linearly pressed rectangle's mean distance."""
+
+
+@wp.func
+def _linear_pressure_distance(a: float, b: float, dx: float, dy: float, px: float, py: float):
+    """Grid mean distance from ``(px, py)`` over a 2a x 2b rectangle whose linear pressure is centered at (dx, dy).
+
+    The pressure ``1 + 3 dx x / a^2 + 3 dy y / b^2`` has its center at ``(dx, dy)`` while it stays non-negative; it is
+    clipped at zero beyond that, like a face that starts to lift.
+    """
+    gx = 3.0 * dx / (a * a)
+    gy = 3.0 * dy / (b * b)
+    total = float(0.0)
+    moment = float(0.0)
+    n = _PRESSURE_QUADRATURE
+    for i in range(n):
+        x = a * (2.0 * (float(i) + 0.5) / float(n) - 1.0)
+        for j in range(n):
+            y = b * (2.0 * (float(j) + 0.5) / float(n) - 1.0)
+            p = wp.max(1.0 + gx * x + gy * y, 0.0)
+            total += p
+            moment += p * wp.sqrt((x - px) * (x - px) + (y - py) * (y - py))
+    if total <= 0.0:
+        return float(0.0)
+    return moment / total
 
 
 @wp.func
@@ -823,6 +899,64 @@ def _span_over_mean_radius(
         a = side[2]
         b = side[3]
     radius = _rectangle_mean_radius(a, b)
+    if radius <= 0.0:
+        return float(0.0)
+    return length / radius
+
+
+@wp.func
+def _pressed_span_over_mean_radius(
+    frame: _PatchFrame,
+    member_start: int,
+    member_stop: int,
+    location0: wp.vec3,
+    location1: wp.vec3,
+    normal: wp.vec3,
+    pressure_point: wp.vec3,
+):
+    """:func:`_span_over_mean_radius` with the mean distance from ``pressure_point`` under the linear pressure centered
+    there (the twist pivot of a front-loaded face), as the closed-form uniform radius times the grid ratio of the two,
+    so a centered load is unchanged (``friction_patch_center_of_pressure="solved"``).
+    """
+    span = location1 - location0
+    span -= normal * wp.dot(span, normal)
+    length = wp.length(span)
+    if length <= 0.0:
+        return float(0.0)
+    axis = span / length
+    across = wp.normalize(wp.cross(normal, axis))
+    turned_p = (axis + across) * 0.7071067811865476
+    turned_m = (axis - across) * 0.7071067811865476
+    lo = wp.vec4(1.0e30)
+    hi = wp.vec4(-1.0e30)
+    for j in range(member_start, member_stop):
+        c = frame.members[j]
+        if frame.eligible[c] != 0:
+            relative = frame.center[c] - location0
+            p = wp.vec4(
+                wp.dot(relative, axis), wp.dot(relative, across), wp.dot(relative, turned_p), wp.dot(relative, turned_m)
+            )
+            lo = wp.min(lo, p)
+            hi = wp.max(hi, p)
+    side = 0.5 * (hi - lo)
+    middle = 0.5 * (hi + lo)
+    a = side[0]
+    b = side[1]
+    relative = pressure_point - location0
+    dx = wp.dot(relative, axis) - middle[0]
+    dy = wp.dot(relative, across) - middle[1]
+    if side[2] * side[3] < a * b:
+        a = side[2]
+        b = side[3]
+        dx = wp.dot(relative, turned_p) - middle[2]
+        dy = wp.dot(relative, turned_m) - middle[3]
+    radius = _rectangle_mean_radius(a, b)
+    if radius > 0.0 and a > 0.0 and b > 0.0:
+        dx = wp.clamp(dx, -a, a)
+        dy = wp.clamp(dy, -b, b)
+        uniform = _linear_pressure_distance(a, b, 0.0, 0.0, 0.0, 0.0)
+        if uniform > 0.0:
+            radius *= _linear_pressure_distance(a, b, dx, dy, dx, dy) / uniform
     if radius <= 0.0:
         return float(0.0)
     return length / radius
@@ -923,6 +1057,8 @@ def _build(
     pair_start: wp.array[int],
     warps: int,
     frozen_bodies: wp.array[int],
+    body_radius: wp.array[float],
+    body_regions: wp.array[int],
 ):
     """One thread per sorted body pair listed by :func:`_list_pairs`; writes disjoint current/previous records.
     Consecutive pairs share a warp, as few as spread them over ``warps`` warps: each pair grows serially,
@@ -1222,6 +1358,110 @@ def _build(
         # rod segment), and so do loads from a second moving body (a grasp, a stack); the solved normal impulses of
         # redundant contacts do not fix it either: their split is the solver's and differs with summation order.
         # All those regions keep equal shares and their anchors, as before.
+        if wp.static(_SOLVED_PRESSURE):
+            pressure_point = location0
+            if anchors == 2 and carry_only == 0:
+                # ``friction_patch_center_of_pressure="solved"``: put the friction resultant and the twist pivot at the
+                # center of pressure the previous solve found for this region (the first moment of its normal impulses,
+                # which redundant coplanar contacts do not change) where that center is determinate (below), else at the
+                # center of mass's projection for a contact-held body over static geometry, else at the midpoint.
+                normal = frame.normal[seed]
+                middle = 0.5 * (location0 + location1)
+                span = location1 - location0
+                span -= normal * wp.dot(span, normal)
+                span_sq = wp.length_sq(span)
+                across = wp.normalize(wp.cross(normal, span))
+                along_low = float(0.0)
+                along_high = float(0.0)
+                across_low = float(0.0)
+                across_high = float(0.0)
+                for j in range(member_start, member_stop):
+                    member = frame.members[j]
+                    if frame.eligible[member] != 0:
+                        relative = frame.center[member] - middle
+                        along_low = wp.min(along_low, wp.dot(relative, span))
+                        along_high = wp.max(along_high, wp.dot(relative, span))
+                        across_low = wp.min(across_low, wp.dot(relative, across))
+                        across_high = wp.max(across_high, wp.dot(relative, across))
+                # A carried center counts only inside this region's footprint (pairs may hold several regions).
+                slack = 0.05 * wp.sqrt(span_sq)
+                carrier = _pressure_carrier(body_a, body_b, body_radius)
+                found = int(0)
+                best = float(1.0e30)
+                # The solved center is the mechanics' own only where one body of the pair is held by contacts alone and
+                # this was its only loaded region last step: its balance then fixes the center. Otherwise (a box in a
+                # pinch, a body on two tables, a link whose joint carries load) a common shift of its regions' centers
+                # is a null mode of the rigid solve, so the solver's center is arbitrary and the estimate below is used.
+                determinate = _pressure_determinate(body_a, split_bodies, body_regions) or _pressure_determinate(
+                    body_b, split_bodies, body_regions
+                )
+                # Every member record of a region carries its center, released (sliding) anchors too.
+                for j in range(prev_start, prev_stop):
+                    if not determinate:
+                        break
+                    p = prev.indices[j]
+                    old_n = prev.normal[p]
+                    if body_a >= 0 and prev.valid[p] != 0:
+                        old_n = wp.transform_vector(q[body_a], old_n)
+                    if not (wp.dot(old_n, normal) >= 0.995):
+                        continue
+                    point = _world_point(q, carrier, prev.pressure[p])
+                    relative = point - middle
+                    if wp.abs(wp.dot(relative, normal)) > 0.1 * frame.radius[seed]:
+                        continue
+                    along = wp.dot(relative, span)
+                    aside = wp.dot(relative, across)
+                    if (
+                        along < along_low - slack * wp.sqrt(span_sq)
+                        or along > along_high + slack * wp.sqrt(span_sq)
+                        or aside < across_low - slack
+                        or aside > across_high + slack
+                    ):
+                        continue
+                    distance = wp.length_sq(relative - normal * wp.dot(relative, normal))
+                    if distance < best:
+                        best = distance
+                        pressure_point = point
+                        found = 1
+                if found == 0:
+                    pressure_point = middle
+                    held = body_a
+                    if held < 0:
+                        held = body_b
+                    if (body_a < 0 or body_b < 0) and held >= 0 and held < split_bodies.shape[0]:
+                        if split_bodies[held] != 0 and held < body_com.shape[0]:
+                            com = wp.transform_point(q[held], body_com[held])
+                            relative = com - middle
+                            along = wp.dot(relative, span)
+                            aside = wp.dot(relative, across)
+                            if (
+                                along >= along_low
+                                and along <= along_high
+                                and aside >= across_low
+                                and aside <= across_high
+                            ):
+                                pressure_point = com
+                relative = pressure_point - middle
+                relative -= normal * wp.dot(relative, normal)
+                if span_sq > 0.0:
+                    along = wp.clamp(wp.dot(relative, span), along_low, along_high) / span_sq
+                    aside = wp.clamp(wp.dot(relative, across), across_low, across_high)
+                    share1 = wp.clamp(0.5 + along, 0.0, 1.0)
+                    share0 = 1.0 - share1
+                    location0 = location0 + aside * across
+                    location1 = location1 + aside * across
+                    pressure_point = share0 * location0 + share1 * location1
+                else:
+                    pressure_point = middle
+            carrier = _pressure_carrier(body_a, body_b, body_radius)
+            local_pressure = _local_point(q, carrier, pressure_point)
+            for j in range(member_start, member_stop):
+                frame.pressure[frame.members[j]] = local_pressure
+            # The block below is the "com" estimate; the solved center replaces its result.
+            solved_location0 = location0
+            solved_location1 = location1
+            solved_share0 = share0
+            solved_share1 = share1
         if anchors == 2 and carry_only == 0 and (body_a < 0 or body_b < 0):
             pressure_body = body_a
             if pressure_body < 0:
@@ -1269,9 +1509,21 @@ def _build(
                     if aside * aside > _SHARE_TOLERANCE * _SHARE_TOLERANCE * span_sq:
                         location0 = location0 + aside * across
                         location1 = location1 + aside * across
+        if wp.static(_SOLVED_PRESSURE):
+            location0 = solved_location0
+            location1 = solved_location1
+            share0 = solved_share0
+            share1 = solved_share1
         kappa = float(0.0)
         if patches.ellipsoid != 0 and anchors == 2 and carry_only == 0:
-            kappa = _span_over_mean_radius(frame, member_start, member_stop, location0, location1, frame.normal[seed])
+            if wp.static(_SOLVED_PRESSURE):
+                kappa = _pressed_span_over_mean_radius(
+                    frame, member_start, member_stop, location0, location1, frame.normal[seed], pressure_point
+                )
+            else:
+                kappa = _span_over_mean_radius(
+                    frame, member_start, member_stop, location0, location1, frame.normal[seed]
+                )
         for aidx in range(anchors):
             c = first
             if aidx == 1:
@@ -1557,6 +1809,9 @@ def _carry_frozen_pairs(
     frame.tangent_impulse[c] = prev.tangent_impulse[p]
     frame.anchor_a[c] = prev.anchor_a[p]
     frame.anchor_b[c] = prev.anchor_b[p]
+    if wp.static(_SOLVED_PRESSURE):
+        if frame.pressure.shape[0] > c and prev.pressure.shape[0] > p:
+            frame.pressure[c] = prev.pressure[p]
     if prev.valid[p] != 0:
         frame.surface_a[c] = prev.surface_a[p]
         frame.surface_b[c] = prev.surface_b[p]
@@ -1619,6 +1874,9 @@ def _store_history(
     prev.surface_a[c] = frame.surface_a[c]
     prev.surface_b[c] = frame.surface_b[c]
     prev.tangent_impulse[c] = frame.tangent_impulse[c]
+    if wp.static(_SOLVED_PRESSURE):
+        if prev.pressure.shape[0] > c and frame.pressure.shape[0] > c:
+            prev.pressure[c] = frame.pressure[c]
 
 
 @wp.kernel(enable_backward=False)
@@ -1642,6 +1900,22 @@ def _reset_history(world_mask: wp.array[wp.bool], world_count: int, body_world: 
         if not selected:
             return
     prev.valid[c] = 0
+
+
+@wp.kernel(enable_backward=False)
+def _reset_body_regions(
+    world_mask: wp.array[wp.bool], world_count: int, body_world: wp.array[int], body_regions: wp.array[int]
+):
+    """Forget the loaded regions of the selected worlds' bodies, or of every body without a mask.
+
+    ``friction_patch_center_of_pressure="solved"`` only. A body without a loaded region is not determinate, so the
+    first build after a reset takes the ``"com"`` estimate instead of the center carried from before it.
+    """
+    body = wp.tid()
+    if world_mask:
+        if not reset_world_selected(body_world[body], world_mask, world_count):
+            return
+    body_regions[body] = 0
 
 
 @wp.kernel(enable_backward=False)
@@ -1833,6 +2107,7 @@ _CARRIED_HISTORY_FIELDS = frozenset(
         "surface_b",
         "valid",
         "tangent_impulse",
+        "pressure",
     )
 )
 
@@ -1870,6 +2145,9 @@ def _copy_carried_history(
     dst.surface_b[c] = src.surface_b[c]
     dst.valid[c] = src.valid[c]
     dst.tangent_impulse[c] = src.tangent_impulse[c]
+    if wp.static(_SOLVED_PRESSURE):
+        if src.pressure.shape[0] > c and dst.pressure.shape[0] > c:
+            dst.pressure[c] = src.pressure[c]
 
 
 @wp.kernel(enable_backward=False)
@@ -1895,6 +2173,7 @@ class _FrictionPatchState:
         phi,
         ellipsoid=False,
         compact=False,
+        pressure=False,
         history_max=None,
         *,
         virtual_memory: bool = False,
@@ -1933,6 +2212,10 @@ class _FrictionPatchState:
         self._history_snapshot = None
 
         self.view.ellipsoid = int(bool(ellipsoid) and enabled)
+        # Carry each region's solved center of pressure (``friction_patch_center_of_pressure="solved"``).
+        self.pressure = bool(pressure) and bool(enabled)
+        # Per body: loaded friction regions of the last solve (only with ``pressure``).
+        self.body_regions = wp.zeros(model.body_count if self.pressure else 0, dtype=int, device=device)
         if self._vmm_enabled:
             self._init_vmm_buffers(model, capacity, device)
             return
@@ -1948,15 +2231,17 @@ class _FrictionPatchState:
         if not enabled:
             return
         self._init_common_state(model, capacity, device, pack_pairs)
-        self.current = self._frame(capacity, device)
+        self.current = self._frame(capacity, device, pressure=self.pressure)
         # The previous frame holds the carried history and the two fields _build and _check_frozen_carry use as
         # scratch on it; the rest only the current frame builds and reads.
         if self.compact:
-            self.previous = self._history_frame(self.history_max, device)
+            self.previous = self._history_frame(self.history_max, device, pressure=self.pressure)
             self._history_flags = wp.zeros(capacity, dtype=int, device=device)
             self._history_offsets = wp.zeros(capacity, dtype=int, device=device)
         else:
-            self.previous = self._frame(capacity, device, _CARRIED_HISTORY_FIELDS | _PREVIOUS_SCRATCH_FIELDS)
+            self.previous = self._frame(
+                capacity, device, _CARRIED_HISTORY_FIELDS | _PREVIOUS_SCRATCH_FIELDS, pressure=self.pressure
+            )
         # [record-count high water, records dropped past the table (cumulative)]
         self._history_status = wp.zeros(2, dtype=int, device=device)
         # Body pairs large enough for the warp flood: at most one per _FLOOD_MIN_CONTACTS + 1
@@ -2042,6 +2327,14 @@ class _FrictionPatchState:
             "surface_b",
             "tangent_impulse",
         )
+        if self.pressure:
+            vec3_fields = (*vec3_fields, "pressure")
+            _add(self.current, "region_power", wp.float32, 4)
+        else:
+            self.current.pressure = wp.zeros(0, dtype=wp.vec3, device=device)
+            self.previous.pressure = wp.zeros(0, dtype=wp.vec3, device=device)
+            self.current.region_power = wp.zeros(0, dtype=float, device=device)
+        self.previous.region_power = wp.zeros(0, dtype=float, device=device)
         int_fields = (
             "body_a",
             "body_b",
@@ -2237,8 +2530,8 @@ class _FrictionPatchState:
             )
 
     @staticmethod
-    def _frame(n, device, fields=None):
-        """A patch frame of ``n`` slots; with ``fields``, every other field is empty."""
+    def _frame(n, device, fields=None, pressure=False):
+        """A patch frame of ``n`` slots; with ``fields``, every other field is empty; ``pressure`` adds centers."""
         frame = _PatchFrame()
 
         def size(name, count):
@@ -2282,6 +2575,8 @@ class _FrictionPatchState:
             "partner",
         ):
             setattr(frame, field, wp.zeros(size(field, n), dtype=int, device=device))
+        frame.pressure = wp.zeros(size("pressure", n) if pressure else 0, dtype=wp.vec3, device=device)
+        frame.region_power = wp.zeros(size("region_power", n) if pressure else 0, dtype=float, device=device)
         return frame
 
     def build(
@@ -2373,7 +2668,7 @@ class _FrictionPatchState:
                 record_tape=record_tape,
             )
             wp.launch(
-                _carry_frozen_pairs,
+                _carry_frozen_pairs_solved_pressure if self.pressure else _carry_frozen_pairs,
                 dim=cap,
                 inputs=[cc, state.body_q, frozen_bodies, self.current, self.previous],
                 device=model.device,
@@ -2450,7 +2745,7 @@ class _FrictionPatchState:
                 record_tape=record_tape,
             )
         wp.launch(
-            _build,
+            _build_solved_pressure if self.pressure else _build,
             dim=self._build_threads if self._pack_pairs else cap,
             inputs=[
                 cc,
@@ -2470,6 +2765,8 @@ class _FrictionPatchState:
                 self._pair_start,
                 self._build_warps,
                 frozen_bodies if frozen_bodies is not None else self._no_frozen_bodies,
+                self.body_radius,
+                self.body_regions,
             ],
             block_dim=32 if self._pack_pairs else 256,
             device=model.device,
@@ -2522,7 +2819,7 @@ class _FrictionPatchState:
 
     def _copy_history(self, src, src_q, dst, dst_q):
         wp.launch(
-            _copy_carried_history,
+            _copy_carried_history_solved_pressure if self.pressure else _copy_carried_history,
             dim=max(self.capacity, src_q.shape[0]),
             inputs=[src, src_q],
             outputs=[dst, dst_q],
@@ -2530,11 +2827,13 @@ class _FrictionPatchState:
         )
 
     @staticmethod
-    def _history_frame(n, device):
+    def _history_frame(n, device, pressure=False):
         """A previous frame holding only the carried fields plus the matcher's scratch."""
         frame = _PatchFrame()
         for name, var in _PatchFrame.vars.items():
             count = n if (name in _CARRIED_HISTORY_FIELDS or name in _PREVIOUS_SCRATCH_FIELDS) else 0
+            if name in ("pressure", "region_power") and not pressure:
+                count = 0
             setattr(frame, name, wp.zeros(count, dtype=var.type.dtype, device=device))
         frame.keys.fill_(0x7FFFFFFFFFFFFFFF)
         return frame
@@ -2582,7 +2881,7 @@ class _FrictionPatchState:
             )
             return
         wp.launch(
-            _store_history,
+            _store_history_solved_pressure if self.pressure else _store_history,
             dim=max(self._active_capacity, self.previous_q.shape[0]),
             inputs=[count, state.body_q, self.current, self.previous, self.previous_q, self._previous_extent],
             device=state.body_q.device,
@@ -2595,13 +2894,24 @@ class _FrictionPatchState:
         )
 
     def reset(self, world_mask, world_count):
-        """Discard the carried anchors of the worlds selected by a ``(world_count + 1,)`` mask."""
+        """Discard the carried anchors of the worlds selected by a ``(world_count + 1,)`` mask.
+
+        With ``pressure`` it also forgets the selected bodies' loaded regions, so their carried centers of pressure
+        are not used again.
+        """
         wp.launch(
             _reset_history,
             dim=self._active_capacity if self._vmm_enabled else self.previous.valid.shape[0],
             inputs=[world_mask, world_count, self.body_world, self.previous],
             device=self.body_world.device,
         )
+        if self.body_regions.shape[0]:
+            wp.launch(
+                _reset_body_regions,
+                dim=self.body_regions.shape[0],
+                inputs=[world_mask, world_count, self.body_world, self.body_regions],
+                device=self.body_world.device,
+            )
 
 
 @wp.func
@@ -2677,6 +2987,24 @@ def warmstart_dt_scale(dt: float, history: wp.array[float]):
 
 
 @wp.func
+def warmstart_contact_decay(
+    c: int,
+    decay: float,
+    articulated_decay: float,
+    contact_art_a: wp.array[int],
+    contact_art_b: wp.array[int],
+    art_articulated: wp.array[wp.int32],
+):
+    """Decay of contact ``c``'s carried impulses: ``articulated_decay`` when a side is an articulated body (response
+    DOFs, not a free body), ``decay`` for a free-body contact, whichever row family the contact routes to."""
+    a = contact_art_a[c]
+    b = contact_art_b[c]
+    if (a >= 0 and art_articulated[a] != 0) or (b >= 0 and art_articulated[b] != 0):
+        return articulated_decay
+    return decay
+
+
+@wp.func
 def coupled_patch_partner(parents: wp.array2d[int], mu: wp.array2d[float], world: int, normal: int):
     """Return the normal row of the other anchor coupled with ``normal``'s by the ellipsoid bound, or -1."""
     if normal + 2 >= mu.shape[1] or mu[world, normal + 2] >= 0.0:
@@ -2716,13 +3044,18 @@ def seed_patch_impulses(
     mu: wp.array2d[float],
     impulses: wp.array2d[float],
     decay: float,
+    articulated_decay: float,
+    contact_art_a: wp.array[int],
+    contact_art_b: wp.array[int],
+    art_articulated: wp.array[wp.int32],
     dt: float,
     history: wp.array[float],
 ):
     """Transport cached patch impulses and project every anchor's seed onto its patch cone.
 
     Anchors without patch history keep the contact-matched warm start, bounded by the region's load.
-    Carried impulses are scaled by ``decay`` and by the step ratio :func:`warmstart_dt_scale`.
+    Carried impulses are scaled by the contact's decay (:func:`warmstart_contact_decay`) and by the step ratio
+    :func:`warmstart_dt_scale`.
     """
     c = wp.tid()
     if c >= count[0] or path[c] != route or slot[c] < 0 or slots_needed[c] < 3:
@@ -2732,7 +3065,8 @@ def seed_patch_impulses(
     value = wp.vec2(impulses[w, s + 1], impulses[w, s + 2])
     source = frame.source[c]
     if source >= 0:
-        tangent = prev.tangent_impulse[source] * (decay * warmstart_dt_scale(dt, history))
+        carried = warmstart_contact_decay(c, decay, articulated_decay, contact_art_a, contact_art_b, art_articulated)
+        tangent = prev.tangent_impulse[source] * (carried * warmstart_dt_scale(dt, history))
         if frame.body_a[c] >= 0:
             tangent = wp.transform_vector(q[frame.body_a[c]], tangent)
         n = frame.normal[c]
@@ -2768,6 +3102,135 @@ def _point_velocity(
     if body >= 0 and body_to_articulation[body] >= 0:
         velocity = velocity_at_point(qd[body], wp.transform_vector(q[body], anchor - com[body]))
     return velocity
+
+
+@wp.func
+def _anchor_friction_power(
+    frame: _PatchFrame,
+    c: int,
+    q_out: wp.array[wp.transform],
+    qd_out: wp.array[wp.spatial_vector],
+    com: wp.array[wp.vec3],
+    body_to_articulation: wp.array[int],
+    contact_surface_velocity: wp.array[wp.vec3],
+    impulses: wp.array2d[float],
+    w: int,
+    s: int,
+):
+    """Return an anchor's solved tangent impulse dotted with its slip velocity, as :func:`finish_patch_impulses`."""
+    n = frame.normal[c]
+    t0, t1 = contact_tangent_basis(n)
+    if frame.flipped[c] != 0:
+        t0, t1 = contact_tangent_basis(-n)
+    tangent = impulses[w, s + 1] * t0 + impulses[w, s + 2] * t1
+    if frame.flipped[c] != 0:
+        tangent = -tangent
+    speed = _point_velocity(q_out, qd_out, com, body_to_articulation, frame.body_a[c], frame.anchor_a[c])
+    speed -= _point_velocity(q_out, qd_out, com, body_to_articulation, frame.body_b[c], frame.anchor_b[c])
+    if contact_surface_velocity:
+        if frame.flipped[c] == 0:
+            speed -= contact_surface_velocity[c]
+        else:
+            speed += contact_surface_velocity[c]
+    return wp.dot(speed, tangent)
+
+
+@wp.kernel(enable_backward=False)
+def store_pressure_centers(
+    count: wp.array[int],
+    frame: _PatchFrame,
+    patches: FrictionPatches,
+    q: wp.array[wp.transform],
+    q_out: wp.array[wp.transform],
+    qd_out: wp.array[wp.spatial_vector],
+    com: wp.array[wp.vec3],
+    body_to_articulation: wp.array[int],
+    contact_surface_velocity: wp.array[wp.vec3],
+    body_radius: wp.array[float],
+    world: wp.array[int],
+    slot: wp.array[int],
+    path: wp.array[int],
+    slots_needed: wp.array[int],
+    route: int,
+    impulses: wp.array2d[float],
+    body_regions: wp.array[int],
+):
+    """Store each anchor's region center of pressure: the first moment of its members' solved normal impulses.
+
+    Only with ``friction_patch_center_of_pressure="solved"``. The next build places the region's friction resultant
+    and twist pivot there. The moment balance fixes this point even where the split of the load among redundant
+    coplanar contacts is the solver's choice, so it does not depend on contact order. Unloaded regions keep the
+    center the build used.
+    """
+    c = wp.tid()
+    if c >= count[0] or frame.pressure.shape[0] == 0 or frame.valid[c] == 0 or slot[c] < 0 or path[c] != route:
+        return
+    w = world[c]
+    seed = frame.owner[c]
+    if seed < 0:
+        return
+    limit = patches.next_contact.shape[0]
+    # One thread per region: its first anchor in member order from the seed. Sums start at the seed for all.
+    member = seed
+    steps = int(0)
+    leader = int(-1)
+    while member >= 0 and steps <= limit:
+        if frame.valid[member] != 0 and slot[member] >= 0 and path[member] == route:
+            leader = member
+            break
+        member = patches.next_contact[member]
+        steps += 1
+        if member == seed:
+            break
+    if leader != c:
+        return
+    total = float(0.0)
+    moment = wp.vec3(0.0)
+    power = float(0.0)
+    member = seed
+    steps = int(0)
+    while member >= 0 and steps <= limit:
+        if slot[member] >= 0 and path[member] == route and world[member] == w:
+            load = impulses[w, slot[member]]
+            if load > 0.0:
+                total += load
+                moment += load * frame.center[member]
+            if frame.valid[member] != 0 and slots_needed[member] >= 3:
+                power += _anchor_friction_power(
+                    frame,
+                    member,
+                    q_out,
+                    qd_out,
+                    com,
+                    body_to_articulation,
+                    contact_surface_velocity,
+                    impulses,
+                    w,
+                    slot[member],
+                )
+        member = patches.next_contact[member]
+        steps += 1
+        if member == seed:
+            break
+    carrier = _pressure_carrier(frame.body_a[c], frame.body_b[c], body_radius)
+    local_pressure = wp.vec3(0.0)
+    if total > 0.0:
+        local_pressure = _local_point(q, carrier, moment / total)
+        # Loaded regions per body, read by the next build (zeroed before these launches).
+        if frame.body_a[c] >= 0:
+            wp.atomic_add(body_regions, frame.body_a[c], 1)
+        if frame.body_b[c] >= 0:
+            wp.atomic_add(body_regions, frame.body_b[c], 1)
+    member = seed
+    steps = int(0)
+    while member >= 0 and steps <= limit:
+        if total > 0.0:
+            frame.pressure[member] = local_pressure
+        frame.region_power[member] = power
+        member = patches.next_contact[member]
+        steps += 1
+        if member == seed:
+            break
 
 
 _SLIP_SATURATION_TOLERANCE = wp.constant(0.05)
@@ -2861,6 +3324,42 @@ def finish_patch_impulses(
         else:
             speed += contact_surface_velocity[c]
     # Check opposing tangential motion to distinguish slipping from impending slip.
-    if saturated:
-        if wp.dot(speed, tangent) < -radius * (1.0e-5 * frame.radius[c] / dt):
-            frame.valid[c] = 0
+    if wp.static(_SOLVED_PRESSURE):
+        # A coupled anchor's own impulse need not oppose its own slip (the couple turns it); the region's friction
+        # power decides for both anchors alike, whichever footprint diagonal holds them.
+        power = wp.dot(speed, tangent)
+        if partner >= 0 and frame.region_power.shape[0] > c:
+            power = frame.region_power[c]
+            radius = wp.max((mu[w, s + 1] + mu[w, partner + 1]) * load, 0.0)
+        if saturated:
+            if power < -radius * (1.0e-5 * frame.radius[c] / dt):
+                frame.valid[c] = 0
+    else:
+        if saturated:
+            if wp.dot(speed, tangent) < -radius * (1.0e-5 * frame.radius[c] / dt):
+                frame.valid[c] = 0
+
+
+def _solved_pressure_kernel(kernel: wp.Kernel, **options) -> wp.Kernel:
+    """Return a copy of ``kernel`` compiled with ``_SOLVED_PRESSURE = True``.
+
+    The copy reads its globals from a snapshot of this module's with the switch set, so the default kernel keeps no
+    branch, argument load or register of ``friction_patch_center_of_pressure="solved"``. A unique module does not get
+    this module's options, so the copy is given :data:`WARP_DETERMINISM_OFF` itself.
+    """
+    func = kernel.func
+    module_globals = dict(func.__globals__)
+    module_globals["_SOLVED_PRESSURE"] = True
+    copy = types.FunctionType(func.__code__, module_globals, func.__name__, func.__defaults__, func.__closure__)
+    copy.__annotations__ = func.__annotations__
+    copy.__qualname__ = func.__qualname__
+    copy.__module__ = func.__module__
+    copy.__doc__ = func.__doc__
+    return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF, **options)(copy)
+
+
+_build_solved_pressure = _solved_pressure_kernel(_build, cuda_max_registers=96)
+finish_patch_impulses_solved_pressure = _solved_pressure_kernel(finish_patch_impulses)
+_carry_frozen_pairs_solved_pressure = _solved_pressure_kernel(_carry_frozen_pairs)
+_store_history_solved_pressure = _solved_pressure_kernel(_store_history)
+_copy_carried_history_solved_pressure = _solved_pressure_kernel(_copy_carried_history)

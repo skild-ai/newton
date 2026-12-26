@@ -777,6 +777,464 @@ def test_world_source_swaps_worlds(test, device):
             np.testing.assert_array_equal(values, want[name])
 
 
+def test_world_source_moves_limit_coordinates(test, device):
+    """Swapped worlds driven into their joint limits replay each other: the limit rows name the target's coordinates."""
+    model = _contact_scene(device, BRANCH_WORLDS)
+    rows = _state_rows(model)
+    options, pipeline_options, _scene = CONTACT_CONFIGS["sticky_report"]
+    # Targets past the +-0.6 rad limits, so the limit rows act on every step.
+    swapped = [SOURCE_TARGET, -1.2, 1.2, OTHER_TARGET]
+    reference = _Sim(model, options, pipeline_options)
+    _set_arm_targets(reference, swapped)
+    reference.run(24)
+    expected = _outputs(reference, 8)
+
+    sim = _Sim(model, options, pipeline_options)
+    _set_arm_targets(sim, [SOURCE_TARGET, 1.2, -1.2, OTHER_TARGET])
+    sim.run(24)
+    history = sim.solver.step_history(sim.pipeline)
+    test.assertIn("membership.limit_q_index", history.buffer_names)
+    sim.solver.save_step_history(history, state=sim.state_in)
+    for name, array in _state_arrays(sim.state_in).items():
+        values = array.numpy()
+        one, two = values[rows[name] == 1].copy(), values[rows[name] == 2].copy()
+        values[rows[name] == 1], values[rows[name] == 2] = two, one
+        array.assign(values)
+    sim.solver.restore_step_history(history, state=sim.state_in, world_source=np.array([-1, 2, 1, -1]))
+    np.testing.assert_array_equal(sim.solver._slot_limit_q_index.numpy(), sim.solver._joint_limit_q_index.numpy())
+    _set_arm_targets(sim, swapped)
+    for want, got in zip(expected, _outputs(sim, 8), strict=True):
+        for name, values in got.items():
+            np.testing.assert_array_equal(values, want[name])
+
+
+def test_world_source_moves_local_joint_bodies(test, device):
+    """A world branched from another keeps its standalone D6 joints on its own bodies, and the source stays put."""
+    env = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    for _ in range(3):
+        env.add_shape_sphere(env.add_body(), radius=0.1)
+    env.add_joint_d6(0, 1, collision_filter_parent=False)
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    builder.replicate(env, 3)
+    model = builder.finalize(device=device)
+    body_world = model.body_world.numpy()
+
+    def run(branch, steps=8, warmup=12):
+        solver = SolverSteel(
+            model, local_d6="ordered", articulated_contact_response="propagation", friction_anchor_beta=0.0
+        )
+        states = [model.state(), model.state()]
+        newton.eval_fk(model, model.joint_q, model.joint_qd, states[0])
+
+        def step(tick, per_world):
+            forces = np.zeros((model.body_count, 6), dtype=np.float32)
+            for world, (fx, fy) in enumerate(per_world):
+                first = np.flatnonzero(body_world == world)
+                forces[first[0], 0], forces[first[2], 1] = fx, fy
+            states[tick % 2].body_f.assign(forces)
+            solver.step(states[tick % 2], states[(tick + 1) % 2], None, None, DT)
+
+        source, other = (1.0, 0.3), (-0.7, 0.2)
+        # The reference gives world 2 world 0's forces from the start.
+        for tick in range(warmup):
+            step(tick, [source, (0.4, -0.6), source if branch is None else other])
+        if branch is not None:
+            history = solver.step_history()
+            solver.save_step_history(history)
+            rows = _state_rows(model)
+            _copy_world_rows(states[warmup % 2], 0, 2, rows)
+            solver.restore_step_history(history, world_source=np.array(branch))
+            local = solver._local_joints
+            np.testing.assert_array_equal(local.parents.numpy(), model.joint_parent.numpy())
+            np.testing.assert_array_equal(local.children.numpy(), model.joint_child.numpy())
+        outputs = []
+        for tick in range(warmup, warmup + steps):
+            step(tick, [source, (0.4, -0.6), source])
+            outputs.append(_read_state(states[(tick + 1) % 2]))
+        return outputs
+
+    for want, got in zip(run(None), run([-1, -1, 0]), strict=True):
+        for name, values in got.items():
+            np.testing.assert_array_equal(values, want[name])
+
+
+def test_world_source_rejects_other_local_joint_topology(test, device):
+    """Worlds whose local joints link other bodies do not pair, and the refused restore writes nothing."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    for edges in (((0, 1), (1, 2)), ((0, 1), (2, 3))):
+        env = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        for _ in range(4):
+            env.add_shape_sphere(env.add_body(), radius=0.1)
+        for parent, child in edges:
+            env.add_joint_d6(parent, child, collision_filter_parent=False)
+        builder.add_world(env)
+    model = builder.finalize(device=device)
+    solver = SolverSteel(
+        model, local_d6="ordered", articulated_contact_response="propagation", friction_anchor_beta=0.0
+    )
+    history = solver.step_history()
+    solver.save_step_history(history)
+    state, out = model.state(), model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+    forces = np.zeros((8, 6), dtype=np.float32)
+    forces[::4, 0] = 1.0
+    state.body_f.assign(forces)
+    solver.step(state, out, None, None, DT)
+    live = solver.step_history()
+    solver.save_step_history(live)
+    for source in (np.array([-1, 0], dtype=np.int32), wp.array([-1, 0], dtype=wp.int32, device=device)):
+        with test.assertRaises(ValueError):
+            solver.restore_step_history(history, world_source=source)
+        test.assertEqual(solver.step_history_mismatches(live), {})
+
+
+def _carton_world(builder):
+    """Five revolute links on the world and two standalone D6 grippers: links 0->2 and 1->3.
+
+    A free sphere follows the links, so each world's standalone joints come after its last articulated tree.
+    """
+    for _ in range(5):
+        link = builder.add_link()
+        builder.add_shape_box(link, hx=0.1, hy=0.1, hz=0.1)
+        builder.add_articulation([builder.add_joint_revolute(-1, link, axis=(0.0, 0.0, 1.0))])
+    builder.add_shape_sphere(builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 1.0))), radius=0.05)
+    builder.add_joint_d6(0, 2, collision_filter_parent=False)
+    builder.add_joint_d6(1, 3, collision_filter_parent=False)
+
+
+def _carton_trees(model, per_world):
+    """``local_d6_child_trees`` giving each world's two grippers the trees of the given ranks in that world."""
+    articulation_world = model.articulation_world.numpy()
+    d6 = np.flatnonzero(model.joint_type.numpy() == newton.JointType.D6)
+    joint_world = model.joint_world.numpy()
+    trees = {}
+    for world, ranks in enumerate(per_world):
+        arts = np.flatnonzero(articulation_world == world)
+        for joint, rank in zip(d6[joint_world[d6] == world], ranks, strict=True):
+            trees[int(joint)] = [int(arts[rank])]
+    return trees
+
+
+def _refused_restore(test, model, device, solver_options, world_source, message):
+    """A restore from world_source raises ``message`` from host and device arrays and leaves every buffer live."""
+    solver = SolverSteel(model, **solver_options)
+    history = solver.step_history()
+    solver.save_step_history(history)
+    state, out = model.state(), model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+    forces = np.zeros((model.body_count, 6), dtype=np.float32)
+    forces[:, 5] = 0.5
+    forces[::2, 0] = 1.0
+    state.body_f.assign(forces)
+    solver.step(state, out, None, None, DT)
+    live = solver.step_history()
+    solver.save_step_history(live)
+    source = np.asarray(world_source, dtype=np.int32)
+    for selection in (source, wp.array(source, dtype=wp.int32, device=device)):
+        with test.assertRaisesRegex(ValueError, message):
+            solver.restore_step_history(history, world_source=selection)
+        test.assertEqual(solver.step_history_mismatches(live), {})
+
+
+def test_world_source_rejects_other_joint_layout(test, device):
+    """Worlds of equal counts whose joints of one rank differ in type or tree structure do not pair."""
+    layouts = {
+        # A revolute then a prismatic joint, against the reverse.
+        "type": (("revolute", -1), ("prismatic", 0)),
+        "type_swapped": (("prismatic", -1), ("revolute", 0)),
+        # A chain of three links, against a link with two children.
+        "chain": (("revolute", -1), ("revolute", 0), ("revolute", 1)),
+        "star": (("revolute", -1), ("revolute", 0), ("revolute", 0)),
+    }
+    for first, second in (("type", "type_swapped"), ("chain", "star")):
+        with test.subTest(f"{first} vs {second}"):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            for name in (first, second, first):
+                env = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                links, joints = [], []
+                for kind, parent in layouts[name]:
+                    link = env.add_link()
+                    env.add_shape_box(link, hx=0.05, hy=0.05, hz=0.05)
+                    add = env.add_joint_revolute if kind == "revolute" else env.add_joint_prismatic
+                    joints.append(add(-1 if parent < 0 else links[parent], link, axis=(0.0, 0.0, 1.0)))
+                    links.append(link)
+                env.add_articulation(joints)
+                builder.add_world(env)
+            model = builder.finalize(device=device)
+            options = {"friction_anchor_beta": 0.0}
+            _refused_restore(test, model, device, options, [-1, 0, -1], "joints of the same rank")
+            # Worlds 0 and 2 match, so they still pair.
+            solver = SolverSteel(model, **options)
+            history = solver.step_history()
+            solver.save_step_history(history)
+            solver.restore_step_history(history, world_source=np.array([-1, -1, 0], dtype=np.int32))
+
+
+def test_world_source_rejects_other_candidate_trees(test, device):
+    """Worlds whose standalone joints may retarget to trees of other ranks do not pair."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    for _ in range(3):
+        env = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        _carton_world(env)
+        builder.add_world(env)
+    model = builder.finalize(device=device)
+    options = {"local_d6": "ordered", "articulated_contact_response": "propagation", "friction_anchor_beta": 0.0}
+    # World 1 reserves tree 4 for its first gripper where worlds 0 and 2 reserve tree 3.
+    options["local_d6_child_trees"] = _carton_trees(model, [(3, 2), (4, 2), (3, 2)])
+    _refused_restore(test, model, device, options, [-1, 0, -1], "candidate trees")
+    _refused_restore(test, model, device, options, [1, -1, -1], "candidate trees")
+    # Worlds 0 and 2 reserve the same trees, so they pair; the device array takes the host check.
+    solver = SolverSteel(model, **options)
+    history = solver.step_history()
+    solver.save_step_history(history)
+    solver.restore_step_history(history, world_source=wp.array([-1, -1, 0], dtype=wp.int32, device=device))
+
+
+def test_world_source_rejects_other_free_bodies(test, device):
+    """Worlds whose bodies of one rank differ in being dynamic free bodies do not pair.
+
+    World 0's D6 child may move to its body of rank 2, which is kinematic in world 2; set_local_joint_endpoints
+    refuses that edit there, so a restore that would carry it over must be refused too.
+    """
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    for world in range(3):
+        env = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        for i in range(3):
+            body = env.add_body(xform=wp.transform(wp.vec3(0.3 * i, 0.0, 0.0)), is_kinematic=world == 2 and i == 2)
+            env.add_shape_sphere(body, radius=0.1)
+        env.add_joint_d6(0, 1, collision_filter_parent=False)
+        builder.add_world(env)
+    model = builder.finalize(device=device)
+    options = {"local_d6": "ordered", "articulated_contact_response": "propagation", "friction_anchor_beta": 0.0}
+    _refused_restore(test, model, device, options, [-1, -1, 0], "dynamic free bodies")
+    _refused_restore(test, model, device, options, [2, -1, -1], "dynamic free bodies")
+    # Worlds 0 and 1 have the same free bodies, so they still pair.
+    solver = SolverSteel(model, **options)
+    history = solver.step_history()
+    solver.save_step_history(history)
+    solver.restore_step_history(history, world_source=wp.array([-1, 0, -1], dtype=wp.int32, device=device))
+
+
+def test_world_source_rebuilds_split_batches_and_runs(test, device):
+    """After a world_source restore the split factors and island runs follow the restored endpoints.
+
+    Per world, three D6 joints hang free spheres on a two-link chain, so islands batching puts the last two in one
+    batch that reaches the chain through both links. World 0 detaches the second joint and moves the third joint's
+    parent to the second joint's sphere. A world 2 that takes world 0's history must end with the split factors and
+    runs of a solver given that edit directly.
+    """
+    env = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    links, joints = [], []
+    for i in range(2):
+        links.append(env.add_link(xform=wp.transform(wp.vec3(0.0, 0.3 * i, 0.0))))
+        env.add_shape_box(links[-1], hx=0.1, hy=0.1, hz=0.1)
+        joints.append(env.add_joint_revolute(links[-2] if i else -1, links[-1], axis=(0.0, 0.0, 1.0)))
+    env.add_articulation(joints)
+    for i, link in enumerate((links[0], links[1], links[0])):
+        sphere = env.add_body(xform=wp.transform(wp.vec3(0.4 * (i + 1), 0.0, 0.0)))
+        env.add_shape_sphere(sphere, radius=0.05)
+        env.add_joint_d6(sphere, link, collision_filter_parent=False)
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    builder.replicate(env, 3)
+    model = builder.finalize(device=device)
+    body_world = model.body_world.numpy()
+    joint_world = model.joint_world.numpy()
+    d6 = np.flatnonzero(model.joint_type.numpy() == newton.JointType.D6)
+    parents, children = model.joint_parent.numpy(), model.joint_child.numpy()
+
+    def endpoints(worlds):
+        pairs = np.zeros((model.joint_count, 2), dtype=np.int32)
+        pairs[d6, 0], pairs[d6, 1] = parents[d6], children[d6]
+        for world in worlds:
+            _, second, third = d6[joint_world[d6] == world]
+            # The second joint asks for another world's link, which is refused and detaches it.
+            pairs[second, 1] = np.flatnonzero(body_world == (world + 1) % 3)[0]
+            pairs[third, 0] = parents[second]
+        return wp.array(pairs, dtype=wp.vec2i, device=device)
+
+    def edited(worlds):
+        solver = SolverSteel(
+            model, local_d6="islands", articulated_contact_response="propagation", friction_anchor_beta=0.0
+        )
+        state = model.state()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+        solver.set_local_joint_endpoints(state, endpoints(worlds))
+        return solver
+
+    reference = edited((0, 2))._local_joints
+    test.assertTrue(reference.split_batches)
+    for selection in (np.array([-1, -1, 0], dtype=np.int32), wp.array([-1, -1, 0], dtype=wp.int32, device=device)):
+        solver = edited((0,))
+        local = solver._local_joints
+        # Before the restore, world 2's split factors and runs still follow its authored endpoints.
+        test.assertFalse(np.array_equal(local.split.numpy(), reference.split.numpy()))
+        test.assertFalse(np.array_equal(local.runs.parent.numpy(), reference.runs.parent.numpy()))
+        history = solver.step_history()
+        solver.save_step_history(history)
+        solver.restore_step_history(history, world_source=selection)
+        for name in ("parents", "children", "attached", "split"):
+            np.testing.assert_array_equal(getattr(local, name).numpy(), getattr(reference, name).numpy(), name)
+        np.testing.assert_array_equal(local.runs.parent.numpy(), reference.runs.parent.numpy())
+
+
+def _world_forces(model, per_world):
+    """Body wrenches: per world, an x force on the first body and a z torque on every second one."""
+    body_world = model.body_world.numpy()
+    forces = np.zeros((model.body_count, 6), dtype=np.float32)
+    for world, (fx, tz) in enumerate(per_world):
+        bodies = np.flatnonzero(body_world == world)
+        forces[bodies[0], 0] = fx
+        forces[bodies[::2], 5] = tz
+    return forces
+
+
+def test_world_source_pairs_local_rows_by_joint_rank(test, device):
+    """Local-joint rows pair by joint rank, so a branch replays even where the worlds color their joints apart.
+
+    Each world holds a chain of three D6 joints over four free bodies; joints 0 and 2 share a color. A branched
+    world 2 takes world 0's history and replays a run that gave it world 0's actions throughout, while worlds 0 and
+    1 continue as without the restore. The second case lays world 2's color out in the reverse order.
+    """
+    env = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    for _ in range(4):
+        env.add_shape_sphere(env.add_body(), radius=0.1)
+    for parent in range(3):
+        env.add_joint_d6(parent, parent + 1, collision_filter_parent=False)
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    builder.replicate(env, 3)
+    model = builder.finalize(device=device)
+    rows = _state_rows(model)
+    joint_world = model.joint_world.numpy()
+
+    def run(branch, reverse, steps=10, warmup=12):
+        solver = SolverSteel(
+            model, local_d6="ordered", articulated_contact_response="propagation", friction_anchor_beta=0.0
+        )
+        local = solver._local_joints
+        joints = local.joints.numpy()
+        mine = np.flatnonzero(joint_world[joints] == 2)
+        first = mine[joint_world[joints[mine]] == 2]
+        shared = [slot for slot in first if (joints[slot] - joints[first].min()) % 2 == 0]
+        test.assertEqual(len(shared), 2)
+        test.assertTrue(any(s <= min(shared) and max(shared) < s + n for s, n, _, _ in local.schedule))
+        if reverse:
+            # World 2's two joints of one color, in the reverse slot order: a valid schedule of the same joints.
+            joints[shared] = joints[shared[::-1]]
+            local.joints.assign(joints)
+            local.ends.assign(joints + 1)
+            local._build_runs()
+            local._build_split(solver)
+        states = [model.state(), model.state()]
+        newton.eval_fk(model, model.joint_q, model.joint_qd, states[0])
+        source, other = (1.0, 0.3), (-0.7, -0.2)
+
+        def step(tick, per_world):
+            states[tick % 2].body_f.assign(_world_forces(model, per_world))
+            solver.step(states[tick % 2], states[(tick + 1) % 2], None, None, DT)
+
+        for tick in range(warmup):
+            step(tick, [source, (0.4, -0.6), source if branch is None else other])
+        if branch is not None:
+            history = solver.step_history()
+            solver.save_step_history(history)
+            saved = history.buffers["local_d6.accumulated"].numpy()
+            _copy_world_rows(states[warmup % 2], 0, 2, rows)
+            solver.restore_step_history(history, world_source=branch)
+            # Each joint of world 2 takes the accumulated impulse of world 0's joint of the same rank.
+            slots = {int(j): i for i, j in enumerate(local.joints.numpy())}
+            accumulated = local.accumulated.numpy()
+            for target, source_joint in zip(
+                np.flatnonzero(joint_world == 2), np.flatnonzero(joint_world == 0), strict=True
+            ):
+                if int(source_joint) in slots:
+                    np.testing.assert_array_equal(accumulated[slots[int(target)]], saved[slots[int(source_joint)]])
+        outputs = []
+        for tick in range(warmup, warmup + steps):
+            step(tick, [source, (0.4, -0.6), source])
+            outputs.append(_read_state(states[(tick + 1) % 2]))
+        return outputs
+
+    for reverse in (False, True):
+        reference = run(None, reverse)
+        sources = (np.array([-1, -1, 0], dtype=np.int32), wp.array([-1, -1, 0], dtype=wp.int32, device=device))
+        for selection, branch in zip(("host", "device"), sources, strict=True):
+            with test.subTest(reverse=reverse, source=selection):
+                for want, got in zip(reference, run(branch, reverse), strict=True):
+                    for name, values in got.items():
+                        np.testing.assert_array_equal(values, want[name])
+
+
+def test_world_source_replays_retargeted_candidate_trees(test, device):
+    """A world branched from one whose gripper moved to a reserved tree ends on its own tree of that rank.
+
+    Worlds 0 and 2 of the reference swap their grippers' payload trees from the start; world 1 keeps the authored
+    ones. In the branched run world 2 keeps the authored payloads, then takes world 0's state and history: it must
+    replay the reference's world 2 bit for bit, and worlds 0 and 1 must not change.
+    """
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    for _ in range(3):
+        env = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        _carton_world(env)
+        builder.add_world(env)
+    model = builder.finalize(device=device)
+    rows = _state_rows(model)
+    trees = _carton_trees(model, [(3, 2)] * 3)
+    body_world = model.body_world.numpy()
+    d6 = np.flatnonzero(model.joint_type.numpy() == newton.JointType.D6)
+    parents, children = model.joint_parent.numpy(), model.joint_child.numpy()
+
+    def endpoints(swapped_worlds):
+        pairs = np.zeros((model.joint_count, 2), dtype=np.int32)
+        pairs[d6, 0], pairs[d6, 1] = parents[d6], children[d6]
+        for world in swapped_worlds:
+            mine = d6[body_world[children[d6]] == world]
+            pairs[mine, 1] = pairs[mine[::-1], 1]
+        return wp.array(pairs, dtype=wp.vec2i, device=device)
+
+    def run(branch, steps=10, warmup=12):
+        solver = SolverSteel(
+            model,
+            local_d6="ordered",
+            articulated_contact_response="propagation",
+            friction_anchor_beta=0.0,
+            local_d6_child_trees=trees,
+            iterations=8,
+        )
+        states = [model.state(), model.state()]
+        newton.eval_fk(model, model.joint_q, model.joint_qd, states[0])
+        status = solver.set_local_joint_endpoints(states[0], endpoints((0, 2) if branch is None else (0,)))
+        test.assertTrue(np.all(status.numpy()[d6]))
+        source, other = (0.6, 0.8), (-0.5, -0.4)
+
+        def step(tick, per_world):
+            states[tick % 2].body_f.assign(_world_forces(model, per_world))
+            solver.step(states[tick % 2], states[(tick + 1) % 2], None, None, DT)
+
+        for tick in range(warmup):
+            step(tick, [source, (0.3, -0.7), source if branch is None else other])
+        if branch is not None:
+            history = solver.step_history()
+            solver.save_step_history(history)
+            _copy_world_rows(states[warmup % 2], 0, 2, rows)
+            solver.restore_step_history(history, world_source=branch)
+            # World 2's grippers now hold world 2's bodies of world 0's payload ranks.
+            mine = d6[body_world[children[d6]] == 2]
+            np.testing.assert_array_equal(solver._local_joints.children.numpy()[mine], children[mine[::-1]])
+        outputs = []
+        for tick in range(warmup, warmup + steps):
+            step(tick, [source, (0.3, -0.7), source])
+            outputs.append(_read_state(states[(tick + 1) % 2]))
+        return outputs
+
+    reference = run(None)
+    sources = (np.array([-1, -1, 0], dtype=np.int32), wp.array([-1, -1, 0], dtype=wp.int32, device=device))
+    for selection, branch in zip(("host", "device"), sources, strict=True):
+        with test.subTest(source=selection):
+            for want, got in zip(reference, run(branch), strict=True):
+                for name, values in got.items():
+                    np.testing.assert_array_equal(values, want[name])
+
+
 def test_world_source_under_graph_capture(test, device):
     """A branch replays exactly with the steps, and the restore itself, captured in CUDA graphs.
 
@@ -1494,6 +1952,15 @@ for _fn in (
     test_masked_restore_maps_global_closures,
     test_world_source_branches_like_replay,
     test_world_source_swaps_worlds,
+    test_world_source_moves_limit_coordinates,
+    test_world_source_moves_local_joint_bodies,
+    test_world_source_rejects_other_local_joint_topology,
+    test_world_source_rejects_other_joint_layout,
+    test_world_source_rejects_other_candidate_trees,
+    test_world_source_rejects_other_free_bodies,
+    test_world_source_rebuilds_split_batches_and_runs,
+    test_world_source_pairs_local_rows_by_joint_rank,
+    test_world_source_replays_retargeted_candidate_trees,
     test_world_source_restores_contact_history_of_selected_worlds,
     test_world_source_rejects_unsplittable_history,
     test_world_source_rejects_contact_overflow,

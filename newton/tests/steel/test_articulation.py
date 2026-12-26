@@ -1948,14 +1948,14 @@ def test_rows_remain_allocated(test, device):
 
 
 def test_prescribed_parent_closure_warns_and_falls_back(test, device):
-    """Disable elimination for the whole solver when a closure has a kinematic or world parent."""
+    """Disable elimination for the whole solver when a closure has a kinematic parent; a world parent is eliminated."""
     b, _, _, _ = _build_carried_load()
-    with test.assertWarnsRegex(newton.NewtonWarning, "kinematic or world parent.*whole solver"):
+    with test.assertWarnsRegex(newton.NewtonWarning, "kinematic parent.*whole solver"):
         solver = SolverSteel(b.finalize(device=device), enable_bilateral_preelimination=True)
     test.assertFalse(solver._preelim_active)
     test.assertEqual(solver._connect_count, 3)
 
-    # An eligible four-bar is eliminated alone, but not next to a world-parent closure.
+    # An eligible four-bar is eliminated alone, and next to a world-parent closure too: the world does not move.
     eligible = SolverSteel(
         _build_four_bar().finalize(device=device), solve_mode="serial", enable_bilateral_preelimination=True
     )
@@ -1966,11 +1966,173 @@ def test_prescribed_parent_closure_warns_and_falls_back(test, device):
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message=r".*another joint already connects these bodies")
         b.add_joint_ball(-1, load, parent_xform=wp.transform(wp.vec3(1.0, 0.0, 0.5), wp.quat_identity()))
-    with test.assertWarnsRegex(newton.NewtonWarning, "whole solver"):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", newton.NewtonWarning)
         mixed = SolverSteel(b.finalize(device=device), enable_bilateral_preelimination=True)
-    test.assertFalse(mixed._preelim_active)
-    test.assertEqual(mixed._preelim_count, 0)
+    test.assertTrue(mixed._preelim_active)
+    test.assertEqual(mixed._preelim_count, 2)
     test.assertEqual(mixed._connect_count, 2)
+
+
+def _slide_on_world_closed_platform(device, platform_mass, closure, **solver_kwargs):
+    """Return the platform's displacement [m], its spin [rad/s] and the box speed [m/s] after 16 steps at 240 Hz.
+
+    An 8 kg box slides at 0.9 m/s (``mu`` 0.3), 0.5 m off the platform's center, on a platform link on a free tree
+    joint that a loop closure to the world holds: ``"weld"`` (FIXED) or ``"hinge"`` (REVOLUTE about z). ``"tree_hinge"``
+    is the reference: the platform on a tree REVOLUTE joint about z, without a closure.
+    """
+    b = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.3, density=0.0)
+    inertia = wp.mat33(np.eye(3, dtype=np.float32) * platform_mass)
+    platform = b.add_link(mass=platform_mass, inertia=inertia)
+    if closure == "tree_hinge":
+        b.add_articulation([b.add_joint_revolute(parent=-1, child=platform, axis=(0.0, 0.0, 1.0))])
+    else:
+        b.add_articulation([b.add_joint_free(parent=-1, child=platform)])
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message=r".*another joint already connects these bodies")
+            if closure == "weld":
+                b.add_joint_fixed(parent=-1, child=platform)
+            else:
+                b.add_joint_revolute(parent=-1, child=platform, axis=(0.0, 0.0, 1.0))
+    b.add_shape_box(platform, hx=5.0, hy=1.0, hz=0.05, cfg=cfg)
+    box_inertia = wp.mat33(np.eye(3, dtype=np.float32) * (8.0 * 2.0 * 0.1 * 0.1 / 3.0))
+    box = b.add_body(xform=wp.transform(wp.vec3(0.0, 0.5, 0.15), wp.quat_identity()), mass=8.0, inertia=box_inertia)
+    b.add_shape_box(box, hx=0.1, hy=0.1, hz=0.1, cfg=cfg)
+    model = b.finalize(device=device)
+    solver = SolverSteel(model, **solver_kwargs)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state_0, state_1, control = model.state(), model.state(), model.control()
+    box_joint = int(np.flatnonzero(model.joint_child.numpy() == box)[0])
+    joint_qd = state_0.joint_qd.numpy()
+    joint_qd[model.joint_qd_start.numpy()[box_joint]] = 0.9
+    state_0.joint_qd.assign(joint_qd)
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    for _ in range(16):
+        pipeline.collide(state_0, contacts)
+        solver.step(state_0, state_1, control, contacts, 1.0 / 240.0)
+        state_0, state_1 = state_1, state_0
+    body_q, body_qd = state_0.body_q.numpy(), state_0.body_qd.numpy()
+    return float(np.linalg.norm(body_q[platform, :3])), float(body_qd[platform, 5]), float(body_qd[box, 0])
+
+
+def test_preelimination_holds_a_light_world_welded_link(test, device):
+    """Eliminate a closure to the world: a light platform welded to it holds under a heavy sliding box at 12 sweeps.
+
+    Iteratively, a 0.05 kg platform welded to the world moved 11 mm in 16 steps under an 8 kg box at 12 sweeps, and
+    the box received two thirds of its friction (0.769 instead of 0.704 m/s). A hinge closure that lets the platform
+    turn follows the same platform on a tree hinge.
+    """
+    expected = 0.9 - 0.3 * 9.81 * 16 / 240.0
+    options = {"iterations": 12, "enable_bilateral_preelimination": True}
+    for mass in (1.0, 0.05, 0.01):
+        with test.subTest(closure="weld", mass=mass):
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", newton.NewtonWarning)
+                drift, _spin, speed = _slide_on_world_closed_platform(device, mass, "weld", **options)
+            test.assertLess(drift, 1.0e-5)
+            test.assertAlmostEqual(speed, expected, delta=1.0e-3)
+        with test.subTest(closure="hinge", mass=mass):
+            drift, spin, speed = _slide_on_world_closed_platform(device, mass, "hinge", **options)
+            _drift, ref_spin, ref_speed = _slide_on_world_closed_platform(device, mass, "tree_hinge", iterations=12)
+            test.assertLess(drift, 1.0e-5)
+            np.testing.assert_allclose(spin, ref_spin, rtol=5.0e-3)
+            np.testing.assert_allclose(speed, ref_speed, rtol=1.0e-3)
+
+
+def _spin_world_hinged_root(device, cap=None, linear_cap=None, edit_cap=None, notify=True, **solver_kwargs):
+    """Return ``(solver, wz)``: a 1 kg free root held by a world REVOLUTE closure about z, after one 1/60 s step.
+
+    The root starts at 5 rad/s about z without gravity; ``cap`` and ``linear_cap`` are its
+    ``steel:rigid_body_max_angular_velocity`` [rad/s] and ``steel:rigid_body_max_linear_velocity`` [m/s] at
+    construction. ``edit_cap`` sets the angular limit after construction, then notifies ``BODY_PROPERTIES`` if
+    ``notify``.
+    """
+    b = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, 0.0))
+    SolverSteel.register_custom_attributes(b)
+    attributes = {}
+    if cap is not None:
+        attributes["steel:rigid_body_max_angular_velocity"] = cap
+    if linear_cap is not None:
+        attributes["steel:rigid_body_max_linear_velocity"] = linear_cap
+    root = b.add_link(mass=1.0, inertia=wp.mat33(np.eye(3, dtype=np.float32) * 0.1), custom_attributes=attributes)
+    b.add_articulation([b.add_joint_free(parent=-1, child=root)])
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=r".*another joint already connects these bodies")
+        b.add_joint_revolute(parent=-1, child=root, axis=(0.0, 0.0, 1.0))
+    model = b.finalize(device=device)
+    solver = SolverSteel(model, **solver_kwargs)
+    if edit_cap is not None:
+        limits = model.steel.rigid_body_max_angular_velocity.numpy()
+        limits[root] = edit_cap
+        model.steel.rigid_body_max_angular_velocity.assign(limits)
+        if notify:
+            solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
+    state_0, state_1, control = model.state(), model.state(), model.control()
+    joint_qd = state_0.joint_qd.numpy()
+    joint_qd[5] = 5.0
+    state_0.joint_qd.assign(joint_qd)
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    solver.step(state_0, state_1, control, None, 1.0 / 60.0)
+    return solver, float(state_1.body_qd.numpy()[root, 5])
+
+
+# One step of the default angular damping (0.05 1/s) at 1/60 s, applied after the speed limit.
+_SPIN_DAMPING = 1.0 - 0.05 / 60.0
+
+
+def test_preelimination_keeps_held_root_speed_limits(test, device):
+    """A speed limit on a free root that a loop closure holds keeps the original layout and iterative closures."""
+    options = {"enable_bilateral_preelimination": True}
+    with test.assertWarnsRegex(newton.NewtonWarning, "rigid_body_max_angular_velocity on a free root.*whole solver"):
+        solver, wz = _spin_world_hinged_root(device, cap=1.0, **options)
+    test.assertFalse(solver._preelim_active)
+    test.assertEqual(solver._free_rigid_body_count, 1)
+    test.assertEqual(solver._model_plan.is_free_rigid.tolist(), [1])
+    test.assertTrue(solver._has_rigid_body_velocity_limits)
+    test.assertAlmostEqual(wz, 1.0 * _SPIN_DAMPING, delta=1.0e-6)
+    _option_off, wz_off = _spin_world_hinged_root(device, cap=1.0)
+    test.assertEqual(wz, wz_off)
+
+    # A linear limit alone also keeps the layout; the closure holds the root's position.
+    with test.assertWarnsRegex(newton.NewtonWarning, "rigid_body_max_linear_velocity"):
+        solver, wz = _spin_world_hinged_root(device, linear_cap=1.0, **options)
+    test.assertFalse(solver._preelim_active)
+    test.assertEqual(solver._free_rigid_body_count, 1)
+    test.assertAlmostEqual(wz, 5.0 * _SPIN_DAMPING, delta=1.0e-5)
+
+
+def test_ineligible_preelimination_keeps_free_root_routing(test, device):
+    """With elimination disabled by ``velocity_iterations``, a held free root keeps the free-body rows and its limit."""
+    for cap, expected in ((1.0, 1.0 * _SPIN_DAMPING), (None, 5.0 * _SPIN_DAMPING)):
+        with test.subTest(cap=cap):
+            with test.assertWarnsRegex(newton.NewtonWarning, "velocity_iterations > 0"):
+                solver, wz = _spin_world_hinged_root(
+                    device, cap=cap, enable_bilateral_preelimination=True, velocity_iterations=1
+                )
+            test.assertFalse(solver._preelim_active)
+            test.assertEqual(solver._free_rigid_body_count, 1)
+            test.assertEqual(solver._model_plan.is_free_rigid.tolist(), [1])
+            test.assertAlmostEqual(wz, expected, delta=1.0e-5)
+            _option_off, wz_off = _spin_world_hinged_root(device, cap=cap, velocity_iterations=1)
+            test.assertEqual(wz, wz_off)
+
+
+def test_preelimination_routes_unlimited_held_root_dense(test, device):
+    """Without a speed limit, an eliminated closure's free root takes the dense rows; a later limit is reported."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", newton.NewtonWarning)
+        solver, wz = _spin_world_hinged_root(device, enable_bilateral_preelimination=True)
+    test.assertTrue(solver._preelim_active)
+    test.assertEqual(solver._free_rigid_body_count, 0)
+    test.assertEqual(solver._model_plan.is_free_rigid.tolist(), [0])
+    test.assertAlmostEqual(wz, 5.0 * _SPIN_DAMPING, delta=1.0e-5)
+    with test.assertRaisesRegex(ValueError, "pre-eliminated loop closure"):
+        _spin_world_hinged_root(device, edit_cap=1.0, enable_bilateral_preelimination=True)
+    solver, _wz = _spin_world_hinged_root(device, edit_cap=1.0, notify=False, enable_bilateral_preelimination=True)
+    with test.assertRaisesRegex(RuntimeError, "velocity limits"):
+        solver.check_constraint_capacity()
 
 
 def test_preelimination_capture_matches_eager(test, device):
@@ -2105,6 +2267,14 @@ for _name in (
     "test_warmstart_with_preelimination_holds_a_loaded_closure",
 ):
     add_function_test(TestSteelPreelimination, _name, globals()[_name], devices=cuda_devices)
+
+for _name in (
+    "test_preelimination_holds_a_light_world_welded_link",
+    "test_preelimination_keeps_held_root_speed_limits",
+    "test_ineligible_preelimination_keeps_free_root_routing",
+    "test_preelimination_routes_unlimited_held_root_dense",
+):
+    add_function_test(TestSteelPreelimination, _name, globals()[_name], devices=get_test_devices())
 
 
 add_function_test(

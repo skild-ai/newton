@@ -2258,6 +2258,269 @@ def test_contact_geometry_skips_box_plane_only_model(test, device):
     test.assertTrue(s_bb._differentiable_step.contact_geometry_derivatives)
 
 
+def _box_pair_solver(model, geom_deriv):
+    return SolverSteel(
+        model,
+        iterations=32,
+        articulation_constraint_max=32,
+        nesterov_momentum=False,
+        contact_warmstart=False,
+        friction_anchor_beta=0.0,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        differentiable=True,
+        differentiable_options=DifferentiableOptions(
+            pgs_adjoint="implicit",
+            forward="production",
+            implicit_regularization=0.0,
+            contact_geometry_derivatives=geom_deriv,
+        ),
+    )
+
+
+def _run_box_on_box_tilt_derivatives(test, device, bottom_tilt, top_tilt, bottom_half, top_half):
+    """One step of a dynamic box dropped on a dynamic box; return AD (geometry on/off) and FD of both tilts.
+
+    Both boxes turn about Y. The seed loss is a fixed random weighting of every output velocity. Gravity is off,
+    so only the contact acts on the bodies.
+    """
+    eps = 1.0e-3
+    axis = wp.vec3(0.0, 1.0, 0.0)
+
+    def quat(angle):
+        q = wp.quat_from_axis_angle(axis, float(angle))
+        return np.array([q[0], q[1], q[2], q[3]], dtype=np.float32)
+
+    world = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, 0.0))
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.5)
+    q_bottom = wp.quat_from_axis_angle(axis, float(bottom_tilt))
+    n_bottom = np.array(wp.quat_rotate(q_bottom, wp.vec3(0.0, 0.0, 1.0)))
+    center_bottom = np.array([0.0, 0.0, 0.5])
+    # Top box resting on the bottom box's top face with 1 mm of overlap at its centre.
+    center_top = center_bottom + (0.05 + 0.05 - 1.0e-3) * n_bottom
+    b0 = world.add_body(xform=wp.transform(wp.vec3(*center_bottom), q_bottom), mass=5.0)
+    world.add_shape_box(b0, hx=bottom_half[0], hy=bottom_half[1], hz=0.05, cfg=cfg)
+    b1 = world.add_body(
+        xform=wp.transform(wp.vec3(*center_top), wp.quat_from_axis_angle(axis, float(top_tilt))), mass=1.0
+    )
+    world.add_shape_box(b1, hx=top_half[0], hy=top_half[1], hz=0.05, cfg=cfg)
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, 0.0))
+    builder.replicate(world, 1)
+    model = builder.finalize(device=device, requires_grad=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+
+    q0 = model.joint_q.numpy().copy()
+    qd0 = np.zeros(12, dtype=np.float32)
+    qd0[8] = -1.0
+    seed = np.random.default_rng(3).normal(size=12).astype(np.float32)
+
+    def _step(solver, q_in, tape=None):
+        s0 = model.state(requires_grad=tape is not None)
+        s1 = model.state(requires_grad=tape is not None)
+        ctrl = model.control(requires_grad=tape is not None)
+        s0.joint_q.assign(q_in)
+        s0.joint_qd.assign(qd0)
+        newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+        contacts = pipeline.contacts()
+        pipeline.collide(s0, contacts)
+        if tape is not None:
+            with tape:
+                solver.step(s0, s1, ctrl, contacts, 1.0 / 120.0)
+        else:
+            solver.step(s0, s1, ctrl, contacts, 1.0 / 120.0)
+        return s0, s1
+
+    tilts = {"bottom": (0, bottom_tilt), "top": (7, top_tilt)}
+    ad = {}
+    for geom_deriv in (True, False):
+        solver = _box_pair_solver(model, geom_deriv)
+        tape = wp.Tape()
+        s0, s1 = _step(solver, q0, tape=tape)
+        s1.joint_qd.grad.assign(seed)
+        tape.backward()
+        wp.synchronize_device(device)
+        grad_q = s0.joint_q.grad.numpy()
+        test.assertTrue(np.all(np.isfinite(grad_q)))
+        for name, (offset, angle) in tilts.items():
+            dq = np.zeros_like(q0)
+            dq[offset + 3 : offset + 7] = (quat(angle + eps) - quat(angle - eps)) / (2.0 * eps)
+            ad[name, geom_deriv] = float(np.dot(grad_q, dq))
+    solver = _box_pair_solver(model, True)
+    fd = {}
+    for name, (offset, angle) in tilts.items():
+        qp, qm = q0.copy(), q0.copy()
+        qp[offset + 3 : offset + 7] = quat(angle + eps)
+        qm[offset + 3 : offset + 7] = quat(angle - eps)
+        _, sp = _step(solver, qp)
+        _, sm = _step(solver, qm)
+        fd[name] = float(np.dot(seed, sp.joint_qd.numpy() - sm.joint_qd.numpy()) / (2.0 * eps))
+    return ad, fd
+
+
+def test_contact_geometry_box_on_box_reference_face_fd(test, device):
+    """A dynamic box on a dynamic box turns the normal with the face the collider used as the reference face.
+
+    The bottom box is tilted -1.5 deg and the top box +0.7 deg. Both faces pass the alignment gate, and the collider
+    clips against the bottom box's face, so the contact normal is exactly that face normal. The contact points sit
+    nearer the top box's corners than the bottom box's, which is where a corner-closeness choice picks the wrong
+    face.
+    """
+    ad, fd = _run_box_on_box_tilt_derivatives(
+        test, device, np.radians(-1.5), np.radians(0.7), bottom_half=(0.06, 0.06), top_half=(0.05, 0.08)
+    )
+    for name in ("bottom", "top"):
+        test.assertGreater(abs(fd[name]), 1.0, f"{name}: expected a strong tilt sensitivity, got fd={fd[name]}")
+        err_on = abs(ad[name, True] - fd[name])
+        err_off = abs(ad[name, False] - fd[name])
+        test.assertLess(
+            err_on / abs(fd[name]),
+            0.02,
+            f"{name} tilt: geometry AD {ad[name, True]} vs FD {fd[name]} (off {ad[name, False]})",
+        )
+        test.assertLess(err_on, 0.2 * err_off, f"{name} tilt: geometry AD should beat AD without it vs FD {fd[name]}")
+
+
+def test_contact_geometry_box_face_tie_freezes_normal(test, device):
+    """Two parallel box faces tie as reference face: the normal is not differentiated, as with the option off.
+
+    Where the faces of both dynamic boxes line up equally with the contact normal, the collider's choice flips under
+    any small tilt, so the normal is a max over two faces. Turning it with either box (per contact) is not a
+    derivative of the forward map.
+    """
+    ad, _ = _run_box_on_box_tilt_derivatives(test, device, 0.0, 0.0, bottom_half=(0.2, 0.2), top_half=(0.05, 0.05))
+    for name in ("bottom", "top"):
+        test.assertAlmostEqual(
+            ad[name, True], ad[name, False], delta=1.0e-5 * max(1.0, abs(ad[name, False])), msg=f"{name} tilt"
+        )
+
+
+def _pinch_lift_world():
+    """Two prismatic fingers on a lift close on a box on the ground, then lift it (one world, no ground plane)."""
+    b = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    fcfg = newton.ModelBuilder.ShapeConfig(mu=0.8, restitution=0.0)
+    lift = b.add_link(mass=0.5, inertia=wp.mat33(np.eye(3) * 1e-3))
+    left = b.add_link(mass=0.1, inertia=wp.mat33(np.eye(3) * 1e-4))
+    right = b.add_link(mass=0.1, inertia=wp.mat33(np.eye(3) * 1e-4))
+    b.add_shape_box(
+        left, xform=wp.transform(wp.vec3(-0.06, 0.0, 0.035), wp.quat_identity()), hx=0.01, hy=0.02, hz=0.025, cfg=fcfg
+    )
+    b.add_shape_box(
+        right, xform=wp.transform(wp.vec3(0.06, 0.0, 0.035), wp.quat_identity()), hx=0.01, hy=0.02, hz=0.025, cfg=fcfg
+    )
+    joints = [
+        b.add_joint_prismatic(-1, lift, axis=(0.0, 0.0, 1.0), target_ke=2000.0, target_kd=100.0, armature=0.01),
+        b.add_joint_prismatic(lift, left, axis=(1.0, 0.0, 0.0), target_ke=500.0, target_kd=10.0, armature=0.01),
+        b.add_joint_prismatic(lift, right, axis=(1.0, 0.0, 0.0), target_ke=500.0, target_kd=10.0, armature=0.01),
+    ]
+    b.add_articulation(joints)
+    box = b.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.03), wp.quat_identity()), mass=0.2)
+    b.add_shape_box(box, hx=0.03, hy=0.03, hz=0.03, cfg=fcfg)
+    return b
+
+
+def _check_lifted_pinch(test, device, rows, options):
+    """Run the lifted pinch on the given seed-11 noise rows; check gradient norms and central FD of the lift."""
+    steps, lift_step, eps = 110, 60, 1.0e-3
+    directions = {"lift_target": {0: 1.0}, "squeeze": {1: 1.0, 2: -1.0}}
+    # World layout: the noised bases first, then (+eps, -eps) of every direction for every base.
+    slots = [(r, None, 0.0) for r in rows]
+    slots += [(r, d, s) for r in rows for d in directions for s in (1.0, -1.0)]
+    worlds = len(slots)
+
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    builder.replicate(_pinch_lift_world(), worlds)
+    builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(mu=0.8, restitution=0.0))
+    model = builder.finalize(device=device, requires_grad=True)
+    model.rigid_contact_max = 48 * worlds
+    solver = SolverSteel(
+        model,
+        iterations=64,
+        articulation_constraint_max=96,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        differentiable=True,
+        differentiable_options=options,
+    )
+    pipeline = newton.CollisionPipeline(
+        model, rigid_contact_max=48 * worlds, deterministic=wp.DeterministicMode.RUN_TO_RUN
+    )
+    contacts = pipeline.contacts()
+    nq = model.joint_coord_count // worlds
+    nqd = model.joint_dof_count // worlds
+
+    # Position noise on the prismatic joints and the box position (not its quaternion), velocity noise everywhere.
+    rng = np.random.default_rng(11)
+    mask = np.ones(nq)
+    mask[6:10] = 0.0
+    q_noise = rng.normal(size=(64, nq)) * 2.0e-3 * mask
+    qd_noise = rng.normal(size=(64, nqd)) * 1.0e-2
+    q_base = model.joint_q.numpy().reshape(worlds, nq)[0].astype(np.float64)
+    q_init = np.stack([q_base + q_noise[r] for r, _, _ in slots]).astype(np.float32)
+    qd_init = np.stack([qd_noise[r] for r, _, _ in slots]).astype(np.float32)
+
+    ctrl_close = model.control()
+    ctrl_lift = model.control(requires_grad=True)
+    close_target = ctrl_close.joint_target_q.numpy().reshape(worlds, -1).astype(np.float64)
+    close_target[:, 1], close_target[:, 2] = 0.03, -0.03
+    lift_target = close_target.copy()
+    lift_target[:, 0] = 0.1
+    for w, (_, d, s) in enumerate(slots):
+        for i, v in (directions[d] if d else {}).items():
+            lift_target[w, i] += s * eps * v
+    ctrl_close.joint_target_q.assign(close_target.reshape(-1).astype(np.float32))
+    ctrl_lift.joint_target_q.assign(lift_target.reshape(-1).astype(np.float32))
+
+    loss_q = np.zeros((worlds, nq), np.float32)
+    loss_q[:, 5], loss_q[:, 3] = 1.0, 0.5  # box z + 0.5 box x
+
+    states = [model.state(requires_grad=True) for _ in range(steps + 1)]
+    solver.reset(states[0])
+    states[0].joint_q.assign(q_init.reshape(-1))
+    states[0].joint_qd.assign(qd_init.reshape(-1))
+    newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+    tape = wp.Tape()
+    for k in range(steps):
+        pipeline.collide(states[k], contacts)
+        with tape:
+            solver.step(states[k], states[k + 1], ctrl_lift if k >= lift_step else ctrl_close, contacts, 1.0 / 120.0)
+    final_q = states[steps].joint_q.numpy().reshape(worlds, nq).astype(np.float64)
+    losses = (final_q * loss_q).sum(1)
+    tape.backward(
+        grads={
+            states[steps].joint_q: wp.array(loss_q.reshape(-1), device=device),
+            states[steps].joint_qd: wp.zeros(worlds * nqd, dtype=wp.float32, device=device),
+        }
+    )
+    wp.synchronize_device(device)
+    grad_init = np.concatenate(
+        [states[0].joint_q.grad.numpy().reshape(worlds, nq), states[0].joint_qd.grad.numpy().reshape(worlds, nqd)], 1
+    )
+    grad_target = ctrl_lift.joint_target_q.grad.numpy().reshape(worlds, -1)
+
+    for w, r in enumerate(rows):
+        norm = float(np.linalg.norm(grad_init[w]))
+        test.assertTrue(np.isfinite(norm) and norm < 1.0e3, f"world {r}: initial-state gradient norm {norm}")
+        for d, comp in directions.items():
+            ad = sum(grad_target[w, i] * v for i, v in comp.items())
+            plus = slots.index((r, d, 1.0))
+            minus = slots.index((r, d, -1.0))
+            fd = (losses[plus] - losses[minus]) / (2.0 * eps)
+            test.assertLess(abs(ad - fd), 0.25 * abs(fd), f"world {r} {d}: AD {ad} vs FD {fd}")
+
+
+def test_contact_geometry_lifted_pinch_face_owner(test, device):
+    """Geometry derivatives through a lifted box-box pinch stay finite and match central FD.
+
+    The box tilts about 1 deg in the fingers. For one finger the collider keeps the finger face as reference face
+    (normal exactly along world x) while the box face is 0.06-0.13 deg off; both pass the alignment gate. Turning the
+    normal with the box face then disagrees with the forward and the adjoint grows about 10x per held step (rows 22
+    and 38 of a seed-11 noise draw, undamped backward). Faces this close to parallel must also not turn the normal
+    with the default backward damping: turning it with the closer face there still grows the adjoint (rows 9 and 14).
+    """
+    _check_lifted_pinch(
+        test, device, (22, 38), DifferentiableOptions(contact_geometry_derivatives=True, implicit_regularization=0.0)
+    )
+    _check_lifted_pinch(test, device, (9, 14), DifferentiableOptions(contact_geometry_derivatives=True))
+
+
 class TestSteelDifferentiableImplicitMF(unittest.TestCase):
     pass
 
@@ -2429,6 +2692,24 @@ add_function_test(
     TestSteelDifferentiableImplicitMF,
     "test_contact_geometry_skips_box_plane_only_model",
     test_contact_geometry_skips_box_plane_only_model,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableImplicitMF,
+    "test_contact_geometry_box_on_box_reference_face_fd",
+    test_contact_geometry_box_on_box_reference_face_fd,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableImplicitMF,
+    "test_contact_geometry_box_face_tie_freezes_normal",
+    test_contact_geometry_box_face_tie_freezes_normal,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableImplicitMF,
+    "test_contact_geometry_lifted_pinch_face_owner",
+    test_contact_geometry_lifted_pinch_face_owner,
     devices=devices,
 )
 
