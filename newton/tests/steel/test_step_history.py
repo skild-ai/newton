@@ -17,6 +17,7 @@ from newton._src.solvers.steel._testing import kernel_overrides
 from newton.solvers import SolverBase, SolverSteel
 from newton.tests.steel._fixtures import CONTACT_MAX, _build_four_bar, _heap
 from newton.tests.steel.test_determinism import _build_contact_scene as _ant_scene
+from newton.tests.steel.test_limits_drives import _finger_and_block
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
 
 RUN_TO_RUN = wp.DeterministicMode.RUN_TO_RUN
@@ -1689,6 +1690,11 @@ def test_history_holds_every_carried_buffer(test, device):
             "propagation.connect_impulse",
         ),
     }
+    # A finger whose drive presses a 20 g block on a pad spring at the effort limit on every step (480 Hz). A blocked
+    # drive applies its limit directly, so the held velocity, not the held force, changes the next steps.
+    pressed = _finger_and_block(device, 0.02, spring=(3.0e3, 3.0))
+    pressed.joint_target_q.assign(np.array([0.05, 0.0], dtype=np.float32))
+    configs["total_drive_saturation"] = (pressed, {}, LATEST, "drive_saturation.held_qd")
     if wp.get_device(device).is_cuda:
         configs["colored_propagation"] = (
             _contact_scene(device),
@@ -1723,6 +1729,7 @@ def test_history_holds_every_carried_buffer(test, device):
             "mass_factor.closure_direct_sparse.Ha",
         )
     kernel_options = {
+        "total_drive_saturation": {"drive_effort_saturation": "total"},
         "sparse_mass_interval": {"sparse_mass_matrix": True},
         "sparse_closure_mass_interval": {
             "closure_direct_factor": "sparse",
@@ -1732,9 +1739,11 @@ def test_history_holds_every_carried_buffer(test, device):
     }
     for name, (model, options, pipeline_options, sentinel) in configs.items():
         with test.subTest(name):
-            sim = _Sim(model, options, pipeline_options, overrides=kernel_options.get(name))
+            dt = 1.0 / 480.0 if name == "total_drive_saturation" else DT
+            sim = _Sim(model, options, pipeline_options, overrides=kernel_options.get(name), dt=dt)
             test.assertEqual(sim.solver._sparse_mass_matrix_active, name == "sparse_mass_interval")
             test.assertEqual(sim.solver._closure_direct_sparse is not None, name == "sparse_closure_mass_interval")
+            test.assertEqual(sim.solver._drive_saturation_active, name == "total_drive_saturation")
             _check_carried_buffers(test, sim, sentinel)
 
 

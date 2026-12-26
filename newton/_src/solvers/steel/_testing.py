@@ -53,9 +53,23 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     secant slope between the clamped force at the start of the step and that solution. A drive that stays saturated
     then adds no stiffness and no damping and acts as a constant force at the limit, and a drive that reaches its
     target within the step stops on it. The slope is also capped so that the force stays within the limit if a contact
-    or limit stops the DOF. Drives that the test finds unsaturated keep their terms bit for bit. The test sees no
-    contacts: a drive that is unsaturated at the start of the step and saturates only because a contact stops it keeps
-    its implicit terms for that step. For a chain the per-DOF mass ignores the coupling to the other DOFs.
+    or limit stops the DOF. Drives that the test finds unsaturated keep their terms bit for bit. The test counts the
+    force that contacts and joint limits put on the DOF in the previous step (while the DOF continues from that step's
+    velocity): a drive that such a force holds at its limit, for example a finger pressed on an object, acts as the
+    constant force at the limit, with no lag, while a contact of the step can stop the DOF in the drive's direction
+    (the contact then bounds the motion if the object gives way). A contact counts on the DOFs of every joint above
+    its bodies, and through a mimic row also on the follower's reference DOF and the other way around.
+    ``drive_blocking_markers`` (a callable or a sequence of them, internal like ``response_provider``) adds the
+    flags of a constraint stage outside the contact list: each is called before every saturation test as
+    ``marker(solver, state_in, state_aug, control, contacts, dt, flags)`` and ORs bits into the per-DOF ``int32``
+    array ``flags`` (bit 1: the stage can resist positive motion of the DOF this step, bit 2: negative motion).
+    An installed ``response_provider`` with a ``mark_drive_blocking`` method is called the same way. The order is:
+    zero the flags, contacts, markers, then the mimic share, then the saturation test. Without such a contact (it went, or a joint limit
+    holds the DOF) the drive's line runs through the held end at the limit and the free end of the step, so the
+    DOF does not take a kick. :meth:`SolverSteel.reset` drops the recorded force of the selected worlds. The first
+    contact step is not seen: a
+    drive that saturates only because a contact stops it keeps its implicit terms for that step. For a chain the
+    per-DOF mass ignores the coupling to the other DOFs.
     ``"total"`` requires ``update_mass_matrix_interval=1`` and has no effect with ``drive_mode="rows"``, whose rows
     bound the complete force inside the solve.
 

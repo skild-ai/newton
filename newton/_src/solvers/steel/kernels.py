@@ -6,6 +6,7 @@ from functools import cache
 
 import warp as wp
 
+from ...core.reset import reset_world_selected
 from ...core.types import MAXVAL
 from ...geometry.broad_phase_common import is_pair_excluded, test_group_pair
 from ...geometry.flags import ShapeFlags
@@ -6171,6 +6172,75 @@ def eval_rigid_tau_and_augmented_drives(
 _DRIVE_SATURATION_KERNEL_MODULE = _steel_module(f"{__name__}.drive_saturation")
 
 
+@wp.func
+def _limited_drive_joint(
+    articulation_start: wp.array[int],
+    articulation_joint_end: wp.array[int],
+    joint_type: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_dof_dim: wp.array2d[int],
+    articulation: int,
+    dof: int,
+):
+    """Return the 1-DOF-axis joint (prismatic, revolute or D6) of ``dof`` in ``articulation``, or ``-1``."""
+    joint = int(-1)
+    for joint_index in range(articulation_start[articulation], articulation_joint_end[articulation]):
+        qd_start = joint_qd_start[joint_index]
+        if dof >= qd_start and dof < qd_start + joint_dof_dim[joint_index, 0] + joint_dof_dim[joint_index, 1]:
+            joint = joint_index
+    if joint < 0:
+        return -1
+    type = joint_type[joint]
+    if type != JointType.PRISMATIC and type != JointType.REVOLUTE and type != JointType.D6:
+        return -1
+    return joint
+
+
+@wp.func
+def _drive_dof_subtree_mass(
+    start: int,
+    end: int,
+    joint: int,
+    dof: int,
+    joint_ancestor: wp.array[int],
+    joint_child: wp.array[int],
+    body_I_s: wp.array[wp.spatial_matrix],
+    joint_S_s: wp.array[wp.spatial_vector],
+    joint_armature: wp.array[float],
+    damping_K: float,
+    ordered: int,
+):
+    """Joint-space diagonal ``S^T (sum of the subtree's spatial inertias) S`` plus armature and ``damping_K``."""
+    motion = joint_S_s[dof]
+    mass = joint_armature[dof] + damping_K + wp.dot(motion, body_I_s[joint_child[joint]] * motion)
+    # With parent-first joint order a joint's subtree follows it; bit k marks joint + k in the subtree.
+    subtree = wp.uint64(1)
+    first = start
+    if ordered != 0:
+        first = joint + 1
+    for joint_index in range(first, end):
+        if joint_index == joint:
+            continue
+        ancestor = joint_ancestor[joint_index]
+        offset = ancestor - joint
+        inside = False
+        if ordered != 0 and joint_index - joint < 64:
+            # Parent-first: the ancestor precedes the joint, so its bit is already final.
+            if offset >= 0:
+                inside = (subtree >> wp.uint64(offset)) & wp.uint64(1) != wp.uint64(0)
+                if inside:
+                    subtree = subtree | (wp.uint64(1) << wp.uint64(joint_index - joint))
+        else:
+            for _depth in range(end - start):
+                if ancestor == joint or ancestor < start:
+                    break
+                ancestor = joint_ancestor[ancestor]
+            inside = ancestor == joint
+        if inside:
+            mass += wp.dot(motion, body_I_s[joint_child[joint_index]] * motion)
+    return mass
+
+
 @wp.kernel(module=_DRIVE_SATURATION_KERNEL_MODULE, enable_backward=False)
 def saturate_augmented_drives(
     articulation_start: wp.array[int],
@@ -6201,8 +6271,13 @@ def saturate_augmented_drives(
     row_counts: wp.array[int],
     row_dof_index: wp.array[int],
     tau: wp.array[float],
+    held_force: wp.array[float],
+    held_qd: wp.array[float],
+    held_q: wp.array[float],
+    drive_blocked: wp.array[int],
     # outputs
     row_K: wp.array[float],
+    start_qd: wp.array[float],
 ):
     """Remove the implicit drive terms that a saturated effort limit cancels, one thread per drive row.
 
@@ -6222,6 +6297,19 @@ def saturate_augmented_drives(
     link then jumps by ``dt L / m``). There the line turns about ``(dv*, f*)`` instead: the slope is the
     largest in ``[0, c]`` that keeps the force at the stop within ``L``, and the explicit force in ``tau``
     becomes the line's value at ``dv = 0`` (within ``L``). The free step then ends on ``dv*``.
+
+    ``held_force`` is the generalized force that the constraint solve (contacts, joint limits) put on the DOF in
+    the previous step, measured by :func:`measure_augmented_drive_constraint_force`; it counts while the DOF
+    starts from the velocity and coordinate that step published (``held_qd``, ``held_q``). The test then adds it
+    to ``F``. A drive that this force holds at its limit, for example a finger pressed on an object, gets the line through the held
+    end ``(dv_h, f_h)``, ``f_h = +-L``, and the free end ``(dv*, f*)`` without that force: the step ends on
+    ``f = L`` when the constraint force repeats, for any closing speed and step, and ends on the free solution
+    without a kick when the constraint lets go. When a contact of the step can stop the DOF in the drive's
+    direction (``drive_blocked``, from :func:`mark_drive_blocking_contacts` and
+    :func:`share_drive_blocking_through_mimics`; a stage that solves another constraint can set the same bits),
+    the held drive acts as the constant
+    force ``L`` instead: no lag, and the contact bounds the motion. Without a held force the drive keeps the
+    terms above bit for bit.
     """
     articulation, slot = wp.tid()
     if articulation_active[articulation] == 0 or slot >= row_counts[articulation]:
@@ -6235,63 +6323,70 @@ def saturate_augmented_drives(
         return
     start = articulation_start[articulation]
     end = articulation_joint_end[articulation]
-    joint = int(-1)
-    for joint_index in range(start, end):
-        qd_start = joint_qd_start[joint_index]
-        if dof >= qd_start and dof < qd_start + joint_dof_dim[joint_index, 0] + joint_dof_dim[joint_index, 1]:
-            joint = joint_index
+    joint = _limited_drive_joint(
+        articulation_start, articulation_joint_end, joint_type, joint_qd_start, joint_dof_dim, articulation, dof
+    )
     if joint < 0:
-        return
-    type = joint_type[joint]
-    if type != JointType.PRISMATIC and type != JointType.REVOLUTE and type != JointType.D6:
         return
     axis = dof - joint_qd_start[joint]
     qd = joint_qd[dof]
+    q = joint_q[joint_q_start[joint] + axis]
     target_pos = joint_target_pos[joint_target_q_start[joint] + axis]
-    u = -(
-        ke * (joint_q[joint_q_start[joint] + axis] - target_pos + stiffness_theta * dt * qd)
-        + kd * (qd - joint_target_vel[dof])
-    )
+    u = -(ke * (q - target_pos + stiffness_theta * dt * qd) + kd * (qd - joint_target_vel[dof]))
     f0 = wp.clamp(u, -limit, limit)
     # The other generalized forces: tau holds them plus the clamped drive force.
     other = tau[dof] - f0
+    # The previous step's constraint force on the DOF, while the DOF continues from that step's velocity and
+    # coordinate (a state written elsewhere with the same velocity, for example 0, does not continue it).
+    held = float(0.0)
+    held_dv = float(0.0)
+    if held_qd[dof] == qd and held_q[dof] == q:
+        held = held_force[dof]
+        held_dv = qd - start_qd[dof]
+    start_qd[dof] = qd
     # |f*| <= max(|u|, |F|): no mass is needed to see that such a drive stays unsaturated.
-    if wp.abs(u) <= limit and wp.abs(other) <= limit:
+    if wp.abs(u) <= limit and wp.abs(other + held) <= limit:
         return
-    # Joint-space diagonal S^T (sum of the subtree's spatial inertias) S, as the mass matrix has it.
-    motion = joint_S_s[dof]
     damping_K = wp.max(joint_damping[dof], 0.0) * dt
-    mass = joint_armature[dof] + damping_K + wp.dot(motion, body_I_s[joint_child[joint]] * motion)
-    # With parent-first joint order a joint's subtree follows it; bit k marks joint + k in the subtree.
-    subtree = wp.uint64(1)
-    first = start
-    if ordered != 0:
-        first = joint + 1
-    for joint_index in range(first, end):
-        if joint_index == joint:
-            continue
-        ancestor = joint_ancestor[joint_index]
-        offset = ancestor - joint
-        inside = False
-        if ordered != 0 and joint_index - joint < 64:
-            # Parent-first: the ancestor precedes the joint, so its bit is already final.
-            if offset >= 0:
-                inside = (subtree >> wp.uint64(offset)) & wp.uint64(1) != wp.uint64(0)
-                if inside:
-                    subtree = subtree | (wp.uint64(1) << wp.uint64(joint_index - joint))
-        else:
-            for _depth in range(end - start):
-                if ancestor == joint or ancestor < start:
-                    break
-                ancestor = joint_ancestor[ancestor]
-            inside = ancestor == joint
-        if inside:
-            mass += wp.dot(motion, body_I_s[joint_child[joint_index]] * motion)
+    mass = _drive_dof_subtree_mass(
+        start, end, joint, dof, joint_ancestor, joint_child, body_I_s, joint_S_s, joint_armature, damping_K, ordered
+    )
     if mass <= 0.0:
         return
     c = stiffness_theta * ke * dt + kd
     f_free = (mass * u - c * dt * other) / (mass + dt * c)
-    if wp.abs(u) <= limit and wp.abs(f_free) <= limit:
+    if held != 0.0:
+        f_held = (mass * u - c * dt * (other + held)) / (mass + dt * c)
+        if wp.abs(u) <= limit and wp.abs(f_held) <= limit:
+            return
+        if wp.abs(f_held) >= limit:
+            f_h = wp.clamp(f_held, -limit, limit)
+            blocked_bit = 1
+            if f_h < 0.0:
+                blocked_bit = 2
+            if (drive_blocked[dof] & blocked_bit) != 0:
+                # A contact of this step can stop the DOF where the drive pushes: the drive acts as the constant
+                # force at its limit, with no lag, and the contact bounds the motion if the object gives way.
+                tau[dof] = other + f_h
+                row_K[row] = damping_K
+                return
+            # No contact of this step stops the DOF (it went, or a joint limit holds it): the line runs through the
+            # held end at the limit and the free end, so it frees without a kick.
+            # The held end continues the last step's velocity change: the light DOF's own force balance would
+            # amplify each change of the constraint force by dt * slope / mass.
+            dv_h = held_dv
+            f_end = wp.clamp(f_free, -limit, limit)
+            dv_end = dt * (other + f_end) / mass
+            slope = float(0.0)
+            if dv_end != dv_h:
+                slope = wp.clamp((f_h - f_end) / (dv_end - dv_h), 0.0, c)
+            tau[dof] = other + f_h + slope * dv_h
+            row_K[row] = slope * dt + damping_K
+            return
+        # The constraint lets the drive leave its limit in the step: the secant below runs to that end.
+        f_free = f_held
+        other = other + held
+    elif wp.abs(u) <= limit and wp.abs(f_free) <= limit:
         return
     f_end = wp.clamp(f_free, -limit, limit)
     dv_end = dt * (other + f_end) / mass
@@ -6309,10 +6404,217 @@ def saturate_augmented_drives(
                     # The stop and dv* lie on two sides of dv = 0: turn the line about (dv*, f*), not (0, f0).
                     span = wp.abs(qd) + wp.abs(dv_end)
                     slope = wp.clamp((limit - wp.sign(qd) * f_end) / span, 0.0, c)
-                    tau[dof] = other + f_end + slope * dv_end
+                    tau[dof] = tau[dof] - f0 + f_end + slope * dv_end
                 else:
                     slope = cap
     row_K[row] = slope * dt + damping_K
+
+
+@wp.kernel(module=_DRIVE_SATURATION_KERNEL_MODULE, enable_backward=False)
+def mark_drive_blocking_contacts(
+    contact_count: wp.array[int],
+    contact_shape0: wp.array[int],
+    contact_shape1: wp.array[int],
+    contact_point0: wp.array[wp.vec3],
+    contact_point1: wp.array[wp.vec3],
+    contact_normal: wp.array[wp.vec3],
+    shape_body: wp.array[int],
+    body_q: wp.array[wp.transform],
+    body_to_joint: wp.array[int],
+    body_to_articulation: wp.array[int],
+    articulation_origin: wp.array[wp.vec3],
+    joint_ancestor: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_dof_dim: wp.array2d[int],
+    joint_S_s: wp.array[wp.spatial_vector],
+    # outputs
+    drive_blocked: wp.array[int],
+):
+    """Flag the DOFs that a contact of this step can stop, per direction (read for effort-limited drives).
+
+    A contact pushes its two bodies apart along its normal. Its generalized force on each DOF of the bodies'
+    ancestor joints is ``g = v . n``, with ``v = S_top + S_bottom x p`` the velocity of the contact point under
+    unit motion of the DOF. Bit 1 marks a DOF whose positive motion a contact resists (``g < 0``), bit 2 one whose
+    negative motion a contact resists (``g > 0``). Contacts nearly perpendicular to the point's motion (``|g|``
+    under a tenth of ``|v|``, its largest value) do not count. The test does not depend on where the joint lies
+    relative to the articulation origin.
+    """
+    tid = wp.tid()
+    if tid >= contact_count[0]:
+        return
+    normal = contact_normal[tid]
+    for side in range(2):
+        shape = contact_shape0[tid]
+        point = contact_point0[tid]
+        push = -normal
+        if side == 1:
+            shape = contact_shape1[tid]
+            point = contact_point1[tid]
+            push = normal
+        if shape < 0:
+            continue
+        body = shape_body[shape]
+        if body < 0:
+            continue
+        articulation = body_to_articulation[body]
+        if articulation < 0:
+            continue
+        p = wp.transform_point(body_q[body], point) - articulation_origin[articulation]
+        joint = body_to_joint[body]
+        for _depth in range(64):
+            if joint < 0:
+                break
+            qd_start = joint_qd_start[joint]
+            for dof in range(qd_start, qd_start + joint_dof_dim[joint, 0] + joint_dof_dim[joint, 1]):
+                motion = joint_S_s[dof]
+                # The contact point's velocity under unit motion of the DOF; unlike |S_top| + |S_bottom| |p| its
+                # length does not grow with the joint's distance from the articulation origin.
+                point_velocity = wp.spatial_top(motion) + wp.cross(wp.spatial_bottom(motion), p)
+                g = wp.dot(point_velocity, push)
+                scale = wp.length(point_velocity)
+                if g < -0.1 * scale:
+                    wp.atomic_or(drive_blocked, dof, 1)
+                elif g > 0.1 * scale:
+                    wp.atomic_or(drive_blocked, dof, 2)
+            joint = joint_ancestor[joint]
+
+
+@wp.kernel(module=_DRIVE_SATURATION_KERNEL_MODULE, enable_backward=False)
+def share_drive_blocking_through_mimics(
+    joint_mimic_joint: wp.array[int],
+    joint_mimic_coeffs: wp.array[wp.vec2],
+    joint_qd_start: wp.array[int],
+    joint_dof_dim: wp.array2d[int],
+    contact_blocked: wp.array[int],
+    # outputs
+    drive_blocked: wp.array[int],
+):
+    """Pass the contact flags of a mimic follower to its reference DOFs and back, one thread per joint.
+
+    A mimic row keeps ``qd_follower = c qd_reference``, so a contact that stops the follower's motion in one
+    direction also stops the reference's motion in that direction times ``sign(c)``, and the other way around.
+    Reads a copy of the flags (``contact_blocked``: contacts and every other marker), so a flag passes one
+    mimic link; mimic chains do not exist.
+    """
+    joint = wp.tid()
+    reference = joint_mimic_joint[joint]
+    if reference < 0:
+        return
+    c = joint_mimic_coeffs[joint][1]
+    if c == 0.0:
+        return
+    count = joint_dof_dim[joint, 0] + joint_dof_dim[joint, 1]
+    for axis in range(count):
+        follower_dof = joint_qd_start[joint] + axis
+        reference_dof = joint_qd_start[reference] + axis
+        to_reference = contact_blocked[follower_dof]
+        to_follower = contact_blocked[reference_dof]
+        if c < 0.0:
+            to_reference = ((to_reference & 1) << 1) | ((to_reference & 2) >> 1)
+            to_follower = ((to_follower & 1) << 1) | ((to_follower & 2) >> 1)
+        if to_reference != 0:
+            wp.atomic_or(drive_blocked, reference_dof, to_reference)
+        if to_follower != 0:
+            wp.atomic_or(drive_blocked, follower_dof, to_follower)
+
+
+@wp.kernel(module=_DRIVE_SATURATION_KERNEL_MODULE, enable_backward=False)
+def measure_augmented_drive_constraint_force(
+    articulation_start: wp.array[int],
+    articulation_joint_end: wp.array[int],
+    joint_type: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_dof_dim: wp.array2d[int],
+    joint_ancestor: wp.array[int],
+    joint_child: wp.array[int],
+    body_I_s: wp.array[wp.spatial_matrix],
+    joint_S_s: wp.array[wp.spatial_vector],
+    joint_armature: wp.array[float],
+    joint_target_ke: wp.array[float],
+    joint_target_kd: wp.array[float],
+    joint_effort_limit: wp.array[float],
+    ordered: int,
+    max_dofs: int,
+    dt: float,
+    articulation_active: wp.array[int],
+    row_counts: wp.array[int],
+    row_dof_index: wp.array[int],
+    row_K: wp.array[float],
+    v_hat: wp.array[float],
+    v_solved: wp.array[float],
+    qd_published: wp.array[float],
+    joint_q_start: wp.array[int],
+    q_published: wp.array[float],
+    # outputs
+    held_force: wp.array[float],
+    held_qd: wp.array[float],
+    held_q: wp.array[float],
+):
+    """Measure the constraint force on each effort-limited drive DOF for the next step's saturation test.
+
+    The constraint solve changes the unconstrained velocity ``v_hat`` by ``H^-1 J^T lambda``. With the DOF's
+    augmented diagonal ``h`` (subtree mass, armature and the step's implicit drive and damping terms) the force
+    is ``h (v - v_hat) / dt``, exact for a DOF that carries its subtree alone and the per-DOF view of
+    :func:`saturate_augmented_drives` otherwise. ``held_qd`` and ``held_q`` record the published velocity and
+    joint coordinate the force belongs to (``held_q`` only where a force can be measured).
+    """
+    articulation, slot = wp.tid()
+    if slot >= row_counts[articulation]:
+        return
+    row = articulation * max_dofs + slot
+    dof = row_dof_index[row]
+    held_force[dof] = 0.0
+    held_qd[dof] = qd_published[dof]
+    if articulation_active[articulation] == 0:
+        return
+    if joint_effort_limit[dof] <= 0.0:
+        return
+    ke = joint_target_ke[dof]
+    kd = joint_target_kd[dof]
+    if (ke <= 0.0 and kd <= 0.0) or ke * dt * dt + kd * dt <= 0.0:
+        return
+    joint = _limited_drive_joint(
+        articulation_start, articulation_joint_end, joint_type, joint_qd_start, joint_dof_dim, articulation, dof
+    )
+    if joint < 0:
+        return
+    held_q[dof] = q_published[joint_q_start[joint] + dof - joint_qd_start[joint]]
+    mass = _drive_dof_subtree_mass(
+        articulation_start[articulation],
+        articulation_joint_end[articulation],
+        joint,
+        dof,
+        joint_ancestor,
+        joint_child,
+        body_I_s,
+        joint_S_s,
+        joint_armature,
+        0.0,
+        ordered,
+    )
+    held_force[dof] = (mass + row_K[row]) * (v_solved[dof] - v_hat[dof]) / dt
+
+
+@wp.kernel(module=_DRIVE_SATURATION_KERNEL_MODULE, enable_backward=False)
+def forget_held_drive_force(
+    dof_articulation: wp.array[int],
+    articulation_world: wp.array[int],
+    world_mask: wp.array[wp.bool],
+    world_count: int,
+    # outputs
+    held_force: wp.array[float],
+    held_qd: wp.array[float],
+):
+    """Drop the held constraint force of the DOFs whose articulation's world ``world_mask`` selects (all with a
+    null mask), so the next saturation test of a reset world starts as a fresh solver's would."""
+    dof = wp.tid()
+    articulation = dof_articulation[dof]
+    if articulation < 0:
+        return
+    if not world_mask or reset_world_selected(articulation_world[articulation], world_mask, world_count):
+        # NaN never compares equal to a velocity, so no held force is read until a step records one again.
+        held_qd[dof] = wp.nan
+        held_force[dof] = 0.0
 
 
 @wp.kernel

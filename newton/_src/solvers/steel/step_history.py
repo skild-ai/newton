@@ -596,6 +596,12 @@ def _history_buffers(solver: SolverSteel):
     if solver._ivt_buffers is not None:
         for name in ("lag_acc", "qd_published"):
             yield f"velocity_terms.{name}", (lambda s, n=name: s._ivt_buffers[n]), _ROWS_DOF, None
+    if solver._drive_saturation_active:
+        # The next step's saturation test reads the constraint force of the last step, the velocity and coordinate
+        # it belongs to and the velocity that step started from (the held end continues the last step's velocity
+        # change).
+        for name in ("held_force", "held_qd", "held_q", "start_qd"):
+            yield f"drive_saturation.{name}", attrgetter(f"_drive_{name}"), _ROWS_DOF, None
     if solver._connect_count and solver._articulated_contact_response != "immediate":
         yield "propagation.connect_anchor", attrgetter("_propagation_connect_anchor"), _ROWS_CONNECT, None
         # Seeds the next step's closure rows under contact_warmstart.
