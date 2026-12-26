@@ -1,0 +1,1 @@
+Refuse a per-world `SolverSteel` history restore between worlds whose standalone joints differ in which bodies are dynamic free bodies or in which bodies share a tree, so a restore no longer attaches a standalone joint to a kinematic body.
