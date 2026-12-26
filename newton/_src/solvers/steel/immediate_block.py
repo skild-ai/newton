@@ -37,17 +37,17 @@ from .kernels import (
     PGS_LOCAL_SOLVE_OWNER_GENERAL,
 )
 from .pinch import (
+    GCAP,
     INNER_IMMEDIATE,
     KG,
     KMAX,
     MF_ROW,
+    NB,
     STATUS_OVERFLOW,
     WARP_WORLDS,
     PinchSearch,
-    block_slot,
     block_solve_snippet,
     mark_row,
-    write_block_row,
 )
 
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
@@ -182,72 +182,34 @@ def _owners(owner: wp.array[int], blk_ng: wp.array[int], plain_owner: wp.array[i
 
 
 @wp.func
-def _entry(J: wp.array3d[float], Y: wp.array3d[float], world: int, ra: int, rb: int):
-    """G_ab = J_a Y_b over the world's DOFs."""
-    value = float(0.0)
-    for d in range(J.shape[2]):
-        value += J[world, ra, d] * Y[world, rb, d]
-    return value
-
-
-@wp.func
-def _dense_free(dense: wp.array3d[float], free: wp.array3d[float], dof: int, world: int, r: int, m: int):
-    """A dense row's entries on a free body's six DOFs (from ``dof``) dotted with one side of a free-body row."""
-    value = float(0.0)
-    if dof >= 0:
-        for k in range(6):
-            value += dense[world, r, dof + k] * free[world, m, k]
-    return value
-
-
-@wp.func
-def _free_free(a: wp.array3d[float], dof_a: int, b: wp.array3d[float], dof_b: int, world: int, ma: int, mb: int):
-    """One side of free-body row ``ma`` dotted with one side of ``mb`` where both act on the same body."""
-    value = float(0.0)
-    if dof_a >= 0 and dof_a == dof_b:
-        for k in range(6):
-            value += a[world, ma, k] * b[world, mb, k]
-    return value
-
-
-@wp.func
-def _g_entry(
+def _entry_art(
     J: wp.array3d[float],
     Y: wp.array3d[float],
-    mf_J_a: wp.array3d[float],
-    mf_J_b: wp.array3d[float],
-    mf_Y_a: wp.array3d[float],
-    mf_Y_b: wp.array3d[float],
-    mf_dof_a: wp.array2d[int],
-    mf_dof_b: wp.array2d[int],
+    art_offset: wp.array[int],
+    art_dofs: wp.array[int],
     world: int,
     ra: int,
     rb: int,
+    aa: int,
+    ab: int,
+    ba: int,
+    bb: int,
 ):
-    """G_ab = J_a Y_b for block row ids of either family (a free-body row is MF_ROW + its row)."""
-    if ra < MF_ROW and rb < MF_ROW:
-        return _entry(J, Y, world, ra, rb)
-    if ra < MF_ROW:
-        mb = rb - MF_ROW
-        return _dense_free(J, mf_Y_a, mf_dof_a[world, mb], world, ra, mb) + _dense_free(
-            J, mf_Y_b, mf_dof_b[world, mb], world, ra, mb
-        )
-    ma = ra - MF_ROW
-    if rb < MF_ROW:
-        return _dense_free(Y, mf_J_a, mf_dof_a[world, ma], world, rb, ma) + _dense_free(
-            Y, mf_J_b, mf_dof_b[world, ma], world, rb, ma
-        )
-    mb = rb - MF_ROW
-    da = mf_dof_a[world, ma]
-    db = mf_dof_b[world, ma]
-    ea = mf_dof_a[world, mb]
-    eb = mf_dof_b[world, mb]
-    return (
-        _free_free(mf_J_a, da, mf_Y_a, ea, world, ma, mb)
-        + _free_free(mf_J_a, da, mf_Y_b, eb, world, ma, mb)
-        + _free_free(mf_J_b, db, mf_Y_a, ea, world, ma, mb)
-        + _free_free(mf_J_b, db, mf_Y_b, eb, world, ma, mb)
-    )
+    """G_ab = J_a Y_b over only the shared articulation(s) of {aa, ab} and {ba, bb}."""
+    value = float(0.0)
+    if aa >= 0 and (aa == ba or aa == bb):
+        oa = art_offset[aa]
+        na = art_dofs[aa]
+        for k in range(na):
+            d = oa + k
+            value += J[world, ra, d] * Y[world, rb, d]
+    if ab >= 0 and ab != aa and (ab == ba or ab == bb):
+        ob = art_offset[ab]
+        nb = art_dofs[ab]
+        for k in range(nb):
+            d = ob + k
+            value += J[world, ra, d] * Y[world, rb, d]
+    return value
 
 
 @wp.kernel(enable_backward=False)
@@ -346,145 +308,413 @@ def _attach(
 def _couple(
     cand_row: wp.array2d[int],
     cand_n: wp.array[int],
+    body_a: wp.array2d[int],
+    body_b: wp.array2d[int],
+    body_art: wp.array[int],
+    art_offset: wp.array[int],
+    art_dofs: wp.array[int],
     J: wp.array3d[float],
     Y: wp.array3d[float],
     # outputs
     gnn: wp.array3d[float],
 ):
-    """The candidates' normal rows' entries of G."""
+    """The candidates' normal rows' entries of G, dotted only over shared articulation DOFs."""
     world, p, q = wp.tid()
     k = cand_n[world]
     if p >= k or q >= k or q < p:
         return
-    value = _entry(J, Y, world, cand_row[world, p], cand_row[world, q])
+    rp = cand_row[world, p]
+    rq = cand_row[world, q]
+    bap = body_a[world, rp]
+    bbp = body_b[world, rp]
+    baq = body_a[world, rq]
+    bbq = body_b[world, rq]
+    aap = body_art[bap] if bap >= 0 else -1
+    abp = body_art[bbp] if bbp >= 0 else -1
+    aaq = body_art[baq] if baq >= 0 else -1
+    abq = body_art[bbq] if bbq >= 0 else -1
+    value = _entry_art(J, Y, art_offset, art_dofs, world, rp, rq, aap, abp, aaq, abq)
     gnn[world, p, q] = value
     gnn[world, q, p] = value
 
 
-@wp.kernel(enable_backward=False)
-def _build(
-    blk_row: wp.array2d[int],
-    blk_gs: wp.array2d[int],
-    blk_goff: wp.array2d[int],
-    blk_ng: wp.array[int],
-    J: wp.array3d[float],
-    Y: wp.array3d[float],
-    diag: wp.array2d[float],
-    row_w: wp.array2d[float],
-    row_mu: wp.array2d[float],
-    row_parent: wp.array2d[int],
-    mf_J_a: wp.array3d[float],
-    mf_J_b: wp.array3d[float],
-    mf_Y_a: wp.array3d[float],
-    mf_Y_b: wp.array3d[float],
-    mf_dof_a: wp.array2d[int],
-    mf_dof_b: wp.array2d[int],
-    mf_eff_mass_inv: wp.array2d[float],
-    mf_row_w: wp.array2d[float],
-    mf_row_mu: wp.array2d[float],
-    regularize: int,
-    # outputs
-    G: wp.array2d[float],
-    blk_rowid: wp.array2d[int],
-    blk_next: wp.array2d[int],
-    blk_creg: wp.array2d[float],
-    blk_mu: wp.array2d[float],
-):
-    """One thread per block row: its row of the block's G (the diagonal is the row's own, cfm included) and its entry
-    of the row table."""
-    world, slot = wp.tid()
-    g, a = block_slot(blk_gs, blk_ng, world, slot)
-    if g < 0:
-        return
-    c0 = blk_gs[world, g]
-    n = 3 * (blk_gs[world, g + 1] - c0)
-    off = blk_goff[world, g]
-    ra = blk_row[world, c0 + a // 3] + a % 3
-    own = float(0.0)
-    if ra < MF_ROW:
-        own = diag[world, ra]
-    else:
-        inv = mf_eff_mass_inv[world, ra - MF_ROW]
-        if inv > 0.0:
-            own = 1.0 / inv
-    for b in range(n):
-        rb = blk_row[world, c0 + b // 3] + b % 3
-        value = float(0.0)
-        if a == b:
-            value = own
-        else:
-            value = _g_entry(J, Y, mf_J_a, mf_J_b, mf_Y_a, mf_Y_b, mf_dof_a, mf_dof_b, world, ra, rb)
-        G[world, off + a * n + b] = value
-    creg = float(0.0)
-    mu = float(0.0)
-    if a % 3 == 0:
-        w = float(1.0)
-        if ra < MF_ROW:
-            mu = row_mu[world, ra + 1]
-            if row_w.shape[1] > 1:
-                w = row_w[world, ra]
-        else:
-            mu = mf_row_mu[world, ra - MF_ROW + 1]
-            if mf_row_w.shape[1] > 1:
-                w = mf_row_w[world, ra - MF_ROW]
-        if regularize != 0 and w > 0.0 and w < 1.0:
-            creg = (1.0 - w) / w * own
-    write_block_row(world, slot, ra, creg, mu, blk_row, blk_gs, blk_ng, row_parent, blk_rowid, blk_next, blk_creg,
-                    blk_mu)  # fmt: skip
+_BUILD_WARPS = 4
+_BUILD_SNIPPET = f"""
+#if defined(__CUDA_ARCH__)
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    const int idx = tile * {_BUILD_WARPS} + wid;
+    const int slots = {3 * KMAX};
+    const int world = idx / slots;
+    if (world >= world_count) return;
+    const int slot = idx - world * slots;
+    const int ng = blk_ng.data[world];
+    if (ng == 0) return;
+    const int* gs = blk_gs.data + world * ({KMAX} + 1);
+    const int c_idx = slot / 3;
+    if (c_idx >= gs[ng]) return;
+    int g = -1;
+    int a = 0;
+    for (int gi = 0; gi < ng; ++gi) {{
+        if (c_idx < gs[gi + 1]) {{
+            g = gi;
+            a = slot - 3 * gs[gi];
+            break;
+        }}
+    }}
+    if (g < 0) return;
+    const int MF = {MF_ROW};
+    const int c0 = gs[g];
+    const int n = 3 * (gs[g + 1] - c0);
+    const int off = blk_goff.data[world * ({KMAX} + 1) + g];
+    const int* brow = blk_row.data + world * {KMAX};
+    const int r0a = brow[c_idx];
+    const int ra = r0a + (a % 3);
+    const int D = J.shape[2];
+    const size_t jy = (size_t)world * J.shape[1] * D;
+    const size_t ba_stride = body_a.shape[1];
+    const int* wba = body_a.data + (size_t)world * ba_stride;
+    const int* wbb = body_b.data + (size_t)world * ba_stride;
+    int aa = -1, ab = -1;
+    if (ra < MF) {{
+        const int b0 = wba[r0a];
+        const int b1 = wbb[r0a];
+        if (b0 >= 0) aa = body_art.data[b0];
+        if (b1 >= 0) ab = body_art.data[b1];
+    }}
+    if ((a % 3) == 0 && lane == 0) {{
+        const int base2 = world * (2 * {KMAX}) + 2 * c_idx;
+        if (ra < MF) {{
+            blk_art_off.data[base2] = aa >= 0 ? art_offset.data[aa] : 0;
+            blk_art_size.data[base2] = aa >= 0 ? art_dofs.data[aa] : 0;
+            const bool has_b = ab >= 0 && ab != aa;
+            blk_art_off.data[base2 + 1] = has_b ? art_offset.data[ab] : 0;
+            blk_art_size.data[base2 + 1] = has_b ? art_dofs.data[ab] : 0;
+        }} else {{
+            blk_art_off.data[base2] = 0;
+            blk_art_size.data[base2] = 0;
+            blk_art_off.data[base2 + 1] = 0;
+            blk_art_size.data[base2 + 1] = 0;
+        }}
+    }}
+    float own = 0.0f;
+    if (ra < MF) {{
+        own = diag.data[(size_t)world * diag.shape[1] + ra];
+    }} else {{
+        const float inv = mf_eff_mass_inv.data[(size_t)world * mf_eff_mass_inv.shape[1] + (ra - MF)];
+        if (inv > 0.0f) own = 1.0f / inv;
+    }}
+    float* Gg = G.data + (size_t)world * {GCAP} + off;
+    if (lane == 0) Gg[a * n + a] = own;
+    const size_t mfo = (size_t)world * mf_dof_a.shape[1];
+    const int* mfda = mf_dof_a.data + mfo;
+    const int* mfdb = mf_dof_b.data + mfo;
+    const float* mfJa = mf_J_a.data + mfo * 6;
+    const float* mfJb = mf_J_b.data + mfo * 6;
+    const float* mfYa = mf_Y_a.data + mfo * 6;
+    const float* mfYb = mf_Y_b.data + mfo * 6;
+    // Upper triangle only (G is symmetric), coalesced warp dot over shared articulation DOFs.
+    for (int b = a + 1; b < n; ++b) {{
+        const int r0b = brow[c0 + b / 3];
+        const int rb = r0b + (b % 3);
+        if (ra < MF && rb < MF) {{
+            int ba = -1, bb = -1;
+            const int c0b = wba[r0b];
+            const int c1b = wbb[r0b];
+            if (c0b >= 0) ba = body_art.data[c0b];
+            if (c1b >= 0) bb = body_art.data[c1b];
+            float acc = 0.0f;
+            if (aa >= 0 && (aa == ba || aa == bb)) {{
+                const int oa = art_offset.data[aa];
+                const int na = art_dofs.data[aa];
+                const float* Ja = J.data + jy + (size_t)ra * D + oa;
+                const float* Yb = Y.data + jy + (size_t)rb * D + oa;
+                for (int k = lane; k < na; k += 32) acc += Ja[k] * Yb[k];
+            }}
+            if (ab >= 0 && ab != aa && (ab == ba || ab == bb)) {{
+                const int ob = art_offset.data[ab];
+                const int nb = art_dofs.data[ab];
+                const float* Ja = J.data + jy + (size_t)ra * D + ob;
+                const float* Yb = Y.data + jy + (size_t)rb * D + ob;
+                for (int k = lane; k < nb; k += 32) acc += Ja[k] * Yb[k];
+            }}
+            for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, o);
+            if (lane == 0) {{
+                Gg[a * n + b] = acc;
+                Gg[b * n + a] = acc;
+            }}
+        }} else if (lane == 0) {{
+            float value = 0.0f;
+            if (ra < MF) {{
+                const int mb = rb - MF;
+                const int da = mfda[mb], db = mfdb[mb];
+                const float* Ja = J.data + jy + (size_t)ra * D;
+                if (da >= 0) for (int k = 0; k < 6; ++k) value += Ja[da + k] * mfYa[mb * 6 + k];
+                if (db >= 0) for (int k = 0; k < 6; ++k) value += Ja[db + k] * mfYb[mb * 6 + k];
+            }} else if (rb < MF) {{
+                const int ma = ra - MF;
+                const int da = mfda[ma], db = mfdb[ma];
+                const float* Yb = Y.data + jy + (size_t)rb * D;
+                if (da >= 0) for (int k = 0; k < 6; ++k) value += Yb[da + k] * mfJa[ma * 6 + k];
+                if (db >= 0) for (int k = 0; k < 6; ++k) value += Yb[db + k] * mfJb[ma * 6 + k];
+            }} else {{
+                const int ma = ra - MF, mb = rb - MF;
+                const int da = mfda[ma], db = mfdb[ma], ea = mfda[mb], eb = mfdb[mb];
+                if (da >= 0 && da == ea) for (int k = 0; k < 6; ++k) value += mfJa[ma * 6 + k] * mfYa[mb * 6 + k];
+                if (da >= 0 && da == eb) for (int k = 0; k < 6; ++k) value += mfJa[ma * 6 + k] * mfYb[mb * 6 + k];
+                if (db >= 0 && db == ea) for (int k = 0; k < 6; ++k) value += mfJb[ma * 6 + k] * mfYa[mb * 6 + k];
+                if (db >= 0 && db == eb) for (int k = 0; k < 6; ++k) value += mfJb[ma * 6 + k] * mfYb[mb * 6 + k];
+            }}
+            Gg[a * n + b] = value;
+            Gg[b * n + a] = value;
+        }}
+    }}
+    if (lane == 0) {{
+        const int wslot = world * slots + slot;
+        blk_rowid.data[wslot] = ra;
+        float creg = 0.0f;
+        float mu = 0.0f;
+        int nxt = -1;
+        if ((slot % 3) == 0) {{
+            float w = 1.0f;
+            if (ra < MF) {{
+                mu = row_mu.data[(size_t)world * row_mu.shape[1] + ra + 1];
+                if (row_w.shape[1] > 1) w = row_w.data[(size_t)world * row_w.shape[1] + ra];
+                if (row_parent.shape[1] > 1) {{
+                    const int p = row_parent.data[(size_t)world * row_parent.shape[1] + ra];
+                    if (p >= 0 && p != ra) {{
+                        nxt = -2 - p;
+                        const int total_c = gs[ng];
+                        for (int cc = 0; cc < total_c; ++cc) {{
+                            if (brow[cc] == p) nxt = 3 * cc;
+                        }}
+                    }}
+                }}
+            }} else {{
+                mu = mf_row_mu.data[(size_t)world * mf_row_mu.shape[1] + (ra - MF) + 1];
+                if (mf_row_w.shape[1] > 1) w = mf_row_w.data[(size_t)world * mf_row_w.shape[1] + (ra - MF)];
+            }}
+            if (regularize != 0 && w > 0.0f && w < 1.0f) creg = (1.0f - w) / w * own;
+        }}
+        blk_creg.data[wslot] = creg;
+        blk_mu.data[wslot] = mu;
+        blk_next.data[wslot] = nxt;
+    }}
+#endif
+"""
 
 
-# The residual of block row a at the world velocity, and the velocity change Y dlambda, each DOF one lane's sum in row
-# order (deterministic run to run). FREE_MEMBERS controls whether free-body member rows (MF_ROW ids) are compiled in.
+@cache
+def _build_kernel():
+    """Warp-per-block-row builder for G (symmetric, shared-articulation DOFs only) and the row table."""
+
+    @wp.func_native(_BUILD_SNIPPET)
+    def build_native(
+        tile: int,
+        world_count: int,
+        blk_row: wp.array2d[int],
+        blk_gs: wp.array2d[int],
+        blk_goff: wp.array2d[int],
+        blk_ng: wp.array[int],
+        body_a: wp.array2d[int],
+        body_b: wp.array2d[int],
+        body_art: wp.array[int],
+        art_offset: wp.array[int],
+        art_dofs: wp.array[int],
+        J: wp.array3d[float],
+        Y: wp.array3d[float],
+        diag: wp.array2d[float],
+        row_w: wp.array2d[float],
+        row_mu: wp.array2d[float],
+        row_parent: wp.array2d[int],
+        mf_J_a: wp.array3d[float],
+        mf_J_b: wp.array3d[float],
+        mf_Y_a: wp.array3d[float],
+        mf_Y_b: wp.array3d[float],
+        mf_dof_a: wp.array2d[int],
+        mf_dof_b: wp.array2d[int],
+        mf_eff_mass_inv: wp.array2d[float],
+        mf_row_w: wp.array2d[float],
+        mf_row_mu: wp.array2d[float],
+        regularize: int,
+        G: wp.array2d[float],
+        blk_rowid: wp.array2d[int],
+        blk_next: wp.array2d[int],
+        blk_creg: wp.array2d[float],
+        blk_mu: wp.array2d[float],
+        blk_art_off: wp.array2d[int],
+        blk_art_size: wp.array2d[int],
+    ): ...
+
+    def immediate_block_build(
+        world_count: int,
+        blk_row: wp.array2d[int],
+        blk_gs: wp.array2d[int],
+        blk_goff: wp.array2d[int],
+        blk_ng: wp.array[int],
+        body_a: wp.array2d[int],
+        body_b: wp.array2d[int],
+        body_art: wp.array[int],
+        art_offset: wp.array[int],
+        art_dofs: wp.array[int],
+        J: wp.array3d[float],
+        Y: wp.array3d[float],
+        diag: wp.array2d[float],
+        row_w: wp.array2d[float],
+        row_mu: wp.array2d[float],
+        row_parent: wp.array2d[int],
+        mf_J_a: wp.array3d[float],
+        mf_J_b: wp.array3d[float],
+        mf_Y_a: wp.array3d[float],
+        mf_Y_b: wp.array3d[float],
+        mf_dof_a: wp.array2d[int],
+        mf_dof_b: wp.array2d[int],
+        mf_eff_mass_inv: wp.array2d[float],
+        mf_row_w: wp.array2d[float],
+        mf_row_mu: wp.array2d[float],
+        regularize: int,
+        G: wp.array2d[float],
+        blk_rowid: wp.array2d[int],
+        blk_next: wp.array2d[int],
+        blk_creg: wp.array2d[float],
+        blk_mu: wp.array2d[float],
+        blk_art_off: wp.array2d[int],
+        blk_art_size: wp.array2d[int],
+    ):
+        tile, _t = wp.tid()
+        build_native(
+            tile, world_count, blk_row, blk_gs, blk_goff, blk_ng, body_a, body_b, body_art, art_offset, art_dofs,
+            J, Y, diag, row_w, row_mu, row_parent, mf_J_a, mf_J_b, mf_Y_a, mf_Y_b, mf_dof_a, mf_dof_b,
+            mf_eff_mass_inv, mf_row_w, mf_row_mu, regularize, G, blk_rowid, blk_next, blk_creg, blk_mu,
+            blk_art_off, blk_art_size,
+        )  # fmt: skip
+
+    return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(immediate_block_build)
+
+
+# Coalesced warp-per-contact residual (s_u, s_l0, s_x) and velocity update over only the contact's two articulations.
+# FREE_MEMBERS controls whether free-body member rows (MF_ROW ids) are compiled in.
+_SOLVE_WARP_WORLDS = 1
+_SOLVE_SHG = NB * (NB + 1)
 _RESIDUAL = """
+        const int c0 = gs[g];
+        const int nc = n / 3;
+        for (int c = 0; c < nc; ++c) {
+            const int a = 3 * c;
+            const int ra = rowid[base + a];
 #if FREE_MEMBERS
             if (ra < MF) {
 #endif
-                const float* Ja = J.data + jy + (size_t)ra * D;
-                u = rhs.data[(size_t)world * rhs.shape[1] + ra];
-                for (int d = 0; d < D; ++d) {
+                const int c_world = c0 + c;
+                const int oa0 = art_off[2 * c_world], na0 = art_size[2 * c_world];
+                const int oa1 = art_off[2 * c_world + 1], na1 = art_size[2 * c_world + 1];
+                const float* J0 = J.data + jy + (size_t)ra * D;
+                const float* J1 = J0 + D;
+                const float* J2 = J1 + D;
+                float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f;
+                for (int k = lane; k < na0; k += 32) {
+                    const int d = oa0 + k;
                     const int gd = dofs[d];
-                    if (gd >= 0) u += Ja[d] * v_out.data[gd];
+                    if (gd >= 0) {
+                        const float vd = v_out.data[gd];
+                        u0 += J0[d] * vd;
+                        u1 += J1[d] * vd;
+                        u2 += J2[d] * vd;
+                    }
+                }
+                for (int k = lane; k < na1; k += 32) {
+                    const int d = oa1 + k;
+                    const int gd = dofs[d];
+                    if (gd >= 0) {
+                        const float vd = v_out.data[gd];
+                        u0 += J0[d] * vd;
+                        u1 += J1[d] * vd;
+                        u2 += J2[d] * vd;
+                    }
+                }
+                for (int o = 16; o > 0; o >>= 1) {
+                    u0 += __shfl_xor_sync(0xFFFFFFFFu, u0, o);
+                    u1 += __shfl_xor_sync(0xFFFFFFFFu, u1, o);
+                    u2 += __shfl_xor_sync(0xFFFFFFFFu, u2, o);
+                }
+                if (lane == 0) {
+                    const size_t rhso = (size_t)world * rhs.shape[1] + ra;
+                    s_u[a] = rhs.data[rhso] + u0;
+                    s_u[a + 1] = rhs.data[rhso + 1] + u1;
+                    s_u[a + 2] = rhs.data[rhso + 2] + u2;
+                    s_l0[a] = lam_ref(ra); s_x[a] = s_l0[a];
+                    s_l0[a + 1] = lam_ref(ra + 1); s_x[a + 1] = s_l0[a + 1];
+                    s_l0[a + 2] = lam_ref(ra + 2); s_x[a + 2] = s_l0[a + 2];
                 }
 #if FREE_MEMBERS
             } else {
-                const int m = ra - MF;
-                u = mf_rhs.data[(size_t)world * mf_rhs.shape[1] + m];
-                const int da = mfda[m], db = mfdb[m];
-                for (int k = 0; k < 6; ++k) {
-                    if (da >= 0) { const int gd = dofs[da + k]; if (gd >= 0) u += mfJa[m * 6 + k] * v_out.data[gd]; }
-                    if (db >= 0) { const int gd = dofs[db + k]; if (gd >= 0) u += mfJb[m * 6 + k] * v_out.data[gd]; }
+                if (lane < 3) {
+                    const int m = ra - MF + lane;
+                    float u = mf_rhs.data[(size_t)world * mf_rhs.shape[1] + m];
+                    const int da = mfda[m], db = mfdb[m];
+                    for (int k = 0; k < 6; ++k) {
+                        if (da >= 0) { const int gd = dofs[da + k]; if (gd >= 0) u += mfJa[m * 6 + k] * v_out.data[gd]; }
+                        if (db >= 0) { const int gd = dofs[db + k]; if (gd >= 0) u += mfJb[m * 6 + k] * v_out.data[gd]; }
+                    }
+                    s_u[a + lane] = u;
+                    s_l0[a + lane] = lam_ref(ra + lane);
+                    s_x[a + lane] = s_l0[a + lane];
                 }
             }
 #endif
+        }
 """
 _APPLY = """
-        for (int d = lane; d < D; d += 32) {
-            const int gd = dofs[d];
-            if (gd < 0) continue;
-            float dv = 0.0f;
-            for (int a = 0; a < n; ++a) {
-                const float da = s_x[a] - s_l0[a];
-                if (da == 0.0f) continue;
-                const int ra = rowid[base + a];
+        for (int c = 0; c < nc; ++c) {
+            const int a = 3 * c;
+            const float d0 = s_x[a] - s_l0[a];
+            const float d1 = s_x[a + 1] - s_l0[a + 1];
+            const float d2 = s_x[a + 2] - s_l0[a + 2];
+            if (d0 == 0.0f && d1 == 0.0f && d2 == 0.0f) continue;
+            const int ra = rowid[base + a];
 #if FREE_MEMBERS
-                if (ra < MF) {
+            if (ra < MF) {
 #endif
-                    dv += Y.data[jy + (size_t)ra * D + d] * da;
-#if FREE_MEMBERS
-                } else {
-                    const int m = ra - MF, fa = mfda[m], fb = mfdb[m];
-                    if (fa >= 0 && d >= fa && d < fa + 6) dv += mfYa[m * 6 + d - fa] * da;
-                    if (fb >= 0 && d >= fb && d < fb + 6) dv += mfYb[m * 6 + d - fb] * da;
+                const int c_world = c0 + c;
+                const int oa0 = art_off[2 * c_world], na0 = art_size[2 * c_world];
+                const int oa1 = art_off[2 * c_world + 1], na1 = art_size[2 * c_world + 1];
+                const float* Y0 = Y.data + jy + (size_t)ra * D;
+                const float* Y1 = Y0 + D;
+                const float* Y2 = Y1 + D;
+                for (int k = lane; k < na0; k += 32) {
+                    const int d = oa0 + k;
+                    const int gd = dofs[d];
+                    if (gd >= 0) v_out.data[gd] += Y0[d] * d0 + Y1[d] * d1 + Y2[d] * d2;
                 }
-#endif
+                for (int k = lane; k < na1; k += 32) {
+                    const int d = oa1 + k;
+                    const int gd = dofs[d];
+                    if (gd >= 0) v_out.data[gd] += Y0[d] * d0 + Y1[d] * d1 + Y2[d] * d2;
+                }
+#if FREE_MEMBERS
+            } else if (lane < 6) {
+                const int m = ra - MF;
+                const int fa = mfda[m], fb = mfdb[m];
+                if (fa >= 0) {
+                    const int gd = dofs[fa + lane];
+                    if (gd >= 0)
+                        v_out.data[gd] += mfYa[m * 6 + lane] * d0 + mfYa[(m + 1) * 6 + lane] * d1 + mfYa[(m + 2) * 6 + lane] * d2;
+                }
+                if (fb >= 0) {
+                    const int gd = dofs[fb + lane];
+                    if (gd >= 0)
+                        v_out.data[gd] += mfYb[m * 6 + lane] * d0 + mfYb[(m + 1) * 6 + lane] * d1 + mfYb[(m + 2) * 6 + lane] * d2;
+                }
             }
-            v_out.data[gd] += dv;
+#endif
         }
 """
 _SETUP = """
     const int D = J.shape[2];
     const size_t jy = (size_t)world * J.shape[1] * D;
     const int* dofs = world_dof_indices.data + (size_t)world * world_dof_indices.shape[1];
+    const int* art_off = blk_art_off.data + world * (2 * KMAX_VAL);
+    const int* art_size = blk_art_size.data + world * (2 * KMAX_VAL);
     // The table is prepared once per step for the position solve; velocity iterations solve the rigid law.
     if (!regularize) creg_scale = 0.0f;
 #if FREE_MEMBERS
@@ -499,7 +729,7 @@ _SETUP = """
     const int* mfdb = mf_dof_b.data + mfo;
     float* mflam = mf_impulses.data + mfo;
 #endif
-""".replace("MF_BASE", str(MF_ROW))
+""".replace("MF_BASE", str(MF_ROW)).replace("KMAX_VAL", str(KMAX))
 _LAM_REF = "return row >= MF ? mflam[row - MF] : lam[row];"
 
 
@@ -508,7 +738,16 @@ def _solve_kernel(free_members: bool):
     """The block solve; ``free_members`` compiles in the free-body rows ``_attach`` adds (MF_ROW ids)."""
     flag = f"#define FREE_MEMBERS {1 if free_members else 0}\n"
     lam_ref = _LAM_REF if free_members else "return lam[row];"
-    snippet = block_solve_snippet(INNER_IMMEDIATE, _RESIDUAL, _APPLY, flag + _SETUP, lam_ref)
+    snippet = block_solve_snippet(
+        INNER_IMMEDIATE,
+        _RESIDUAL,
+        _APPLY,
+        flag + _SETUP,
+        lam_ref,
+        warp_worlds=_SOLVE_WARP_WORLDS,
+        shg=_SOLVE_SHG,
+        custom_residual=True,
+    )
 
     @wp.func_native(snippet)
     def solve_native(
@@ -523,6 +762,8 @@ def _solve_kernel(free_members: bool):
         blk_creg: wp.array2d[float],
         blk_mu: wp.array2d[float],
         blk_L: wp.array2d[float],
+        blk_art_off: wp.array2d[int],
+        blk_art_size: wp.array2d[int],
         row_parent: wp.array2d[int],
         J: wp.array3d[float],
         Y: wp.array3d[float],
@@ -553,6 +794,8 @@ def _solve_kernel(free_members: bool):
         blk_creg: wp.array2d[float],
         blk_mu: wp.array2d[float],
         blk_L: wp.array2d[float],
+        blk_art_off: wp.array2d[int],
+        blk_art_size: wp.array2d[int],
         row_parent: wp.array2d[int],
         J: wp.array3d[float],
         Y: wp.array3d[float],
@@ -573,9 +816,9 @@ def _solve_kernel(free_members: bool):
     ):
         tile, _t = wp.tid()
         solve_native(
-            tile, world_count, blk_gs, blk_goff, blk_ng, G, blk_rowid, blk_next, blk_creg, blk_mu, blk_L, row_parent,
-            J, Y, rhs, world_dof_indices, mf_J_a, mf_J_b, mf_Y_a, mf_Y_b, mf_dof_a, mf_dof_b, mf_rhs, friction,
-            regularize, impulses, mf_impulses, v_out,
+            tile, world_count, blk_gs, blk_goff, blk_ng, G, blk_rowid, blk_next, blk_creg, blk_mu, blk_L,
+            blk_art_off, blk_art_size, row_parent, J, Y, rhs, world_dof_indices, mf_J_a, mf_J_b, mf_Y_a, mf_Y_b,
+            mf_dof_a, mf_dof_b, mf_rhs, friction, regularize, impulses, mf_impulses, v_out,
         )  # fmt: skip
 
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(immediate_block_solve)
@@ -698,6 +941,8 @@ class ImmediateBlock:
         # Free-body members (``_attach``): the 3-row free-body contacts. Angular friction rows break that layout.
         self.attach_free = int(bool(solver._has_free_rigid_bodies) and not solver._free_rigid_angular_rows)
         self.scratch = wp.zeros((max(self.worlds, 1), 2 * KMAX + 2), dtype=wp.int32, device=self.device)
+        self.blk_art_off = wp.zeros((max(self.worlds, 1), 2 * KMAX), dtype=wp.int32, device=self.device)
+        self.blk_art_size = wp.zeros((max(self.worlds, 1), 2 * KMAX), dtype=wp.int32, device=self.device)
         self.plain_owner = wp.zeros(max(self.worlds, 1), dtype=wp.int32, device=self.device)
         self.block_owner = wp.zeros(max(self.worlds, 1), dtype=wp.int32, device=self.device)
 
@@ -758,7 +1003,17 @@ class ImmediateBlock:
             wp.launch(
                 _couple,
                 dim=(self.worlds, KMAX, KMAX),
-                inputs=[sr.cand_row, sr.cand_n, solver._J_world, solver._Y_world],
+                inputs=[
+                    sr.cand_row,
+                    sr.cand_n,
+                    self.body_a,
+                    self.body_b,
+                    self.body_art,
+                    solver._articulation_world_dof_offset,
+                    solver._articulation_response_dof_count,
+                    solver._J_world,
+                    solver._Y_world,
+                ],
                 outputs=[sr.gnn],
                 device=self.device,
             )
@@ -774,14 +1029,18 @@ class ImmediateBlock:
                     outputs=[sr.blk_row, sr.blk_gs, sr.blk_goff, sr.blk_ng, sr.blk_n, sr.status],
                     device=self.device,
                 )  # fmt: skip
-            wp.launch(
-                _build,
-                dim=(self.worlds, 3 * KMAX),
-                inputs=[sr.blk_row, sr.blk_gs, sr.blk_goff, sr.blk_ng, solver._J_world, solver._Y_world, solver._diag,
-                        solver._row_w, solver._row_mu, solver._row_parent, solver._mf_J_a, solver._mf_J_b,
-                        solver._mf_MiJt_a, solver._mf_MiJt_b, solver._mf_dof_a, solver._mf_dof_b,
-                        solver._mf_eff_mass_inv, solver._mf_row_w, solver._mf_row_mu, int(regularize)],
-                outputs=[sr.G, sr.blk_rowid, sr.blk_next, sr.blk_creg, sr.blk_mu],
+            wp.launch_tiled(
+                _build_kernel(),
+                dim=[(self.worlds * 3 * KMAX + _BUILD_WARPS - 1) // _BUILD_WARPS],
+                inputs=[
+                    self.worlds, sr.blk_row, sr.blk_gs, sr.blk_goff, sr.blk_ng, self.body_a, self.body_b,
+                    self.body_art, solver._articulation_world_dof_offset, solver._articulation_response_dof_count,
+                    solver._J_world, solver._Y_world, solver._diag, solver._row_w, solver._row_mu, solver._row_parent,
+                    solver._mf_J_a, solver._mf_J_b, solver._mf_MiJt_a, solver._mf_MiJt_b, solver._mf_dof_a,
+                    solver._mf_dof_b, solver._mf_eff_mass_inv, solver._mf_row_w, solver._mf_row_mu, int(regularize),
+                ],
+                outputs=[sr.G, sr.blk_rowid, sr.blk_next, sr.blk_creg, sr.blk_mu, self.blk_art_off, self.blk_art_size],
+                block_dim=32 * _BUILD_WARPS,
                 device=self.device,
             )  # fmt: skip
             sr.step_sizes(solver._row_parent, solver._impulses)
@@ -801,12 +1060,13 @@ class ImmediateBlock:
         sr = self.search
         wp.launch_tiled(
             _solve_kernel(bool(self.attach_free)),
-            dim=[(self.worlds + WARP_WORLDS - 1) // WARP_WORLDS],
-            inputs=[self.worlds, *sr.table(), sr.blk_L, solver._row_parent, solver._J_world, solver._Y_world, rhs,
-                    solver._world_dof_indices, solver._mf_J_a, solver._mf_J_b, solver._mf_MiJt_a, solver._mf_MiJt_b,
-                    solver._mf_dof_a, solver._mf_dof_b, solver._block_mf_rhs, int(friction), int(regularize)],
+            dim=[(self.worlds + _SOLVE_WARP_WORLDS - 1) // _SOLVE_WARP_WORLDS],
+            inputs=[self.worlds, *sr.table(), sr.blk_L, self.blk_art_off, self.blk_art_size, solver._row_parent,
+                    solver._J_world, solver._Y_world, rhs, solver._world_dof_indices, solver._mf_J_a, solver._mf_J_b,
+                    solver._mf_MiJt_a, solver._mf_MiJt_b, solver._mf_dof_a, solver._mf_dof_b, solver._block_mf_rhs,
+                    int(friction), int(regularize)],
             outputs=[solver._impulses, solver._mf_impulses, solver._v_out],
-            block_dim=32 * WARP_WORLDS,
+            block_dim=32 * _SOLVE_WARP_WORLDS,
             device=self.device,
         )  # fmt: skip
         if solver._joint_friction_warp_kernels:
