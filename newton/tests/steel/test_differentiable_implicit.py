@@ -36,8 +36,14 @@ def _contact_gradients(
         model,
         differentiable=True,
         iterations=iterations,
+        # Input gradients only: check no model-array gradients; the barrier gives no friction-coefficient gradient.
         differentiable_options=steel.DifferentiableOptions(
-            forward="mirrored", pgs_adjoint=adjoint, truncated_sweeps=iterations, implicit_regularization=regularization
+            forward="mirrored",
+            pgs_adjoint=adjoint,
+            truncated_sweeps=iterations,
+            implicit_regularization=regularization,
+            checked_parameters=(),
+            friction_gradients=False if adjoint == "barrier" else None,
         ),
         **options,
     )
@@ -152,16 +158,16 @@ def test_implicit_sliding_gradient_matches_finite_difference(test, device):
             test.assertAlmostEqual(float(gradient @ direction), fd, delta=3.0e-3 * max(1.0, abs(fd)))
 
 
-def test_implicit_rejects_unlinearized_laws(test, device):
+def test_implicit_accepts_drive_rows(test, device):
+    """Drive rows are linearized by the implicit adjoint (test_differentiable_drive_rows checks the gradients)."""
     model = _build_slider_on_plane(device)
-    for name, options in (("PhysX drive rows", {**_FRICTION_OPTIONS, "drive_mode": "rows"}),):
-        with test.subTest(case=name), test.assertRaises(NotImplementedError):
-            SolverSteel(
-                model,
-                differentiable=True,
-                differentiable_options=steel.DifferentiableOptions(forward="mirrored", pgs_adjoint="implicit"),
-                **options,
-            )
+    SolverSteel(
+        model,
+        differentiable=True,
+        differentiable_options=steel.DifferentiableOptions(forward="mirrored", pgs_adjoint="implicit"),
+        drive_mode="rows",
+        **_FRICTION_OPTIONS,
+    )
 
 
 def test_tiled_implicit_matches_serial(test, device):
@@ -334,8 +340,9 @@ class _PatchScene:
                 model,
                 differentiable=True,
                 iterations=iterations,
+                # The scene reads state and control gradients only; it checks no model-array gradients.
                 differentiable_options=steel.DifferentiableOptions(
-                    pgs_adjoint=adjoint, implicit_regularization=1.0e-6, forward=forward
+                    pgs_adjoint=adjoint, implicit_regularization=1.0e-6, forward=forward, checked_parameters=()
                 ),
                 **options,
             )
@@ -358,11 +365,8 @@ class _PatchScene:
             contacts = pipeline.contacts()
             pipeline.collide(states[k], contacts)
             live = k >= self.settle
-            if tape and live:
-                recording.__enter__()
-            solver.step(states[k], states[k + 1], control if live else settling, contacts, _PATCH_DT)
-            if tape and live:
-                recording.__exit__(None, None, None)
+            with recording if (tape and live) else contextlib.nullcontext():
+                solver.step(states[k], states[k + 1], control if live else settling, contacts, _PATCH_DT)
         final = states[-1]
         rng = np.random.default_rng(42)
         coords, dofs = model.joint_coord_count // self.worlds, model.joint_dof_count // self.worlds
@@ -661,7 +665,9 @@ def test_point_friction_rolling_capsule_gradient_matches_finite_difference(test,
     options = {
         k: v
         for k, v in _PRODUCTION_PROFILE.items()
-        if k not in ("free_rigid_rolling_friction", "free_rigid_torsional_friction")
+        # The differentiable step keeps every island awake, so the profile's sleep options do not apply.
+        if k
+        not in ("free_rigid_rolling_friction", "free_rigid_torsional_friction", "enable_sleeping", "sleep_quiet_time")
     }
     options.update(friction_anchor_beta=0.0, iterations=128)
 
@@ -746,9 +752,13 @@ def test_patch_spin_gradient_matches_finite_difference(test, device):
                 solver.step(states[k], states[k + 1], control, contacts, dt)
         return states
 
+    # The test reads velocity gradients only: check no model-array gradients; the barrier gives no friction-coefficient
+    # gradient, so it says so instead of warning.
     for options in (
-        steel.DifferentiableOptions(),
-        steel.DifferentiableOptions(pgs_adjoint="barrier", barrier_energy=1.0e-9),
+        steel.DifferentiableOptions(checked_parameters=()),
+        steel.DifferentiableOptions(
+            pgs_adjoint="barrier", barrier_energy=1.0e-9, checked_parameters=(), friction_gradients=False
+        ),
     ):
 
         def make(model, options=options):
@@ -796,7 +806,7 @@ for _device in get_test_devices():
     for _test in (
         test_implicit_matches_converged_unrolled,
         test_implicit_sliding_gradient_matches_finite_difference,
-        test_implicit_rejects_unlinearized_laws,
+        test_implicit_accepts_drive_rows,
         test_tiled_implicit_matches_serial,
         test_truncated_over_every_sweep_matches_unrolled,
         test_parallel_cholesky_adjoint_matches_serial,

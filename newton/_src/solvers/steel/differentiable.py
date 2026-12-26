@@ -11,6 +11,7 @@ stores every intermediate in buffers owned by the output state, so a
 from __future__ import annotations
 
 import math
+import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
@@ -19,7 +20,9 @@ import numpy as np
 import warp as wp
 
 from ...core.types import MAXVAL
+from ...exceptions import NewtonWarning
 from ...geometry.flags import ShapeFlags
+from ...geometry.types import GeoType
 from ...geometry.utils import scan_with_total
 from ...sim import Contacts, Control, Model, State
 from ...sim.articulation import eval_fk
@@ -28,6 +31,7 @@ from ..featherstone.kernels import spatial_cross
 from ..solver import contact_friction_mode
 from . import differentiable_implicit_mf as implicit_mf
 from . import differentiable_rows_adjoint as rows_adjoint
+from . import differentiable_split as split_mf
 from .contact_angular_friction import free_rigid_friction_modes
 from .contact_torsion import _contact_groups, _flag_torsion_overflow, _group_budget, validate_torsion_step
 from .differentiable_barrier import (
@@ -39,23 +43,29 @@ from .differentiable_barrier import (
     pgs_barrier_adjoint,
 )
 from .differentiable_implicit import (
+    ROW_SLIDE_TANGENT,
     VELOCITY_LIMIT_HELD_TOLERANCE,
     cholesky_adjoint_left,
     cholesky_adjoint_phi,
     cholesky_adjoint_right,
     cholesky_adjoint_scatter,
+    implicit_rhs_bar,
     pgs_implicit_adjoint,
 )
 from .friction import contact_tangent_basis, patch_ellipsoid_root, patch_ellipsoid_solve
 from .friction_patches import (
+    _PRESSURE_ASIDE,
+    _PRESSURE_SHARE,
     FrictionPatches,
     _PatchFrame,
     _world_point,
     coupled_patch_partner,
     finish_patch_impulses,
     link_patch_rows,
+    warmstart_dt_scale,
 )
 from .kernels import (
+    JOINT_VELOCITY_LIMIT_UNSET,
     MATERIAL_COMBINE_MAX,
     MATERIAL_COMBINE_MIN,
     MATERIAL_COMBINE_MULTIPLY,
@@ -64,6 +74,7 @@ from .kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
     PGS_CONSTRAINT_TYPE_CONTACT_SPIN,
     PGS_CONSTRAINT_TYPE_FRICTION,
+    PGS_CONSTRAINT_TYPE_JOINT_FRICTION,
     PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
     PGS_CONSTRAINT_TYPE_JOINT_TARGET,
     PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT,
@@ -88,7 +99,9 @@ from .kernels import (
     apply_free_root_transport_to_predictor,
     assign_world_contact_slots,
     combine_coefficient_pair,
+    compute_com_transforms,
     compute_contact_spatial_force_from_impulses,
+    compute_effective_joint_armature,
     compute_link_transform,
     compute_physx_pgs_drive_desc,
     compute_velocity_predictor,
@@ -103,9 +116,11 @@ from .kernels import (
     find_contact_family_segments,
     free_rigid_angular_contact_torque,
     free_rigid_angular_friction_coefficients,
+    gather_group_armature,
     integrate_generalized_joints,
     joint_limit_effective_gap,
     link_joint_motion,
+    mask_passive_spring_stiffness,
     mixed_contact_restitution,
     populate_joint_velocity_limit_J_for_size,
     populate_mimic_J_for_size,
@@ -113,9 +128,12 @@ from .kernels import (
     prescribed_relative_contact_target,
     remove_free_root_transport_from_qdd,
     reserve_world_rows,
+    snapshot_row_warmstart,
+    snapshot_step_warmstart,
     subtract_arrays,
     surface_contact_target,
     update_qdd_from_velocity,
+    warmstart_history_relation,
     write_body_dynamics,
     zero_unattached_parent_wrenches,
 )
@@ -134,7 +152,11 @@ def _taped(kernel: wp.Kernel) -> wp.Kernel:
     return wp.kernel(kernel.func, enable_backward=True, module=wp.get_module(__name__))
 
 
+_taped_compute_com_transforms = _taped(compute_com_transforms)
 _taped_compute_velocity_predictor = _taped(compute_velocity_predictor)
+_taped_mask_passive_spring_stiffness = _taped(mask_passive_spring_stiffness)
+_taped_compute_effective_joint_armature = _taped(compute_effective_joint_armature)
+_taped_gather_group_armature = _taped(gather_group_armature)
 _taped_apply_free_root_transport_to_predictor = _taped(apply_free_root_transport_to_predictor)
 _taped_update_qdd_from_velocity = _taped(update_qdd_from_velocity)
 _taped_remove_free_root_transport_from_qdd = _taped(remove_free_root_transport_from_qdd)
@@ -164,30 +186,63 @@ def _untaped():
         runtime.tape = tape
 
 
-def validate_differentiable_options(model: Model, production_forward: bool, options: dict) -> None:
+# Smallest (worlds x row capacity) launch that _live_rows trims on the CPU.
+_LIVE_ROWS_MIN_THREADS = 1024
+
+
+def _live_rows(row_count: wp.array, rows: int) -> int:
+    """Launch extent of a row axis whose threads return at once past their world's ``row_count[world]``.
+
+    A CPU launch runs its threads one after another, so it stops at the largest count, which the host reads with no
+    copy or synchronization; the threads it skips write nothing, so the results are bitwise the same. Small launches
+    keep the capacity, as the read (about 5 us) costs more than the threads it saves. CUDA keeps the capacity, so its
+    launches need no host read and stay graph-capturable.
+    """
+    if row_count.device.is_cuda or row_count.shape[0] * rows < _LIVE_ROWS_MIN_THREADS:
+        return rows
+    return min(rows, max(int(row_count.numpy().max(initial=0)), 1))
+
+
+def validate_differentiable_options(
+    model: Model, production_forward: bool, options: dict, production_sweeps: bool = False
+) -> None:
     """Raise for constructor options the differentiable step does not reproduce.
 
     The production forward runs the default step, so options that change only the iterates are accepted there.
+    With ``production_sweeps`` (``pgs_adjoint="unrolled"`` on the production forward) the backward replays the
+    default step's sweeps with the step's own plain serial sweep, so options that change the iterates are refused,
+    except the contact warm start, whose starting impulses the replay takes from the default step.
     """
-    mirrored = not production_forward
+    mirrored = not production_forward or production_sweeps
     checks = (
         (not model.requires_grad, "a model finalized with requires_grad=True"),
         (model.particle_count > 0, "no particles"),
         (getattr(model, "_has_rod_joints", False), "no rod joints"),
         (mirrored and options["solve_mode"] != "serial", 'solve_mode="serial"'),
-        (mirrored and options["contact_warmstart"], "contact_warmstart=False"),
         (options["contact_compliance"], "contact_compliance=False"),
+        # The replay and the mirrored forward sweep the immediate rows; the propagation sweep is another iteration,
+        # whose iterates (and their derivative at few sweeps) differ from those of the immediate sweep.
         (
             mirrored and options["articulated_contact_response"] != "immediate",
-            'articulated_contact_response="immediate"',
+            'articulated_contact_response="immediate" under forward="mirrored" or pgs_adjoint="unrolled"',
         ),
         (mirrored and options["update_mass_matrix_interval"] != 1, "update_mass_matrix_interval=1"),
-        (options["enable_joint_friction"], "enable_joint_friction=False"),
+        # The production forward needs the implicit or barrier adjoint, which do not linearize the joint-friction box.
+        (
+            production_forward and options["enable_joint_friction"],
+            'enable_joint_friction=False under forward="production"',
+        ),
         (options["row_schedule"] != "interleaved", 'row_schedule="interleaved"'),
         (options["friction_mode"] != "fixed_normal", 'friction_mode="fixed_normal"'),
         (options["velocity_iterations"] != 0, "velocity_iterations=0"),
         (mirrored and options["parallel_tree"], "parallel_tree=False"),
         (mirrored and options["nesterov_momentum"], "nesterov_momentum=False"),
+        # The plain sweeps of the mirrored forward and of the replay have no patch Jacobi step: the mirrored states
+        # and the replayed iterates would be those of contact_patch_jacobi=False.
+        (
+            mirrored and options["contact_patch_jacobi"],
+            'contact_patch_jacobi=False under forward="mirrored" or pgs_adjoint="unrolled"',
+        ),
         (production_forward and options["reuse_kinematics"], "reuse_kinematics=False"),
         # The lagged velocity-product correction carries the solved velocity into the next step off the tape.
         (options["velocity_terms_theta"] != 0.0, "velocity_terms_theta=0"),
@@ -204,7 +259,8 @@ def validate_differentiable_model(solver: SolverSteel) -> None:
     """Raise for model features and resolved kernels the differentiable step does not reproduce."""
     plan = solver._model_plan
     options = solver._differentiable_options or DifferentiableOptions()
-    mirrored = options.forward == "mirrored"
+    # The unrolled adjoint replays the sweeps with the step's own stateless velocity-limit clamps.
+    mirrored = options.forward == "mirrored" or options.pgs_adjoint == "unrolled"
     velocity_limits = solver._enable_joint_velocity_limits or solver._has_rigid_body_velocity_limits
     model = solver.model
     hydroelastic = model.shape_count > 0 and bool(np.any(model.shape_flags.numpy() & int(ShapeFlags.HYDROELASTIC)))
@@ -222,10 +278,24 @@ def validate_differentiable_model(solver: SolverSteel) -> None:
     long_chain = links.size > 0 and int(links.max()) >= 4
     checks = (
         (solver._velocity_limits_fused, "fuse_joint_velocity_limits=False"),
+        # Carried friction anchors replace the seeded tangent impulses in the default step; the mirrored warm start
+        # seeds the identity-matched rows only.
+        (
+            options.forward == "mirrored" and solver._contact_warmstart and solver._friction_anchors_enabled,
+            'friction_anchor_beta=0 with contact_warmstart=True under forward="mirrored"',
+        ),
+        # The default step's support seed decays free-body contacts toward a static support estimate; the mirrored
+        # warm start decays every carried impulse toward zero.
+        (
+            options.forward == "mirrored"
+            and solver._contact_warmstart
+            and solver._contact_warmstart_support_sweeps > 0,
+            'contact_warmstart_support_sweeps=0 with contact_warmstart=True under forward="mirrored"',
+        ),
         # The mirrored sweeps clamp velocity limits statelessly; the default step releases them.
         (
             mirrored and velocity_limits and not solver._stateless_velocity_limits,
-            'velocity_limit_mode="stateless" for velocity limits under forward="mirrored"',
+            'velocity_limit_mode="stateless" for velocity limits under forward="mirrored" or pgs_adjoint="unrolled"',
         ),
         (solver._connect_count, "no loop-closing joints"),
         (
@@ -238,8 +308,26 @@ def validate_differentiable_model(solver: SolverSteel) -> None:
         (solver._articulated_rolling_friction, "articulated_rolling_friction=False"),
         # The production forward would run the provider's prepare and finish, which the adjoints do not see.
         (solver._response_provider is not None, "no response_provider kernel override"),
+        # The production forward replaces the implicit terms of saturated drives; the adjoints and the mirrored
+        # forward keep the unsaturated terms, so the gradients and the mirrored states would be wrong.
+        (
+            solver._drive_effort_saturation == "total" and solver._drive_mode == "augmented",
+            'the default drive_effort_saturation="explicit" with drive_mode="augmented"',
+        ),
         # Hydroelastic spin rows turn about the footprint's mean normal with its measured radius.
         (solver._contact_torsion_enabled and hydroelastic, "no hydroelastic shapes with contact torsion"),
+        # The replay sweeps the mirrored forward's spin rows, which the production layout does not build.
+        (
+            solver._contact_torsion_enabled and options.forward == "production" and options.pgs_adjoint == "unrolled",
+            'no contact torsion with forward="production" and pgs_adjoint="unrolled"',
+        ),
+        (
+            solver._contact_torsion_enabled
+            and options.forward == "production"
+            and options.redundant_split == "path"
+            and options.path_sweeps > 0,
+            'no contact torsion with forward="production" and redundant_split="path"',
+        ),
         (
             free_rolling
             and articulated
@@ -265,10 +353,166 @@ def validate_differentiable_model(solver: SolverSteel) -> None:
             free_rolling and long_chain and options.pgs_adjoint == "barrier",
             'no free-body rolling friction with pgs_adjoint="barrier" and an articulation of four or more links',
         ),
+        # The implicit and barrier adjoints do not linearize the joint-friction box; the taped sweeps do.
+        (
+            bool(solver._joint_friction_warp_kernels) and options.pgs_adjoint in ("implicit", "barrier"),
+            'pgs_adjoint="unrolled" or "truncated" with joint friction rows',
+        ),
+        # A load-proportional bound depends on the step's free dynamics, which the mirrored rows do not compute.
+        (solver._joint_friction_load_active, "no steel:joint_friction_load_coefficient"),
     )
     for unsupported, requirement in checks:
         if unsupported:
             raise ValueError(f"differentiable=True requires {requirement}")
+
+
+# Model arrays whose gradient every adjoint of the differentiable step computes, at any value.
+_DIFFERENTIATED_MODEL_ARRAYS = (
+    "body_mass",
+    "body_com",
+    "body_inertia",
+    "gravity",
+    "joint_X_p",
+    "joint_X_c",
+    "joint_axis",
+    "joint_armature",
+    "joint_damping",
+    "joint_stiffness",
+    "joint_rest_q",
+    "joint_target_ke",
+    "joint_target_kd",
+    "joint_effort_limit",
+    "joint_limit_lower",
+    "joint_limit_upper",
+)
+# Contact geometry arrays: checked only when DifferentiableOptions.checked_parameters names them.
+_GEOMETRY_MODEL_ARRAYS = ("shape_scale", "shape_transform")
+_RESTITUTION_GAP = "restitution_gradients=False"
+
+
+def parameter_gradient_paths(
+    solver: SolverSteel,
+    options: DifferentiableOptions,
+    contact_geometry_derivatives: bool,
+    friction_gradients: bool,
+) -> tuple[tuple[str, ...], dict[str, str]]:
+    """Return the model arrays the backward differentiates, and the arrays the step reads without a complete gradient.
+
+    Both follow from the solver's options and features only, never from the arrays' values. The second result maps
+    each such array to the reason; an array can be in both when only part of its gradient is computed.
+    ``friction_gradients`` is the resolved :attr:`DifferentiableOptions.friction_gradients`.
+    """
+    model = solver.model
+    differentiated = list(_DIFFERENTIATED_MODEL_ARRAYS)
+    gaps = {}
+    shapes = model.shape_count > 0
+    if solver._drive_mode == "rows" and model.joint_dof_count:
+        reason = (
+            'drive_mode="rows" builds no drive row for a DOF whose gains are both zero, so it gets no gain gradient'
+        )
+        gaps["joint_target_ke"] = reason
+        gaps["joint_target_kd"] = reason
+    if solver._enable_joint_velocity_limits and model.joint_dof_count:
+        # The taped row bound reads each step's own slot map.
+        differentiated.append("joint_velocity_limit")
+    if solver._joint_friction_warp_kernels and model.joint_dof_count:
+        # Joint friction rows run only under the mirrored forward with the taped sweeps.
+        differentiated.append("joint_friction")
+    if friction_gradients:
+        differentiated.append("shape_material_mu")
+    elif shapes:
+        gaps["shape_material_mu"] = (
+            "friction_gradients=False"
+            if options.friction_gradients is False
+            else "friction gradients are off for this adjoint or limit surface"
+        )
+    if options.restitution_gradients:
+        differentiated.append("shape_material_restitution")
+    elif shapes and solver._enable_restitution:
+        gaps["shape_material_restitution"] = _RESTITUTION_GAP
+    if shapes and solver._free_rigid_angular_rows:
+        overrides = solver._free_rigid_override_values
+        for index, name in enumerate(("shape_material_mu_torsional", "shape_material_mu_rolling")):
+            if overrides[index] < 0.0:
+                gaps[name] = "free-body torsional and rolling coefficients are held constant"
+    if contact_geometry_derivatives:
+        # Only supported pairs (sphere, capsule, plane, box) move with them.
+        differentiated.extend(_GEOMETRY_MODEL_ARRAYS)
+        held = _contact_geometry_held_types(model)
+        if held:
+            reason = f"contacts of {', '.join(held)} shapes hold their geometry constant"
+            for name in _GEOMETRY_MODEL_ARRAYS:
+                gaps[name] = reason
+    elif shapes:
+        reason = (
+            "contact_geometry_derivatives found no sphere, capsule or box pair in the model"
+            if options.contact_geometry_derivatives
+            else "contact points and normals are held constant (contact_geometry_derivatives=False)"
+        )
+        for name in _GEOMETRY_MODEL_ARRAYS:
+            gaps[name] = reason
+    return tuple(differentiated), gaps
+
+
+def restitution_can_fire(solver: SolverSteel) -> bool:
+    """Return whether a contact can get a rebound target from the restitution coefficients the forward reads.
+
+    The forward reads the solver's copy of ``model.shape_material_restitution``, refreshed at construction and by
+    ``notify_model_changed`` with ``SHAPE_PROPERTIES``. A pair coefficient combines the two shapes' coefficients
+    clamped to ``[0, 1]``, so with every coefficient at or below zero no rebound target is nonzero for any
+    ``restitution_combine``. The restitution gradient (``restitution_gradients=True``) of a zero target is zero, so
+    the backward then writes the same gradients with or without it. A non-finite coefficient counts as able to fire.
+    """
+    count = solver.model.shape_count
+    if not solver._enable_restitution or count == 0:
+        return False
+    values = solver._shape_restitution.numpy()[:count]
+    return bool(np.any(~(values <= 0.0)))
+
+
+def unchecked_gradient_arrays(
+    model: Model,
+    options: DifferentiableOptions,
+    differentiated: tuple[str, ...],
+    gaps: dict[str, str],
+    restitution_fires: bool = True,
+) -> tuple[tuple[str, str], ...]:
+    """Return ``(name, reason)`` for each checked model array with ``requires_grad`` that gets no complete gradient.
+
+    With the default ``checked_parameters=None``, the ``restitution_gradients=False`` gap of
+    ``shape_material_restitution`` is reported only when ``restitution_fires`` (see :func:`restitution_can_fire`):
+    otherwise the restitution gradient is zero for every contact and nothing is missing. A named
+    ``shape_material_restitution`` is reported whatever the coefficients.
+    """
+    if options.checked_parameters is None:
+        names = [name for name in gaps if name not in _GEOMETRY_MODEL_ARRAYS]
+        if not restitution_fires and gaps.get("shape_material_restitution") == _RESTITUTION_GAP:
+            names.remove("shape_material_restitution")
+    else:
+        unknown = [name for name in options.checked_parameters if not hasattr(model, name)]
+        if unknown:
+            raise ValueError(f"checked_parameters names unknown model attributes: {', '.join(unknown)}")
+        names = list(dict.fromkeys(options.checked_parameters))
+    found = []
+    for name in names:
+        array = getattr(model, name, None)
+        if not isinstance(array, wp.array) or not array.requires_grad or array.size == 0:
+            continue
+        if name in gaps:
+            found.append((name, gaps[name]))
+        elif name not in differentiated:
+            found.append((name, "the differentiable step does not differentiate it"))
+    return tuple(found)
+
+
+def unchecked_gradient_message(found: tuple[tuple[str, str], ...]) -> str:
+    listed = "; ".join(f"{name} ({reason})" for name, reason in found)
+    return (
+        "SolverSteel: the differentiable step writes no complete gradient to these model arrays with requires_grad: "
+        f"{listed}. Their .grad stays zero or holds part of the gradient. "
+        "SolverSteel.differentiable_parameters() lists the arrays it differentiates; name the arrays whose gradients "
+        "you read in DifferentiableOptions(checked_parameters=...), or set parameter_check='off'."
+    )
 
 
 _NONFINITE_STATE = wp.constant(1)
@@ -278,6 +522,45 @@ _FORWARD_LAYOUT = wp.constant(32)
 _BARRIER_BAND_DROPPED = wp.constant(64)
 _IMPLICIT_LEAST_SQUARES = wp.constant(128)
 _VELOCITY_LIMIT_HISTORY = wp.constant(256)
+_ADJOINT_TRUNCATED = wp.constant(512)
+_CONTACT_GEOMETRY_HELD = wp.constant(1024)
+_SWEEP_SPLIT = wp.constant(2048)
+_REDUNDANT_SPLIT = wp.constant(4096)
+_IMPLICIT_UNDETERMINED = wp.constant(int(implicit_mf.IMPLICIT_UNDETERMINED))
+_CONTACT_EVENT = wp.constant(16384)
+# Fraction of the free normal motion of a step [m] (or of a row's velocity terms [m/s]) below which a contact's gap at
+# the step start (or its separating velocity) counts as rounding: resting contacts settle within it.
+_CONTACT_EVENT_FRACTION = wp.constant(1.0e-3)
+# Power-iteration sweeps of the truncation estimate, and the size of their probes relative to the impulses.
+_TRUNCATION_PROBE_SWEEPS = 16
+_TRUNCATION_PROBE_SCALE = 1.0e-3
+
+
+def _resolve_friction_gradients(solver: SolverSteel, options: DifferentiableOptions) -> bool:
+    """Resolve :attr:`DifferentiableOptions.friction_gradients`.
+
+    ``None`` turns it on where it is supported and the model has shapes whose ``shape_material_mu`` requires grad.
+    Where it is not supported, it warns, because that gradient stays zero.
+    """
+    if options.friction_gradients is not None:
+        return options.friction_gradients
+    mu = solver.model.shape_material_mu
+    if mu is None or not mu.requires_grad or solver.model.shape_count == 0:
+        return False
+    if options.pgs_adjoint == "barrier":
+        reason = 'pgs_adjoint="barrier" does not differentiate friction coefficients'
+    elif solver._friction_patch_ellipsoid:
+        reason = 'friction_patch_limit_surface="ellipsoid" does not differentiate friction coefficients'
+    else:
+        return True
+    warnings.warn(
+        f"SolverSteel(differentiable=True): {reason}, so model.shape_material_mu.grad stays zero. Use "
+        'pgs_adjoint="implicit" or "unrolled" with friction_patch_limit_surface="anchors" for friction '
+        "gradients, or pass DifferentiableOptions(friction_gradients=False) to silence this warning.",
+        NewtonWarning,
+        stacklevel=4,
+    )
+    return False
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -293,10 +576,20 @@ class DifferentiableOptions:
     """How the PGS solve is differentiated. ``"unrolled"`` differentiates every sweep of the mirrored forward as
     executed: it is the exact derivative of the executed solve with the contact set, normals and witness points held
     fixed (stop-gradient), so a normal that turns or a witness that moves with the bodies contributes nothing.
+    With ``forward="production"`` it replays the default step's sweeps with the step's own plain serial sweep, from
+    the impulses the default step started from, and differentiates the replay; use it at low iteration counts, where
+    the solve stops short of its fixed point and the implicit adjoint can differ from differences of the forward,
+    by sign with the contact warm start. With the warm start, each step's seed (the previous step's final impulses,
+    scaled, turned into the new tangent frame and clamped to the new cone) is differentiated back to the previous
+    taped step's final impulses; after an untaped step the seed is held constant. Friction anchors' seeds are held
+    constant. Its cost grows with the iteration count, as for the mirrored forward.
     ``"truncated"`` differentiates only the last :attr:`truncated_sweeps` sweeps and treats the impulses entering
     them as constant. ``"implicit"`` differentiates the complementarity conditions at the final impulses with one
-    dense solve per world, so its cost does not grow with the iteration count; it assumes a converged solve, treats
-    friction coefficients as constant, and requires no PhysX drive rows. Friction patches pool each region's normal
+    dense solve per world, so its cost does not grow with the iteration count; it assumes a converged solve, differentiates
+    friction coefficients through :attr:`friction_gradients`. ``drive_mode="rows"`` drive rows inside their effort bound
+    are held at the fixed point of their force-drive update, a compliant row with compliance ``1 / (dt (dt ke + kd))``,
+    and rows at the bound keep their impulse at the bound (whose gradient goes to ``joint_effort_limit``); a drive row
+    that changes between the two inside one step is not seen. Friction patches pool each region's normal
     load in the friction cone; with ``friction_patch_limit_surface="ellipsoid"`` a region's two anchors are held on
     its ellipsoid, with the shares and the span ratio constant. The implicit adjoint includes the change in the
     ellipsoid's twist direction in the velocity equations but omits the matching rotation of the applied impulse
@@ -311,28 +604,113 @@ class DifferentiableOptions:
     ``"barrier"`` keeps the hard forward and differentiates a log-barrier problem on the same rows instead (see
     :attr:`barrier_energy`); it has the same requirements as ``"implicit"``, and worlds with rows other than contacts,
     point or patch friction, free-body rolling and spin rows, contact torsion, joint and velocity limits and mimic rows
-    fall back to the implicit adjoint."""
+    (for example worlds with ``drive_mode="rows"`` drive rows) fall back to the implicit adjoint. It holds the friction
+    patches' lever-rule shares of a region's budget constant, which the other adjoints differentiate in the body's
+    pose."""
     truncated_sweeps: int = 1
     """Sweeps differentiated by ``pgs_adjoint="truncated"``."""
     implicit_regularization: float = 1.0e-2
     """Damping ``eps * C_ii`` added to the held rows of the implicit backward system only (the forward solve is
     unchanged). It bounds the adjoint of redundant contacts, and on a solve that stopped short of its fixed point it
     tracks differences of the executed forward more closely than the undamped derivative. On a converged solve it
-    biases the gradient by about ``eps / lambda_min`` relative, with ``lambda_min`` the smallest eigenvalue of the
-    Jacobi-scaled held system. That is of order one on soft modes, such as the normal loads of a cable lying on the
-    ground, where ``1e-4`` with two :attr:`implicit_refinement` corrections removes it on a converged solve.
-    :attr:`DifferentiableDiagnostics.implicit_error` estimates the bias. Smaller values let rare worlds' adjoints
-    grow by orders of magnitude."""
+    biases the gradient by about ``eps / lambda_min`` relative per step without :attr:`implicit_refinement`, with
+    ``lambda_min`` the smallest eigenvalue of the Jacobi-scaled held system. That is of order one on soft modes, such
+    as the normal loads of a cable lying on the ground, where ``1e-4`` with two :attr:`implicit_refinement`
+    corrections removes it on a converged solve. :attr:`DifferentiableDiagnostics.implicit_error` and
+    :attr:`DifferentiableDiagnostics.implicit_force_error` estimate the bias in gradients. Smaller values let rare
+    worlds' adjoints grow by orders of magnitude on some scenes. On others it is the opposite: on an arm pushing a box
+    (1024 worlds, a trained policy), ``1e-3`` lowered the largest per-world adjoint from 54 to 2.5, and ``1e-1``
+    raised it to 1.2e4."""
     implicit_refinement: int = 0
     """Corrections of the damped implicit solve toward the undamped one, each a pair of triangular solves with the
-    same factors: the damping's error shrinks by about ``eps`` per correction where the undamped system is well
-    conditioned, and a redundant contact's adjoint stays bounded by the damping. Use it where the forward converges;
-    on an unconverged solve it can move the gradient away from differences of the forward."""
+    same factors (a further iterative solve on worlds too large for the dense path): the damping's error shrinks by
+    about ``eps`` per correction where the undamped system is well conditioned, and a redundant contact's adjoint
+    stays bounded by the damping (it grows by at most ``1 + corrections`` times). Opt in with ``2`` where the forward
+    converges: with ``0``, the default damping biased the gradient by about 6% against differences of the forward
+    on a sphere that hits the ground at 2 m/s, and small components changed sign; ``2`` gave 1e-4. On an
+    unconverged solve the corrections can move the gradient away from differences of the forward, and they make
+    the gradient more sensitive to small differences between forwards (the production and mirrored forwards'
+    gradients of two falling boxes agreed to cosine 0.99999 with ``0`` and 0.9997 with ``2`` on CUDA); keep ``0``
+    there."""
+    implicit_null_projection: bool = False
+    """Remove from the damped implicit solve's right-hand side its part along redundant directions that the
+    undamped factorization drops. Where held rows are redundant or nearly so (the tangent rows of two friction
+    patches of one body on one plane, the corners of a box), the undamped system ``M^T u = lambda_bar`` can have a
+    direction whose eigenvalue is below the rank tolerance of its factorization (about ``m * 1.2e-7`` of the
+    largest), and ``lambda_bar`` has a small part along it. The undamped solve drops that part (its rank decision).
+    The damped solve puts about ``|part| / eps`` on it, which grows as the damping shrinks, until the damping falls
+    below the rank tolerance. On a box with a heavy sphere off center (two sticking patches,
+    ``contact_regularization=0.3``) the patches' tangent rows were nearly redundant (eigenvalue 4e-7 of the largest;
+    exactly redundant with hard contacts) and that part was 1e-4 of ``lambda_bar``; the gradient was 0.8 % off
+    central differences at ``1e-4``, 6 % at ``1e-5`` and 19 % at ``1e-6`` (25 % with two
+    :attr:`implicit_refinement` corrections), and 2e-4 at ``1e-7`` and ``0``, where the rank decision drops the
+    direction. With this option the compact solve (worlds of at most 128 active rows) first factors the undamped
+    system and removes from ``lambda_bar`` its part along the null directions that do not move the bodies (velocity
+    energy below the :attr:`DifferentiableDiagnostics.IMPLICIT_UNDETERMINED` tolerance); then it solves the damped
+    system as before. On that box the error was at most 5e-3 from ``1e-3`` to ``1e-8``, and two corrections gave at
+    most 3.2e-4 at every one of these values. A null direction that moves the bodies (the corners of a sliding box
+    with point friction) keeps the damped solve's split. It costs a second factorization per world and step.
+
+    It helps only where the weak direction's eigenvalue is below the rank tolerance, and it was tested only with
+    ``contact_regularization=0.3``. On the same box with ``contact_regularization`` 0.5 or 1.0 the eigenvalue was
+    above the tolerance (5.5e-6 of the largest at 1.0), the undamped solve kept the direction, and the gradient was
+    35 % to 52 % off at every damping from ``1e-5`` to ``0``, bitwise equal with and without this option: the
+    forward's sweeps do not resolve such a direction. Keep the default damping or use the unrolled adjoint there.
+    Off by default because it is not better everywhere: on the tested box at ``1e-3`` without corrections it raised
+    the error from 4.4e-3 to 5.2e-3, and at the default damping from 5.11e-2 to 5.12e-2. Worlds of more than 128
+    active rows (islands, GMRES) and the barrier adjoint's implicit fallback are not projected. Requires
+    ``pgs_adjoint="implicit"``."""
+    redundant_split: Literal["min_norm", "sweep", "path"] = "min_norm"
+    """How the implicit adjoint (``"min_norm"``, ``"sweep"`` or ``"path"``) and the barrier adjoint (``"min_norm"`` or
+    ``"sweep"``) differentiate the impulse split among redundant held rows next to a sliding point-friction pair, such as the normal loads of the four corners of a box that slides on a plane with
+    ``friction_anchor_beta=0``. The complementarity conditions do not fix such a split, but the split moves the
+    bodies: each corner's friction bound follows its normal load. ``"min_norm"`` takes the minimum-norm (or damped)
+    derivative of the split, which is not the forward's: on a sliding, spinning box it was 2.5% to 4.4% off central
+    differences of the forward. ``"sweep"`` adds the condition that plain serial sweeps from zero keep,
+    ``z^T (D + L) lambda = 0`` for each left null vector ``z`` of the held normal and sticking rows (``D`` their
+    update blocks, ``L`` the entries toward rows updated earlier), and differentiates it; this is the derivative of
+    the split the solve returns, exact up to the damping (:attr:`implicit_regularization`, which
+    :attr:`implicit_refinement` removes). It applies to worlds of at most 128 active rows with point friction (no
+    friction patches) and at most 8 redundant directions, where the final impulses meet the condition; a world that
+    does not (contact warm start, a normal row clamped in an early sweep, another row order, colored or parallel
+    sweeps) keeps the minimum-norm derivative. With :attr:`world_diagnostics`, worlds that take the sweep's split are
+    flagged :attr:`DifferentiableDiagnostics.SWEEP_SPLIT`, and worlds with a redundant split next to a sliding pair
+    that the adjoint does not resolve (with any value) :attr:`DifferentiableDiagnostics.REDUNDANT_SPLIT`.
+    ``"min_norm"`` stays the default because with the default damping and no refinement ``"sweep"`` was not closer
+    to differences of the forward on every scene (12% to 14% farther in the position gradient of a lopsided box and a
+    box on a slope, 5% farther in the force gradient of a pushed box). With ``implicit_refinement=2`` it equalled the
+    unrolled adjoint wherever it applied: use the two together where point-friction faces slide and the forward
+    converges. ``"sweep"`` requires ``pgs_adjoint="implicit"`` or ``"barrier"``. In the worlds the barrier adjoint
+    handles that have only contact and point-friction rows, ``"sweep"`` puts the condition ``y^T p = y^T lambda`` in place of the
+    barrier's own choice of the split, in the barrier solve and in its derivative: the barrier's solution otherwise
+    can carry another split than the forward's. On single sliding boxes it brought the barrier gradient from 2% to 7%
+    off the unrolled adjoint to 0.8% to 1.8% with the default :attr:`barrier_energy`, and below 0.04% with ``1e-9``; on
+    stacks and on a pushed box it was worse in some settings.
+
+    ``"path"`` (opt-in) takes the split from the forward's path. The same quantity stays constant over every sweep
+    after the first :attr:`path_sweeps`, but it need not be zero: in early sweeps a held row can still be clamped,
+    or a friction pair that sticks at the end can still slide (as the pusher's friction on a box it pushes, whose
+    vertical friction and the ground normals under the box share one body point). So ``"path"`` adds
+    ``z^T (D + L) (lambda - lambda_S) = 0``, with ``lambda_S`` the impulses after the first :attr:`path_sweeps`
+    sweeps from the solve's start, replays and tapes those sweeps (on the production forward with the step's own
+    plain serial sweep from its starting impulses, the warm start held constant; momentum or colored sweeps then make
+    the condition fail), and differentiates the condition through them. It also
+    counts sticking point-friction pairs among the held rows (their 2x2 update blocks in ``D``) and allows friction
+    anchors (``friction_anchor_beta > 0``), but not coupled patches or the ellipsoid limit surface. A world whose
+    final impulses do not meet the condition keeps the minimum-norm derivative and is flagged as above. Requires
+    ``pgs_adjoint="implicit"``."""
+    path_sweeps: int = 1
+    """Sweeps from the solve's start that ``redundant_split="path"`` replays on the tape and differentiates; the
+    split condition is anchored at their result. Capped at the solver's iteration count. Each costs one dense sweep
+    forward and backward per step and keeps the dense Delassus matrix and its adjoint."""
     barrier_energy: float = 1.0e-5
     """Barrier energy ``e`` [J] per shape pair of ``pgs_adjoint="barrier"``, split evenly across the pair's witnesses.
     Each witness's backward normal impulse ``n`` and slack ``s`` satisfy ``n s = e``; larger values smooth more and
     reach farther into positive gaps. The smoothing biases the gradient where ``e`` is not small against a witness's
-    ``n^2 C_nn``, as on light contacts. Against differences of the forward, the default was off by up to 71% on a
+    ``n^2 C_nn``, as on light contacts. Over long horizons with impacts, that bias is a smoothing of the contact
+    events: with ``1e-3`` the gradient kept the sign of the Gaussian-smoothed loss's slope where the hard gradients
+    changed sign from one input to the next (a pusher that reaches a box in a step that moves with its force, a box
+    landing on its corners), at 17% to 135% error against that slope. Against differences of the forward, the default was off by up to 71% on a
     10-link cable lying on the ground and by up to 44% on a three-link arm holding a part, where ``1e-9`` was within
     1.3% on both. Lower it where gradient accuracy matters."""
     barrier_iterations: int = 24
@@ -355,30 +733,97 @@ class DifferentiableOptions:
     """Replace the contact gap bias of ``pgs_adjoint="barrier"`` by a softplus of width ``dt sqrt(C_ii e)`` with a
     sigmoid-blended Baumgarte slope, in the backward only. The derivative includes the width's dependence on ``C_ii``."""
     deterministic_adjoint: bool = True
-    """With ``deterministic=RUN_TO_RUN``, also reduce the backward's shared-read atomic adds in a fixed order. Known
-    issue: repeated backward passes are not bitwise identical on every scene. Warp's ordered reductions keep a record
+    """With ``deterministic=RUN_TO_RUN``, also reduce the backward's shared-read atomic adds, its scatters into
+    shared contact coefficients (``shape_material_mu``, ``shape_material_restitution``) and the friction patches'
+    adjoints into body poses, in a fixed order. Known issue: repeated backward passes are bitwise identical on the
+    scenes tested, not on every scene: a backward kernel with plain atomics into an element that several threads
+    share still sums in a varying order on CUDA. Warp's ordered reductions keep a record
     per atomic add, which grows with the world count and the row capacity and can exceed device memory or Warp's
     array size limit at a few hundred worlds. False keeps the fixed row order of the forward and uses plain atomics in
     the backward."""
     world_diagnostics: bool = False
     """Record per-world adjoint norms and non-finite flags for every step; read them with
     :meth:`~newton.solvers.SolverSteel.differentiable_diagnostics`."""
+    contact_event_diagnostics: bool = False
+    """Count the contacts of each world that closed or opened inside each step
+    (:attr:`DifferentiableDiagnostics.contact_events`) and set :attr:`DifferentiableDiagnostics.CONTACT_EVENT` in its
+    flags. The gradient of such a step is the derivative on one side of the event. The count costs one product with
+    the rows' Delassus matrix per step and changes neither the forward nor the gradient. It is a separate option
+    because contact-rich scenes set the flag in many steps, so ``flags == 0`` no longer means that nothing went
+    wrong. Requires :attr:`world_diagnostics`."""
     contact_geometry_derivatives: bool = False
     """Differentiate analytic contact witnesses and turning normals (sphere, capsule, plane, box) with respect to
-    ``body_q``. Requires ``pgs_adjoint="implicit"``. Skipped automatically for models without a supported pair."""
+    ``body_q``, ``Model.shape_transform`` and ``Model.shape_scale``. Requires ``pgs_adjoint="implicit"`` or
+    ``"unrolled"``. Skipped automatically for models without a supported pair.
+
+    The shape gradients cover sphere and capsule radii (for any pair; the radius is the contact's margin), capsule half
+    heights, box half extents, and the offsets and rotations of sphere, capsule, box and plane shapes. They are of the
+    contact geometry only; the model's mass and inertia stay constant. A capsule side on a box face uses the face as a
+    plane. Contacts of other shape types, capsule sides on capsules, and capsule sides on box edges keep their geometry
+    constant. A box-box contact turns its normal with the box face closest to the contact normal. When two parallel
+    faces of moving boxes tie (within about 0.06 degrees), the normal is held and the points still follow the shape
+    parameters; :attr:`patch_location_derivative` ``"overlap"`` turns it instead. A box-box point where an edge of
+    one box's face crosses an edge of the other box follows both edges.
+    Another box-box point that a face edge clips, a convex mesh
+    point and a capsule side on a plane hold their in-plane coordinate in the shape frame. With
+    :attr:`world_diagnostics`, each such contact sets :attr:`DifferentiableDiagnostics.CONTACT_GEOMETRY_HELD`.
+    :attr:`parameter_check` follows the options and shape types, not the contacts, so it does not report these
+    run-time holds."""
+    patch_location_derivative: Literal["midpoint", "face_edge", "overlap"] = "midpoint"
+    """How the derivative moves a friction patch location between two moving bodies (friction anchors on).
+    ``"midpoint"`` moves it with the midpoint of the two bodies' material points, the first-order model of a pinch.
+    ``"face_edge"`` moves a location on the edge of one box face and inside the other box's face with the first box,
+    as the region's members (the corners of the faces' overlap) move. Other locations keep the midpoint. On a small
+    box sliding on a larger one, the midpoint model makes the yaw rate's position derivative about 40 times too large
+    after one step and the ``shape_material_mu`` gradient about 10 % low after 8 steps, for every adjoint. With
+    ``"face_edge"`` the unrolled adjoint agreed with central differences to about 2e-3 on that scene; the implicit
+    adjoint stayed 1e-2 to 7e-2 off on a small box turned 20 degrees on the larger one. A small box that overhangs
+    the larger box's edge stays 2e-2 to 3e-2 off in ``shape_material_mu`` and about 32 % off in the initial-velocity
+    gradient with either setting (``"face_edge"`` about 1 % worse there).
+
+    ``"overlap"`` derives each anchor between two parallel box faces from the region's members at its end: a corner
+    of one face moves with that face's body, and a crossing of an edge of each face stays on both edges, which takes
+    one body's motion across one edge and the other body's across the other (an overhang, offset equal boxes). The
+    anchor moves with the mean of its end members, including the bodies' relative turn about them. Anchors it cannot
+    map (other shapes, faces not parallel to the contact plane, one-anchor regions) keep the ``"face_edge"`` rule.
+    Most of the error on large-on-small boxes, offset equal boxes and overhangs is not from the anchors but from the
+    normal rows' contact points, which stay body-fixed unless :attr:`contact_geometry_derivatives` is on. With both
+    and the unrolled adjoint, the initial-velocity and ``shape_material_mu`` gradients of those stacks agreed with
+    central differences to 1.8e-3 or better after 4 steps (converged forward). The forward does not change.
+
+    Two parallel faces of moving boxes tie as reference face. By default the contact normal of a tie is held. With
+    ``"overlap"``, the face whose contact points lie nearer its center (the other box touches with its corners) turns
+    the normal, and the other box's points slide on it: on these stacks, a held normal and body-fixed points were 2 %
+    to 71 % off central differences (4 steps)."""
     zero_nonfinite_adjoints: bool = False
     """Drop a step's contribution to a world's input-state and control adjoints when the backward leaves it with a
     non-finite one, so one diverged world cannot spread NaN to the batch. With :attr:`friction_gradients`, the world's
     contribution to ``model.shape_material_mu.grad`` is dropped too; a shape shared by several worlds keeps the other
-    worlds' sum. Requires :attr:`world_diagnostics`."""
+    worlds' sum. The world's contribution to ``model.joint_friction.grad`` is dropped as well. Requires
+    :attr:`world_diagnostics`."""
     forward: Literal["mirrored", "production"] | None = None
     """``"production"`` runs the default Steel step as the forward, so from the same input state and contacts its
     output equals the default step's bitwise for every option it accepts, while no island sleeps (the differentiable
     step keeps every island awake), and records the implicit or barrier adjoint at the impulses that step returned. It requires ``pgs_adjoint="implicit"`` or ``"barrier"`` and accepts Nesterov momentum, contact warm
     start, colored and propagation solves, ``parallel_tree`` and ``update_mass_matrix_interval > 1`` (whose stale
-    mass matrix the adjoint treats as fresh). Without an active :class:`warp.Tape` only the default step runs.
+    mass matrix the adjoint treats as fresh). The implicit and barrier adjoints are the derivative of the solve's
+    fixed point; the propagation response contracts per sweep far slower than the immediate one (impulses reach the
+    other bodies of an articulation only after each sweep), so at few iterations its executed derivative can differ
+    from that fixed-point derivative in sign. Check :attr:`DifferentiableDiagnostics.ADJOINT_TRUNCATED` with
+    :attr:`world_diagnostics`. With ``pgs_adjoint="unrolled"`` it records the adjoint of a replay of
+    the default step's sweeps instead; that requires the options of ``"mirrored"`` (with Nesterov momentum still
+    refused, but the contact warm start taken from the default step) and ``forward_residual_policy="flag"``. That replay
+    needs the step's plain kernels, so on CUDA its forward is the default step of a model with ``requires_grad``: by
+    default without Nesterov momentum and without the CUDA kernel paths that such a model turns off (for example the
+    articulation-local solve), which can differ from the default step of a model without ``requires_grad`` in the last
+    bits. On CUDA the bitwise equality also needs a repeatable default step: with several worlds the default
+    ``deterministic`` mode can change the step from run to run, so compare under ``warp.DeterministicMode.RUN_TO_RUN``
+    for the solver and the collision pipeline. Without an active :class:`warp.Tape` only the default step runs.
     ``"mirrored"`` runs the step's own fixed-selection forward with plain sweeps, which the unrolled and truncated
-    adjoints differentiate; its velocity-limit rows are stateless clamps, so with velocity limits it requires
+    adjoints differentiate. With ``contact_warmstart`` it seeds the sweeps from the previous step's final impulses as
+    the default step does, matched by contact identity, and the adjoints carry the seed back into the previous step's
+    sweeps (the matching is stop-gradient); friction anchors are refused with it. It refuses Nesterov momentum. Its
+    velocity-limit rows are stateless clamps, so with velocity limits it requires
     ``velocity_limit_mode="stateless"``. ``None`` selects ``"production"`` for the implicit and barrier adjoints and
     ``"mirrored"`` for the others."""
     forward_residual_tolerance: float = 1.0e-2
@@ -396,30 +841,99 @@ class DifferentiableOptions:
     match differences of the forward more closely."""
     forward_refine_sweeps: int = 16
     """Plain sweeps of ``forward_residual_policy="refine"``."""
-    friction_gradients: bool = False
+    adjoint_truncation_tolerance: float = 0.05
+    """Largest :attr:`DifferentiableDiagnostics.adjoint_truncation` before the world is flagged
+    :attr:`DifferentiableDiagnostics.ADJOINT_TRUNCATED`. Checked only with :attr:`world_diagnostics` and the
+    production forward. The implicit and barrier adjoints are the derivative of the solve's fixed point. A solve that
+    stops after ``k`` sweeps has a different derivative: the two differ by about ``rate^k`` relative, with ``rate``
+    the sweep's contraction rate. Warm start lowers the residual that :attr:`forward_residual_tolerance` checks but not
+    this difference, so a warm-started world can pass the residual check with a gradient of the wrong sign. The
+    estimate costs 18 further sweeps per step, only with :attr:`world_diagnostics` and
+    :attr:`adjoint_truncation_estimate`."""
+    adjoint_truncation_estimate: bool = True
+    """Run the estimate of :attr:`adjoint_truncation_tolerance` with :attr:`world_diagnostics`. ``False`` skips its
+    18 further sweeps per step (most of the taped production forward's time on small scenes) and leaves
+    :attr:`DifferentiableDiagnostics.adjoint_truncation` at zero and ``ADJOINT_TRUNCATED`` clear. The forward, the
+    gradients and every other diagnostic are unchanged."""
+    contact_bias_smoothing: float = 0.0
+    """Width [m] over which the backward blends the slope of a contact row's gap bias across zero gap; ``0`` keeps
+    the one-sided slope. The default step's bias is ``baumgarte * phi / dt`` for a penetrating contact
+    (``phi <= 0``) and ``contact_speculative_scale * phi / dt`` for a separated one, a kink at ``phi = 0`` where the
+    slope jumps (0.2 to 1 with the defaults). Resting contacts settle on the kink: the bias drives ``phi`` toward
+    zero, and float32 rounding puts the corners of a resting box a few nanometres on either side, so the hard
+    derivative gives each corner another slope. The corners' bias derivatives then differ by up to 5x, and the
+    gradient turns a height change of the box into a spin about a horizontal axis that neither side of the kink
+    has (``d omega / d z`` up to 3e2 1/(m s) on a resting 8 cm box, against 0 for central differences; it was the
+    main source of exploding per-world adjoints in an arm-push RL task). With a width ``h > 0`` the backward uses the
+    slope ``(beta + (s - beta) sigmoid(phi / h)) / dt``, the derivative of a bias law smoothed over ``h`` that
+    differs from the default step's by at most ``(s - beta) h ln 2 / dt``; rows on the kink get the mean slope. The
+    forward is unchanged. ``1e-4`` m is a good choice for contacts that rest or slide at near-zero gap."""
+    friction_gradients: bool | None = None
     """Differentiate the Coulomb friction coefficients: the backward accumulates the gradient of each contact row's
     coefficient into ``model.shape_material_mu.grad``, through ``contact_friction_scale`` and the solver's
-    ``friction_combine``. The unrolled and truncated adjoints differentiate the cone bound of every taped sweep. The
+    ``friction_combine``. ``None`` (the default) turns it on when ``model.shape_material_mu`` requires grad at
+    construction and it is supported, that is for every ``pgs_adjoint`` other than ``"barrier"`` without ellipsoid
+    friction patches; where it is not supported, the solver emits a :class:`~newton.NewtonWarning` at construction,
+    because that gradient stays zero (pass ``False`` to silence it). It changes no other gradient and not the
+    forward. The unrolled and truncated adjoints differentiate the cone bound of every taped sweep. The
     implicit adjoint adds ``load * u_i`` for each sliding pair, whose radial equation ``d^T lambda_t = mu * load``
     moves with ``mu`` (sticking pairs do not depend on it). A sliding pair's adjoint is exact on its active set; a pair
     at the stick-slip boundary takes the one-sided derivative of the side the solve ended on. Contact torsion's spin
-    budget ``r mu L`` is differentiated too; free-body torsional and rolling coefficients stay constant. Requires
-    ``pgs_adjoint`` other than ``"barrier"`` and excludes ellipsoid friction patches.
-    With ``False``, friction coefficients are constant, as before."""
+    budget ``r mu L`` is differentiated too; free-body torsional and rolling coefficients stay constant. ``True``
+    requires ``pgs_adjoint`` other than ``"barrier"`` and excludes ellipsoid friction patches.
+    With ``False``, friction coefficients are constant."""
+    restitution_gradients: bool = False
+    """Differentiate the restitution coefficients: the backward accumulates the gradient of each contact's rebound
+    target ``-e * u_start`` in its pair coefficient ``e`` into ``model.shape_material_restitution.grad``, through the
+    clamp to ``[0, 1]`` and the solver's ``restitution_combine``. Only contacts whose rebound target is nonzero get a
+    gradient; whether restitution fires is a nonsmooth event and stays fixed, as does a coefficient at zero or at
+    the clamp. Rejected worlds drop their contribution as with :attr:`friction_gradients`. Requires ``pgs_adjoint``
+    other than ``"barrier"``. With ``False``, restitution coefficients are constant, as before."""
+    parameter_check: Literal["warn", "raise", "off"] = "warn"
+    """What happens when a checked model array has ``requires_grad`` but the backward writes no complete gradient to
+    it (see :attr:`checked_parameters`): ``"warn"`` emits one :class:`~newton.NewtonWarning` at the first step under
+    an active :class:`warp.Tape`, ``"raise"`` raises ``ValueError`` at construction, ``"off"`` does neither. The check
+    follows the gradient paths of the solver's options and features, not the arrays' values, so an array at zero is
+    treated like any other value. One exception: with ``checked_parameters=None``, ``shape_material_restitution``
+    without :attr:`restitution_gradients` is reported only while some shape's coefficient is above zero (or not
+    finite), as read at construction and by ``notify_model_changed`` with ``SHAPE_PROPERTIES``. At or below zero no
+    contact gets a rebound target, and :attr:`restitution_gradients` would add nothing to the gradients. A named
+    ``shape_material_restitution`` is reported at any value. When a notification makes the check report an array
+    that no earlier warning named, the next taped step warns, and with ``"raise"`` the notification raises
+    ``ValueError`` after it applied every update of that call.
+    :meth:`~newton.solvers.SolverSteel.differentiable_parameters` lists the arrays the backward differentiates."""
+    checked_parameters: tuple[str, ...] | None = None
+    """Names of the :class:`~newton.Model` arrays whose gradients are read, such as ``("body_mass",
+    "joint_target_ke")``. Each named array with ``requires_grad`` that gets no complete gradient is reported by
+    :attr:`parameter_check`; an unknown name raises ``ValueError`` at construction. ``None`` checks the joint, body
+    and material arrays the step reads (it skips ``shape_scale`` and ``shape_transform``, which only a named entry
+    checks); ``()`` checks nothing."""
     retain_y_per_step: bool = False
     """Retain per-step ``Y = H^-1 J^T`` buffers to skip backward recomputation (~11 KiB/world/step at 184 rows x 15 DOFs; 4 * rows * sum_dof bytes/world/step)."""
 
     def __post_init__(self):
         if self.pgs_adjoint not in ("unrolled", "truncated", "implicit", "barrier"):
             raise ValueError(f"unknown pgs_adjoint {self.pgs_adjoint!r}")
-        if self.contact_geometry_derivatives and self.pgs_adjoint != "implicit":
-            raise ValueError("contact_geometry_derivatives requires pgs_adjoint='implicit'")
+        if self.contact_geometry_derivatives and self.pgs_adjoint not in ("implicit", "unrolled"):
+            raise ValueError("contact_geometry_derivatives requires pgs_adjoint='implicit' or 'unrolled'")
+        if self.patch_location_derivative not in ("midpoint", "face_edge", "overlap"):
+            raise ValueError(f"unknown patch_location_derivative {self.patch_location_derivative!r}")
         if self.truncated_sweeps < 1:
             raise ValueError(f"truncated_sweeps must be at least 1, got {self.truncated_sweeps}")
         if not (math.isfinite(self.implicit_regularization) and self.implicit_regularization >= 0.0):
             raise ValueError(f"implicit_regularization must be finite and >= 0, got {self.implicit_regularization}")
         if self.implicit_refinement < 0:
             raise ValueError(f"implicit_refinement must be >= 0, got {self.implicit_refinement}")
+        if self.redundant_split not in ("min_norm", "sweep", "path"):
+            raise ValueError(f"unknown redundant_split {self.redundant_split!r}")
+        if self.redundant_split == "sweep" and self.pgs_adjoint not in ("implicit", "barrier"):
+            raise ValueError("redundant_split='sweep' requires pgs_adjoint='implicit' or 'barrier'")
+        if self.redundant_split == "path" and self.pgs_adjoint != "implicit":
+            raise ValueError("redundant_split='path' requires pgs_adjoint='implicit'")
+        if self.path_sweeps < 0:
+            raise ValueError(f"path_sweeps must be >= 0, got {self.path_sweeps}")
+        if self.implicit_null_projection and self.pgs_adjoint != "implicit":
+            raise ValueError("implicit_null_projection requires pgs_adjoint='implicit'")
         if not (math.isfinite(self.barrier_energy) and self.barrier_energy > 0.0):
             raise ValueError(f"barrier_energy must be finite and > 0, got {self.barrier_energy}")
         if self.barrier_iterations < 0:
@@ -437,26 +951,47 @@ class DifferentiableOptions:
             raise ValueError(f"barrier_band_rows must be >= 0, got {self.barrier_band_rows}")
         if self.zero_nonfinite_adjoints and not self.world_diagnostics:
             raise ValueError("zero_nonfinite_adjoints requires world_diagnostics=True")
+        if self.contact_event_diagnostics and not self.world_diagnostics:
+            raise ValueError("contact_event_diagnostics requires world_diagnostics=True")
         if self.friction_gradients and self.pgs_adjoint == "barrier":
             raise ValueError("friction_gradients requires pgs_adjoint other than 'barrier'")
+        if self.restitution_gradients and self.pgs_adjoint == "barrier":
+            raise ValueError("restitution_gradients requires pgs_adjoint other than 'barrier'")
         if self.forward is None:
             # Frozen: resolve the default in place.
             production = self.pgs_adjoint in ("implicit", "barrier")
             object.__setattr__(self, "forward", "production" if production else "mirrored")
         if self.forward not in ("mirrored", "production"):
             raise ValueError(f"unknown forward {self.forward!r}")
-        if self.forward == "production" and self.pgs_adjoint not in ("implicit", "barrier"):
-            raise ValueError('forward="production" requires pgs_adjoint="implicit" or "barrier"')
+        if self.forward == "production" and self.pgs_adjoint not in ("implicit", "barrier", "unrolled"):
+            raise ValueError('forward="production" requires pgs_adjoint="implicit", "barrier" or "unrolled"')
         if not (math.isfinite(self.forward_residual_tolerance) and self.forward_residual_tolerance >= 0.0):
             raise ValueError(
                 f"forward_residual_tolerance must be finite and >= 0, got {self.forward_residual_tolerance}"
             )
         if self.forward_residual_policy not in ("flag", "zero", "refine"):
             raise ValueError(f"unknown forward_residual_policy {self.forward_residual_policy!r}")
+        if self.forward == "production" and self.pgs_adjoint == "unrolled" and self.forward_residual_policy != "flag":
+            raise ValueError('forward="production" with pgs_adjoint="unrolled" requires forward_residual_policy="flag"')
         if self.forward_residual_policy != "flag" and not self.world_diagnostics:
             raise ValueError("forward_residual_policy other than 'flag' requires world_diagnostics=True")
         if self.forward_refine_sweeps < 1:
             raise ValueError(f"forward_refine_sweeps must be at least 1, got {self.forward_refine_sweeps}")
+        if self.parameter_check not in ("warn", "raise", "off"):
+            raise ValueError(f"unknown parameter_check {self.parameter_check!r}")
+        if self.checked_parameters is not None:
+            if isinstance(self.checked_parameters, str) or not all(
+                isinstance(name, str) for name in self.checked_parameters
+            ):
+                raise ValueError("checked_parameters must be a tuple of model attribute names")
+            # Frozen: store a tuple in place.
+            object.__setattr__(self, "checked_parameters", tuple(self.checked_parameters))
+        if not (math.isfinite(self.contact_bias_smoothing) and self.contact_bias_smoothing >= 0.0):
+            raise ValueError(f"contact_bias_smoothing must be finite and >= 0, got {self.contact_bias_smoothing}")
+        if not (math.isfinite(self.adjoint_truncation_tolerance) and self.adjoint_truncation_tolerance >= 0.0):
+            raise ValueError(
+                f"adjoint_truncation_tolerance must be finite and >= 0, got {self.adjoint_truncation_tolerance}"
+            )
 
 
 @dataclass(frozen=True)
@@ -492,6 +1027,43 @@ class DifferentiableDiagnostics:
     """Flag bit, production forward with world diagnostics: a velocity-limit impulse is positive with its row inside
     the limit, a value that depends on the sweep history (``velocity_limit_mode="stateless"``, or a solve that
     stopped short). The adjoint holds it constant."""
+    ADJOINT_TRUNCATED = int(_ADJOINT_TRUNCATED)
+    """Flag bit, production forward with world diagnostics: :attr:`adjoint_truncation` is above
+    :attr:`DifferentiableOptions.adjoint_truncation_tolerance`. The solve stopped too far from its fixed point for
+    the fixed-point adjoint to match differences of the executed forward."""
+    CONTACT_GEOMETRY_HELD = int(_CONTACT_GEOMETRY_HELD)
+    """Flag bit, :attr:`DifferentiableOptions.contact_geometry_derivatives`: a contact of this world held its
+    geometry constant, in full (a pair without analytic derivatives, such as a mesh, cylinder or ellipsoid pair, a
+    capsule side on a capsule or on a box edge, or a contact whose normal the analytic geometry does not reproduce) or in
+    part (a witness coordinate that a convex mesh, a capsule side on a plane, or a clipped box-box point holds in its
+    shape frame). Its ``body_q``, ``shape_transform`` and ``shape_scale`` gradients miss those terms."""
+    SWEEP_SPLIT = int(_SWEEP_SPLIT)
+    """Flag bit, ``redundant_split="sweep"`` or ``"path"`` with world diagnostics: the implicit (or, with
+    ``"sweep"``, the barrier) adjoint took the impulse split of the world's redundant held rows from the condition
+    the sweeps keep."""
+    REDUNDANT_SPLIT = int(_REDUNDANT_SPLIT)
+    """Flag bit, implicit adjoint with world diagnostics: the world has redundant held rows next to a sliding
+    point-friction pair, so its gradient depends on the impulse split, and the adjoint took the minimum-norm split
+    (``redundant_split="min_norm"``, or a world that ``"sweep"`` or ``"path"`` does not resolve). Its gradient can be
+    off by several percent; see :attr:`DifferentiableOptions.redundant_split`."""
+    IMPLICIT_UNDETERMINED = int(_IMPLICIT_UNDETERMINED)
+    """Flag bit, implicit adjoint with world diagnostics, on worlds the compact solve handles (at most 128 active
+    rows): the linearization without damping leaves a direction of the impulses undetermined that changes the step's
+    velocities. Redundant rows then share a load that a sliding pair's friction budget depends on, for example the
+    friction of a pusher and the ground's normal rows under the pushed box that slides. The forward's split along that
+    direction comes from the path of its sweeps (their start and order), which no fixed-point linearization sees, so
+    the implicit gradient can be wrong by much more than :attr:`implicit_error` shows: 10 % on one step of the
+    ``steel_diff_push`` example, with :attr:`implicit_error` 0.07. The damping and
+    :attr:`DifferentiableOptions.implicit_refinement` only select one solution of the undetermined system.
+    ``pgs_adjoint="unrolled"`` differentiates the executed sweeps and gets the split's derivative."""
+    CONTACT_EVENT = int(_CONTACT_EVENT)
+    """Flag bit, with :attr:`DifferentiableOptions.contact_event_diagnostics`: the test of :attr:`contact_events`
+    counted a contact of the world as closed or opened inside the step. The step's contact set can then have changed,
+    so its gradient is the derivative on one side of the event: central differences across it can disagree, and the
+    hard adjoints carry no information about the event's timing. The test can also fire on a loaded contact that stays
+    a few micrometres above zero gap over several steps (see :attr:`contact_events`), so a set flag does not prove an
+    event. The barrier adjoint (:attr:`DifferentiableOptions.pgs_adjoint`) and
+    :func:`~newton.solvers.steel.smoothed_gradient` give smoothed gradients across such events."""
 
     adjoint_out: wp.array[wp.float32]
     """Norm of the world's adjoints of the output state's joint and body coordinates and velocities when the
@@ -511,14 +1083,72 @@ class DifferentiableDiagnostics:
     """Production forward: the largest difference between the default step's joint velocities and those the
     adjoint's linearization reproduces from its impulses, else zero."""
     implicit_error: wp.array[wp.float32]
-    """Implicit adjoint (and the barrier's implicit fallback worlds): the norm of one further correction toward the
-    undamped solve relative to the world's adjoint, an estimate of the relative error that
-    :attr:`DifferentiableOptions.implicit_regularization` leaves; NaN for a world with NaN gradients, else zero."""
+    """Implicit adjoint (and the barrier's implicit fallback worlds) with ``implicit_regularization > 0``: an estimate
+    of the relative error that :attr:`DifferentiableOptions.implicit_regularization` leaves in the gradients of the
+    step's input velocities. It is the relative change that one further correction toward the undamped solve makes
+    in the adjoint of the unconstrained joint velocities: the larger of the world's value and the largest value of
+    an articulation that its contacts do not hold. Where the contact part of an articulation's adjoint mostly cancels
+    the rest, as on the fingers of a firm grasp, it is much larger than the relative error of the impulse adjoint.
+    An articulation that one correction changes by half or more is taken as held: its undamped adjoint is about zero,
+    and it counts through the world's value only. Where redundant rows make the undamped system rank deficient and
+    the damping alone keeps those directions in the solve, the corrections never change them and become small while
+    the error does not; on worlds the compact solve handles (at most 128 active rows), the change is then taken to an
+    undamped minimum-norm solve instead (one more factorization, with :attr:`DifferentiableOptions.world_diagnostics`
+    only). NaN for a world with NaN gradients, else zero."""
+    implicit_force_error: wp.array[wp.float32]
+    """As :attr:`implicit_error`, for the adjoint ``dt H^-1 g`` of the articulations' joint forces, with ``H`` the
+    joint-space mass matrix and ``g`` the velocity adjoint. Use it for gradients of joint forces and drive targets.
+    Against the undamped gradient with the default regularization: on one step of a gripper holding a box, 0.105 for
+    a target-gradient error of 0.082; on one step of eight stacked boxes, 0.11 for a joint-force error of 0.092."""
+    adjoint_truncation: wp.array[wp.float32]
+    """Production forward with the implicit or barrier adjoint: ``rate^k``, an estimate of the relative difference
+    between the fixed-point adjoint and the derivative of the executed solve of ``k`` sweeps (the solver's
+    ``iterations``), clamped to [0, 1]. ``rate`` is the larger of two contraction rates at the final impulses: the
+    ratio of the largest row relative-velocity changes of two further plain sweeps (zero where the first changes no
+    row velocity by more than float32 rounding of the loaded rows' free velocities), and the contraction of 16 probe
+    sweeps of the sweep's linearization, started from one sweep's response to a change of the rows' velocity targets
+    that the bodies' velocities could make. The probe finds slow modes that warm start leaves no residual in. Under
+    ``articulated_contact_response="propagation"`` both rates are those of the plain sweep, not of the executed
+    propagation sweep, so the estimate is also at least the executed solve's error reduction: the first further plain
+    sweep's residual relative to the loaded rows' largest |rhs|. That is ``rate^k`` of the executed iteration for a
+    cold start; a warm start, which starts closer to the fixed point, hides it. Zero for
+    the mirrored forward and for ``pgs_adjoint="unrolled"``, which differentiates the executed sweeps.
+
+    It is a lower estimate of the gradient error. Against central differences of single steps it was 2x to 5x below
+    the gradient error relative to the gradient's norm on an arm pressing a box stack, and up to 15x below where the
+    contacts cancel most of the step's inputs (a box held near its friction limit), because the error relative to a
+    small gradient grows with the cancellation. A world whose fixed-point gradient is zero (a box held at rest) can
+    have a nonzero executed derivative at few sweeps with this estimate below the tolerance. Use
+    ``pgs_adjoint="unrolled"`` where few sweeps must give the executed derivative."""
+    implicit_gmres_residual: wp.array[wp.float32]
+    """Implicit adjoint: the largest relative residual ``||b - A u|| / ||b||`` of the matrix-free GMRES solves of
+    the world's adjoint in this step (the first solve and its refinement and error-estimate corrections). The adjoint
+    solves an island of more than 128 held rows with restarted GMRES; zero for worlds solved directly. GMRES stops
+    below 1e-6; a world whose residual stays above 1e-3 counts as singular and gets NaN input adjoints. Values
+    between the two are accepted. NaN for a non-finite residual. The error-estimate correction can end near 1e-5 on
+    a large island while the solve that gives the gradient is below 1e-6. More restarts or a larger Krylov space do
+    not lower it; float32 rounding is the likely cause, not tested in float64."""
     band_rows: wp.array[wp.int32]
     """Backward-only band rows of the world (``backward_contact_band``) in this step."""
     band_dropped: wp.array[wp.int32]
     """Backward-only band contacts of the world that found no row within
     :attr:`DifferentiableOptions.barrier_band_rows`."""
+    contact_events: wp.array[wp.int32]
+    """Contact normal rows of the world whose contact closed or opened inside the step, from the forward's final
+    impulses ``lambda``, the row's gap ``phi`` at the step start and its velocity ``w = rhs + (C lambda)`` after the
+    solve. A contact closes when it starts separated and ends with impulse: ``lambda > 0`` and ``phi`` above
+    ``1e-3`` of the free normal approach of the step (``-u dt``, with ``u`` the normal velocity without contact
+    impulses). It opens when it starts touching and ends without impulse, separating: ``lambda = 0``, ``phi <= 0`` and
+    ``w`` above ``1e-3`` of ``|rhs| + |C lambda|``; a contact that separates over several steps while it still
+    overlaps counts in each of them. Static resting contacts (a box at rest, a rolling ball, a sliding box) stayed
+    within these margins in tests. A loaded contact whose gap stays a few micrometres above zero is counted as
+    closing in every such step, because the closing margin (about 1 um for one step of free fall at ``dt=0.01``) is
+    smaller than that gap: a capsule that slides and spins on the ground, with one end rocked off the ground by the
+    friction torque, was counted in 4 to 7 consecutive steps with an unchanged contact set. The count is a per-step
+    test without memory of the previous step's active set. Friction stick-slip changes, joint limits and contacts that
+    the collision pipeline reports only from the next step are not counted.
+    Written by the forward with :attr:`DifferentiableOptions.contact_event_diagnostics`, else zero; sets
+    :attr:`CONTACT_EVENT`."""
 
 
 class DifferentiableStep:
@@ -526,8 +1156,17 @@ class DifferentiableStep:
 
     # Set from DifferentiableOptions in __init__; the class default keeps friction coefficients constant.
     friction_gradients = False
+    restitution_gradients = False
+    # Rebound-target adjoints kept aside for deferred restitution scatters, by row-buffer shape.
+    _rebound_grad_snapshots = None
     # The current step's coefficient scatters, run after its world-adjoint check; None while no world can be rejected.
     _deferred_mu_scatter = None
+
+    # Class default: test stubs built without __init__ keep the minimum-norm split.
+    redundant_split = "min_norm"
+    implicit_null_projection = False
+    _null_projection_scratch = None
+    _split_scratch = None
 
     def __init__(self, solver: SolverSteel, options: DifferentiableOptions | None = None):
         options = DifferentiableOptions() if options is None else options
@@ -658,14 +1297,21 @@ class DifferentiableStep:
         self.body_dof_chain = wp.array(chain, dtype=wp.int32, device=device)
         self.body_inertia_terms = wp.zeros((1, 12), dtype=wp.float32, device=device)
         self.pgs_adjoint = options.pgs_adjoint
-        if self.pgs_adjoint in ("implicit", "barrier"):
-            self._validate_implicit(solver._drive_mode == "rows")
         self.pgs_truncate = options.truncated_sweeps
         self.implicit_regularization = options.implicit_regularization
         self.implicit_refinement = options.implicit_refinement
+        self.redundant_split = options.redundant_split
+        # redundant_split="path": the first sweeps whose derivative sets the split (taped), else 0.
+        self.path_sweeps = min(options.path_sweeps, solver._iterations) if options.redundant_split == "path" else 0
+        self.implicit_null_projection = options.implicit_null_projection
         self.implicit_slide_tolerance = 1.0e-3
         self._implicit_scratch = None
         self._mf_implicit_scratch = None
+        # Per world: the largest velocity energy of an undetermined direction (``IMPLICIT_UNDETERMINED``).
+        self._implicit_undetermined = None
+        self._implicit_error_scratch = None
+        # The previous mirrored step's final impulses, which seed the next one under contact_warmstart.
+        self._ws_prev_impulses = None
         self._shared_Y = {}
         self.retain_y_per_step = options.retain_y_per_step
         self._shared_row_grad_pools = {}
@@ -674,7 +1320,12 @@ class DifferentiableStep:
         self._solve_adjoint_scratch = {}
         self._barrier_scratch = None
         self._guard_scratch = None
+        # Second further sweep of the truncation estimate: impulses, impulse change, per-world residual.
+        self._truncation_scratch = None
         self._velocity_limit_scratch = None
+        # C lambda of the contact-event check, and whether this step's forward wrote the check.
+        self._contact_event_scratch = None
+        self._contact_events_written = False
         self._patch_history_kept = None
         self._ellipsoid_scratch = None
         # The step whose patches the solver's carried history holds, so the next step can chain to its buffers.
@@ -704,24 +1355,61 @@ class DifferentiableStep:
         # Cumulative [dropped_rank_sum, incompatible_rhs_worlds] for compact QR solves.
         self.implicit_rank_deficient = wp.zeros(2, dtype=wp.int32, device=device)
         self.world_diagnostics = options.world_diagnostics
+        self.contact_event_diagnostics = options.contact_event_diagnostics
         self.contact_geometry_derivatives = options.contact_geometry_derivatives and _model_supports_contact_geometry(
             model
         )
         self.zero_nonfinite_adjoints = options.zero_nonfinite_adjoints
-        self.friction_gradients = options.friction_gradients
+        self.patch_face_edge = options.patch_location_derivative in ("face_edge", "overlap")
+        self.patch_overlap = options.patch_location_derivative == "overlap"
+        self.friction_gradients = _resolve_friction_gradients(solver, options)
+        self.restitution_gradients = options.restitution_gradients
+        self.parameters, gaps = parameter_gradient_paths(
+            solver, options, self.contact_geometry_derivatives, self.friction_gradients
+        )
+        self._parameter_gaps = gaps
+        self._parameter_options = options
+        self.unchecked_parameters = ()
+        # Names already reported by a warning; a later model change can add new ones.
+        self._parameter_warned = set()
+        self._parameter_warning_pending = False
+        self.refresh_parameter_check()
+        self._rebound_grad_snapshots = {}
+        self._joint_friction_zero_warned = False
         self.production_forward = options.forward == "production"
-        # The production forward gathers the default step's final impulses and differentiates no sweep.
-        self.stored_sweeps = 0 if self.production_forward else solver._iterations
+        # The production forward gathers the default step's final impulses and differentiates no sweep, except with
+        # the unrolled adjoint, which replays the default step's sweeps from its starting impulses.
+        self.production_sweeps = self.production_forward and self.pgs_adjoint == "unrolled"
+        self.stored_sweeps = solver._iterations if self.production_sweeps or not self.production_forward else 0
+        if self.redundant_split == "path" and self.production_forward:
+            # The replayed first sweeps' iterates 0..path_sweeps, then the gathered final impulses.
+            self.stored_sweeps = self.path_sweeps + 1
+        # The default step's warm-start impulses at its first sweep, kept for the replay, each contact's index in
+        # the previous contact set it was seeded from, and the seed's scale.
+        self._start_impulses = None
+        self._carry_source = None
+        self._carry_scale = None
+        # The buffers of the last taped step with contacts, whose final impulses seed the next step's warm start,
+        # and the ones the current step chains to.
+        self._carry_buffers = None
+        self._carry_previous = None
         self.forward_residual_tolerance = options.forward_residual_tolerance
         self.forward_residual_policy = options.forward_residual_policy
         self.forward_refine_sweeps = options.forward_refine_sweeps
+        self.adjoint_truncation_tolerance = options.adjoint_truncation_tolerance
+        self.adjoint_truncation_estimate = options.adjoint_truncation_estimate
+        self.contact_bias_smoothing = float(options.contact_bias_smoothing)
         self.zero_unconverged = self.production_forward and options.forward_residual_policy != "flag"
         self._matrix_free_implicit = self.pgs_adjoint == "implicit"
+        # The dense C carries a taped adjoint where sweeps are differentiated: not under the implicit adjoint, except
+        # for the first sweeps of redundant_split="path".
+        self._dense_C_adjoint = not self._matrix_free_implicit or self.path_sweeps > 0
         has_vlim = solver._enable_joint_velocity_limits or (
             solver._has_free_rigid_bodies and solver._has_rigid_body_velocity_limits
         )
         self._skip_dense_C = (
             self._matrix_free_implicit
+            and not self._dense_C_adjoint
             and self.production_forward
             and self.forward_residual_policy != "refine"
             and len(solver._size_groups) <= 2
@@ -743,6 +1431,9 @@ class DifferentiableStep:
             total += self._mimics_per_world
         if solver._enable_joint_limits:
             total += self._limit_rows_per_world
+        if solver._joint_friction_warp_kernels:
+            # At most one joint-friction row per DOF.
+            total += self._dofs_per_world
         if solver._enable_joint_velocity_limits:
             total += 2 * self._dofs_per_world
         if solver._has_free_rigid_bodies and solver._has_rigid_body_velocity_limits:
@@ -790,7 +1481,10 @@ class DifferentiableStep:
         contacts: Contacts | None,
         dt: float,
         observables: SolverBase.Observables | None = None,
+        last_substep: bool | None = None,
     ):
+        """Record one step. ``last_substep`` selects one substep of the production forward, as in
+        :meth:`SolverSteel._default_step`; ``None`` runs the solver's full substep loop."""
         solver = self.solver
         model = solver.model
         device = model.device
@@ -802,31 +1496,58 @@ class DifferentiableStep:
             raise ValueError("differentiable=True requires distinct input and output states")
         if control is None:
             control = model.control(clone_variables=False)
+        if self._parameter_warning_pending and wp._src.context.runtime.tape is not None:
+            self._parameter_warning_pending = False
+            self._parameter_warned.update(name for name, _ in self.unchecked_parameters)
+            warnings.warn(unchecked_gradient_message(self.unchecked_parameters), NewtonWarning, stacklevel=3)
         if self.production_forward:
             if wp._src.context.runtime.tape is None:
                 # An untaped step breaks the anchor-history chain: the next taped step treats the history as constant.
                 self._patch_history_buffers = None
+                # So does it break the warm-start chain.
+                self._carry_buffers = None
                 previous = getattr(state_out, "_steel_differentiable_buffers", None)
                 if previous is not None and previous.owner is self:
                     # The output's buffers now describe an overwritten step.
                     previous.written = False
-                return solver._default_step(state_in, state_out, control, contacts, dt, observables)
+                return solver._default_step(state_in, state_out, control, contacts, dt, observables, last_substep)
             with _untaped():
                 if solver._friction_anchors_enabled:
                     # The default step stores this step's patches as the history; the linearization needs the one
                     # it built from.
                     self._keep_patch_history()
-                solver._default_step(state_in, state_out, control, contacts, dt, None)
+                keep_start = (self.production_sweeps or self.redundant_split == "path") and solver._contact_warmstart
+                if keep_start:
+                    previous = getattr(state_in, "_steel_differentiable_buffers", None)
+                    chained = previous is not None and previous is self._carry_buffers and contacts is not None
+                    self._carry_previous = previous if chained else None
+                    self._carry_buffers = None
+                    self._ensure_start_impulses(contacts)
+                    solver._pgs_start_hook = lambda: self._keep_start_impulses(contacts, dt)
+                try:
+                    solver._default_step(state_in, state_out, control, contacts, dt, None, last_substep)
+                finally:
+                    if keep_start:
+                        solver._pgs_start_hook = None
                 b = self.buffers(state_out)
                 b.keep_forward(state_out)
                 if self.world_diagnostics:
                     diagnostics = b.diagnostics()
-                    for array in (diagnostics.flags, diagnostics.forward_residual, diagnostics.forward_mismatch):
+                    for array in (
+                        diagnostics.flags,
+                        diagnostics.forward_residual,
+                        diagnostics.forward_mismatch,
+                        diagnostics.adjoint_truncation,
+                    ):
                         array.zero_()
                 else:
                     b.layout_flags().zero_()
         # Deferred: the solver module imports this one.
-        from .solver_steel import _flag_disabled_tree_joints, _get_cholesky_kernel  # noqa: PLC0415
+        from .solver_steel import (  # noqa: PLC0415
+            _estimate_cholesky_shared_memory,
+            _flag_disabled_tree_joints,
+            _get_cholesky_kernel,
+        )
 
         # Bodies outside every articulation keep their prescribed, stop-gradient state.
         unarticulated = solver._unarticulated_bodies
@@ -847,6 +1568,8 @@ class DifferentiableStep:
                     diagnostics.adjoint_in,
                     diagnostics.flags,
                     diagnostics.implicit_error,
+                    diagnostics.implicit_force_error,
+                    diagnostics.implicit_gmres_residual,
                     diagnostics.barrier_residual,
                     diagnostics.band_rows,
                     diagnostics.band_dropped,
@@ -861,11 +1584,23 @@ class DifferentiableStep:
             diagnostics = b.diagnostics()
             for array in (
                 diagnostics.implicit_error,
+                diagnostics.implicit_force_error,
+                diagnostics.implicit_gmres_residual,
                 diagnostics.barrier_residual,
                 diagnostics.band_rows,
                 diagnostics.band_dropped,
             ):
                 array.zero_()
+            if self.contact_geometry_derivatives:
+                # The contact rows set it again for this step.
+                wp.launch(
+                    _clear_world_flag,
+                    dim=diagnostics.flags.shape[0],
+                    inputs=[int(_CONTACT_GEOMETRY_HELD)],
+                    outputs=[diagnostics.flags],
+                    device=device,
+                    record_tape=False,
+                )
             self._record_deferred_mu_scatter()
             self._record_world_adjoint(b, state_in, state_out, control, leaving=True)
         # The wrench recursion accumulates into body_ft_s; buffers are reused when a state is stepped into again.
@@ -894,6 +1629,8 @@ class DifferentiableStep:
             device=device,
             record_tape=False,
         )
+        # The default step's check: invalid joint friction (written without a notification) flags the world.
+        solver._flag_invalid_joint_friction(record_tape=False)
         # The default scales each articulation's velocity into its joint velocity limits before the dynamics;
         # the joint torques and the integration keep the input velocity.
         stage_qd = state_in.joint_qd
@@ -932,6 +1669,14 @@ class DifferentiableStep:
                 device=device,
             )
             stage_qd = b.qd_prescaled
+        # The solver's COM frames are built once, off the tape; rebuild them here so body_com gets the pose adjoint.
+        wp.launch(
+            _taped_compute_com_transforms,
+            dim=model.body_count,
+            inputs=[model.body_com],
+            outputs=[b.body_X_com],
+            device=device,
+        )
         wp.launch(
             _eval_fk_poses,
             dim=model.articulation_count,
@@ -945,7 +1690,7 @@ class DifferentiableStep:
                 state_in.joint_q,
                 model.joint_X_p,
                 model.joint_X_c,
-                solver._body_X_com,
+                b.body_X_com,
                 model.joint_axis,
                 model.joint_dof_dim,
                 model.body_com,
@@ -1030,6 +1775,11 @@ class DifferentiableStep:
             outputs=[b.body_ft_s, b.body_fnet_s],
             device=device,
         )
+        stiffness, damping, armature = self._stage_joint_parameters(b)
+        # The solver's rest-coordinate copy is filled off the tape; the model array carries the gradient.
+        rest_q = solver._passive_spring_rest_q
+        if model.joint_rest_q is not None and model.joint_coord_count:
+            rest_q = model.joint_rest_q
         tau_inputs = [
             self.dof_joint,
             model.joint_type,
@@ -1039,9 +1789,9 @@ class DifferentiableStep:
             control.joint_f,
             state_in.joint_q,
             stage_qd,
-            solver._passive_spring_stiffness,
-            solver._passive_spring_rest_q,
-            solver._passive_joint_damping,
+            stiffness,
+            rest_q,
+            damping,
             b.joint_S_s,
             b.body_fnet_s,
         ]
@@ -1070,7 +1820,7 @@ class DifferentiableStep:
                 control.joint_target_q,
                 control.joint_target_qd,
                 model.joint_effort_limit,
-                solver._passive_joint_damping,
+                damping,
                 b.tau_rigid,
                 dt,
                 solver._drive_stiffness_theta,
@@ -1109,12 +1859,21 @@ class DifferentiableStep:
                 record_tape=False,
             )
             self._record_crba_adjoint(b, size, n_arts)
-            if self._tiled_cholesky and self._parallel_cholesky_adjoint and wp.get_device(device).is_cuda:
+            factor_device = wp.get_device(device)
+            if (
+                self._tiled_cholesky
+                and self._parallel_cholesky_adjoint
+                and factor_device.is_cuda
+                # Articulations whose factor does not fit in one block's shared memory (about 90 DOFs on 100 KB)
+                # take the serial factorization below, as the default step's execution plan does.
+                and _estimate_cholesky_shared_memory(size)
+                <= int(getattr(factor_device, "max_shared_memory_per_block", 0))
+            ):
                 # One block per articulation factors in shared memory; the adjoint is recorded below.
                 wp.launch_tiled(
                     _get_cholesky_kernel(size, wp.get_device(device).arch, solver._tile_threads),
                     dim=[n_arts],
-                    inputs=[b.H[size], solver._R_by_size[size], solver._group_to_art[size], self.mass_update_mask],
+                    inputs=[b.H[size], armature[size], solver._group_to_art[size], self.mass_update_mask],
                     outputs=[b.L[size]],
                     block_dim=solver._tile_threads,
                     device=device,
@@ -1124,13 +1883,13 @@ class DifferentiableStep:
                 wp.launch(
                     _factor_dense,
                     dim=n_arts,
-                    inputs=[b.H[size], solver._R_by_size[size], size, b.factor_tmp[size]],
+                    inputs=[b.H[size], armature[size], size, b.factor_tmp[size]],
                     outputs=[b.L[size]],
                     device=device,
                     record_tape=not self._parallel_cholesky_adjoint,
                 )
             if self._parallel_cholesky_adjoint:
-                self._record_cholesky_adjoint(b.H[size], b.L[size], b.factor_tmp[size], size, n_arts)
+                self._record_cholesky_adjoint(b.H[size], b.L[size], b.factor_tmp[size], size, n_arts, armature[size])
             # One block per articulation stages its factor in shared memory for the serial substitutions.
             small = device.is_cuda and 16 <= size <= 48
             layout = [solver._group_to_art[size], solver._articulation_dof_start, size]
@@ -1195,6 +1954,7 @@ class DifferentiableStep:
                 device=device,
             )
             v_out = b.v_gyro
+        self._contact_events_written = False
         if contacts is not None or self._non_contact_max_rows() > 0:
             v_out = self._solve_dense_rows(b, state_in, control, contacts, v_out, dt)
         wp.launch(
@@ -1255,6 +2015,8 @@ class DifferentiableStep:
         self.finish_friction_patches(b, state_out, contacts, dt)
         if self.world_diagnostics:
             diagnostics = b.diagnostics()
+            if not self._contact_events_written:
+                diagnostics.contact_events.zero_()
             wp.launch(
                 _flag_nonfinite_worlds,
                 dim=diagnostics.flags.shape[0],
@@ -1265,9 +2027,13 @@ class DifferentiableStep:
                     model.joint_qd_start,
                     state_out.joint_q,
                     state_out.joint_qd,
-                    int(_FORWARD_UNCONVERGED | _FORWARD_LAYOUT | _VELOCITY_LIMIT_HISTORY)
-                    if self.production_forward
-                    else 0,
+                    (
+                        int(_FORWARD_UNCONVERGED | _FORWARD_LAYOUT | _VELOCITY_LIMIT_HISTORY | _ADJOINT_TRUNCATED)
+                        if self.production_forward
+                        else 0
+                    )
+                    | (int(_CONTACT_GEOMETRY_HELD) if self.contact_geometry_derivatives else 0)
+                    | (int(_CONTACT_EVENT) if self._contact_events_written else 0),
                 ],
                 outputs=[diagnostics.adjoint_out, diagnostics.adjoint_in, diagnostics.flags],
                 device=device,
@@ -1284,7 +2050,8 @@ class DifferentiableStep:
         return bits
 
     def _record_deferred_mu_scatter(self) -> None:
-        """Record where this step's ``shape_material_mu`` scatter runs when worlds can be rejected.
+        """Record where this step's ``shape_material_mu``, ``shape_material_restitution`` and ``joint_friction``
+        scatters run when worlds can be rejected.
 
         Recorded just before the leaving world-adjoint check, the scatter runs right after it in the backward, once the
         check has flagged the step's rejected worlds; the scatter then skips their contacts. A shape shared by several
@@ -1292,7 +2059,14 @@ class DifferentiableStep:
         """
         self._deferred_mu_scatter = None
         tape = wp._src.context.runtime.tape
-        if not self.friction_gradients or tape is None or not self._rejected_world_flags():
+        model = self.solver.model
+        joint_friction = model.joint_friction if self.solver._joint_friction_warp_kernels else None
+        if joint_friction is not None and joint_friction.grad is None:
+            joint_friction = None
+        coefficients_differentiated = (
+            self.friction_gradients or self.restitution_gradients or joint_friction is not None
+        )
+        if not coefficients_differentiated or tape is None or not self._rejected_world_flags():
             return
         launches = []
         self._deferred_mu_scatter = launches
@@ -1301,7 +2075,76 @@ class DifferentiableStep:
             for launch in launches:
                 launch()
 
-        tape.record_func(scatter, [self.solver.model.shape_material_mu])
+        arrays = [
+            array
+            for array, enabled in (
+                (model.shape_material_mu, self.friction_gradients),
+                (model.shape_material_restitution, self.restitution_gradients),
+                (joint_friction, True),
+            )
+            if enabled and array is not None
+        ]
+        tape.record_func(scatter, arrays)
+
+    def _record_restitution_scatter(self, b: _StepBuffers, c: _ContactBuffers, route: _ContactRoute) -> None:
+        """Record the scatter of the contacts' rebound-target adjoints to ``model.shape_material_restitution.grad``.
+
+        Recorded just after _dense_contact_rows, it runs in the backward between the adjoint of the restitution RHS,
+        which writes ``row_rebound_velocity.grad``, and the adjoint of _dense_contact_rows, which consumes and zeroes
+        it. When worlds can be rejected, it copies that adjoint aside and the scatter runs with the deferred ones.
+        """
+        solver = self.solver
+        model = solver.model
+        restitution = model.shape_material_restitution
+        if restitution is None or restitution.grad is None:
+            return
+        tape = wp._src.context.runtime.tape
+        device = model.device
+        deferred = self._deferred_mu_scatter
+        rebound_grad = c.row_rebound_velocity.grad
+        snapshot = None
+        flags = [None, 0]
+        if deferred is not None:
+            # The step's backward runs whole before the previous step's, so one snapshot per shape serves every step.
+            shape = c.row_rebound_velocity.shape
+            snapshot = self._rebound_grad_snapshots.get(shape)
+            if snapshot is None:
+                snapshot = wp.zeros(shape, dtype=wp.float32, device=device)
+                self._rebound_grad_snapshots[shape] = snapshot
+            flags = [b.diagnostics().flags, self._rejected_world_flags()]
+        inputs = [
+            c.count,
+            c.normal,
+            c.shape0,
+            c.shape1,
+            route.world,
+            route.slot,
+            route.path,
+            solver._shape_restitution,
+            solver._restitution_combine_id,
+            c.row_rebound_velocity,
+            rebound_grad if snapshot is None else snapshot,
+            *flags,
+        ]
+
+        def scatter():
+            wp.launch(
+                self._ordered(_scatter_contact_restitution_grad),
+                dim=c.capacity,
+                inputs=inputs,
+                outputs=[restitution.grad],
+                device=device,
+            )
+
+        if snapshot is None:
+            tape.record_func(scatter, [restitution])
+            return
+
+        def keep_rebound_grad():
+            wp.copy(snapshot, rebound_grad)
+
+        tape.record_func(keep_rebound_grad, [])
+        deferred.append(scatter)
 
     def _record_world_adjoint(
         self, b: _StepBuffers, state_in: State, state_out: State, control: Control, leaving: bool
@@ -1361,6 +2204,33 @@ class DifferentiableStep:
             )
 
         tape.record_func(backward, [])
+
+    def refresh_parameter_check(self, defer_raise: bool = False) -> str | None:
+        """Recompute :attr:`unchecked_parameters` from the restitution coefficients the forward reads.
+
+        Called at construction and by ``notify_model_changed`` with ``SHAPE_PROPERTIES``. ``parameter_check="raise"``
+        raises ``ValueError``; with ``defer_raise`` it returns the message instead, and ``notify_model_changed``
+        raises it after it applied every other update of the call. Both ``"raise"`` and ``"warn"`` warn at the next
+        taped step when an array is reported that no earlier warning named.
+        """
+        options = self._parameter_options
+        if options.parameter_check == "off":
+            return None
+        restitution_fires = True
+        if options.checked_parameters is None and "shape_material_restitution" in self._parameter_gaps:
+            restitution_fires = restitution_can_fire(self.solver)
+        self.unchecked_parameters = unchecked_gradient_arrays(
+            self.solver.model, options, self.parameters, self._parameter_gaps, restitution_fires
+        )
+        if any(name not in self._parameter_warned for name, _ in self.unchecked_parameters):
+            # A notification that raises below still leaves the new coefficients applied: warn at the next taped step.
+            self._parameter_warning_pending = True
+        if self.unchecked_parameters and options.parameter_check == "raise":
+            message = unchecked_gradient_message(self.unchecked_parameters)
+            if defer_raise:
+                return message
+            raise ValueError(message)
+        return None
 
     def validate_contacts(self, contacts: Contacts) -> None:
         """Raise for contact configurations the differentiable step does not reproduce yet."""
@@ -1438,10 +2308,11 @@ class DifferentiableStep:
         free_rows = int(solver._has_free_rigid_bodies)
         ordered = int(solver._ordered_rows)
         rows = c.rows
+        live_previous = _live_rows(c.prev_row_count, rows)
         for size in solver._size_groups:
             wp.launch(
                 implicit_mf.mf_zero_active_art_rows,
-                dim=(solver._n_arts_by_size[size], rows),
+                dim=(solver._n_arts_by_size[size], live_previous),
                 inputs=[c.prev_row_count, solver._group_to_art[size], solver._art_to_world, size],
                 outputs=[c.J[size]],
                 device=device,
@@ -1474,6 +2345,8 @@ class DifferentiableStep:
             self._reserve_mimic_rows(c, state_in.joint_q)
         if solver._enable_joint_limits:
             self._reserve_joint_limit_rows(c, state_in.joint_q, v_hat, dt)
+        if solver._joint_friction_warp_kernels:
+            self._reserve_joint_friction_rows(b, c, dt)
         if solver._enable_joint_velocity_limits:
             self._reserve_velocity_limit_rows(c, v_hat)
         patches = solver._friction_anchors_enabled and has_contacts
@@ -1627,9 +2500,12 @@ class DifferentiableStep:
                 outputs=[c.phi],
                 device=device,
             )
+        if patches:
+            self._patch_pressure_partners(c, contacts)
         self._contact_rows(b, c, contacts, c.forward_route, patches)
         if patches:
             self._link_patch_rows(c, contacts)
+            self._record_patch_share_adjoint(b, c)
         if solver._contact_torsion_enabled and has_contacts:
             if self.production_forward:
                 self._gather_torsion_rows(b, c)
@@ -1651,10 +2527,11 @@ class DifferentiableStep:
         rows = c.rows
 
         def hinv_jt():
+            live = _live_rows(all_rows, rows)
             for size in solver._size_groups:
                 wp.launch(
                     rows_adjoint.hinv_jt_kernel(rows_adjoint.solve_capacity(size)),
-                    dim=(solver._n_arts_by_size[size], rows),
+                    dim=(solver._n_arts_by_size[size], live),
                     inputs=[b.L[size], c.J[size], solver._group_to_art[size], solver._art_to_world, all_rows, size],
                     outputs=[c.Y[size]],
                     device=device,
@@ -1664,6 +2541,7 @@ class DifferentiableStep:
         hinv_jt()
         for size in solver._size_groups:
             self._record_hinv_jt_adjoint(b.L[size], c.J[size], c.Y[size], all_rows, size)
+        live = _live_rows(all_rows, rows)
         last = len(solver._size_groups) - 1
         for group, size in enumerate(solver._size_groups):
             n_arts = solver._n_arts_by_size[size]
@@ -1673,7 +2551,7 @@ class DifferentiableStep:
                 diag_out = c.diag if group == last else c.diag_chain[group]
                 wp.launch(
                     implicit_mf.delassus_diag_ordered,
-                    dim=(solver._world_count, rows),
+                    dim=(solver._world_count, live),
                     inputs=[c.J[size], c.Y[size], world_group_start, world_groups, all_rows, size, diag_in],
                     outputs=[diag_out],
                     device=device,
@@ -1697,7 +2575,7 @@ class DifferentiableStep:
                     device=device,
                     record_tape=False,
                 )
-                if self._matrix_free_implicit:
+                if not self._dense_C_adjoint:
                     self._record_delassus_diag_adjoint(c.J[size], c.Y[size], all_rows, size, diag_in, diag_out)
                 else:
                     self._record_delassus_adjoint(c.J[size], c.Y[size], all_rows, size, C_in, diag_in, C_out, diag_out)
@@ -1717,14 +2595,14 @@ class DifferentiableStep:
                 ],
                 outputs=[c.C, c.diag],
                 device=device,
-                record_tape=not self._matrix_free_implicit,
+                record_tape=self._dense_C_adjoint,
             )
-            if self._matrix_free_implicit:
+            if not self._dense_C_adjoint:
                 self._record_delassus_diag_adjoint(c.J[size], c.Y[size], all_rows, size, None, c.diag)
         if self._matrix_free_implicit:
             wp.launch(
                 implicit_mf.copy_row_array,
-                dim=(solver._world_count, rows),
+                dim=(solver._world_count, live),
                 inputs=[all_rows, c.diag],
                 outputs=[c.diag_raw],
                 device=device,
@@ -1765,10 +2643,12 @@ class DifferentiableStep:
                 c.row_type,
                 c.target_velocity,
                 solver._baumgarte,
+                _contact_beta(solver),
                 solver._friction_anchor_beta,
                 solver._contact_speculative_scale,
                 solver._contact_w,
                 dt,
+                self.contact_bias_smoothing,
             ],
             outputs=[c.rhs_bias, c.row_w],
             device=device,
@@ -1790,7 +2670,7 @@ class DifferentiableStep:
             rhs_out = c.rhs if group == last else c.rhs_chain[group]
             wp.launch(
                 _rhs_accum_world_par_row,
-                dim=(solver._world_count, rows),
+                dim=(solver._world_count, live),
                 inputs=[
                     all_rows,
                     world_group_start,
@@ -1817,7 +2697,7 @@ class DifferentiableStep:
             inputs=[
                 all_rows,
                 c.phi,
-                solver._baumgarte,
+                _contact_beta(solver),
                 c.row_type,
                 c.row_rebound_velocity,
                 c.row_max_depenetration,
@@ -1833,18 +2713,32 @@ class DifferentiableStep:
         # Fixed-iteration PGS; iteration k reads impulses[k] and writes impulses[k + 1] once.
         if not self.production_forward:
             c.impulses[0].zero_()
+            if solver._contact_warmstart and has_contacts:
+                self._gather_mirrored_warmstart(c, contacts, dt)
         friction_start = solver._friction_start_iteration(solver._iterations)
         torsion = solver._contact_torsion_enabled
         velocity_limits = solver._enable_joint_velocity_limits or solver._has_rigid_body_velocity_limits
+        joint_friction = bool(solver._joint_friction_warp_kernels)
         iterations = solver._iterations
         is_cuda = wp.get_device(device).is_cuda
-        if self.pgs_adjoint in ("implicit", "barrier"):
-            self._validate_implicit(drives)
         if self.production_forward:
             self._gather_forward_impulses(b, c, contacts, v_hat, rhs, dt)
+            if self.contact_event_diagnostics:
+                self._flag_contact_events(b, c, rhs, dt)
             if self.world_diagnostics:
                 self._check_forward_residual(b, c, rhs, row_w)
-            iterations = 0
+            if self.production_sweeps:
+                # Replay the default step's sweeps from its starting impulses: zero, or the warm start it carried
+                # from the previous taped step's final impulses. The sweeps overwrite the gathered final impulses.
+                self._gather_start_impulses(b, c, contacts)
+                self._carry_buffers = b if contacts is not None and solver._contact_warmstart else None
+            elif self.redundant_split == "path":
+                # Replay and tape the default step's first sweeps from its starting impulses (the warm start held
+                # constant) into iterates 1..path_sweeps; the gathered final impulses stay in the last iterate.
+                self._gather_start_impulses(b, c, contacts)
+                iterations = self.path_sweeps
+            else:
+                iterations = 0
             first_taped = 0
         elif self.pgs_adjoint == "unrolled":
             first_taped = 0
@@ -1855,10 +2749,11 @@ class DifferentiableStep:
         else:
             raise ValueError(f"unknown pgs_adjoint {self.pgs_adjoint!r}")
         for k in range(iterations):
-            record = k >= first_taped
+            record = k >= first_taped or k < self.path_sweeps
             # A sweep is the contact and limit rows, then the torsion rows, then the velocity-limit rows,
             # each pass writing the next one's input.
-            torsion_out = c.velocity_limit_input[k] if velocity_limits else c.impulses[k + 1]
+            friction_out = c.velocity_limit_input[k] if velocity_limits else c.impulses[k + 1]
+            torsion_out = c.joint_friction_input[k] if joint_friction else friction_out
             sweep_out = c.torsion_input[k] if torsion else torsion_out
             tiled = self._tiled_sweeps and not record and is_cuda
             wp.launch(
@@ -1918,6 +2813,24 @@ class DifferentiableStep:
                     device=device,
                     record_tape=record,
                 )
+            if joint_friction:
+                wp.launch(
+                    _dense_joint_friction_sweep,
+                    dim=solver._world_count,
+                    inputs=[
+                        c.row_count,
+                        c.row_type,
+                        c.row_mu,
+                        c.diag,
+                        c.C,
+                        rhs,
+                        solver._relaxation,
+                        c.joint_friction_input[k],
+                    ],
+                    outputs=[c.joint_friction_residuals[k], friction_out],
+                    device=device,
+                    record_tape=record,
+                )
             if velocity_limits:
                 wp.launch(
                     _dense_velocity_limit_sweep,
@@ -1927,6 +2840,8 @@ class DifferentiableStep:
                     device=device,
                     record_tape=record,
                 )
+        if self.contact_event_diagnostics and not self.production_forward:
+            self._flag_contact_events(b, c, rhs, dt)
         if all_rows is not c.row_count:
             # Band rows carry no forward impulse.
             wp.launch(
@@ -1965,6 +2880,8 @@ class DifferentiableStep:
             if use_custom_adj:
                 self._record_apply_impulses_adjoint(c.Y[size], c.impulses[-1], all_rows, size, v_hat, c.v_out)
         wp.copy(c.prev_row_count, all_rows)
+        if not self.production_forward and solver._contact_warmstart:
+            self._snapshot_mirrored_warmstart(c, contacts, dt)
         pool = c.shared_row_grad_pool
         tape = wp._src.context.runtime.tape
         if pool is not None and tape is not None:
@@ -1977,6 +2894,124 @@ class DifferentiableStep:
 
             tape.record_func(_prepare_row_backward, [])
         return c.v_out
+
+    def _gather_mirrored_warmstart(self, c: _ContactBuffers, contacts: Contacts, dt: float) -> None:
+        """Seed the mirrored sweeps' first iterate from the previous step's final impulses, on the tape.
+
+        The previous step's impulses are read from its own stored iterate, so an unrolled or truncated backward carries
+        the warm start's adjoint into the previous step's solve. The contact matching is stop-gradient.
+        """
+        solver = self.solver
+        if contacts.rigid_contact_match_index is None:
+            # SolverSteel.step checks this first; a direct call must not pass null match arrays to the kernel.
+            solver._check_warmstart_contacts(contacts)
+        previous = self._ws_prev_impulses
+        if previous is None or previous.shape != c.impulses[0].shape:
+            # No taped history: the solver's own copy holds the same values, with a constant warm start.
+            previous = solver._ws_prev_impulses
+        # The backward replays this kernel to differentiate it, after later steps have overwritten the collision
+        # pipeline's matches and the solver's warm-start history. Each step keeps its own copy of those
+        # stop-gradient inputs, so the replay sees the matching of this step (as the production sweeps' carry
+        # sources do).
+        sources = (
+            contacts.rigid_contact_match_index,
+            contacts.rigid_contact_match_generation,
+            solver._ws_prev_dense_slot,
+            solver._ws_prev_row_type,
+            solver._ws_prev_row_parent,
+            solver._ws_prev_contact_normal,
+            solver._ws_history_dt,
+            contacts.contact_generation,
+            solver._ws_history_generation,
+            solver._ws_history_stream,
+        )
+        kept = getattr(c, "warmstart_inputs", None)
+        if kept is None or any(k.shape != a.shape or k.dtype != a.dtype for k, a in zip(kept, sources, strict=True)):
+            kept = tuple(wp.empty(a.shape, dtype=a.dtype, device=a.device, requires_grad=False) for a in sources)
+            c.warmstart_inputs = kept
+        for target, source in zip(kept, sources, strict=True):
+            wp.copy(target, source)
+        (
+            match_index,
+            match_generation,
+            prev_slot,
+            prev_row_type,
+            prev_row_parent,
+            prev_normal,
+            history_dt,
+            contact_generation,
+            history_generation,
+            history_stream,
+        ) = kept
+        wp.launch(
+            _mirrored_warmstart_gather,
+            dim=c.capacity,
+            inputs=[
+                c.count,
+                c.path,
+                c.slot,
+                c.world,
+                match_index,
+                match_generation,
+                prev_slot,
+                prev_row_type,
+                prev_row_parent,
+                c.row_count,
+                c.row_type,
+                c.row_parent,
+                c.normal,
+                prev_normal,
+                c.row_mu,
+                solver._contact_warmstart_decay,
+                float(dt),
+                history_dt,
+                contact_generation,
+                solver._contact_stream(contacts),
+                history_generation,
+                history_stream,
+                int(prev_row_type.shape[1]),
+                previous,
+            ],
+            outputs=[c.impulses[0]],
+            device=solver.model.device,
+        )
+
+    def _snapshot_mirrored_warmstart(self, c: _ContactBuffers, contacts: Contacts | None, dt: float) -> None:
+        """Record the step's contact rows, final impulses and contact set for the next step's warm start."""
+        solver = self.solver
+        device = solver.model.device
+        has_contacts = contacts is not None
+        rows = min(c.max_rows, solver._ws_prev_row_type.shape[1])
+        if has_contacts:
+            wp.launch(
+                _snapshot_mirrored_warmstart_contacts,
+                dim=min(c.capacity, solver._ws_prev_dense_slot.shape[0]),
+                inputs=[c.count, c.path, c.slot, c.normal],
+                outputs=[solver._ws_prev_dense_slot, solver._ws_prev_contact_normal],
+                device=device,
+                record_tape=False,
+            )
+        wp.launch(
+            snapshot_row_warmstart,
+            dim=(solver._world_count, rows),
+            inputs=[c.impulses[-1], c.row_type, c.row_parent, int(has_contacts)],
+            outputs=[solver._ws_prev_impulses, solver._ws_prev_row_type, solver._ws_prev_row_parent],
+            device=device,
+            record_tape=False,
+        )
+        wp.launch(
+            snapshot_step_warmstart,
+            dim=1,
+            inputs=[
+                float(dt),
+                contacts.contact_generation if has_contacts else solver._ws_history_generation,
+                solver._contact_stream(contacts),
+            ],
+            outputs=[solver._ws_history_dt, solver._ws_history_generation, solver._ws_history_stream],
+            device=device,
+            record_tape=False,
+        )
+        self._ws_prev_impulses = c.impulses[-1] if has_contacts else None
 
     def _record_gather_joint_frames_adjoint(self, b: _StepBuffers) -> None:
         """Record the fixed-order adjoint of the joints' gathered parent poses and solve origins."""
@@ -2185,7 +3220,7 @@ class DifferentiableStep:
         def backward():
             wp.launch(
                 rows_adjoint.hinv_jt_adjoint_rows,
-                dim=(Y.shape[0], Y.shape[1]),
+                dim=(Y.shape[0], _live_rows(row_count, Y.shape[1])),
                 inputs=[L, Y, Y.grad, group_to_art, art_to_world, row_count, size],
                 outputs=[U, Wt, Z, J.grad],
                 device=device,
@@ -2283,7 +3318,10 @@ class DifferentiableStep:
                     patch_pb,
                     c.patch_local_a,
                     c.patch_local_b,
+                    c.patch_weight_a,
+                    c.patch_location_map,
                     c.patch_q0,
+                    c.patch_pressure,
                     J_group.grad,
                 ],
                 outputs=[
@@ -2315,9 +3353,10 @@ class DifferentiableStep:
         dof_start = solver._articulation_dof_start
 
         def backward():
+            live = _live_rows(row_count, J.shape[1])
             wp.launch(
                 rows_adjoint.rhs_adjoint_j,
-                dim=J.shape,
+                dim=(J.shape[0], live, J.shape[2]),
                 inputs=[group_to_art, art_to_world, dof_start, row_count, v_hat, size, rhs_out.grad],
                 outputs=[J.grad],
                 device=device,
@@ -2332,7 +3371,7 @@ class DifferentiableStep:
             if rhs_in is not None:
                 wp.launch(
                     rows_adjoint.pass_through_adjoint,
-                    dim=rhs_out.shape,
+                    dim=(rhs_out.shape[0], live),
                     inputs=[row_count, rhs_out.grad],
                     outputs=[rhs_in.grad],
                     device=device,
@@ -2340,6 +3379,106 @@ class DifferentiableStep:
 
         arrays = [J, v_hat, rhs_out] if rhs_in is None else [J, v_hat, rhs_in, rhs_out]
         tape.record_func(backward, arrays)
+
+    def _implicit_error_delta(self, rows: int) -> wp.array:
+        """Zeroed per-row buffer for the next correction of the impulse adjoint (``world_diagnostics``)."""
+        solver = self.solver
+        device = solver.model.device
+        scratch = getattr(self, "_implicit_error_scratch", None)
+        if scratch is None or scratch["delta"].shape[1] != rows:
+            dofs = solver.model.joint_dof_count
+            scratch = {
+                "delta": wp.zeros((solver._world_count, rows), dtype=wp.float32, device=device),
+                "dof": [wp.zeros(dofs, dtype=wp.float32, device=device) for _ in range(3)],
+                "art": {
+                    size: wp.zeros((solver._n_arts_by_size[size], 4), dtype=wp.float32, device=device)
+                    for size in solver._size_groups
+                },
+                "world": wp.zeros((solver._world_count, 6), dtype=wp.float32, device=device),
+                # Undamped reference solve of the compact path (see ``_scatter_compact_delta``).
+                "ref_u": wp.zeros((solver._world_count, rows), dtype=wp.float32, device=device),
+                "ref_alpha": wp.zeros((solver._world_count, rows), dtype=wp.float32, device=device),
+                "ref_singular": wp.zeros(solver._world_count, dtype=wp.int32, device=device),
+                "ref_rank_def": wp.zeros(solver._world_count, dtype=wp.int32, device=device),
+            }
+            self._implicit_error_scratch = scratch
+        scratch["delta"].zero_()
+        return scratch["delta"]
+
+    def _implicit_error_to_step(
+        self,
+        b: _StepBuffers,
+        c: _ContactBuffers,
+        all_rows: wp.array,
+        J: dict,
+        Y: dict,
+        row_class: wp.array,
+        lam: wp.array,
+        u: wp.array,
+        delta: wp.array,
+        error: wp.array,
+        force_error: wp.array,
+        skip_world: wp.array | None = None,
+    ) -> None:
+        """Replace ``error`` with the relative error of the articulations' adjoints, not of the impulse adjoint.
+
+        ``u`` is the impulse adjoint and ``delta`` its next correction toward the undamped solve, both per row.
+        Where the contact part of an articulation's adjoint mostly cancels the rest, as on the fingers of a firm
+        grasp, a small relative error of ``u`` is a large relative error of the gradient that leaves the step.
+        ``error`` receives the relative change of the velocity adjoint and ``force_error`` that of the joint-force
+        adjoint: the larger of the world's ratio and the largest ratio of an articulation not held by its contacts.
+        Worlds with NaN ``error`` get NaN; worlds with ``skip_world`` set took another adjoint and are left as they
+        are. ``error`` is not used as a gate: on redundant rows its ``C``-norm can round to zero while ``delta`` is not
+        zero.
+        """
+        solver = self.solver
+        device = solver.model.device
+        worlds = solver._world_count
+        scratch = self._implicit_error_scratch
+        a, tmp, x = scratch["dof"]
+        world_norms = scratch["world"]
+        world_norms.zero_()
+        for size in solver._size_groups:
+            norms = scratch["art"][size]
+            wp.launch(
+                _implicit_error_art_norms,
+                dim=solver._n_arts_by_size[size],
+                inputs=[
+                    J[size],
+                    Y[size],
+                    b.L[size],
+                    solver._group_to_art[size],
+                    solver._art_to_world,
+                    solver._articulation_dof_start,
+                    all_rows,
+                    size,
+                    row_class,
+                    lam,
+                    u,
+                    delta,
+                    c.v_out.grad,
+                    a,
+                    tmp,
+                    x,
+                ],
+                outputs=[norms],
+                device=device,
+            )
+            world_group_start, world_groups = self.world_groups_by_size[size]
+            wp.launch(
+                _implicit_error_world_norms,
+                dim=worlds,
+                inputs=[world_group_start, world_groups, norms],
+                outputs=[world_norms],
+                device=device,
+            )
+        wp.launch(
+            _implicit_error_set,
+            dim=worlds,
+            inputs=[world_norms, skip_world],
+            outputs=[error, force_error],
+            device=device,
+        )
 
     def _record_apply_impulses_adjoint(self, Y, impulses, row_count, size, v_hat, v_out) -> None:
         """Record the atomic-free adjoint of one size group's v_out = v_hat + Y impulses."""
@@ -2362,7 +3501,7 @@ class DifferentiableStep:
             )
             wp.launch(
                 rows_adjoint.apply_impulses_adjoint_rows,
-                dim=impulses.shape,
+                dim=(impulses.shape[0], _live_rows(row_count, impulses.shape[1])),
                 inputs=[world_group_start, world_groups, group_to_art, dof_start, row_count, Y, v_out.grad, size],
                 outputs=[impulses.grad],
                 device=device,
@@ -2370,27 +3509,80 @@ class DifferentiableStep:
 
         tape.record_func(backward, [Y, impulses, v_hat, v_out])
 
-    def _record_cholesky_adjoint(self, H: wp.array, L: wp.array, tmp: wp.array, n: int, n_arts: int) -> None:
-        """Record the parallel Cholesky adjoint on the active tape."""
+    def _record_cholesky_adjoint(
+        self, H: wp.array, L: wp.array, tmp: wp.array, n: int, n_arts: int, R: wp.array | None = None
+    ) -> None:
+        """Record the parallel Cholesky adjoint of H + diag(R) on the active tape."""
         tape = wp._src.context.runtime.tape
         if tape is None:
             return
         device = self.solver.model.device
+        R_grad = None if R is None else R.grad
 
         def backward():
             wp.launch(cholesky_adjoint_phi, dim=(n_arts, n, n), inputs=[L, L.grad, n], outputs=[tmp], device=device)
             wp.launch(cholesky_adjoint_left, dim=(n_arts, n), inputs=[L, n], outputs=[tmp], device=device)
             wp.launch(cholesky_adjoint_right, dim=(n_arts, n), inputs=[L, n], outputs=[tmp], device=device)
+            if R_grad is not None:
+                # The armature adds to the diagonal, so its adjoint is the diagonal of the H adjoint.
+                wp.launch(_cholesky_adjoint_armature, dim=(n_arts, n), inputs=[tmp], outputs=[R_grad], device=device)
             wp.launch(
                 cholesky_adjoint_scatter, dim=(n_arts, n, n), inputs=[tmp], outputs=[H.grad, L.grad], device=device
             )
 
-        tape.record_func(backward, [H, L])
+        tape.record_func(backward, [H, L] if R is None else [H, R, L])
 
-    def _validate_implicit(self, drives: bool) -> None:
-        """Raise for forward laws the implicit adjoint does not linearize; rows that only appear at runtime poison their world."""
-        if drives:
-            raise NotImplementedError(f"pgs_adjoint={self.pgs_adjoint!r} requires no PhysX drive rows")
+    def _stage_joint_parameters(self, b: _StepBuffers) -> tuple[wp.array, wp.array, dict]:
+        """Copy the passive stiffness, the passive damping and the solve armature on the tape.
+
+        The solver keeps its own copies of these model parameters, which it fills off the tape. The step copies
+        them again on the tape, with the same arithmetic, so their adjoints reach the model arrays.
+        """
+        solver = self.solver
+        model = solver.model
+        device = model.device
+        dofs = model.joint_dof_count
+        stiffness = solver._passive_spring_stiffness
+        damping = solver._passive_joint_damping
+        armature = solver._R_by_size
+        if not dofs:
+            return stiffness, damping, armature
+        if model.joint_stiffness is not None:
+            stiffness = b.passive_stiffness
+            wp.launch(
+                _taped_mask_passive_spring_stiffness,
+                dofs,
+                inputs=[model.joint_stiffness, solver._passive_spring_dof_mask],
+                outputs=[stiffness],
+                device=device,
+            )
+        if model.joint_damping is not None:
+            damping = b.passive_damping
+            wp.launch(_copy_dof_parameter, dofs, inputs=[model.joint_damping], outputs=[damping], device=device)
+        if model.joint_armature is not None:
+            wp.launch(
+                _taped_compute_effective_joint_armature,
+                dofs,
+                inputs=[model.joint_armature, solver._actuator_armature, solver._kinematic_dof_mask],
+                outputs=[b.armature],
+                device=device,
+            )
+            armature = {}
+            for size in solver._size_groups:
+                armature[size] = b.R[size]
+                wp.launch(
+                    _taped_gather_group_armature,
+                    (solver._n_arts_by_size[size], size),
+                    inputs=[
+                        solver._group_to_art[size],
+                        solver._articulation_dof_start,
+                        solver._articulation_H_rows,
+                        b.armature,
+                    ],
+                    outputs=[b.R[size]],
+                    device=device,
+                )
+        return stiffness, damping, armature
 
     def _record_delassus_diag_adjoint(self, J, Y, row_count, size, diag_in, diag_out) -> None:
         """Record the atomic-free adjoint of diagonal-only Delassus diag = diag_in + diag(J Y^T)."""
@@ -2402,9 +3594,10 @@ class DifferentiableStep:
         group_to_art, art_to_world = solver._group_to_art[size], solver._art_to_world
 
         def backward():
+            live = _live_rows(row_count, J.shape[1])
             wp.launch(
                 implicit_mf.delassus_diag_adjoint_jy,
-                dim=J.shape,
+                dim=(J.shape[0], live, J.shape[2]),
                 inputs=[J, Y, group_to_art, art_to_world, row_count, size, diag_out.grad],
                 outputs=[J.grad, Y.grad],
                 device=device,
@@ -2412,7 +3605,7 @@ class DifferentiableStep:
             if diag_in is not None:
                 wp.launch(
                     implicit_mf.diag_chain_adjoint,
-                    dim=diag_out.shape,
+                    dim=(diag_out.shape[0], live),
                     inputs=[row_count, diag_out.grad],
                     outputs=[diag_in.grad],
                     device=device,
@@ -2494,6 +3687,91 @@ class DifferentiableStep:
         self._mf_implicit_scratch = scratch
         return scratch
 
+    def _compact_null_projection(self, all_rows, scratch, lam_bar, diag_raw, regularization, ref, compact_qr):
+        """Factor the undamped compact system and project ``lam_bar`` off its velocity-free null directions.
+
+        Returns the right side of the damped solve (``implicit_null_projection``). Reuses the diagnostics' undamped
+        factors when they were just computed (``ref``).
+        """
+        device = self.solver.model.device
+        worlds, rows = self.solver._world_count, scratch["rows"]
+        compact_m = scratch["compact_m"]
+        cached = self._null_projection_scratch
+        if cached is None or cached["rows"] != rows:
+            null_max = min(int(implicit_mf.NULL_MAX), compact_m)
+            cached = {
+                "rows": rows,
+                "lam_bar": wp.zeros((worlds, rows), dtype=wp.float32, device=device),
+                "alpha": wp.zeros((worlds, rows), dtype=wp.float32, device=device),
+                "u": wp.zeros((worlds, rows), dtype=wp.float32, device=device),
+                "singular": wp.zeros(worlds, dtype=wp.int32, device=device),
+                "rank_def": wp.zeros(worlds, dtype=wp.int32, device=device),
+                "q": wp.zeros((worlds, null_max, compact_m), dtype=wp.float32, device=device),
+            }
+            self._null_projection_scratch = cached
+        if ref is not None:
+            singular, rank_def = ref["ref_singular"], ref["ref_rank_def"]
+        else:
+            wp.launch(
+                _undamped_slide_alpha,
+                dim=(worlds, rows),
+                inputs=[all_rows, scratch["row_class"], scratch["alpha_buf"], diag_raw, regularization],
+                outputs=[cached["alpha"]],
+                device=device,
+            )
+            singular, rank_def = cached["singular"], cached["rank_def"]
+            compact_qr(0.0, 0, cached["alpha"], cached["u"], singular, rank_def, None)
+        wp.copy(cached["lam_bar"], lam_bar)
+        wp.launch(
+            implicit_mf.mf_compact_null_projection,
+            dim=worlds,
+            inputs=[
+                scratch["active_count"],
+                scratch["active_rows"],
+                scratch["unsupported_flag"],
+                singular,
+                rank_def,
+                scratch["M_small"],
+                scratch["row_scale_small"],
+                scratch["q_tau_small"],
+                scratch["C_small"],
+                lam_bar,
+            ],
+            outputs=[cached["lam_bar"], cached["q"]],
+            device=device,
+        )
+        return cached["lam_bar"]
+
+    def _ensure_split_scratch(self, rows: int, compact_m: int) -> dict:
+        """Scratch of the sweep-conserved split (``redundant_split="sweep"``, and its diagnostics)."""
+        cached = self._split_scratch
+        if cached is not None and cached["rows"] == rows:
+            return cached
+        device = self.solver.model.device
+        worlds = self.solver._world_count
+        k = int(split_mf.SPLIT_MAX)
+
+        def zeros(shape, dtype=wp.float32):
+            return wp.zeros(shape, dtype=dtype, device=device)
+
+        cached = {
+            "rows": rows,
+            "S": zeros((worlds, compact_m, compact_m)),
+            "g_list": zeros((worlds, compact_m), wp.int32),
+            "perm": zeros((worlds, compact_m), wp.int32),
+            "work": zeros((worlds, 2 * compact_m)),
+            "work2": zeros((worlds, compact_m)),
+            "count": zeros(worlds, wp.int32),
+            "state": zeros(worlds, wp.int32),
+            "z": zeros((worlds, k, compact_m)),
+            "y": zeros((worlds, k, compact_m)),
+            "a": zeros((worlds, compact_m)),
+            "C_bar": zeros((worlds, compact_m, compact_m)),
+            "anchor_dummy": zeros((1, 1)),
+        }
+        self._split_scratch = cached
+        return cached
+
     def _mf_matvec_C_add(
         self,
         c: _ContactBuffers,
@@ -2509,7 +3787,7 @@ class DifferentiableStep:
         Y = c.Y if Y is None else Y
         solver = self.solver
         device = solver.model.device
-        worlds, rows = solver._world_count, c.rows
+        worlds, live = solver._world_count, _live_rows(all_rows, c.rows)
         for size in solver._size_groups:
             n_arts = solver._n_arts_by_size[size]
             art_vec = scratch["art_vec"][size]
@@ -2532,7 +3810,7 @@ class DifferentiableStep:
             )
             wp.launch(
                 implicit_mf.mf_row_dot_art_add,
-                dim=(worlds, rows),
+                dim=(worlds, live),
                 inputs=[
                     J[size],
                     art_vec,
@@ -2563,12 +3841,22 @@ class DifferentiableStep:
         lam = c.impulses[-1]
         regularization, tolerance = self.implicit_regularization, self.implicit_slide_tolerance
         error = b.diagnostics().implicit_error if self.world_diagnostics else None
+        # The rescaled estimate needs the solve's last correction, which exists only with damping.
+        delta = self._implicit_error_delta(rows) if error is not None and regularization > 0.0 else None
+        force_error = b.diagnostics().implicit_force_error if delta is not None else None
         diag_flags = b.diagnostics().flags if self.world_diagnostics else None
+        gmres_residual = b.diagnostics().implicit_gmres_residual if self.world_diagnostics else None
+        undetermined_measure = getattr(self, "_implicit_undetermined", None)
+        if diag_flags is not None and (undetermined_measure is None or undetermined_measure.shape[0] != worlds):
+            # Allocated here, not in the backward, which may run under graph capture.
+            self._implicit_undetermined = wp.zeros(worlds, dtype=wp.float32, device=device)
         regularize = int(solver._regularization_enabled)
         torsion = int(solver._contact_torsion_enabled)
         patches = int(solver._friction_anchors_enabled)
         freeze_stuck = int(self.production_forward)
         compact_m = scratch["compact_m"]
+        # Drive rows: bias, velocity scale, impulse scale and maximum impulse of the force-drive update, or none.
+        drive_arrays = self._drive_row_arrays(c)
         # Coupled patches solve in their own basis: the solve reads rewritten copies of the rows (see implicit_mf).
         ellipsoid = solver._friction_patch_ellipsoid and b.contacts is not None
         if ellipsoid:
@@ -2578,6 +3866,25 @@ class DifferentiableStep:
         else:
             basis = None
             J_s, Y_s, lam_s, mu_s, diag_raw_s = c.J, c.Y, lam, c.row_mu, c.diag_raw
+        # The sweep-conserved split applies to point friction in the plain row basis; with world diagnostics it is
+        # also found under "min_norm", only to flag the worlds whose gradient depends on the split.
+        path = self.redundant_split == "path"
+        split_eligible = not ellipsoid and (patches == 0 or (path and not solver._friction_patch_ellipsoid))
+        split_on = split_eligible and self.redundant_split in ("sweep", "path")
+        run_split = split_on or (split_eligible and diag_flags is not None)
+        split = self._ensure_split_scratch(rows, compact_m) if run_split else None
+        # "path": sticking friction pairs count among the held rows, and the condition is anchored at the iterate
+        # after the taped first sweeps (constant start impulses when there are none).
+        split_pairs = int(path)
+        split_anchored = int(path)
+        anchor = c.impulses[self.path_sweeps] if path else lam
+        anchor_bar = None
+        if path:
+            if anchor.grad is None:
+                anchor.requires_grad = True
+            anchor_bar = anchor.grad
+        # Sweep relaxation of the rows' updates (stubbed solvers in tests may not carry it).
+        split_inv_omega = 1.0 / getattr(solver, "_relaxation", 1.0)
 
         def _apply_mt_large(x_in: wp.array, y_out: wp.array) -> None:
             """y_out = (M_AA)^T x_in on worlds routed to GMRES, matrix-free."""
@@ -2666,13 +3973,18 @@ class DifferentiableStep:
 
         def backward():
             tiled = self._tiled_sweeps and wp.get_device(device).is_cuda
+            live = _live_rows(all_rows, rows)
             if error is not None:
                 error.zero_()
+            if gmres_residual is not None:
+                gmres_residual.zero_()
+            if delta is not None:
+                delta.zero_()
 
             # 1. Matrix-free w = rhs + C lam.
             wp.launch(
                 implicit_mf.copy_row_array,
-                dim=(worlds, rows),
+                dim=(worlds, live),
                 inputs=[all_rows, rhs],
                 outputs=[scratch["w"]],
                 device=device,
@@ -2688,7 +4000,7 @@ class DifferentiableStep:
             scratch["singular_flag"].zero_()
             wp.launch(
                 implicit_mf.mf_classify_rows,
-                dim=(worlds, rows),
+                dim=(worlds, live),
                 inputs=[
                     all_rows,
                     c.row_type,
@@ -2708,6 +4020,7 @@ class DifferentiableStep:
                     freeze_stuck,
                     basis["class"] if ellipsoid else None,
                     basis["alpha"] if ellipsoid else None,
+                    *(drive_arrays[1:] if drive_arrays else (None, None, None)),
                 ],
                 outputs=[
                     scratch["row_class"],
@@ -2751,7 +4064,7 @@ class DifferentiableStep:
                 world_group_start, world_groups = self.world_groups_by_size[size]
                 wp.launch(
                     implicit_mf.mf_compact_accum_C,
-                    dim=(worlds, compact_m),
+                    dim=(worlds, min(compact_m, live)),
                     inputs=[
                         J_s[size],
                         Y_s[size],
@@ -2766,49 +4079,158 @@ class DifferentiableStep:
                     outputs=[scratch["C_small"]],
                     device=device,
                 )
-            wp.launch(
-                implicit_mf.mf_compact_qr_solve_tiled if tiled else implicit_mf.mf_compact_qr_solve,
-                dim=(worlds, TILE_LANES) if tiled else worlds,
-                block_dim=TILE_LANES if tiled else 256,
-                inputs=[
-                    all_rows,
-                    c.row_type,
-                    c.row_parent,
-                    mu_s,
-                    diag_raw_s,
-                    lam_s,
-                    lam_bar_s,
-                    c.diag,
-                    row_w,
-                    regularize,
-                    torsion,
-                    c.torsion_group,
-                    c.torsion_radius,
-                    patches,
-                    c.ring,
-                    regularization,
-                    self.implicit_refinement,
-                    scratch["row_class"],
-                    scratch["alpha_buf"],
-                    scratch["active_rows"],
-                    scratch["row_to_active"],
-                    scratch["active_count"],
-                    scratch["unsupported_flag"],
-                    scratch["C_small"],
-                    scratch["M_small"],
-                    scratch["perm_small"],
-                    scratch["row_scale_small"],
-                    scratch["q_tau_small"],
-                    scratch["rz_tau_small"],
-                    scratch["col_norms_small"],
-                    scratch["ref_norms_small"],
-                    scratch["u_small"],
-                    scratch["z_small"],
-                    scratch["r_small"],
-                ],
-                outputs=[scratch["u_full"], scratch["singular_flag"], scratch["rank_def_flag"], error],
-                device=device,
+
+            if run_split:
+                wp.launch(
+                    split_mf.split_basis,
+                    dim=worlds,
+                    inputs=[
+                        all_rows,
+                        c.row_type,
+                        c.row_parent,
+                        row_w,
+                        regularize,
+                        split_pairs,
+                        c.diag,
+                        lam,
+                        anchor,
+                        split_anchored,
+                        scratch["row_class"],
+                        scratch["active_rows"],
+                        scratch["active_count"],
+                        scratch["unsupported_flag"],
+                        scratch["C_small"],
+                        int(implicit_mf.COMPACT_MAX),
+                        split_inv_omega,
+                        split["S"],
+                        split["g_list"],
+                        split["perm"],
+                        split["work"],
+                        split["work2"],
+                    ],
+                    outputs=[split["count"], split["state"], split["z"], split["y"], split["a"]],
+                    device=device,
+                )
+
+            def compact_qr(eps, corrections, alpha, u_out, singular_out, rank_def_out, error_out, rhs_bar=None):
+                wp.launch(
+                    implicit_mf.mf_compact_qr_solve_tiled if tiled else implicit_mf.mf_compact_qr_solve,
+                    dim=(worlds, TILE_LANES) if tiled else worlds,
+                    block_dim=TILE_LANES if tiled else 256,
+                    inputs=[
+                        all_rows,
+                        c.row_type,
+                        c.row_parent,
+                        mu_s,
+                        diag_raw_s,
+                        lam_s,
+                        lam_bar_s if rhs_bar is None else rhs_bar,
+                        c.diag,
+                        row_w,
+                        regularize,
+                        torsion,
+                        c.torsion_group,
+                        c.torsion_radius,
+                        patches,
+                        c.ring,
+                        eps,
+                        corrections,
+                        scratch["row_class"],
+                        alpha,
+                        scratch["active_rows"],
+                        scratch["row_to_active"],
+                        scratch["active_count"],
+                        scratch["unsupported_flag"],
+                        scratch["C_small"],
+                        scratch["M_small"],
+                        scratch["perm_small"],
+                        scratch["row_scale_small"],
+                        scratch["q_tau_small"],
+                        scratch["rz_tau_small"],
+                        scratch["col_norms_small"],
+                        scratch["ref_norms_small"],
+                        scratch["u_small"],
+                        scratch["z_small"],
+                        scratch["r_small"],
+                        split["count"] if split_on else None,
+                        split["z"] if split_on else None,
+                        split["y"] if split_on else None,
+                    ],
+                    outputs=[u_out, singular_out, rank_def_out, error_out],
+                    device=device,
+                )
+
+            def undetermined(singular_in, rank_def_in):
+                """Flag worlds whose undamped factors leave a velocity-changing direction undetermined."""
+                wp.launch(
+                    implicit_mf.mf_compact_undetermined_velocity,
+                    dim=worlds,
+                    inputs=[
+                        scratch["active_count"],
+                        scratch["unsupported_flag"],
+                        singular_in,
+                        rank_def_in,
+                        scratch["M_small"],
+                        scratch["row_scale_small"],
+                        scratch["q_tau_small"],
+                        scratch["C_small"],
+                        scratch["z_small"],
+                    ],
+                    outputs=[self._implicit_undetermined, diag_flags],
+                    device=device,
+                )
+
+            ref = self._implicit_error_scratch if delta is not None else None
+            if ref is not None:
+                # Diagnostics only: the same solve without the damping, before the damped one reuses the scratch.
+                # Its rank-revealing QR drops the directions the damping alone keeps above the rank tolerance.
+                ref["ref_u"].zero_()
+                wp.launch(
+                    _undamped_slide_alpha,
+                    dim=(worlds, rows),
+                    inputs=[all_rows, scratch["row_class"], scratch["alpha_buf"], diag_raw_s, regularization],
+                    outputs=[ref["ref_alpha"]],
+                    device=device,
+                )
+                compact_qr(0.0, 0, ref["ref_alpha"], ref["ref_u"], ref["ref_singular"], ref["ref_rank_def"], None)
+                undetermined(ref["ref_singular"], ref["ref_rank_def"])
+            rhs_bar = None
+            if self.implicit_null_projection and regularization > 0.0:
+                rhs_bar = self._compact_null_projection(
+                    all_rows, scratch, lam_bar_s, diag_raw_s, regularization, ref, compact_qr
+                )
+            compact_qr(
+                regularization,
+                self.implicit_refinement,
+                scratch["alpha_buf"],
+                scratch["u_full"],
+                scratch["singular_flag"],
+                scratch["rank_def_flag"],
+                error,
+                rhs_bar,
             )
+            if ref is None and regularization == 0.0 and diag_flags is not None:
+                # The solve itself is undamped: its factors show the undetermined directions.
+                undetermined(scratch["singular_flag"], scratch["rank_def_flag"])
+            if delta is not None:
+                wp.launch(
+                    _scatter_compact_delta,
+                    dim=worlds,
+                    inputs=[
+                        scratch["active_count"],
+                        scratch["active_rows"],
+                        scratch["unsupported_flag"],
+                        scratch["r_small"],
+                        int(implicit_mf.COMPACT_MAX),
+                        scratch["rank_def_flag"],
+                        scratch["u_full"],
+                        ref["ref_rank_def"],
+                        ref["ref_singular"],
+                        ref["ref_u"],
+                    ],
+                    outputs=[delta],
+                    device=device,
+                )
 
             # 3B. Contact-island decoupling + compact QR for m_act > COMPACT_MAX; GMRES only if an island exceeds COMPACT_MAX.
             run_large = rows > int(implicit_mf.COMPACT_MAX)
@@ -2947,7 +4369,13 @@ class DifferentiableStep:
                             scratch["z_small"],
                             scratch["r_small"],
                         ],
-                        outputs=[scratch["u_full"], scratch["singular_flag"], scratch["rank_def_flag"], error],
+                        outputs=[
+                            scratch["u_full"],
+                            scratch["singular_flag"],
+                            scratch["rank_def_flag"],
+                            error,
+                            delta,
+                        ],
                         device=device,
                     )
                 run_gmres = (
@@ -3018,7 +4446,7 @@ class DifferentiableStep:
                                 scratch["q_tmp"],
                                 scratch["y_tmp"],
                             ],
-                            outputs=[sol_out, scratch["converged"], scratch["singular_flag"]],
+                            outputs=[sol_out, scratch["converged"], scratch["singular_flag"], gmres_residual],
                             device=device,
                         )
                         return
@@ -3037,7 +4465,13 @@ class DifferentiableStep:
                                 scratch["y_tmp"],
                                 1 if restart == 0 else 0,
                             ],
-                            outputs=[scratch["V"], scratch["beta_buf"], scratch["b_norm_buf"], scratch["converged"]],
+                            outputs=[
+                                scratch["V"],
+                                scratch["beta_buf"],
+                                scratch["b_norm_buf"],
+                                scratch["converged"],
+                                gmres_residual,
+                            ],
                             device=device,
                         )
                         for k in range(K):
@@ -3210,7 +4644,7 @@ class DifferentiableStep:
                             scratch["y_tmp"],
                             scratch["b_norm_buf"],
                         ],
-                        outputs=[scratch["converged"], scratch["singular_flag"]],
+                        outputs=[scratch["converged"], scratch["singular_flag"], gmres_residual],
                         device=device,
                     )
 
@@ -3305,6 +4739,21 @@ class DifferentiableStep:
                                 outputs=[error],
                                 device=device,
                             )
+                            if delta is not None:
+                                wp.launch(
+                                    implicit_mf.gmres_copy_active_vec,
+                                    dim=(worlds, rows),
+                                    inputs=[
+                                        scratch["active_rows"],
+                                        scratch["gmres_active_count"],
+                                        scratch["unsupported_flag"],
+                                        scratch["singular_flag"],
+                                        scratch["delta_large"],
+                                        delta,
+                                        0,
+                                    ],
+                                    device=device,
+                                )
 
             # 4. Compute b_bar = -B^T u, accumulate rhs.grad & diag.grad.
             wp.launch(
@@ -3334,10 +4783,36 @@ class DifferentiableStep:
                 device=device,
             )
 
-            if self.friction_gradients:
+            if drive_arrays:
+                wp.launch(
+                    implicit_mf.mf_drive_row_bar,
+                    dim=(worlds, rows),
+                    inputs=[
+                        all_rows,
+                        c.row_type,
+                        scratch["row_class"],
+                        lam_s,
+                        scratch["u_full"],
+                        scratch["unsupported_flag"],
+                        scratch["singular_flag"],
+                        c.drive_bias,
+                        c.drive_velocity_scale,
+                        c.drive_impulse_scale,
+                    ],
+                    outputs=[
+                        c.drive_bias.grad,
+                        c.drive_velocity_scale.grad,
+                        c.drive_impulse_scale.grad,
+                        c.drive_max_impulse.grad,
+                    ],
+                    device=device,
+                )
+
+            if self.friction_gradients or (patches and self._patch_shares_differentiated()):
+                # The center-of-pressure shares scale the patch rows' coefficients (_record_patch_share_adjoint).
                 wp.launch(
                     implicit_mf.mf_row_mu_bar,
-                    dim=(worlds, rows),
+                    dim=(worlds, live),
                     inputs=[
                         all_rows,
                         c.row_type,
@@ -3355,6 +4830,11 @@ class DifferentiableStep:
                     ],
                     outputs=[c.row_mu.grad],
                     device=device,
+                )
+
+            if delta is not None:
+                self._implicit_error_to_step(
+                    b, c, all_rows, J_s, Y_s, scratch["row_class"], lam_s, scratch["u_full"], delta, error, force_error
                 )
 
             if ellipsoid:
@@ -3388,7 +4868,7 @@ class DifferentiableStep:
                 )
                 wp.launch(
                     implicit_mf.mf_rank1_scatter,
-                    dim=(n_arts, rows, size),
+                    dim=(n_arts, live, size),
                     inputs=[
                         lam,
                         scratch["b_bar"],
@@ -3420,7 +4900,60 @@ class DifferentiableStep:
                         device=device,
                     )
 
-        tape.record_func(backward, [*c.J.values(), *c.Y.values(), rhs, lam, c.diag])
+            # 6. The sweep-conserved split's own terms (differentiable_split).
+            if split_on:
+                wp.launch(
+                    split_mf.split_scatter,
+                    dim=worlds,
+                    inputs=[
+                        c.row_type,
+                        c.row_parent,
+                        split_pairs,
+                        lam,
+                        anchor,
+                        split_anchored,
+                        scratch["active_rows"],
+                        scratch["active_count"],
+                        split["count"],
+                        split["z"],
+                        split["y"],
+                        split["a"],
+                        scratch["u_full"],
+                        split_inv_omega,
+                    ],
+                    outputs=[c.diag.grad, split["C_bar"], anchor_bar if path else split["anchor_dummy"]],
+                    device=device,
+                )
+                for size in solver._size_groups:
+                    wp.launch(
+                        split_mf.split_scatter_jy,
+                        dim=(solver._n_arts_by_size[size], compact_m, size),
+                        inputs=[
+                            c.J[size],
+                            c.Y[size],
+                            solver._group_to_art[size],
+                            solver._art_to_world,
+                            scratch["active_rows"],
+                            scratch["active_count"],
+                            split["count"],
+                            split["C_bar"],
+                            size,
+                        ],
+                        outputs=[c.J[size].grad, c.Y[size].grad],
+                        device=device,
+                    )
+            if run_split and diag_flags is not None:
+                wp.launch(
+                    split_mf.split_flags,
+                    dim=worlds,
+                    inputs=[split["state"], int(split_on), int(_SWEEP_SPLIT), int(_REDUNDANT_SPLIT)],
+                    outputs=[diag_flags],
+                    device=device,
+                )
+
+        tape.record_func(
+            backward, [*c.J.values(), *c.Y.values(), rhs, lam, c.diag, *drive_arrays, *([anchor] if path else [])]
+        )
 
     def _ensure_ellipsoid_scratch(self, rows: int) -> dict:
         """The implicit adjoint's rewritten rows and per-patch bases for coupled patches."""
@@ -3531,6 +5064,12 @@ class DifferentiableStep:
                 device=device,
             )
 
+    def _drive_row_arrays(self, c: _ContactBuffers) -> list:
+        """The drive update's per-row parameters that the implicit adjoints write gradients to (none without drive rows)."""
+        if not getattr(self.solver, "_has_drive_rows", False):
+            return []
+        return [c.drive_bias, c.drive_velocity_scale, c.drive_impulse_scale, c.drive_max_impulse]
+
     def _row_law_inputs(self, c: _ContactBuffers, row_w: wp.array) -> list:
         """diag, row_w, regularize, torsion, torsion_group, torsion_radius of the adjoint kernels."""
         solver = self.solver
@@ -3584,9 +5123,25 @@ class DifferentiableStep:
         if self.world_diagnostics:
             diagnostics = b.diagnostics()
             flags, residual, error = diagnostics.flags, diagnostics.barrier_residual, diagnostics.implicit_error
+            if self.implicit_regularization > 0.0:
+                # Allocates the estimate's buffers; the dense solve leaves its last correction in ``r``.
+                self._implicit_error_delta(rows)
         self.barrier_impulse = impulse
         law = self._row_law_inputs(c, row_w)
         band = all_rows is not c.row_count
+        # The sweep-conserved split (point friction, plain rows); worlds the barrier does not handle keep min_norm.
+        split_on = (
+            self.redundant_split == "sweep"
+            and not solver._friction_anchors_enabled
+            and not solver._friction_patch_ellipsoid
+        )
+        split = dense = None
+        if split_on:
+            compact_m = min(rows, int(implicit_mf.COMPACT_MAX))
+            split = self._ensure_split_scratch(rows, compact_m)
+            dense = self._ensure_split_dense_scratch(rows, compact_m)
+        split_inv_omega = 1.0 / getattr(solver, "_relaxation", 1.0)
+        diag_flags = flags if self.world_diagnostics else None
 
         def backward():
             wp.launch(clear_row_pairs, dim=(worlds, rows), outputs=[pair_a, pair_b], device=device)
@@ -3605,6 +5160,61 @@ class DifferentiableStep:
             handled.zero_()
             if error is not None:
                 error.zero_()
+            if split_on:
+                dense["split_u"].zero_()
+                wp.launch(
+                    split_mf.split_compact_dense,
+                    dim=worlds,
+                    inputs=[
+                        all_rows,
+                        c.row_type,
+                        c.row_parent,
+                        c.row_mu,
+                        c.C,
+                        rhs,
+                        lam,
+                        self.implicit_slide_tolerance,
+                        int(implicit_mf.COMPACT_MAX),
+                    ],
+                    outputs=[
+                        dense["row_class"],
+                        dense["active_rows"],
+                        dense["active_count"],
+                        dense["unsupported"],
+                        dense["C_small"],
+                    ],
+                    device=device,
+                )
+                wp.launch(
+                    split_mf.split_basis,
+                    dim=worlds,
+                    inputs=[
+                        all_rows,
+                        c.row_type,
+                        c.row_parent,
+                        row_w,
+                        int(solver._regularization_enabled),
+                        0,
+                        c.diag,
+                        lam,
+                        lam,
+                        0,
+                        dense["row_class"],
+                        dense["active_rows"],
+                        dense["active_count"],
+                        dense["unsupported"],
+                        dense["C_small"],
+                        int(implicit_mf.COMPACT_MAX),
+                        split_inv_omega,
+                        split["S"],
+                        split["g_list"],
+                        split["perm"],
+                        split["work"],
+                        split["work2"],
+                    ],
+                    outputs=[split["count"], split["state"], split["z"], split["y"], split["a"]],
+                    device=device,
+                )
             for lanes, min_slots, max_slots in self._barrier_bands(device):
                 wp.launch(
                     pgs_barrier_adjoint,
@@ -3628,7 +5238,7 @@ class DifferentiableStep:
                         int(solver._friction_anchors_enabled),
                         c.ring,
                         self.barrier_energy,
-                        solver._baumgarte,
+                        _contact_beta(solver),
                         solver._contact_speculative_scale,
                         dt,
                         int(self.barrier_smooth_gap),
@@ -3645,6 +5255,13 @@ class DifferentiableStep:
                         slot_row,
                         kinds,
                         perm,
+                        split["count"] if split_on else None,
+                        split["z"] if split_on else None,
+                        split["y"] if split_on else None,
+                        dense["active_rows"] if split_on else None,
+                        dense["active_count"] if split_on else None,
+                        dense["split_slot"] if split_on else None,
+                        dense["split_u"] if split_on else None,
                     ],
                     outputs=[
                         c.C.grad,
@@ -3679,6 +5296,10 @@ class DifferentiableStep:
                     int(self.production_forward),
                     self.implicit_refinement,
                     handled,
+                    c.drive_bias,
+                    c.drive_velocity_scale,
+                    c.drive_impulse_scale,
+                    c.drive_max_impulse,
                     M,
                     row_class,
                     implicit_perm,
@@ -3686,11 +5307,92 @@ class DifferentiableStep:
                     z,
                     r,
                 ],
-                outputs=[c.C.grad, rhs.grad, c.diag.grad, self.implicit_status, error],
+                outputs=[
+                    c.C.grad,
+                    rhs.grad,
+                    c.diag.grad,
+                    self.implicit_status,
+                    error,
+                    c.drive_bias.grad,
+                    c.drive_velocity_scale.grad,
+                    c.drive_impulse_scale.grad,
+                    c.drive_max_impulse.grad,
+                ],
                 device=device,
             )
+            if error is not None and self.implicit_regularization > 0.0:
+                self._implicit_error_to_step(
+                    b, c, all_rows, c.J, c.Y, row_class, lam, u, r, error, diagnostics.implicit_force_error, handled
+                )
+            if split_on:
+                wp.launch(
+                    split_mf.split_drop_unhandled,
+                    dim=worlds,
+                    inputs=[handled],
+                    outputs=[split["state"], split["count"]],
+                    device=device,
+                )
+                wp.launch(
+                    split_mf.split_scatter,
+                    dim=worlds,
+                    inputs=[
+                        c.row_type,
+                        c.row_parent,
+                        0,
+                        lam,
+                        lam,
+                        0,
+                        dense["active_rows"],
+                        dense["active_count"],
+                        split["count"],
+                        split["z"],
+                        split["y"],
+                        split["a"],
+                        dense["split_u"],
+                        split_inv_omega,
+                    ],
+                    outputs=[c.diag.grad, split["C_bar"], split["anchor_dummy"]],
+                    device=device,
+                )
+                compact_m = split["C_bar"].shape[1]
+                wp.launch(
+                    split_mf.split_scatter_dense,
+                    dim=(worlds, compact_m, compact_m),
+                    inputs=[dense["active_rows"], dense["active_count"], split["count"], split["C_bar"]],
+                    outputs=[c.C.grad],
+                    device=device,
+                )
+                if diag_flags is not None:
+                    wp.launch(
+                        split_mf.split_flags,
+                        dim=worlds,
+                        inputs=[split["state"], 1, int(_SWEEP_SPLIT), int(_REDUNDANT_SPLIT)],
+                        outputs=[diag_flags],
+                        device=device,
+                    )
 
-        tape.record_func(backward, [c.C, rhs, c.phi, lam, c.diag])
+        tape.record_func(backward, [c.C, rhs, c.phi, lam, c.diag, *self._drive_row_arrays(c)])
+
+    def _ensure_split_dense_scratch(self, rows: int, compact_m: int) -> dict:
+        """Row classes, compact rows and slot vectors of the sweep-conserved split on the dense barrier path."""
+        cached = getattr(self, "_split_dense_scratch", None)
+        if cached is not None and cached["rows"] == rows:
+            return cached
+        device = self.solver.model.device
+        worlds = self.solver._world_count
+        k = int(split_mf.SPLIT_MAX)
+        cached = {
+            "rows": rows,
+            "row_class": wp.zeros((worlds, rows), dtype=wp.int32, device=device),
+            "active_rows": wp.zeros((worlds, compact_m), dtype=wp.int32, device=device),
+            "active_count": wp.zeros(worlds, dtype=wp.int32, device=device),
+            "unsupported": wp.zeros(worlds, dtype=wp.int32, device=device),
+            "C_small": wp.zeros((worlds, compact_m, compact_m), dtype=wp.float32, device=device),
+            "split_slot": wp.zeros((worlds, 2 * k + 1, max(rows, k)), dtype=wp.float64, device=device),
+            "split_u": wp.zeros((worlds, rows), dtype=wp.float32, device=device),
+        }
+        self._split_dense_scratch = cached
+        return cached
 
     def _gather_forward_impulses(
         self,
@@ -3750,6 +5452,149 @@ class DifferentiableStep:
             )
         if velocity_limits:
             self._gather_velocity_limit_impulses(b, c, v_hat, dt)
+
+    def _ensure_start_impulses(self, contacts: Contacts | None) -> None:
+        solver = self.solver
+        device = solver.model.device
+        if self._start_impulses is None:
+            self._start_impulses = tuple(
+                wp.zeros_like(array, requires_grad=False) for array in (solver._impulses, solver._mf_impulses)
+            )
+            self._carry_scale = wp.zeros(1, dtype=float, device=device)
+        capacity = 1 if contacts is None else contacts.rigid_contact_max
+        if self._carry_source is None or self._carry_source.shape[0] != capacity:
+            self._carry_source = wp.full(capacity, -1, dtype=wp.int32, device=device)
+
+    def _keep_start_impulses(self, contacts: Contacts | None, dt: float) -> None:
+        """Before the default step's first sweep (the solver's ``_pgs_start_hook``): copy its impulses, and record
+        which previous contact seeds each contact while the warm-start history still describes the previous step."""
+        solver = self.solver
+        device = solver.model.device
+        for source, target in zip((solver._impulses, solver._mf_impulses), self._start_impulses, strict=True):
+            wp.copy(target, source)
+        if contacts is None or contacts.rigid_contact_max == 0:
+            self._carry_source.fill_(-1)
+            return
+        wp.launch(
+            _warmstart_carry_sources,
+            dim=contacts.rigid_contact_max,
+            inputs=[
+                solver._vmm_step_contact_count(contacts),
+                solver._contact_path,
+                contacts.rigid_contact_match_index,
+                contacts.rigid_contact_match_generation,
+                contacts.contact_generation,
+                solver._contact_stream(contacts),
+                solver._ws_history_generation,
+                solver._ws_history_stream,
+                solver._ws_history_dt,
+                dt,
+                solver._contact_warmstart_decay,
+                solver._ws_prev_dense_slot,
+                solver._ws_prev_mf_slot if solver._mf_rows_possible else solver._ws_prev_dense_slot,
+            ],
+            outputs=[self._carry_source, self._carry_scale],
+            device=device,
+            record_tape=False,
+        )
+
+    def _gather_start_impulses(self, b: _StepBuffers, c: _ContactBuffers, contacts: Contacts | None) -> None:
+        """Write the default step's starting impulses into this layout's first iterate, as constants."""
+        solver = self.solver
+        device = solver.model.device
+        lam = c.impulses[0]
+        lam.zero_()
+        if not solver._contact_warmstart:
+            return
+        worlds, rows = solver._world_count, c.max_rows
+        flags = b.diagnostics().flags if self.world_diagnostics else b.layout_flags()
+        dense, free = self._start_impulses
+        velocity_limits = solver._enable_joint_velocity_limits or solver._has_rigid_body_velocity_limits
+        wp.launch(
+            _gather_internal_rows,
+            dim=(worlds, rows),
+            inputs=[
+                c.row_count,
+                c.row_type,
+                solver._constraint_count,
+                solver._row_type,
+                dense,
+                self.status.row_dropped_dense,
+                int(velocity_limits),
+            ],
+            outputs=[lam, flags],
+            device=device,
+            record_tape=False,
+        )
+        if contacts is None:
+            return
+        inputs = solver._contact_row_impulse_inputs()
+        # The row families: dense, free-body and propagation (which the immediate response does not use).
+        inputs[4], inputs[5] = dense, free
+        wp.launch(
+            _gather_contact_rows,
+            dim=c.capacity,
+            inputs=[
+                c.count,
+                c.world,
+                c.slot,
+                c.slots_needed,
+                c.row_count,
+                c.row_type,
+                *inputs,
+                solver._row_type,
+                solver._mf_row_type,
+                solver._row_type,
+                int(solver._contact_torsion_enabled),
+                c.torsion_group,
+                solver._contact_torsion_group,
+            ],
+            outputs=[lam, flags],
+            device=device,
+            record_tape=False,
+        )
+        previous = self._carry_previous
+        self._carry_previous = None
+        if previous is None or previous.contacts is None:
+            return
+        p = previous.contacts
+        # This step's copies: the solver's arrays change before the backward replays the carry.
+        if getattr(c, "carry_source", None) is None or c.carry_source.shape[0] != c.capacity:
+            c.carry_source = wp.zeros(c.capacity, dtype=wp.int32, device=device)
+            c.carry_scale = wp.zeros(1, dtype=float, device=device)
+            c.start_forward = wp.zeros_like(lam, requires_grad=False)
+        wp.copy(c.carry_source, self._carry_source, count=min(c.capacity, self._carry_source.shape[0]))
+        wp.copy(c.carry_scale, self._carry_scale)
+        wp.copy(c.start_forward, lam)
+        wp.launch(
+            _carry_warmstart_rows,
+            dim=c.capacity,
+            inputs=[
+                c.count,
+                c.world,
+                c.slot,
+                c.slots_needed,
+                c.row_count,
+                c.row_type,
+                c.row_parent,
+                c.row_mu,
+                c.normal,
+                c.carry_source,
+                p.world,
+                p.slot,
+                p.slots_needed,
+                p.row_count,
+                p.row_type,
+                p.row_parent,
+                p.normal,
+                c.carry_scale,
+                int(not solver._friction_anchors_enabled),
+                p.impulses[-1],
+                c.start_forward,
+            ],
+            outputs=[lam],
+            device=device,
+        )
 
     def _gather_velocity_limit_impulses(self, b: _StepBuffers, c: _ContactBuffers, v_hat: wp.array, dt: float) -> None:
         """Joint and rigid-body velocity-limit rows: the accumulated impulses are solved from the velocity the default
@@ -3966,6 +5811,39 @@ class DifferentiableStep:
             record_tape=False,
         )
 
+    def _flag_contact_events(self, b: _StepBuffers, c: _ContactBuffers, rhs: wp.array, dt: float) -> None:
+        """Count the contacts that closed or opened inside the step from the forward's final impulses
+        (:attr:`DifferentiableDiagnostics.contact_events`); set or clear ``CONTACT_EVENT``."""
+        solver = self.solver
+        device = solver.model.device
+        worlds = solver._world_count
+        lam = c.impulses[-1]
+        if self._contact_event_scratch is None or self._contact_event_scratch.shape != lam.shape:
+            self._contact_event_scratch = wp.zeros(lam.shape, dtype=wp.float32, device=device)
+        C_lam = self._contact_event_scratch
+        if self._skip_dense_C:
+            C_lam.zero_()
+            self._mf_matvec_C_add(c, c.row_count, lam, C_lam, self._ensure_mf_implicit_scratch(c.rows))
+        else:
+            wp.launch(
+                _dense_row_matvec,
+                dim=lam.shape,
+                inputs=[c.row_count, c.C, lam],
+                outputs=[C_lam],
+                device=device,
+                record_tape=False,
+            )
+        diagnostics = b.diagnostics()
+        wp.launch(
+            _flag_contact_events,
+            dim=worlds,
+            inputs=[c.row_count, c.row_type, c.phi, rhs, lam, C_lam, solver._contact_speculative_scale, dt],
+            outputs=[diagnostics.contact_events, diagnostics.flags],
+            device=device,
+            record_tape=False,
+        )
+        self._contact_events_written = True
+
     def _check_forward_residual(self, b: _StepBuffers, c: _ContactBuffers, rhs: wp.array, row_w: wp.array) -> None:
         """Measure one further plain sweep at the gathered impulses; flag, or refine, unconverged worlds."""
         solver = self.solver
@@ -3983,79 +5861,167 @@ class DifferentiableStep:
         if self._skip_dense_C and not torsion and not velocity_limits and len(solver._size_groups) == 0:
             diagnostics.forward_residual.zero_()
             return
-        if self._skip_dense_C and not torsion and not velocity_limits and 1 <= len(solver._size_groups) <= 2:
-            scratch = self._ensure_mf_implicit_scratch(c.rows)
-            for size in solver._size_groups:
-                n_arts = solver._n_arts_by_size[size]
+        if self._truncation_scratch is None or self._truncation_scratch[0].shape != lam.shape:
+            self._truncation_scratch = (
+                *(wp.zeros(lam.shape, dtype=wp.float32, device=device) for _ in range(6)),
+                *(wp.zeros(worlds, dtype=wp.float32, device=device) for _ in range(3)),
+                wp.zeros((worlds, _TRUNCATION_PROBE_SWEEPS), dtype=wp.float32, device=device),
+            )
+        swept_twice, change_twice, probe_in, probe_out, probe_change, probe_rhs = self._truncation_scratch[:6]
+        residual_twice, change_in, change_out, probe_ratios = self._truncation_scratch[6:]
+
+        def flag_truncated(sweep, velocity_change, matvec, base):
+            # ``sweep(source, target, rhs)`` runs one plain sweep; ``velocity_change(a, b, out)`` writes the world's
+            # largest row velocity change |C (b - a)|; ``matvec(x, out)`` writes ``C x``; ``base`` is the sweep of
+            # ``lam``. The unrolled adjoint
+            # differentiates the executed sweeps themselves: no estimate (the step's start zeroed it and the flag).
+            if self.production_sweeps or not self.adjoint_truncation_estimate:
+                return
+            scale = _TRUNCATION_PROBE_SCALE
+            wp.launch(
+                _truncation_probe_pattern,
+                dim=(worlds, rows),
+                inputs=[c.row_count],
+                outputs=[probe_in],
+                device=device,
+                record_tape=False,
+            )
+            matvec(probe_in, probe_change)
+            wp.launch(
+                _truncation_probe_rhs,
+                dim=worlds,
+                inputs=[c.row_count, rhs, lam, probe_change, scale],
+                outputs=[probe_rhs],
+                device=device,
+                record_tape=False,
+            )
+            # The first direction is one sweep's response to a change of the rows' velocity targets that a change of
+            # the bodies' velocities could make, then its images under G. A change that no body velocity makes, such
+            # as one load shift between redundant contacts, would follow modes that no input of the step reaches.
+            sweep(lam, probe_out, probe_rhs)
+            velocity_change(base, probe_out, change_out)
+            for k in range(_TRUNCATION_PROBE_SWEEPS):
                 wp.launch(
-                    implicit_mf.mf_art_dot_rows,
-                    dim=(n_arts, size),
-                    inputs=[
-                        c.Y[size],
-                        lam,
-                        solver._group_to_art[size],
-                        solver._art_to_world,
-                        c.row_count,
-                        0,
-                        scratch["active_count"],
-                    ],
-                    outputs=[scratch["art_vec"][size]],
+                    _truncation_probe_source,
+                    dim=worlds,
+                    inputs=[c.row_count, rhs, lam, base, probe_out, change_out, scale],
+                    outputs=[probe_in],
                     device=device,
                     record_tape=False,
                 )
-            s0 = solver._size_groups[0]
-            wg_s0, wg_g0 = self.world_groups_by_size[s0]
-            if len(solver._size_groups) == 2:
-                s1 = solver._size_groups[1]
-                wg_s1, wg_g1 = self.world_groups_by_size[s1]
-                j1, y1, dv1, n1 = c.J[s1], c.Y[s1], scratch["art_vec"][s1], s1
-            else:
-                wg_s1, wg_g1, j1, y1, dv1, n1 = wg_s0, wg_g0, c.J[s0], c.Y[s0], scratch["art_vec"][s0], 0
+                sweep(probe_in, probe_out, rhs)
+                velocity_change(lam, probe_in, change_in)
+                velocity_change(base, probe_out, change_out)
+                wp.launch(
+                    _truncation_probe_ratio,
+                    dim=worlds,
+                    inputs=[c.row_count, rhs, lam, change_in, change_out, scale, k],
+                    outputs=[probe_ratios],
+                    device=device,
+                    record_tape=False,
+                )
             wp.launch(
-                implicit_mf.mf_forward_residual_gs_sweep,
+                _flag_truncated_adjoint,
                 dim=worlds,
                 inputs=[
                     c.row_count,
-                    c.diag,
                     rhs,
-                    c.row_type,
-                    c.row_parent,
-                    c.row_mu,
-                    row_w,
-                    int(solver._regularization_enabled),
-                    int(patches),
-                    c.ring,
-                    int(patches and solver._friction_patch_ellipsoid),
-                    c.ellipsoid_partner,
                     lam,
-                    c.J[s0],
-                    c.Y[s0],
-                    wg_s0,
-                    wg_g0,
-                    s0,
-                    scratch["art_vec"][s0],
-                    j1,
-                    y1,
-                    wg_s1,
-                    wg_g1,
-                    n1,
-                    dv1,
+                    diagnostics.forward_residual,
+                    residual_twice,
+                    probe_ratios,
+                    solver._iterations,
+                    self.adjoint_truncation_tolerance,
+                    # The propagation response sweeps another iteration than the plain sweep (see the kernel).
+                    int(solver._propagation_active),
                 ],
-                outputs=[scratch["w"], scratch["b_bar"]],
+                outputs=[diagnostics.adjoint_truncation, diagnostics.flags],
                 device=device,
                 record_tape=False,
             )
-            scratch["u_full"].zero_()
-            self._mf_matvec_C_add(c, c.row_count, scratch["b_bar"], scratch["u_full"], scratch)
-            diagnostics.forward_residual.zero_()
-            wp.launch(
-                implicit_mf.mf_max_abs_residual,
-                dim=(worlds, c.rows),
-                inputs=[c.row_count, scratch["u_full"]],
-                outputs=[diagnostics.forward_residual],
-                device=device,
-                record_tape=False,
-            )
+
+        if self._skip_dense_C and not torsion and not velocity_limits and 1 <= len(solver._size_groups) <= 2:
+            scratch = self._ensure_mf_implicit_scratch(c.rows)
+
+            def mf_sweep(source, target, change, residual, sweep_rhs=rhs):
+                # One plain sweep from ``source``, and the largest row velocity change it makes.
+                for size in solver._size_groups:
+                    n_arts = solver._n_arts_by_size[size]
+                    wp.launch(
+                        implicit_mf.mf_art_dot_rows,
+                        dim=(n_arts, size),
+                        inputs=[
+                            c.Y[size],
+                            source,
+                            solver._group_to_art[size],
+                            solver._art_to_world,
+                            c.row_count,
+                            0,
+                            scratch["active_count"],
+                        ],
+                        outputs=[scratch["art_vec"][size]],
+                        device=device,
+                        record_tape=False,
+                    )
+                s0 = solver._size_groups[0]
+                wg_s0, wg_g0 = self.world_groups_by_size[s0]
+                if len(solver._size_groups) == 2:
+                    s1 = solver._size_groups[1]
+                    wg_s1, wg_g1 = self.world_groups_by_size[s1]
+                    j1, y1, dv1, n1 = c.J[s1], c.Y[s1], scratch["art_vec"][s1], s1
+                else:
+                    wg_s1, wg_g1, j1, y1, dv1, n1 = wg_s0, wg_g0, c.J[s0], c.Y[s0], scratch["art_vec"][s0], 0
+                wp.launch(
+                    implicit_mf.mf_forward_residual_gs_sweep,
+                    dim=worlds,
+                    inputs=[
+                        c.row_count,
+                        c.diag,
+                        sweep_rhs,
+                        c.row_type,
+                        c.row_parent,
+                        c.row_mu,
+                        row_w,
+                        int(solver._regularization_enabled),
+                        int(patches),
+                        c.ring,
+                        int(patches and solver._friction_patch_ellipsoid),
+                        c.ellipsoid_partner,
+                        source,
+                        c.J[s0],
+                        c.Y[s0],
+                        wg_s0,
+                        wg_g0,
+                        s0,
+                        scratch["art_vec"][s0],
+                        j1,
+                        y1,
+                        wg_s1,
+                        wg_g1,
+                        n1,
+                        dv1,
+                        c.drive_bias,
+                        c.drive_velocity_scale,
+                        c.drive_impulse_scale,
+                        c.drive_max_impulse,
+                    ],
+                    outputs=[target, change],
+                    device=device,
+                    record_tape=False,
+                )
+                scratch["u_full"].zero_()
+                self._mf_matvec_C_add(c, c.row_count, change, scratch["u_full"], scratch)
+                residual.zero_()
+                wp.launch(
+                    implicit_mf.mf_max_abs_residual,
+                    dim=(worlds, c.rows),
+                    inputs=[c.row_count, scratch["u_full"]],
+                    outputs=[residual],
+                    device=device,
+                    record_tape=False,
+                )
+
+            mf_sweep(lam, scratch["w"], scratch["b_bar"], diagnostics.forward_residual)
             wp.launch(
                 _flag_unconverged_worlds,
                 dim=worlds,
@@ -4063,6 +6029,41 @@ class DifferentiableStep:
                 outputs=[diagnostics.flags],
                 device=device,
                 record_tape=False,
+            )
+            if not self.adjoint_truncation_estimate:
+                return
+            mf_sweep(scratch["w"], swept_twice, change_twice, residual_twice)
+
+            def mf_velocity_change(a, b_, out):
+                wp.launch(
+                    _row_difference,
+                    dim=(worlds, c.rows),
+                    inputs=[c.row_count, a, b_],
+                    outputs=[probe_change],
+                    device=device,
+                    record_tape=False,
+                )
+                scratch["u_full"].zero_()
+                self._mf_matvec_C_add(c, c.row_count, probe_change, scratch["u_full"], scratch)
+                out.zero_()
+                wp.launch(
+                    implicit_mf.mf_max_abs_residual,
+                    dim=(worlds, c.rows),
+                    inputs=[c.row_count, scratch["u_full"]],
+                    outputs=[out],
+                    device=device,
+                    record_tape=False,
+                )
+
+            def mf_matvec(x, out):
+                out.zero_()
+                self._mf_matvec_C_add(c, c.row_count, x, out, scratch)
+
+            flag_truncated(
+                lambda source, target, sweep_rhs: mf_sweep(source, target, probe_change, change_in, sweep_rhs),
+                mf_velocity_change,
+                mf_matvec,
+                scratch["w"],
             )
             return
 
@@ -4075,7 +6076,7 @@ class DifferentiableStep:
 
         tiled = self._tiled_sweeps and wp.get_device(device).is_cuda
 
-        def sweep(source, target):
+        def sweep(source, target, sweep_rhs=rhs):
             # A plain sweep as the solve runs it: contact and limit rows, then torsion rows, then velocity limits.
             torsion_out = limit_input if velocity_limits else target
             wp.launch(
@@ -4086,7 +6087,7 @@ class DifferentiableStep:
                     c.row_count,
                     c.diag,
                     c.C,
-                    rhs,
+                    sweep_rhs,
                     c.row_type,
                     c.row_parent,
                     c.row_mu,
@@ -4123,7 +6124,7 @@ class DifferentiableStep:
                         c.row_mu,
                         c.diag,
                         c.C,
-                        rhs,
+                        sweep_rhs,
                         1.0,
                         0,
                         torsion_input,
@@ -4141,7 +6142,7 @@ class DifferentiableStep:
                         c.row_type,
                         c.diag,
                         c.C,
-                        rhs,
+                        sweep_rhs,
                         int(not solver._stateless_velocity_limits),
                         limit_input,
                     ],
@@ -4178,6 +6179,42 @@ class DifferentiableStep:
                 device=device,
                 record_tape=False,
             )
+            if not self.adjoint_truncation_estimate:
+                return
+            # A second further sweep from the first one's impulses estimates the contraction rate.
+            sweep(first, swept_twice)
+            residual_twice.zero_()
+            wp.launch(
+                _forward_row_residual,
+                dim=(worlds, rows),
+                inputs=[c.row_count, c.C, first, swept_twice],
+                outputs=[residual_twice],
+                device=device,
+                record_tape=False,
+            )
+
+            def dense_velocity_change(a, b_, out):
+                out.zero_()
+                wp.launch(
+                    _forward_row_residual,
+                    dim=(worlds, rows),
+                    inputs=[c.row_count, c.C, a, b_],
+                    outputs=[out],
+                    device=device,
+                    record_tape=False,
+                )
+
+            def dense_matvec(x, out):
+                wp.launch(
+                    _dense_row_matvec,
+                    dim=(worlds, rows),
+                    inputs=[c.row_count, c.C, x],
+                    outputs=[out],
+                    device=device,
+                    record_tape=False,
+                )
+
+            flag_truncated(sweep, dense_velocity_change, dense_matvec, first)
 
         measure()
         if self.forward_residual_policy != "refine":
@@ -4413,6 +6450,95 @@ class DifferentiableStep:
 
         self._reserve_rows(launch, c.slot_counter)
 
+    def _reserve_joint_friction_rows(self, b: _StepBuffers, c: _ContactBuffers, dt: float) -> None:
+        """The default's joint-friction rows, after the limit rows; their Jacobian and box are frozen topology."""
+        solver = self.solver
+        model = solver.model
+
+        def launch(mode):
+            for size in solver._joint_friction_warp_kernels:
+                wp.launch(
+                    _reserve_joint_friction_rows,
+                    dim=solver._n_arts_by_size[size],
+                    inputs=[
+                        solver._articulation_dof_start,
+                        solver._art_to_world,
+                        solver._group_to_art[size],
+                        solver._constraint_art_active,
+                        solver._friction_dof_supported,
+                        solver._kinematic_dof_mask,
+                        model.joint_friction,
+                        dt,
+                        c.max_rows,
+                        size,
+                        mode,
+                    ],
+                    outputs=[
+                        c.slot_counter,
+                        c.J[size],
+                        c.row_type,
+                        c.row_parent,
+                        c.row_mu,
+                        c.phi,
+                        c.target_velocity,
+                        solver._row_cursor,
+                        c.joint_friction_dof,
+                    ],
+                    device=model.device,
+                    record_tape=False,
+                )
+
+        self._reserve_rows(launch, c.slot_counter)
+        self._record_joint_friction_scatter(b, c, dt)
+
+    def _record_joint_friction_scatter(self, b: _StepBuffers, c: _ContactBuffers, dt: float) -> None:
+        """Record the scatter of the joint-friction boxes' adjoints to ``model.joint_friction.grad``.
+
+        Each row's box is ``joint_friction * dt``, so ``d row_mu / d joint_friction = dt``. Recorded just after the
+        rows are reserved, the scatter runs in the backward after every sweep's adjoint has added to
+        ``row_mu.grad``. A sliding row (at the edge of its box) passes the adjoint of its impulse to its box; a
+        sticking row passes none. A DOF with zero friction builds no row and gets no gradient (warned once). When
+        worlds can be rejected the scatter runs with the deferred coefficient scatters and skips their rows.
+        """
+        solver = self.solver
+        model = solver.model
+        tape = wp._src.context.runtime.tape
+        friction = model.joint_friction
+        if tape is None or friction is None or friction.grad is None:
+            return
+        # A captured step cannot read the coefficients back; the next eager step warns instead.
+        if not self._joint_friction_zero_warned and not wp.get_device(model.device).is_capturing:
+            self._joint_friction_zero_warned = True
+            values = friction.numpy()
+            supported = solver._friction_dof_supported.numpy() != 0
+            kinematic = solver._kinematic_dof_mask.numpy() != 0
+            zero = np.flatnonzero(supported & ~kinematic & (values == 0.0))
+            if zero.size:
+                warnings.warn(
+                    f"SolverSteel differentiable step: DOFs {zero[:16].tolist()} have zero joint friction and build "
+                    "no friction row, so Model.joint_friction.grad stays 0 there; the one-sided derivative at 0 is "
+                    "not computed. Use a small positive friction to differentiate them.",
+                    UserWarning,
+                    stacklevel=4,
+                )
+        device = model.device
+        deferred = self._deferred_mu_scatter
+        flags = [b.diagnostics().flags, self._rejected_world_flags()] if deferred is not None else [None, 0]
+
+        def scatter():
+            wp.launch(
+                _scatter_joint_friction_row_mu_grad,
+                dim=c.row_mu.shape,
+                inputs=[c.row_count, c.row_type, c.joint_friction_dof, c.row_mu.grad, float(dt), *flags],
+                outputs=[friction.grad],
+                device=device,
+            )
+
+        if deferred is not None:
+            deferred.append(scatter)
+        else:
+            tape.record_func(scatter, [friction])
+
     def _reserve_velocity_limit_rows(self, c: _ContactBuffers, v_hat: wp.array) -> None:
         """The default's velocity-limit rows: constant Jacobian and target, gated on the predicted velocity."""
         solver = self.solver
@@ -4479,6 +6605,25 @@ class DifferentiableStep:
                 device=model.device,
                 record_tape=False,
             )
+        # The rows' bound is -joint_velocity_limit; write it again on the tape so its adjoint reaches the limit.
+        # Taped kernels read per-step copies: the next step's reservation rewrites the solver's slot map.
+        wp.copy(c.velocity_limit_slot, solver._velocity_limit_slot)
+        wp.launch(
+            _joint_velocity_limit_row_target,
+            dim=model.articulation_count,
+            inputs=[
+                model.articulation_start,
+                solver._articulation_joint_end,
+                model.joint_type,
+                model.joint_qd_start,
+                model.joint_dof_dim,
+                model.joint_velocity_limit,
+                solver._art_to_world,
+                c.velocity_limit_slot,
+            ],
+            outputs=[c.target_velocity],
+            device=model.device,
+        )
 
     def _build_friction_patches(
         self, b: _StepBuffers, c: _ContactBuffers, state_in: State, contacts: Contacts, dt: float
@@ -4523,7 +6668,6 @@ class DifferentiableStep:
         for name in ("weight", "next_contact", "point_a", "point_b", "phi"):
             wp.copy(getattr(c.patch_view, name), getattr(view, name))
         wp.copy(c.patch_source, solver._friction_patches.current.source)
-        self._record_patch_history(b, c, state_in, contacts)
         wp.launch(
             _patch_local_points,
             dim=c.capacity,
@@ -4540,6 +6684,51 @@ class DifferentiableStep:
             device=model.device,
             record_tape=False,
         )
+        wp.launch(
+            _patch_location_weights,
+            dim=c.capacity,
+            inputs=[
+                contacts.rigid_contact_count,
+                contacts.rigid_contact_shape0,
+                contacts.rigid_contact_shape1,
+                model.shape_body,
+                model.shape_type,
+                model.shape_scale,
+                model.shape_transform,
+                c.patch_q0,
+                contacts.rigid_contact_normal,
+                view.point_a,
+                int(self.patch_face_edge),
+            ],
+            outputs=[c.patch_weight_a],
+            device=model.device,
+            record_tape=False,
+        )
+        if self.patch_overlap:
+            wp.launch(
+                _patch_location_map,
+                dim=c.capacity,
+                inputs=[
+                    contacts.rigid_contact_count,
+                    contacts.rigid_contact_shape0,
+                    contacts.rigid_contact_shape1,
+                    model.shape_body,
+                    model.shape_type,
+                    model.shape_scale,
+                    model.shape_transform,
+                    c.patch_q0,
+                    solver._friction_patches.current.center,
+                    solver._friction_patches.current.eligible,
+                    contacts.rigid_contact_normal,
+                    view.point_a,
+                    view.weight,
+                    view.next_contact,
+                ],
+                outputs=[c.patch_weight_a, c.patch_location_map],
+                device=model.device,
+                record_tape=False,
+            )
+        self._record_patch_history(b, c, state_in, contacts)
 
     def _keep_patch_history(self) -> None:
         """Copy the carried history the linearization reads before the production forward's default step replaces it.
@@ -4615,7 +6804,7 @@ class DifferentiableStep:
         c.patch_delta.zero_()
         c.patch_delta_row.zero_()
         wp.launch(
-            _patch_history_delta,
+            self._ordered(_patch_history_delta),
             dim=n,
             inputs=[
                 c.count,
@@ -4626,6 +6815,10 @@ class DifferentiableStep:
                 c.patch_history_normal,
                 c.patch_history_bodies,
                 c.patch_view.point_a,
+                c.patch_local_a,
+                c.patch_local_b,
+                c.patch_weight_a,
+                c.patch_location_map,
                 b.body_q,
                 c.patch_q0,
                 previous_q,
@@ -4635,6 +6828,78 @@ class DifferentiableStep:
             outputs=[c.patch_delta, c.patch_delta_row],
             device=device,
         )
+
+    def _patch_pressure_partners(self, c: _ContactBuffers, contacts: Contacts) -> None:
+        """Mark the anchors whose placement follows the center of mass (_PatchPressure), after slot allocation."""
+        solver = self.solver
+        model = solver.model
+        view = solver._friction_patches.view
+        c.patch_pressure.flags.zero_()
+        if view.pressure.shape[0] == 0:
+            return
+        wp.launch(
+            _patch_pressure_partners,
+            dim=c.capacity,
+            inputs=[
+                c.count,
+                view,
+                c.shape0,
+                c.shape1,
+                model.shape_body,
+                model.body_com,
+                c.world,
+                c.slot,
+                c.path,
+                c.slots_needed,
+                c.patch_local_a,
+                c.patch_local_b,
+            ],
+            outputs=[c.patch_pressure],
+            device=model.device,
+            record_tape=False,
+        )
+
+    def _patch_shares_differentiated(self) -> bool:
+        """Whether the step differentiates the center-of-pressure shares: not under the ellipsoid, which holds them."""
+        solver = self.solver
+        return solver._friction_patches.view.pressure.shape[0] > 0 and not solver._friction_patch_ellipsoid
+
+    def _record_patch_share_adjoint(self, b: _StepBuffers, c: _ContactBuffers) -> None:
+        """Record the adjoint of the anchors' shares (_PRESSURE_SHARE) to the moving body's pose.
+
+        link_patch_rows writes each tangent row's coefficient as the pair's coefficient times the anchor's share, off
+        the tape. Recorded just after it, the backward runs once the solve's adjoint has filled ``row_mu.grad``.
+        """
+        tape = wp._src.context.runtime.tape
+        if tape is None or not self._patch_shares_differentiated():
+            return
+        device = self.solver.model.device
+
+        def backward():
+            wp.launch(
+                self._ordered(_patch_share_adjoint),
+                dim=c.capacity,
+                inputs=[
+                    c.count,
+                    c.shape0,
+                    c.shape1,
+                    c.normal,
+                    self.solver.model.shape_body,
+                    c.world,
+                    c.slot,
+                    c.patch_view.point_a,
+                    c.patch_local_a,
+                    c.patch_local_b,
+                    c.patch_pressure,
+                    b.body_q,
+                    c.row_mu,
+                    c.row_mu.grad,
+                ],
+                outputs=[b.body_q.grad],
+                device=device,
+            )
+
+        tape.record_func(backward, [b.body_q, c.row_mu])
 
     def _link_patch_rows(self, c: _ContactBuffers, contacts: Contacts) -> None:
         """link_patch_rows on each route's rows, then each normal row's region, for the pooled normal load."""
@@ -5102,19 +7367,28 @@ class DifferentiableStep:
                     c.margin1,
                     route.path,
                     route.slot,
+                    route.world,
                     model.shape_body,
                     model.shape_type,
                     model.shape_scale,
                     model.shape_transform,
+                    model.shape_margin,
                     b.body_q,
+                    b.diagnostics().flags if self.world_diagnostics else None,
+                    int(self.patch_overlap),
                 ],
                 outputs=[
                     c.geom_kind,
-                    c.geom_seg0,
-                    c.geom_seg1,
+                    c.geom_loc0,
+                    c.geom_snap0,
+                    c.geom_loc1,
+                    c.geom_snap1,
+                    c.geom_radius0,
+                    c.geom_radius1,
                     c.geom_delta_p0,
                     c.geom_delta_p1,
                     c.geom_delta_n,
+                    c.geom_edge,
                 ],
                 device=device,
                 record_tape=False,
@@ -5129,25 +7403,33 @@ class DifferentiableStep:
                     c.margin0,
                     c.margin1,
                     c.geom_kind,
-                    c.geom_seg0,
-                    c.geom_seg1,
+                    c.geom_loc0,
+                    c.geom_snap0,
+                    c.geom_loc1,
+                    c.geom_snap1,
+                    c.geom_radius0,
+                    c.geom_radius1,
                     c.geom_delta_p0,
                     c.geom_delta_p1,
                     c.geom_delta_n,
+                    c.geom_edge,
                     c.point0,
                     c.point1,
                     c.normal,
                     model.shape_body,
+                    model.shape_type,
                     model.shape_scale,
                     model.shape_transform,
                     b.body_q,
                 ],
-                outputs=[c.geom_point0, c.geom_point1, c.geom_normal],
+                outputs=[c.geom_point0, c.geom_point1, c.geom_normal, c.geom_margin0, c.geom_margin1],
                 device=device,
             )
             pt0, pt1, nrm = c.geom_point0, c.geom_point1, c.geom_normal
+            mg0, mg1 = c.geom_margin0, c.geom_margin1
         else:
             pt0, pt1, nrm = c.point0, c.point1, c.normal
+            mg0, mg1 = c.margin0, c.margin1
         routes = [
             c.count,
             pt0,
@@ -5155,8 +7437,8 @@ class DifferentiableStep:
             nrm,
             c.shape0,
             c.shape1,
-            c.margin0,
-            c.margin1,
+            mg0,
+            mg1,
             route.world,
             route.slot,
         ]
@@ -5215,7 +7497,7 @@ class DifferentiableStep:
 
             def scatter_row_mu_grad():
                 wp.launch(
-                    _scatter_contact_row_mu_grad,
+                    self._ordered(_scatter_contact_row_mu_grad),
                     dim=c.capacity,
                     inputs=scatter_inputs,
                     outputs=[mu_grad],
@@ -5250,6 +7532,8 @@ class DifferentiableStep:
             outputs=[c.phi, c.target_velocity, c.row_rebound_velocity, c.row_max_depenetration],
             device=device,
         )
+        if self.restitution_gradients and tape is not None:
+            self._record_restitution_scatter(b, c, route)
         wp.launch(
             self._ordered(_dense_contact_friction_rows),
             dim=c.capacity,
@@ -5277,7 +7561,10 @@ class DifferentiableStep:
                 c.patch_delta_row if patches else c.patch_local_a,
                 c.patch_local_a,
                 c.patch_local_b,
+                c.patch_weight_a,
+                c.patch_location_map,
                 c.patch_q0,
+                c.patch_pressure,
             ],
             outputs=[c.phi, c.target_velocity],
             device=device,
@@ -5298,8 +7585,8 @@ class DifferentiableStep:
                     nrm,
                     c.shape0,
                     c.shape1,
-                    c.margin0,
-                    c.margin1,
+                    mg0,
+                    mg1,
                     route.slot,
                     route.art_a,
                     route.art_b,
@@ -5324,7 +7611,10 @@ class DifferentiableStep:
                     c.patch_view.point_b if patches else c.patch_local_b,
                     c.patch_local_a,
                     c.patch_local_b,
+                    c.patch_weight_a,
+                    c.patch_location_map,
                     c.patch_q0,
+                    c.patch_pressure,
                 ],
                 outputs=[c.J[size]],
                 device=device,
@@ -5617,6 +7907,7 @@ class _StepBuffers:
         bodies, dofs = model.body_count, model.joint_dof_count
         self.body_q = zeros(bodies, wp.transform)
         self.body_q_com = zeros(bodies, wp.transform)
+        self.body_X_com = zeros(bodies, wp.transform)
         self.articulation_origin = zeros(model.articulation_count, wp.vec3)
         self.joint_S_s = zeros(dofs, wp.spatial_vector)
         joints = max(model.joint_count, 1)
@@ -5634,6 +7925,10 @@ class _StepBuffers:
         self.tau_rigid = zeros(dofs)
         self.tau = zeros(dofs)
         self.drive_K = zeros(dofs)
+        # On-tape copies of the passive stiffness, the passive damping and the solve armature.
+        self.passive_stiffness = zeros(dofs)
+        self.passive_damping = zeros(dofs)
+        self.armature = zeros(dofs)
         self.joint_qdd = zeros(dofs)
         self.joint_qdd_out = zeros(dofs)
         self.v_hat = zeros(dofs)
@@ -5657,6 +7952,7 @@ class _StepBuffers:
             self.H[size] = zeros((n_arts, size, size))
             self.L[size] = zeros((n_arts, size, size))
             self.factor_tmp[size] = zeros((n_arts, 2, size, size))
+        self.R = {size: zeros((solver._n_arts_by_size[size], size)) for size in solver._size_groups}
         self.gradients.allocate()
 
     def diagnostics(self) -> DifferentiableDiagnostics:
@@ -5671,8 +7967,12 @@ class _StepBuffers:
                 forward_residual=wp.zeros(worlds, dtype=wp.float32, device=model.device),
                 forward_mismatch=wp.zeros(worlds, dtype=wp.float32, device=model.device),
                 implicit_error=wp.zeros(worlds, dtype=wp.float32, device=model.device),
+                implicit_force_error=wp.zeros(worlds, dtype=wp.float32, device=model.device),
+                adjoint_truncation=wp.zeros(worlds, dtype=wp.float32, device=model.device),
+                implicit_gmres_residual=wp.zeros(worlds, dtype=wp.float32, device=model.device),
                 band_rows=wp.zeros(worlds, dtype=wp.int32, device=model.device),
                 band_dropped=wp.zeros(worlds, dtype=wp.int32, device=model.device),
+                contact_events=wp.zeros(worlds, dtype=wp.int32, device=model.device),
             )
         return self._diagnostics
 
@@ -5765,8 +8065,9 @@ class _StepBuffers:
                 owner.stored_sweeps,
                 max_rows=max_rows,
                 skip_dense_C=owner._skip_dense_C,
-                c_requires_grad=not owner._matrix_free_implicit,
+                c_requires_grad=owner._dense_C_adjoint,
                 owner=owner if (owner.production_forward and owner._skip_dense_C) else None,
+                location_map=getattr(owner, "patch_overlap", False),
             )
         return self.contacts
 
@@ -5798,6 +8099,7 @@ class _ContactBuffers:
         skip_dense_C: bool = False,
         c_requires_grad: bool = True,
         owner: DifferentiableStep | None = None,
+        location_map: bool = False,
     ):
         """``sweeps`` is the number of PGS sweeps whose iterates are stored; ``impulses[-1]`` holds the final ones."""
         device = solver.model.device
@@ -5826,14 +8128,22 @@ class _ContactBuffers:
         self.point1 = zeros(capacity, wp.vec3, False)
         self.normal = zeros(capacity, wp.vec3, False)
         self.geom_kind = zeros(capacity, wp.int32, False)
-        self.geom_seg0 = zeros(capacity, wp.vec3, False)
-        self.geom_seg1 = zeros(capacity, wp.vec3, False)
+        self.geom_loc0 = zeros(capacity, wp.vec3, False)
+        self.geom_snap0 = zeros(capacity, wp.vec3, False)
+        self.geom_loc1 = zeros(capacity, wp.vec3, False)
+        self.geom_snap1 = zeros(capacity, wp.vec3, False)
+        self.geom_radius0 = zeros(capacity, wp.float32, False)
+        self.geom_radius1 = zeros(capacity, wp.float32, False)
         self.geom_delta_p0 = zeros(capacity, wp.vec3, False)
         self.geom_delta_p1 = zeros(capacity, wp.vec3, False)
         self.geom_delta_n = zeros(capacity, wp.vec3, False)
+        # Box-box points on an edge of each box: the face box's outward edge normal (_box_crossing_edge).
+        self.geom_edge = zeros(capacity, wp.vec3, False)
         self.geom_point0 = zeros(capacity, wp.vec3, True)
         self.geom_point1 = zeros(capacity, wp.vec3, True)
         self.geom_normal = zeros(capacity, wp.vec3, True)
+        self.geom_margin0 = zeros(capacity, wp.float32, True)
+        self.geom_margin1 = zeros(capacity, wp.float32, True)
         self.shape0 = zeros(capacity, wp.int32, False)
         self.shape1 = zeros(capacity, wp.int32, False)
         self.margin0 = zeros(capacity, wp.float32, False)
@@ -5912,6 +8222,11 @@ class _ContactBuffers:
         self.patch_q0 = zeros(max(solver.model.body_count, 1), wp.transform, False)
         self.patch_local_a = zeros(capacity, wp.vec3, False)
         self.patch_local_b = zeros(capacity, wp.vec3, False)
+        # Per anchor between two moving bodies: body a's weight in the location's derivative (_patch_location_weights).
+        self.patch_weight_a = wp.full(capacity, 0.5, dtype=wp.float32, device=solver.model.device)
+        # patch_location_derivative="overlap": per anchor, the location's derivative map (_patch_location_map).
+        map_rows = capacity if location_map else 0
+        self.patch_location_map = wp.zeros((map_rows, _PATCH_MAP_ENTRIES), dtype=wp.mat33, device=solver.model.device)
         self.patch_phi_unused = zeros(capacity, wp.vec2, False)
         # Region labels on normal rows; under the ellipsoid, _ellipsoid_partners' marks on first tangent rows.
         self.ring = zeros((worlds, rows), wp.int32, False)
@@ -5925,6 +8240,15 @@ class _ContactBuffers:
             setattr(self.patch_view, name, wp.empty_like(getattr(patch_view, name), requires_grad=False))
         patch_capacity = patch_view.point_a.shape[0]
         self.patch_source = zeros(patch_capacity, wp.int32, False)
+        self.patch_pressure = _PatchPressure()
+        self.patch_pressure.flags = zeros(capacity, wp.int32, False)
+        self.patch_pressure.partner_point = zeros(capacity, wp.vec3, False)
+        self.patch_pressure.partner_local = zeros(capacity, wp.vec3, False)
+        self.patch_pressure.com_local = zeros(capacity, wp.vec3, False)
+        self.patch_pressure.share = zeros(capacity, float, False)
+        # This step's joint velocity-limit slot map, which the taped row-bound write reads at backward time.
+        slot_map = solver._velocity_limit_slot
+        self.velocity_limit_slot = None if slot_map is None else wp.empty_like(slot_map, requires_grad=False)
         # Carried displacement: zero-valued, differentiable canonical (a - b) and row-oriented deltas per anchor.
         self.patch_delta = zeros(patch_capacity, wp.vec3)
         self.patch_delta_row = zeros(patch_capacity, wp.vec3)
@@ -5958,6 +8282,11 @@ class _ContactBuffers:
         limit_iterations = sweeps if velocity_limits else 0
         self.velocity_limit_input = [zeros((worlds, rows)) for _ in range(limit_iterations)]
         self.velocity_limit_residuals = [zeros((worlds, rows)) for _ in range(limit_iterations)]
+        friction_iterations = sweeps if solver._joint_friction_warp_kernels else 0
+        self.joint_friction_input = [zeros((worlds, rows)) for _ in range(friction_iterations)]
+        self.joint_friction_residuals = [zeros((worlds, rows)) for _ in range(friction_iterations)]
+        # Each joint-friction row's DOF, for the scatter of its box adjoint to Model.joint_friction.
+        self.joint_friction_dof = zeros((worlds, rows) if friction_iterations else (1, 1), wp.int32, False)
         self.residuals = [zeros((worlds, rows)) for _ in range(sweeps)]
         self.v_out = zeros(solver.model.joint_dof_count)
         self.J, self.Y = {}, {}
@@ -6012,10 +8341,11 @@ class _SharedRowGradPool:
 
     def zero_active(self, solver: SolverSteel) -> None:
         device = solver.model.device
+        live = _live_rows(self.prev_row_count, self.rows)
         if self.num_2d > 0:
             wp.launch(
                 implicit_mf.mf_zero_active_row_bank,
-                dim=(solver._world_count, self.rows),
+                dim=(solver._world_count, live),
                 inputs=[self.prev_row_count, self.bank_2d, self.num_2d],
                 device=device,
                 record_tape=False,
@@ -6023,7 +8353,7 @@ class _SharedRowGradPool:
         for size in solver._size_groups:
             wp.launch(
                 implicit_mf.mf_zero_active_art_rows_pair,
-                dim=(solver._n_arts_by_size[size], self.rows),
+                dim=(solver._n_arts_by_size[size], live),
                 inputs=[
                     self.prev_row_count,
                     solver._group_to_art[size],
@@ -6073,6 +8403,23 @@ class _GradientPool:
 
     def zero(self) -> None:
         self.buffer.zero_()
+
+
+@wp.struct
+class _PatchPressure:
+    """Per contact: a two-anchor region's center-of-pressure placement (FrictionPatches.pressure), for derivatives.
+
+    ``flags`` holds the build's pressure bits for anchors whose region has exactly two anchors with rows and whose
+    other body is static, else 0. ``partner_point`` is the other anchor's location, ``partner_local`` that location
+    and ``com_local`` the center of mass, both in the moving body's frame.
+    """
+
+    flags: wp.array[int]
+    partner_point: wp.array[wp.vec3]
+    partner_local: wp.array[wp.vec3]
+    com_local: wp.array[wp.vec3]
+    # The anchor's share of its region's Coulomb budget (link_patch_rows).
+    share: wp.array[float]
 
 
 @wp.kernel
@@ -6134,6 +8481,39 @@ def _world_diag_cfm(
             world_diag[world, i] += pgs_cfm
 
 
+def _contact_beta(solver) -> float:
+    """Return the position bias factor of penetrating contact rows in the default step.
+
+    With ``contact_hertz`` the default step replaces the contact bias by the frequency factor; other rows keep
+    ``baumgarte``.
+    """
+    return solver._baumgarte if solver._contact_hertz is None else solver._contact_beta
+
+
+@wp.func
+def _contact_gap_bias(phi: float, beta: float, speculative_scale: float, inv_dt: float, width: float):
+    """The default step's contact gap bias: ``beta phi / dt`` at ``phi <= 0``, else ``speculative_scale phi / dt``.
+
+    The adjoint blends the two slopes over ``width`` (see ``DifferentiableOptions.contact_bias_smoothing``).
+    """
+    if phi <= 0.0:
+        return beta * phi * inv_dt
+    return speculative_scale * phi * inv_dt
+
+
+@wp.func_grad(_contact_gap_bias)
+def _adj_contact_gap_bias(
+    phi: float, beta: float, speculative_scale: float, inv_dt: float, width: float, adj_ret: float
+):
+    slope = beta
+    if width > 0.0:
+        x = wp.clamp(phi / width, -30.0, 30.0)
+        slope = beta + (speculative_scale - beta) / (1.0 + wp.exp(-x))
+    elif phi > 0.0:
+        slope = speculative_scale
+    wp.adjoint[phi] += slope * inv_dt * adj_ret
+
+
 @wp.kernel
 def _world_row_bias(
     world_constraint_count: wp.array[int],
@@ -6141,17 +8521,20 @@ def _world_row_bias(
     world_row_type: wp.array2d[int],
     world_target_velocity: wp.array2d[float],
     pgs_beta: float,
+    contact_beta: float,
     friction_anchor_beta: float,
     contact_speculative_scale: float,
     contact_w: float,
     dt: float,
+    bias_smoothing: float,
     # outputs
     world_rhs: wp.array2d[float],
     world_row_w: wp.array2d[float],
 ):
     """Write each active row's unbounded bias and weight, as ``prepare_world_dense_rows`` does.
 
-    ``_dense_contact_restitution`` applies the depenetration bound afterwards.
+    Penetrating contacts use ``contact_beta``, as ``_set_frequency_bias`` does with ``contact_hertz``; joint limits,
+    mimic and connect rows keep ``pgs_beta``. ``_dense_contact_restitution`` applies the depenetration bound afterwards.
     """
     world = wp.tid()
     inv_dt = 1.0 / dt
@@ -6161,11 +8544,9 @@ def _world_row_bias(
         rhs = -world_target_velocity[world, i]
         row_w = float(1.0)
         if row_type == PGS_CONSTRAINT_TYPE_CONTACT:
+            rhs += _contact_gap_bias(phi, contact_beta, contact_speculative_scale, inv_dt, bias_smoothing)
             if phi <= 0.0:
-                rhs += pgs_beta * phi * inv_dt
                 row_w = contact_w
-            else:
-                rhs += contact_speculative_scale * phi * inv_dt
         elif row_type == PGS_CONSTRAINT_TYPE_FRICTION:
             rhs += friction_anchor_beta * phi * inv_dt
         elif row_type == PGS_CONSTRAINT_TYPE_JOINT_LIMIT:
@@ -6579,6 +8960,22 @@ def _free_rigid_gyroscopic_update(
         v_out[d + 3 + k] = corrected[k]
 
 
+@wp.func
+def _zero_gain_drive(value: float, ke: float, kd: float, d_ke: float, d_kd: float):
+    """Return ``value``; the adjoint adds ``d_ke`` and ``d_kd`` times the result's adjoint to ``ke`` and ``kd``.
+
+    A drive with both gains zero adds ``ke * d_ke + kd * d_kd = 0`` to ``value``, which the forward skips.
+    """
+    return value
+
+
+@wp.func_grad(_zero_gain_drive)
+def _adj_zero_gain_drive(value: float, ke: float, kd: float, d_ke: float, d_kd: float, adj_ret: float):
+    wp.adjoint[value] += adj_ret
+    wp.adjoint[ke] += d_ke * adj_ret
+    wp.adjoint[kd] += d_kd * adj_ret
+
+
 @wp.kernel
 def _augmented_drives_by_dof(
     dof_joint: wp.array[int],
@@ -6615,21 +9012,31 @@ def _augmented_drives_by_dof(
     if augmented != 0 and hinge:
         ke = joint_target_ke[dof]
         kd = joint_target_kd[dof]
+        axis = dof - joint_qd_start[joint]
+        q = joint_q[joint_q_start[joint] + axis]
+        qd = joint_qd[dof]
+        target_pos = joint_target_pos[joint_target_q_start[joint] + axis]
+        position_error = q - target_pos + stiffness_theta * dt * qd
+        velocity_error = qd - joint_target_vel[dof]
         # Activity uses the backward-Euler diagonal, as in prepare_articulation_augmented_drives.
         if (ke > 0.0 or kd > 0.0) and ke * dt * dt + kd * dt > 0.0:
             K_drive = stiffness_theta * ke * dt * dt + kd * dt
-            axis = dof - joint_qd_start[joint]
-            q = joint_q[joint_q_start[joint] + axis]
-            qd = joint_qd[dof]
-            target_pos = joint_target_pos[joint_target_q_start[joint] + axis]
-            u0 = -(ke * (q - target_pos + stiffness_theta * dt * qd) + kd * (qd - joint_target_vel[dof]))
+            u0 = -(ke * position_error + kd * velocity_error)
             effort_limit = joint_effort_limit[dof]
             if effort_limit > 0.0:
                 u0 = wp.clamp(u0, -effort_limit, effort_limit)
             value = value + u0
             K = K_drive
+        elif ke == 0.0 and kd == 0.0:
+            # Zero gains add nothing, as in the default step; the adjoint takes the drive law's derivative at zero
+            # gains (the one-sided derivative toward positive gains), which the forward's gate would drop.
+            value = _zero_gain_drive(value, ke, kd, -position_error, -velocity_error)
+            K = _zero_gain_drive(K, ke, kd, stiffness_theta * dt * dt, dt)
     if hinge or type == JointType.BALL:
-        K += wp.max(joint_damping[dof], 0.0) * dt
+        # max(damping, 0) with the derivative at zero damping taken toward positive damping.
+        damping = joint_damping[dof]
+        if damping >= 0.0:
+            K += damping * dt
     tau_out[dof] = value
     drive_K[dof] = K
 
@@ -6716,10 +9123,25 @@ def _adj_cholesky_lower(
             tmp[g, 0, i, j] = value / L[g, j, j]
     for i in range(n):
         wp.adjoint[H][g, i, i] += tmp[g, 0, i, i]
+        if wp.adjoint[R]:
+            wp.adjoint[R][g, i] += tmp[g, 0, i, i]
         for j in range(i):
             wp.adjoint[H][g, i, j] += tmp[g, 0, i, j] + tmp[g, 0, j, i]
         for j in range(i + 1):
             wp.adjoint[L][g, i, j] = 0.0
+
+
+@wp.kernel
+def _copy_dof_parameter(source: wp.array[float], target: wp.array[float]):
+    dof = wp.tid()
+    target[dof] = source[dof]
+
+
+@wp.kernel
+def _cholesky_adjoint_armature(phi: wp.array4d[float], R_bar: wp.array2d[float]):
+    """Accumulate the diagonal of the H adjoint on the armature, one entry per thread."""
+    g, i = wp.tid()
+    R_bar[g, i] = R_bar[g, i] + phi[g, 0, i, i]
 
 
 @wp.kernel
@@ -6813,6 +9235,177 @@ def _solve_dense(
     _cholesky_solve(L, g, articulation_dof_start[group_to_art[g]], n, tau, tmp, qdd)
 
 
+@wp.kernel
+def _scatter_compact_delta(
+    active_count: wp.array[int],
+    active_rows: wp.array2d[int],
+    unsupported_flag: wp.array[int],
+    r_small: wp.array2d[float],
+    compact_max: int,
+    rank_def: wp.array[int],
+    u: wp.array2d[float],
+    ref_rank_def: wp.array[int],
+    ref_singular: wp.array[int],
+    ref_u: wp.array2d[float],
+    # outputs
+    delta: wp.array2d[float],
+):
+    """Scatter the compact solve's error of the impulse adjoint to rows for worlds it solved (``1 <= m_act <= compact_max``).
+
+    That is the solve's last correction, except where the undamped solve drops more directions than the damped one
+    keeps (the damping alone lifts them above the rank tolerance). The corrections never change the damped
+    solution in such directions and become small while its error does not, so there the error is the difference
+    ``ref_u - u`` to the undamped minimum-norm solve.
+    """
+    world = wp.tid()
+    m = active_count[world]
+    if m == 0 or m > compact_max or unsupported_flag[world] != 0:
+        return
+    hidden = ref_singular[world] == 0 and (ref_rank_def[world] & 65535) > (rank_def[world] & 65535)
+    for a in range(m):
+        i = active_rows[world, a]
+        if hidden:
+            delta[world, i] = ref_u[world, i] - u[world, i]
+        else:
+            delta[world, i] = r_small[world, a]
+
+
+@wp.kernel
+def _undamped_slide_alpha(
+    row_count: wp.array[int],
+    row_class: wp.array2d[int],
+    alpha: wp.array2d[float],
+    diag_raw: wp.array2d[float],
+    regularization: float,
+    # outputs
+    alpha_undamped: wp.array2d[float],
+):
+    """Remove the damping shift that the classification adds to each sliding pair's tangent stiffness.
+
+    The shift is the one the corrections take back (``_apply_damping_transposed_compact``): ``eps`` times the mean
+    of the pair's two diagonal entries, with the radial row just before the tangent row.
+    """
+    world, i = wp.tid()
+    if i >= row_count[world]:
+        return
+    value = alpha[world, i]
+    if row_class[world, i] == ROW_SLIDE_TANGENT and i > 0:
+        value -= regularization * 0.5 * (diag_raw[world, i - 1] + diag_raw[world, i])
+    alpha_undamped[world, i] = value
+
+
+# An articulation whose velocity adjoint one correction changes by this fraction or more is held by its contacts:
+# its undamped adjoint is about zero and the damped one is the damping's leak, so its own ratio is not a relative
+# error of anything the step's gradients carry. It counts through the world's ratio only.
+IMPLICIT_ERROR_HELD_RATIO = wp.constant(0.5)
+
+
+@wp.kernel
+def _implicit_error_art_norms(
+    J: wp.array3d[float],
+    Y: wp.array3d[float],
+    L: wp.array3d[float],
+    group_to_art: wp.array[int],
+    art_to_world: wp.array[int],
+    articulation_dof_start: wp.array[int],
+    row_count: wp.array[int],
+    n: int,
+    row_class: wp.array2d[int],
+    lam: wp.array2d[float],
+    u: wp.array2d[float],
+    delta: wp.array2d[float],
+    v_bar: wp.array[float],
+    a: wp.array[float],
+    tmp: wp.array[float],
+    x: wp.array[float],
+    # outputs
+    norms: wp.array2d[float],
+):
+    """One articulation's squared norms of its velocity and joint-force adjoints and their change for ``u += delta``.
+
+    The adjoint of the unconstrained velocity is ``g = v_bar + J^T b`` with ``b = -B^T u``; the joint forces' is
+    ``dt H^-1 g``. ``norms[g]`` receives ``||J^T db||^2, ||g||^2, ||H^-1 J^T db||^2, ||H^-1 g||^2`` with
+    ``db = -B^T delta``.
+    """
+    g = wp.tid()
+    art = group_to_art[g]
+    world = art_to_world[art]
+    start = articulation_dof_start[art]
+    m = row_count[world]
+    velocity_change = float(0.0)
+    force_change = float(0.0)
+    velocity = float(0.0)
+    for d in range(n):
+        jb = float(0.0)
+        jdb = float(0.0)
+        ydb = float(0.0)
+        for i in range(m):
+            b = implicit_rhs_bar(world, i, row_class, lam, u)
+            db = implicit_rhs_bar(world, i, row_class, lam, delta)
+            jb += J[g, i, d] * b
+            jdb += J[g, i, d] * db
+            ydb += Y[g, i, d] * db
+        velocity_change += jdb * jdb
+        force_change += ydb * ydb
+        value = v_bar[start + d] + jb
+        velocity += value * value
+        a[start + d] = value
+    _cholesky_solve(L, g, start, n, a, tmp, x)
+    force = float(0.0)
+    for d in range(n):
+        force += x[start + d] * x[start + d]
+    norms[g, 0] = velocity_change
+    norms[g, 1] = velocity
+    norms[g, 2] = force_change
+    norms[g, 3] = force
+
+
+@wp.kernel
+def _implicit_error_world_norms(
+    world_group_start: wp.array[int],
+    world_groups: wp.array[int],
+    norms: wp.array2d[float],
+    # outputs, accumulated over size groups
+    world_norms: wp.array2d[float],
+):
+    """Sum the articulations' squared norms per world and keep the largest velocity and force ratios.
+
+    Held articulations (see ``IMPLICIT_ERROR_HELD_RATIO``) enter the sums only.
+    """
+    world = wp.tid()
+    for e in range(world_group_start[world], world_group_start[world + 1]):
+        g = world_groups[e]
+        for k in range(4):
+            world_norms[world, k] = world_norms[world, k] + norms[g, k]
+        velocity_ratio = wp.sqrt(norms[g, 0] / wp.max(norms[g, 1], 1.0e-30))
+        if velocity_ratio < IMPLICIT_ERROR_HELD_RATIO:
+            world_norms[world, 4] = wp.max(world_norms[world, 4], velocity_ratio)
+            force_ratio = wp.sqrt(norms[g, 2] / wp.max(norms[g, 3], 1.0e-30))
+            world_norms[world, 5] = wp.max(world_norms[world, 5], force_ratio)
+
+
+@wp.kernel
+def _implicit_error_set(
+    world_norms: wp.array2d[float], skip_world: wp.array[int], error: wp.array[float], force_error: wp.array[float]
+):
+    """Replace a world's impulse-adjoint error with the velocity and force estimates; NaN stays NaN.
+
+    Worlds with ``skip_world[world] != 0`` took another adjoint and keep their error, with zero force error.
+    """
+    world = wp.tid()
+    if wp.isnan(error[world]):
+        force_error[world] = wp.nan
+        return
+    if skip_world:
+        if skip_world[world] != 0:
+            force_error[world] = 0.0
+            return
+    velocity = wp.sqrt(world_norms[world, 0] / wp.max(world_norms[world, 1], 1.0e-30))
+    force = wp.sqrt(world_norms[world, 2] / wp.max(world_norms[world, 3], 1.0e-30))
+    error[world] = wp.max(velocity, world_norms[world, 4])
+    force_error[world] = wp.max(force, world_norms[world, 5])
+
+
 @wp.func
 def _free_rigid_angular_row(
     row_offset: int, torsional: float, rolling: float, t0: wp.vec3, t1: wp.vec3, normal: wp.vec3
@@ -6836,6 +9429,18 @@ _GEO_CONVEX_MESH = wp.constant(10)
 _BOX_FACE_OWNER_SIN_MARGIN = wp.constant(1.0e-3)
 
 
+def _contact_geometry_held_types(model: Model) -> tuple[str, ...]:
+    """Names of the model's collision shape types whose contacts hold their geometry constant (or only in part)."""
+    if model.shape_count == 0 or model.shape_type is None:
+        return ()
+    supported = {int(_GEO_PLANE), int(_GEO_SPHERE), int(_GEO_CAPSULE), int(_GEO_BOX)}
+    types = model.shape_type.numpy()
+    if model.shape_flags is not None:
+        types = types[(model.shape_flags.numpy() & int(ShapeFlags.COLLIDE_SHAPES)) != 0]
+    held = sorted({int(t) for t in types} - supported)
+    return tuple(GeoType(t).name.lower() for t in held)
+
+
 def _model_supports_contact_geometry(model: Model) -> bool:
     """Return True if ``model`` can form a shape pair with analytic contact-geometry derivatives."""
     if model.shape_count == 0 or model.shape_type is None:
@@ -6846,7 +9451,7 @@ def _model_supports_contact_geometry(model: Model) -> bool:
     box_mask = types == int(_GEO_BOX)
     if not np.any(box_mask):
         return False
-    if np.any(types == int(_GEO_CONVEX_MESH)):
+    if np.any(types == int(_GEO_CONVEX_MESH)) or np.any(types == int(_GEO_PLANE)):
         return True
     if model.shape_world is None:
         return int(np.count_nonzero(box_mask)) >= 2
@@ -6876,7 +9481,7 @@ def _box_face_normal_local(
     body_q: wp.array[wp.transform],
     shape_transform: wp.array[wp.transform],
 ):
-    """Return (aligned, unit face normal in body frame) when contact_normal matches a box face."""
+    """Return (aligned, unit face normal in the box's shape frame) when contact_normal matches a box face."""
     X = _body_xform(body_id, body_q)
     S = shape_transform[s]
     q_w = wp.mul(wp.transform_get_rotation(X), wp.transform_get_rotation(S))
@@ -6893,7 +9498,196 @@ def _box_face_normal_local(
         n_face = wp.vec3(0.0, 1.0 if n_box[1] >= 0.0 else -1.0, 0.0)
     else:
         n_face = wp.vec3(0.0, 0.0, 1.0 if n_box[2] >= 0.0 else -1.0)
-    return int(1), wp.quat_rotate(wp.transform_get_rotation(S), n_face)
+    return int(1), n_face
+
+
+@wp.func
+def _box_point_boundary_score(
+    s: int,
+    p_body: wp.vec3,
+    shape_scale: wp.array[wp.vec3],
+    shape_transform: wp.array[wp.transform],
+) -> float:
+    """Normalized L1 distance from box center; larger means closer to a corner/edge."""
+    p_loc = wp.transform_point(wp.transform_inverse(shape_transform[s]), p_body)
+    hb = shape_scale[s]
+    return (
+        wp.abs(p_loc[0]) / wp.max(hb[0], 1.0e-6)
+        + wp.abs(p_loc[1]) / wp.max(hb[1], 1.0e-6)
+        + wp.abs(p_loc[2]) / wp.max(hb[2], 1.0e-6)
+    )
+
+
+@wp.func
+def _feature_point(
+    t: int,
+    s: int,
+    loc: wp.vec3,
+    snap: wp.vec3,
+    shape_scale: wp.array[wp.vec3],
+    shape_transform: wp.array[wp.transform],
+) -> wp.vec3:
+    """Body-frame point ``S (loc + snap * h)`` of a contact feature of shape ``s``.
+
+    ``h`` holds the half extents the feature follows: a box's three, a capsule's half height on its axis, none for a
+    sphere or a plane. A convex mesh feature is the body-frame point ``loc`` itself (its geometry is held constant).
+    """
+    if t == _GEO_CONVEX_MESH:
+        return loc
+    h = wp.vec3(0.0, 0.0, 0.0)
+    if t == _GEO_BOX:
+        h = shape_scale[s]
+    elif t == _GEO_CAPSULE:
+        h = wp.vec3(0.0, 0.0, shape_scale[s][1])
+    return wp.transform_point(shape_transform[s], loc + wp.cw_mul(snap, h))
+
+
+@wp.func
+def _feature_direction(s: int, snap: wp.vec3, shape_transform: wp.array[wp.transform]) -> wp.vec3:
+    """Body-frame direction of the shape-frame unit vector ``snap`` (a plane normal or a box face normal)."""
+    return wp.quat_rotate(wp.transform_get_rotation(shape_transform[s]), snap)
+
+
+@wp.func
+def _box_feature(
+    s: int,
+    p_body: wp.vec3,
+    shape_scale: wp.array[wp.vec3],
+    shape_transform: wp.array[wp.transform],
+):
+    """Return (loc, snap, complete) of a body-frame point on box ``s`` for :func:`_feature_point`.
+
+    A coordinate on a face (within a relative 1e-4 of the half extent) follows that half extent; any other
+    coordinate is held in the shape frame, and ``complete`` is 0.
+    """
+    p_loc = wp.transform_point(wp.transform_inverse(shape_transform[s]), p_body)
+    hb = shape_scale[s]
+    tol = 1.0e-4 * wp.max(hb[0], wp.max(hb[1], hb[2]))
+    loc = wp.vec3(0.0, 0.0, 0.0)
+    snap = wp.vec3(0.0, 0.0, 0.0)
+    complete = int(1)
+    for i in range(3):
+        if p_loc[i] >= hb[i] - tol:
+            snap[i] = 1.0
+        elif p_loc[i] <= -hb[i] + tol:
+            snap[i] = -1.0
+        else:
+            loc[i] = p_loc[i]
+            complete = 0
+    return loc, snap, complete
+
+
+@wp.func
+def _capsule_axis_feature(proj: float, hh: float, radius: float):
+    """Return (loc, snap, complete) of the capsule axis point at axial coordinate ``proj`` clamped to the segment.
+
+    An end of the segment follows the half height; an interior point is held in the shape frame (``complete`` 0).
+    """
+    tol = 1.0e-4 * wp.max(radius, hh)
+    if proj >= hh - tol:
+        return wp.vec3(0.0, 0.0, 0.0), wp.vec3(0.0, 0.0, 1.0), int(1)
+    if proj <= -hh + tol:
+        return wp.vec3(0.0, 0.0, 0.0), wp.vec3(0.0, 0.0, -1.0), int(1)
+    return wp.vec3(0.0, 0.0, proj), wp.vec3(0.0, 0.0, 0.0), int(0)
+
+
+@wp.func
+def _box_held_axis(snap: wp.vec3) -> int:
+    """The one shape-frame axis a box witness holds (its zero ``snap`` entry), else -1."""
+    axis = int(-1)
+    count = int(0)
+    for k in range(3):
+        if snap[k] == 0.0:
+            axis = k
+            count += 1
+    if count != 1:
+        axis = -1
+    return axis
+
+
+@wp.func
+def _box_crossing_shift(
+    X_face: wp.transform,
+    X_witness: wp.transform,
+    s_face: int,
+    s_witness: int,
+    snap_witness: wp.vec3,
+    edge: wp.vec3,
+    witness: wp.vec3,
+    shape_scale: wp.array[wp.vec3],
+    shape_transform: wp.array[wp.transform],
+) -> wp.vec3:
+    """Zero-valued shift of a box witness along its held axis onto the face box's edge, in the witness's body frame.
+
+    The witness ``witness`` sits on an edge of its box (one shape-frame coordinate held, the others on faces). The
+    contact is where that edge crosses the face box's edge ``edge`` (outward normal in the face's shape frame), so it
+    moves along the witness's edge by s = (h_k - x_k) / d_k, with x the witness's and d the edge direction's
+    coordinates in the face's shape frame along the edge normal. s is zero at the built poses (up to the collision's
+    rounding), so the point keeps its value only to that rounding; the step then adds the collision value's offset.
+    """
+    held = _box_held_axis(snap_witness)
+    shift = wp.vec3(0.0)
+    if held < 0:
+        return shift
+    direction_shape = wp.vec3(0.0)
+    direction_shape[held] = 1.0
+    direction_body = wp.quat_rotate(wp.transform_get_rotation(shape_transform[s_witness]), direction_shape)
+    face_frame = wp.transform_multiply(X_face, shape_transform[s_face])
+    inverse = wp.transform_inverse(face_frame)
+    point_world = wp.transform_point(X_witness, witness)
+    direction_world = wp.quat_rotate(wp.transform_get_rotation(X_witness), direction_body)
+    x = wp.dot(wp.transform_point(inverse, point_world), edge)
+    d = wp.dot(wp.transform_vector(inverse, direction_world), edge)
+    h = wp.dot(shape_scale[s_face], wp.vec3(wp.abs(edge[0]), wp.abs(edge[1]), wp.abs(edge[2])))
+    if wp.abs(d) > _PATCH_CROSSING_SINE:
+        shift = ((h - x) / d) * direction_body
+    return shift
+
+
+@wp.func
+def _box_crossing_edge(
+    s_face: int,
+    p_face: wp.vec3,
+    n_face: wp.vec3,
+    s_witness: int,
+    snap_witness: wp.vec3,
+    X_face: wp.transform,
+    X_witness: wp.transform,
+    shape_scale: wp.array[wp.vec3],
+    shape_transform: wp.array[wp.transform],
+) -> wp.vec3:
+    """The face box's outward edge normal (shape frame) at a box-box point on one edge of each box, else zero.
+
+    ``p_face`` is the point in the face box's body frame, ``n_face`` its face normal in its shape frame. The witness
+    must hold exactly one coordinate (it lies on an edge of its box) and that edge must cross the face's edge at more
+    than about 6 degrees.
+    """
+    zero = wp.vec3(0.0)
+    held = _box_held_axis(snap_witness)
+    if held < 0:
+        return zero
+    p_loc = wp.transform_point(wp.transform_inverse(shape_transform[s_face]), p_face)
+    hb = shape_scale[s_face]
+    tol = 1.0e-4 * wp.max(hb[0], wp.max(hb[1], hb[2]))
+    edge = wp.vec3(0.0)
+    count = int(0)
+    for k in range(3):
+        if n_face[k] == 0.0 and wp.abs(p_loc[k]) >= hb[k] - tol:
+            edge = wp.vec3(0.0)
+            edge[k] = wp.sign(p_loc[k])
+            count += 1
+    if count != 1:
+        return zero
+    direction_shape = wp.vec3(0.0)
+    direction_shape[held] = 1.0
+    face_frame = wp.transform_multiply(X_face, shape_transform[s_face])
+    witness_frame = wp.transform_multiply(X_witness, shape_transform[s_witness])
+    direction = wp.transform_vector(
+        wp.transform_inverse(face_frame), wp.transform_vector(witness_frame, direction_shape)
+    )
+    if wp.abs(wp.dot(direction, edge)) <= _PATCH_CROSSING_SINE:
+        return zero
+    return edge
 
 
 @wp.func
@@ -6903,57 +9697,72 @@ def _eval_analytic_contact_geom(
     body_b: int,
     s0: int,
     s1: int,
+    t0: int,
+    t1: int,
     m0: float,
     m1: float,
-    seg0: wp.vec3,
-    seg1: wp.vec3,
-    p0_ref_loc: wp.vec3,
-    p1_ref_loc: wp.vec3,
+    loc0: wp.vec3,
+    snap0: wp.vec3,
+    loc1: wp.vec3,
+    snap1: wp.vec3,
+    edge: wp.vec3,
     body_q: wp.array[wp.transform],
     shape_scale: wp.array[wp.vec3],
     shape_transform: wp.array[wp.transform],
 ):
-    """Analytic (point0_loc, point1_loc, contact_normal) for sphere/capsule and box-face contacts."""
+    """Analytic (point0_loc, point1_loc, contact_normal) for sphere, capsule, box and plane contacts.
+
+    Each side's feature is ``(loc, snap)`` in its shape frame (:func:`_feature_point`), so the result follows
+    ``body_q``, ``shape_transform`` and ``shape_scale``. For a box-box point where an edge of the face crosses an
+    edge of the witness box (kinds 6 and 7 with a nonzero ``edge``, the face box's outward edge normal in its shape
+    frame), the witness slides along its own edge onto the face's edge (_box_crossing_shift).
+    """
     Xa = _body_xform(body_a, body_q)
     Xb = _body_xform(body_b, body_q)
+    f0 = _feature_point(t0, s0, loc0, snap0, shape_scale, shape_transform)
+    f1 = _feature_point(t1, s1, loc1, snap1, shape_scale, shape_transform)
     p0_out = wp.vec3(0.0, 0.0, 0.0)
     p1_out = wp.vec3(0.0, 0.0, 0.0)
     n_out = wp.vec3(0.0, 0.0, 0.0)
     if kind == 1:
         # Round-round (sphere/capsule vs sphere/capsule): turning normal + rolling witnesses.
-        p0_w = wp.transform_point(Xa, seg0)
-        p1_w = wp.transform_point(Xb, seg1)
+        p0_w = wp.transform_point(Xa, f0)
+        p1_w = wp.transform_point(Xb, f1)
         d = p1_w - p0_w
         dist = wp.length(d)
         if dist > 1.0e-6:
             n_out = d / dist
             r0 = wp.max(shape_scale[s0][0] - m0, 0.0)
             r1 = wp.max(shape_scale[s1][0] - m1, 0.0)
-            p0_out = seg0 + r0 * wp.quat_rotate_inv(wp.transform_get_rotation(Xa), n_out)
-            p1_out = seg1 - r1 * wp.quat_rotate_inv(wp.transform_get_rotation(Xb), n_out)
+            p0_out = f0 + r0 * wp.quat_rotate_inv(wp.transform_get_rotation(Xa), n_out)
+            p1_out = f1 - r1 * wp.quat_rotate_inv(wp.transform_get_rotation(Xb), n_out)
     elif kind == 2:
-        # Round 0 vs Plane 1: seg1 holds signed plane normal in body_b frame.
-        n_out = wp.quat_rotate(wp.transform_get_rotation(Xb), seg1)
-        r0 = wp.max(shape_scale[s0][0] - m0, 0.0)
-        p0_out = seg0 + r0 * wp.quat_rotate_inv(wp.transform_get_rotation(Xa), n_out)
+        # Round or box feature 0 vs plane or box face 1 (snap1: the surface's outward normal in its shape frame).
+        n_out = -wp.quat_rotate(wp.transform_get_rotation(Xb), _feature_direction(s1, snap1, shape_transform))
+        r0 = float(0.0)
+        if t0 == _GEO_SPHERE or t0 == _GEO_CAPSULE:
+            r0 = wp.max(shape_scale[s0][0] - m0, 0.0)
+        p0_out = f0 + r0 * wp.quat_rotate_inv(wp.transform_get_rotation(Xa), n_out)
         p0_w = wp.transform_point(Xa, p0_out) + m0 * n_out
-        plane_p = wp.transform_point(Xb, wp.transform_get_translation(shape_transform[s1]))
+        plane_p = wp.transform_point(Xb, f1)
         p1_w = p0_w - wp.dot(p0_w - plane_p, n_out) * n_out
         p1_out = wp.transform_point(wp.transform_inverse(Xb), p1_w)
     elif kind == 3:
-        # Plane 0 vs Round 1: seg0 holds signed plane normal in body_a frame.
-        n_out = wp.quat_rotate(wp.transform_get_rotation(Xa), seg0)
-        r1 = wp.max(shape_scale[s1][0] - m1, 0.0)
-        p1_out = seg1 - r1 * wp.quat_rotate_inv(wp.transform_get_rotation(Xb), n_out)
+        # Plane or box face 0 vs round or box feature 1 (snap0: the surface's outward normal in its shape frame).
+        n_out = wp.quat_rotate(wp.transform_get_rotation(Xa), _feature_direction(s0, snap0, shape_transform))
+        r1 = float(0.0)
+        if t1 == _GEO_SPHERE or t1 == _GEO_CAPSULE:
+            r1 = wp.max(shape_scale[s1][0] - m1, 0.0)
+        p1_out = f1 - r1 * wp.quat_rotate_inv(wp.transform_get_rotation(Xb), n_out)
         p1_w = wp.transform_point(Xb, p1_out) - m1 * n_out
-        plane_p = wp.transform_point(Xa, wp.transform_get_translation(shape_transform[s0]))
+        plane_p = wp.transform_point(Xa, f0)
         p0_w = p1_w - wp.dot(p1_w - plane_p, n_out) * n_out
         p0_out = wp.transform_point(wp.transform_inverse(Xa), p0_w)
     elif kind == 4:
         # Round 0 vs Box 1 (face / edge / vertex via box-local clamp).
         S1 = shape_transform[s1]
         W1 = wp.transform_multiply(Xb, S1)
-        p0_w = wp.transform_point(Xa, seg0)
+        p0_w = wp.transform_point(Xa, f0)
         q_loc = wp.transform_point(wp.transform_inverse(W1), p0_w)
         hb = shape_scale[s1]
         c_loc = wp.vec3(
@@ -6967,13 +9776,13 @@ def _eval_analytic_contact_geom(
         if dist > 1.0e-6:
             n_out = d / dist
             r0 = wp.max(shape_scale[s0][0] - m0, 0.0)
-            p0_out = seg0 + r0 * wp.quat_rotate_inv(wp.transform_get_rotation(Xa), n_out)
+            p0_out = f0 + r0 * wp.quat_rotate_inv(wp.transform_get_rotation(Xa), n_out)
             p1_out = wp.transform_point(S1, c_loc)
     elif kind == 5:
         # Box 0 vs Round 1 (face / edge / vertex via box-local clamp).
         S0 = shape_transform[s0]
         W0 = wp.transform_multiply(Xa, S0)
-        p1_w = wp.transform_point(Xb, seg1)
+        p1_w = wp.transform_point(Xb, f1)
         q_loc = wp.transform_point(wp.transform_inverse(W0), p1_w)
         hb = shape_scale[s0]
         c_loc = wp.vec3(
@@ -6988,30 +9797,39 @@ def _eval_analytic_contact_geom(
             n_out = d / dist
             r1 = wp.max(shape_scale[s1][0] - m1, 0.0)
             p0_out = wp.transform_point(S0, c_loc)
-            p1_out = seg1 - r1 * wp.quat_rotate_inv(wp.transform_get_rotation(Xb), n_out)
+            p1_out = f1 - r1 * wp.quat_rotate_inv(wp.transform_get_rotation(Xb), n_out)
     elif kind == 6:
-        # Box face on body_a (seg0 = unit face normal in body_a frame), material witness on body_b.
-        n_out = wp.quat_rotate(wp.transform_get_rotation(Xa), seg0)
-        p1_out = p1_ref_loc
+        # Box face on body_a (snap0 = unit face normal in the box's shape frame), material witness on body_b.
+        n_out = wp.quat_rotate(wp.transform_get_rotation(Xa), _feature_direction(s0, snap0, shape_transform))
+        p1_out = f1
+        if wp.length_sq(edge) > 0.0:
+            p1_out += _box_crossing_shift(Xa, Xb, s0, s1, snap1, edge, f1, shape_scale, shape_transform)
         p1_w = wp.transform_point(Xb, p1_out) + m1 * n_out
-        face_w = wp.transform_point(Xa, p0_ref_loc) - m0 * n_out
+        face_w = wp.transform_point(Xa, f0) - m0 * n_out
         p0_w = p1_w - wp.dot(p1_w - face_w, n_out) * n_out + m0 * n_out
         p0_out = wp.transform_point(wp.transform_inverse(Xa), p0_w)
     elif kind == 7:
-        # Material witness on body_a, box face on body_b (seg1 = unit face normal in body_b frame).
-        n_out = wp.quat_rotate(wp.transform_get_rotation(Xb), seg1)
-        p0_out = p0_ref_loc
+        # Material witness on body_a, box face on body_b (snap1 = the face's outward unit normal in its shape frame).
+        n_out = -wp.quat_rotate(wp.transform_get_rotation(Xb), _feature_direction(s1, snap1, shape_transform))
+        p0_out = f0
+        if wp.length_sq(edge) > 0.0:
+            p0_out += _box_crossing_shift(Xb, Xa, s1, s0, snap0, edge, f0, shape_scale, shape_transform)
         p0_w = wp.transform_point(Xa, p0_out) - m0 * n_out
-        face_w = wp.transform_point(Xb, p1_ref_loc) + m1 * n_out
+        face_w = wp.transform_point(Xb, f1) + m1 * n_out
         p1_w = p0_w - wp.dot(p0_w - face_w, n_out) * n_out - m1 * n_out
         p1_out = wp.transform_point(wp.transform_inverse(Xb), p1_w)
+    elif kind == 10 or kind == 11:
+        # Tied box faces (kinds 6 and 7 with the normal held): each witness is its feature in its body frame, and the
+        # normal is 0 here, so the anchored normal is the collider's.
+        p0_out = f0
+        p1_out = f1
     elif kind == 8:
         # Capsule 0 vs Sphere 1: differentiate closest point along capsule axis on-tape.
         S0 = shape_transform[s0]
         c0 = wp.transform_get_translation(S0)
         ax0 = wp.quat_rotate(wp.transform_get_rotation(S0), wp.vec3(0.0, 0.0, 1.0))
         hh0 = shape_scale[s0][1]
-        p1_w = wp.transform_point(Xb, seg1)
+        p1_w = wp.transform_point(Xb, f1)
         q0_a = wp.transform_point(wp.transform_inverse(Xa), p1_w)
         p0_seg = c0 + wp.clamp(wp.dot(q0_a - c0, ax0), -hh0, hh0) * ax0
         p0_w = wp.transform_point(Xa, p0_seg)
@@ -7022,14 +9840,14 @@ def _eval_analytic_contact_geom(
             r0 = wp.max(shape_scale[s0][0] - m0, 0.0)
             r1 = wp.max(shape_scale[s1][0] - m1, 0.0)
             p0_out = p0_seg + r0 * wp.quat_rotate_inv(wp.transform_get_rotation(Xa), n_out)
-            p1_out = seg1 - r1 * wp.quat_rotate_inv(wp.transform_get_rotation(Xb), n_out)
+            p1_out = f1 - r1 * wp.quat_rotate_inv(wp.transform_get_rotation(Xb), n_out)
     elif kind == 9:
         # Sphere 0 vs Capsule 1: differentiate closest point along capsule axis on-tape.
         S1 = shape_transform[s1]
         c1 = wp.transform_get_translation(S1)
         ax1 = wp.quat_rotate(wp.transform_get_rotation(S1), wp.vec3(0.0, 0.0, 1.0))
         hh1 = shape_scale[s1][1]
-        p0_w = wp.transform_point(Xa, seg0)
+        p0_w = wp.transform_point(Xa, f0)
         q1_b = wp.transform_point(wp.transform_inverse(Xb), p0_w)
         p1_seg = c1 + wp.clamp(wp.dot(q1_b - c1, ax1), -hh1, hh1) * ax1
         p1_w = wp.transform_point(Xb, p1_seg)
@@ -7039,9 +9857,268 @@ def _eval_analytic_contact_geom(
             n_out = d / dist
             r0 = wp.max(shape_scale[s0][0] - m0, 0.0)
             r1 = wp.max(shape_scale[s1][0] - m1, 0.0)
-            p0_out = seg0 + r0 * wp.quat_rotate_inv(wp.transform_get_rotation(Xa), n_out)
+            p0_out = f0 + r0 * wp.quat_rotate_inv(wp.transform_get_rotation(Xa), n_out)
             p1_out = p1_seg - r1 * wp.quat_rotate_inv(wp.transform_get_rotation(Xb), n_out)
     return p0_out, p1_out, n_out
+
+
+@wp.func
+def _classify_contact_geometry(
+    c: int,
+    s0: int,
+    s1: int,
+    t0: int,
+    t1: int,
+    body_a: int,
+    body_b: int,
+    point0: wp.array[wp.vec3],
+    point1: wp.array[wp.vec3],
+    contact_normal: wp.array[wp.vec3],
+    margin0: wp.array[float],
+    margin1: wp.array[float],
+    shape_scale: wp.array[wp.vec3],
+    shape_transform: wp.array[wp.transform],
+    body_q: wp.array[wp.transform],
+    tie_turns: int,
+):
+    """Return (kind, loc0, snap0, loc1, snap1, complete, edge) of a contact; kind 0 holds its geometry constant.
+
+    ``complete`` is 0 when a feature coordinate is held in its shape frame, so that the shape parameters it
+    depends on get no gradient through it. ``edge`` is nonzero for a box-box point on an edge of each box
+    (_box_crossing_edge); that point follows both edges, so it is complete. Kinds 10 and 11 are kinds 6 and 7 for two
+    tied box faces: the points follow the shape parameters, the normal is held and ``edge`` is 0. With ``tie_turns``
+    (``patch_location_derivative="overlap"``, for box stacks) a tie is kind 6 or 7 instead.
+    """
+    zero = wp.vec3(0.0, 0.0, 0.0)
+    round0 = t0 == _GEO_SPHERE or t0 == _GEO_CAPSULE
+    round1 = t1 == _GEO_SPHERE or t1 == _GEO_CAPSULE
+    kind = int(0)
+    if round0 and round1:
+        if t0 == _GEO_CAPSULE and t1 == _GEO_SPHERE:
+            kind = 8
+        elif t0 == _GEO_SPHERE and t1 == _GEO_CAPSULE:
+            kind = 9
+        else:
+            kind = 1
+    elif (round0 or t0 == _GEO_BOX) and t1 == _GEO_PLANE:
+        kind = 2
+    elif t0 == _GEO_PLANE and (round1 or t1 == _GEO_BOX):
+        kind = 3
+    elif round0 and t1 == _GEO_BOX:
+        kind = 4
+    elif t0 == _GEO_BOX and round1:
+        kind = 5
+    loc0 = wp.vec3(0.0, 0.0, 0.0)
+    snap0 = wp.vec3(0.0, 0.0, 0.0)
+    loc1 = wp.vec3(0.0, 0.0, 0.0)
+    snap1 = wp.vec3(0.0, 0.0, 0.0)
+    complete = int(1)
+    box_pair = (t0 == _GEO_BOX and (t1 == _GEO_BOX or t1 == _GEO_CONVEX_MESH)) or (
+        t1 == _GEO_BOX and (t0 == _GEO_BOX or t0 == _GEO_CONVEX_MESH)
+    )
+    edge = wp.vec3(0.0)
+    if kind == 0 and box_pair:
+        a0 = int(0)
+        a1 = int(0)
+        n_face0 = wp.vec3(0.0, 0.0, 0.0)
+        n_face1 = wp.vec3(0.0, 0.0, 0.0)
+        if t0 == _GEO_BOX:
+            a0, n_face0 = _box_face_normal_local(body_a, s0, contact_normal[c], body_q, shape_transform)
+        if t1 == _GEO_BOX:
+            a1, n_face1 = _box_face_normal_local(body_b, s1, contact_normal[c], body_q, shape_transform)
+        face = int(0)
+        tie = int(0)
+        if a0 != 0 and a1 == 0:
+            face = 6
+        elif a1 != 0 and a0 == 0:
+            face = 7
+        elif a0 != 0 and a1 != 0:
+            if body_a < 0 and body_b >= 0:
+                face = 6
+            elif body_b < 0 and body_a >= 0:
+                face = 7
+            elif body_a >= 0 and body_b >= 0:
+                # Turn the normal with the face the collider used: the one whose world normal is closest to
+                # contact_normal. On a tie (nearly parallel faces) the normal is a max over two faces, so it is not
+                # differentiated: the points still follow the shape parameters (kinds 10 and 11, below).
+                q_a = wp.mul(
+                    wp.transform_get_rotation(_body_xform(body_a, body_q)),
+                    wp.transform_get_rotation(shape_transform[s0]),
+                )
+                q_b = wp.mul(
+                    wp.transform_get_rotation(_body_xform(body_b, body_q)),
+                    wp.transform_get_rotation(shape_transform[s1]),
+                )
+                sin0 = wp.length(wp.cross(wp.quat_rotate(q_a, n_face0), contact_normal[c]))
+                sin1 = wp.length(wp.cross(wp.quat_rotate(q_b, n_face1), contact_normal[c]))
+                if sin0 < sin1 - _BOX_FACE_OWNER_SIN_MARGIN:
+                    face = 6
+                elif sin1 < sin0 - _BOX_FACE_OWNER_SIN_MARGIN:
+                    face = 7
+                else:
+                    # Tie: the face whose contact points are nearer its center carries them (the other box touches
+                    # with its corners); both witnesses stay in their body frames and the normal is held. With
+                    # tie_turns that face turns the normal and slides the other witness, as above.
+                    sc0 = _box_point_boundary_score(s0, point0[c], shape_scale, shape_transform)
+                    sc1 = _box_point_boundary_score(s1, point1[c], shape_scale, shape_transform)
+                    if sc0 < sc1 - 0.05:
+                        face = 6
+                        tie = 4 * (1 - tie_turns)
+                    elif sc1 < sc0 - 0.05:
+                        face = 7
+                        tie = 4 * (1 - tie_turns)
+        if face == 6:
+            # Face of box 0: only its coordinate along the face normal matters; material witness on shape 1.
+            p_loc = wp.transform_point(wp.transform_inverse(shape_transform[s0]), point0[c])
+            loc0 = p_loc - wp.cw_mul(wp.vec3(wp.abs(n_face0[0]), wp.abs(n_face0[1]), wp.abs(n_face0[2])), p_loc)
+            snap0 = n_face0
+            if t1 == _GEO_BOX:
+                loc1, snap1, complete = _box_feature(s1, point1[c], shape_scale, shape_transform)
+                if complete == 0 and tie == 0:
+                    edge = _box_crossing_edge(
+                        s0,
+                        point0[c],
+                        n_face0,
+                        s1,
+                        snap1,
+                        _body_xform(body_a, body_q),
+                        _body_xform(body_b, body_q),
+                        shape_scale,
+                        shape_transform,
+                    )
+                    if wp.length_sq(edge) > 0.0:
+                        complete = 1
+            else:
+                loc1 = point1[c]
+                complete = 0
+        elif face == 7:
+            # The contact normal leaves box 0's side, so box 1's touched face has the outward normal -n_face1.
+            p_loc = wp.transform_point(wp.transform_inverse(shape_transform[s1]), point1[c])
+            loc1 = p_loc - wp.cw_mul(wp.vec3(wp.abs(n_face1[0]), wp.abs(n_face1[1]), wp.abs(n_face1[2])), p_loc)
+            snap1 = -n_face1
+            if t0 == _GEO_BOX:
+                loc0, snap0, complete = _box_feature(s0, point0[c], shape_scale, shape_transform)
+                if complete == 0 and tie == 0:
+                    edge = _box_crossing_edge(
+                        s1,
+                        point1[c],
+                        n_face1,
+                        s0,
+                        snap0,
+                        _body_xform(body_b, body_q),
+                        _body_xform(body_a, body_q),
+                        shape_scale,
+                        shape_transform,
+                    )
+                    if wp.length_sq(edge) > 0.0:
+                        complete = 1
+            else:
+                loc0 = point0[c]
+                complete = 0
+        return face + tie, loc0, snap0, loc1, snap1, complete, edge
+    if kind == 0:
+        return int(0), zero, zero, zero, zero, int(0), zero
+
+    if round0:
+        if t0 == _GEO_CAPSULE:
+            S0 = shape_transform[s0]
+            c0 = wp.transform_get_translation(S0)
+            ax0 = wp.quat_rotate(wp.transform_get_rotation(S0), wp.vec3(0.0, 0.0, 1.0))
+            hh0 = shape_scale[s0][1]
+            proj0 = float(0.0)
+            if kind == 1 or kind == 4:
+                Xa = _body_xform(body_a, body_q)
+                n_loc0 = wp.quat_rotate_inv(wp.transform_get_rotation(Xa), contact_normal[c])
+                p0_surf = point0[c] + margin0[c] * n_loc0
+                proj0 = wp.dot(p0_surf - c0, ax0)
+                if wp.abs(proj0) <= hh0 + 1.0e-4 * wp.max(shape_scale[s0][0], hh0):
+                    if kind == 4:
+                        # Capsule side on a box face: the face acts as a plane.
+                        a1, n_face1 = _box_face_normal_local(body_b, s1, contact_normal[c], body_q, shape_transform)
+                        if a1 == 0:
+                            return int(0), zero, zero, zero, zero, int(0), zero
+                        kind = 2
+                        p_loc1 = wp.transform_point(wp.transform_inverse(shape_transform[s1]), point1[c])
+                        axis1 = wp.vec3(wp.abs(n_face1[0]), wp.abs(n_face1[1]), wp.abs(n_face1[2]))
+                        loc1 = p_loc1 - wp.cw_mul(axis1, p_loc1)
+                        snap1 = -n_face1
+                        proj0 = wp.dot(point0[c] - c0, ax0)
+                    else:
+                        return int(0), zero, zero, zero, zero, int(0), zero
+            else:
+                proj0 = wp.dot(point0[c] - c0, ax0)
+            ok0 = int(0)
+            loc0, snap0, ok0 = _capsule_axis_feature(proj0, hh0, shape_scale[s0][0])
+            if kind == 2:
+                complete = complete * ok0
+    elif t0 == _GEO_PLANE:
+        S0 = shape_transform[s0]
+        n_loc = wp.quat_rotate(wp.transform_get_rotation(S0), wp.vec3(0.0, 0.0, 1.0))
+        Xa = _body_xform(body_a, body_q)
+        n_w = wp.quat_rotate(wp.transform_get_rotation(Xa), n_loc)
+        snap0 = wp.vec3(0.0, 0.0, 1.0) if wp.dot(n_w, contact_normal[c]) >= 0.0 else wp.vec3(0.0, 0.0, -1.0)
+    elif t0 == _GEO_BOX and kind == 2:
+        ok0 = int(0)
+        loc0, snap0, ok0 = _box_feature(s0, point0[c], shape_scale, shape_transform)
+        complete = complete * ok0
+
+    if round1:
+        if t1 == _GEO_CAPSULE:
+            S1 = shape_transform[s1]
+            c1 = wp.transform_get_translation(S1)
+            ax1 = wp.quat_rotate(wp.transform_get_rotation(S1), wp.vec3(0.0, 0.0, 1.0))
+            hh1 = shape_scale[s1][1]
+            proj1 = float(0.0)
+            if kind == 1 or kind == 5:
+                Xb = _body_xform(body_b, body_q)
+                n_loc1 = wp.quat_rotate_inv(wp.transform_get_rotation(Xb), contact_normal[c])
+                p1_surf = point1[c] - margin1[c] * n_loc1
+                proj1 = wp.dot(p1_surf - c1, ax1)
+                if wp.abs(proj1) <= hh1 + 1.0e-4 * wp.max(shape_scale[s1][0], hh1):
+                    if kind == 5:
+                        # Box face under a capsule side: the face acts as a plane.
+                        a0, n_face0 = _box_face_normal_local(body_a, s0, contact_normal[c], body_q, shape_transform)
+                        if a0 == 0:
+                            return int(0), zero, zero, zero, zero, int(0), zero
+                        kind = 3
+                        p_loc0 = wp.transform_point(wp.transform_inverse(shape_transform[s0]), point0[c])
+                        axis0 = wp.vec3(wp.abs(n_face0[0]), wp.abs(n_face0[1]), wp.abs(n_face0[2]))
+                        loc0 = p_loc0 - wp.cw_mul(axis0, p_loc0)
+                        snap0 = n_face0
+                        proj1 = wp.dot(point1[c] - c1, ax1)
+                    else:
+                        return int(0), zero, zero, zero, zero, int(0), zero
+            else:
+                proj1 = wp.dot(point1[c] - c1, ax1)
+            ok1 = int(0)
+            loc1, snap1, ok1 = _capsule_axis_feature(proj1, hh1, shape_scale[s1][0])
+            if kind == 3:
+                complete = complete * ok1
+    elif t1 == _GEO_PLANE:
+        S1 = shape_transform[s1]
+        n_loc = wp.quat_rotate(wp.transform_get_rotation(S1), wp.vec3(0.0, 0.0, 1.0))
+        Xb = _body_xform(body_b, body_q)
+        n_w = wp.quat_rotate(wp.transform_get_rotation(Xb), n_loc)
+        # Outward normal of the plane's touched side, toward shape 0.
+        snap1 = wp.vec3(0.0, 0.0, -1.0) if wp.dot(n_w, contact_normal[c]) >= 0.0 else wp.vec3(0.0, 0.0, 1.0)
+    elif t1 == _GEO_BOX and kind == 3:
+        ok1 = int(0)
+        loc1, snap1, ok1 = _box_feature(s1, point1[c], shape_scale, shape_transform)
+        complete = complete * ok1
+    return kind, loc0, snap0, loc1, snap1, complete, zero
+
+
+@wp.func
+def _radius_reference(
+    t: int, s: int, margin: float, shape_scale: wp.array[wp.vec3], shape_margin: wp.array[float]
+) -> float:
+    """Radius a sphere or capsule contact carries in its margin (radius plus shape margin), else -1."""
+    if t != _GEO_SPHERE and t != _GEO_CAPSULE:
+        return -1.0
+    radius = shape_scale[s][0]
+    if wp.abs(margin - (radius + shape_margin[s])) > 1.0e-6 * (1.0 + wp.abs(margin)):
+        return -1.0
+    return radius
 
 
 @wp.kernel
@@ -7056,178 +10133,107 @@ def _prepare_contact_geometry(
     margin1: wp.array[float],
     contact_path: wp.array[int],
     contact_slot: wp.array[int],
+    contact_world: wp.array[int],
     shape_body: wp.array[int],
     shape_type: wp.array[int],
     shape_scale: wp.array[wp.vec3],
     shape_transform: wp.array[wp.transform],
+    shape_margin: wp.array[float],
     body_q: wp.array[wp.transform],
+    world_flags: wp.array[int],
+    tie_turns: int,
     # outputs
     geom_kind: wp.array[int],
-    geom_seg0: wp.array[wp.vec3],
-    geom_seg1: wp.array[wp.vec3],
+    geom_loc0: wp.array[wp.vec3],
+    geom_snap0: wp.array[wp.vec3],
+    geom_loc1: wp.array[wp.vec3],
+    geom_snap1: wp.array[wp.vec3],
+    geom_radius0: wp.array[float],
+    geom_radius1: wp.array[float],
     geom_delta_p0: wp.array[wp.vec3],
     geom_delta_p1: wp.array[wp.vec3],
     geom_delta_n: wp.array[wp.vec3],
+    geom_edge: wp.array[wp.vec3],
 ):
-    """Classify analytic contact geometry and compute value-preserving offsets off-tape."""
+    """Classify analytic contact geometry and compute value-preserving offsets off-tape.
+
+    With ``world_flags``, a routed contact whose geometry is held constant in full or in part sets
+    ``_CONTACT_GEOMETRY_HELD`` on its world.
+    """
     c = wp.tid()
+    geom_kind[c] = 0
+    geom_radius0[c] = -1.0
+    geom_radius1[c] = -1.0
     if c >= wp.min(contact_count[0], point0.shape[0]):
-        geom_kind[c] = 0
         return
     if contact_path[c] < 0 or contact_path[c] > 1 or contact_slot[c] < 0:
-        geom_kind[c] = 0
         return
     s0 = shape0[c]
     s1 = shape1[c]
     if s0 < 0 or s1 < 0:
-        geom_kind[c] = 0
+        if world_flags:
+            wp.atomic_or(world_flags, contact_world[c], _CONTACT_GEOMETRY_HELD)
         return
     t0 = shape_type[s0]
     t1 = shape_type[s1]
-    round0 = t0 == _GEO_SPHERE or t0 == _GEO_CAPSULE
-    round1 = t1 == _GEO_SPHERE or t1 == _GEO_CAPSULE
-    kind = int(0)
-    if round0 and round1:
-        if t0 == _GEO_CAPSULE and t1 == _GEO_SPHERE:
-            kind = 8
-        elif t0 == _GEO_SPHERE and t1 == _GEO_CAPSULE:
-            kind = 9
-        else:
-            kind = 1
-    elif round0 and t1 == _GEO_PLANE:
-        kind = 2
-    elif t0 == _GEO_PLANE and round1:
-        kind = 3
-    elif round0 and t1 == _GEO_BOX:
-        kind = 4
-    elif t0 == _GEO_BOX and round1:
-        kind = 5
+    # A sphere or capsule contact differentiates its radius through its margin, whatever the other shape.
+    geom_radius0[c] = _radius_reference(t0, s0, margin0[c], shape_scale, shape_margin)
+    geom_radius1[c] = _radius_reference(t1, s1, margin1[c], shape_scale, shape_margin)
     body_a = shape_body[s0]
     body_b = shape_body[s1]
-    seg0 = wp.vec3(0.0, 0.0, 0.0)
-    seg1 = wp.vec3(0.0, 0.0, 0.0)
-    box_pair = (t0 == _GEO_BOX and (t1 == _GEO_BOX or t1 == _GEO_CONVEX_MESH)) or (
-        t1 == _GEO_BOX and (t0 == _GEO_BOX or t0 == _GEO_CONVEX_MESH)
-    )
-    if kind == 0 and box_pair:
-        a0 = int(0)
-        a1 = int(0)
-        n_loc0 = wp.vec3(0.0, 0.0, 0.0)
-        n_loc1 = wp.vec3(0.0, 0.0, 0.0)
-        if t0 == _GEO_BOX:
-            a0, n_loc0 = _box_face_normal_local(body_a, s0, contact_normal[c], body_q, shape_transform)
-        if t1 == _GEO_BOX:
-            a1, n_loc1 = _box_face_normal_local(body_b, s1, contact_normal[c], body_q, shape_transform)
-        if a0 != 0 and a1 == 0:
-            kind = 6
-            seg0 = n_loc0
-        elif a1 != 0 and a0 == 0:
-            kind = 7
-            seg1 = n_loc1
-        elif a0 != 0 and a1 != 0:
-            if body_a < 0 and body_b >= 0:
-                kind = 6
-                seg0 = n_loc0
-            elif body_b < 0 and body_a >= 0:
-                kind = 7
-                seg1 = n_loc1
-            elif body_a >= 0 and body_b >= 0:
-                # Turn the normal with the face the collider used: the one whose world normal is closest to
-                # contact_normal. On a tie (nearly parallel faces) the normal is a max over two faces, so it is not
-                # differentiated.
-                rot_a = wp.transform_get_rotation(_body_xform(body_a, body_q))
-                rot_b = wp.transform_get_rotation(_body_xform(body_b, body_q))
-                sin0 = wp.length(wp.cross(wp.quat_rotate(rot_a, n_loc0), contact_normal[c]))
-                sin1 = wp.length(wp.cross(wp.quat_rotate(rot_b, n_loc1), contact_normal[c]))
-                if sin0 < sin1 - _BOX_FACE_OWNER_SIN_MARGIN:
-                    kind = 6
-                    seg0 = n_loc0
-                elif sin1 < sin0 - _BOX_FACE_OWNER_SIN_MARGIN:
-                    kind = 7
-                    seg1 = n_loc1
-    if kind == 0:
-        geom_kind[c] = 0
-        return
-
-    if round0:
-        S0 = shape_transform[s0]
-        c0 = wp.transform_get_translation(S0)
-        if t0 == _GEO_CAPSULE:
-            ax0 = wp.quat_rotate(wp.transform_get_rotation(S0), wp.vec3(0.0, 0.0, 1.0))
-            hh0 = shape_scale[s0][1]
-            if kind == 1 or kind == 4:
-                Xa = _body_xform(body_a, body_q)
-                n_loc0 = wp.quat_rotate_inv(wp.transform_get_rotation(Xa), contact_normal[c])
-                p0_surf = point0[c] + margin0[c] * n_loc0
-                proj0_surf = wp.dot(p0_surf - c0, ax0)
-                if wp.abs(proj0_surf) <= hh0 + 1.0e-4 * wp.max(shape_scale[s0][0], hh0):
-                    geom_kind[c] = 0
-                    return
-                seg0 = c0 + wp.clamp(proj0_surf, -hh0, hh0) * ax0
-            else:
-                proj0 = wp.dot(point0[c] - c0, ax0)
-                seg0 = c0 + wp.clamp(proj0, -hh0, hh0) * ax0
-        else:
-            seg0 = c0
-    elif t0 == _GEO_PLANE:
-        S0 = shape_transform[s0]
-        n_loc = wp.quat_rotate(wp.transform_get_rotation(S0), wp.vec3(0.0, 0.0, 1.0))
-        Xa = _body_xform(body_a, body_q)
-        n_w = wp.quat_rotate(wp.transform_get_rotation(Xa), n_loc)
-        seg0 = n_loc if wp.dot(n_w, contact_normal[c]) >= 0.0 else -n_loc
-
-    if round1:
-        S1 = shape_transform[s1]
-        c1 = wp.transform_get_translation(S1)
-        if t1 == _GEO_CAPSULE:
-            ax1 = wp.quat_rotate(wp.transform_get_rotation(S1), wp.vec3(0.0, 0.0, 1.0))
-            hh1 = shape_scale[s1][1]
-            if kind == 1 or kind == 5:
-                Xb = _body_xform(body_b, body_q)
-                n_loc1 = wp.quat_rotate_inv(wp.transform_get_rotation(Xb), contact_normal[c])
-                p1_surf = point1[c] - margin1[c] * n_loc1
-                proj1_surf = wp.dot(p1_surf - c1, ax1)
-                if wp.abs(proj1_surf) <= hh1 + 1.0e-4 * wp.max(shape_scale[s1][0], hh1):
-                    geom_kind[c] = 0
-                    return
-                seg1 = c1 + wp.clamp(proj1_surf, -hh1, hh1) * ax1
-            else:
-                proj1 = wp.dot(point1[c] - c1, ax1)
-                seg1 = c1 + wp.clamp(proj1, -hh1, hh1) * ax1
-        else:
-            seg1 = c1
-    elif t1 == _GEO_PLANE:
-        S1 = shape_transform[s1]
-        n_loc = wp.quat_rotate(wp.transform_get_rotation(S1), wp.vec3(0.0, 0.0, 1.0))
-        Xb = _body_xform(body_b, body_q)
-        n_w = wp.quat_rotate(wp.transform_get_rotation(Xb), n_loc)
-        seg1 = n_loc if wp.dot(n_w, contact_normal[c]) >= 0.0 else -n_loc
-
-    p0_ref, p1_ref, n_ref = _eval_analytic_contact_geom(
-        kind,
-        body_a,
-        body_b,
+    kind, loc0, snap0, loc1, snap1, complete, edge = _classify_contact_geometry(
+        c,
         s0,
         s1,
-        margin0[c],
-        margin1[c],
-        seg0,
-        seg1,
-        point0[c],
-        point1[c],
-        body_q,
+        t0,
+        t1,
+        body_a,
+        body_b,
+        point0,
+        point1,
+        contact_normal,
+        margin0,
+        margin1,
         shape_scale,
         shape_transform,
+        body_q,
+        tie_turns,
     )
-    if wp.dot(n_ref, contact_normal[c]) < 0.95:
-        geom_kind[c] = 0
-        return
-    geom_kind[c] = kind
-    geom_seg0[c] = seg0
-    geom_seg1[c] = seg1
-    geom_delta_p0[c] = point0[c] - p0_ref
-    geom_delta_p1[c] = point1[c] - p1_ref
-    geom_delta_n[c] = contact_normal[c] - n_ref
+    if kind != 0:
+        p0_ref, p1_ref, n_ref = _eval_analytic_contact_geom(
+            kind,
+            body_a,
+            body_b,
+            s0,
+            s1,
+            t0,
+            t1,
+            margin0[c],
+            margin1[c],
+            loc0,
+            snap0,
+            loc1,
+            snap1,
+            edge,
+            body_q,
+            shape_scale,
+            shape_transform,
+        )
+        if kind < 10 and wp.dot(n_ref, contact_normal[c]) < 0.95:
+            kind = 0
+        else:
+            geom_kind[c] = kind
+            geom_loc0[c] = loc0
+            geom_snap0[c] = snap0
+            geom_loc1[c] = loc1
+            geom_snap1[c] = snap1
+            geom_edge[c] = edge
+            geom_delta_p0[c] = point0[c] - p0_ref
+            geom_delta_p1[c] = point1[c] - p1_ref
+            geom_delta_n[c] = contact_normal[c] - n_ref
+    if world_flags:
+        if kind == 0 or complete == 0:
+            wp.atomic_or(world_flags, contact_world[c], _CONTACT_GEOMETRY_HELD)
 
 
 @wp.kernel
@@ -7238,15 +10244,21 @@ def _taped_contact_geometry_eval(
     margin0: wp.array[float],
     margin1: wp.array[float],
     geom_kind: wp.array[int],
-    geom_seg0: wp.array[wp.vec3],
-    geom_seg1: wp.array[wp.vec3],
+    geom_loc0: wp.array[wp.vec3],
+    geom_snap0: wp.array[wp.vec3],
+    geom_loc1: wp.array[wp.vec3],
+    geom_snap1: wp.array[wp.vec3],
+    geom_radius0: wp.array[float],
+    geom_radius1: wp.array[float],
     geom_delta_p0: wp.array[wp.vec3],
     geom_delta_p1: wp.array[wp.vec3],
     geom_delta_n: wp.array[wp.vec3],
+    geom_edge: wp.array[wp.vec3],
     point0: wp.array[wp.vec3],
     point1: wp.array[wp.vec3],
     contact_normal: wp.array[wp.vec3],
     shape_body: wp.array[int],
+    shape_type: wp.array[int],
     shape_scale: wp.array[wp.vec3],
     shape_transform: wp.array[wp.transform],
     body_q: wp.array[wp.transform],
@@ -7254,26 +10266,43 @@ def _taped_contact_geometry_eval(
     geom_point0: wp.array[wp.vec3],
     geom_point1: wp.array[wp.vec3],
     geom_normal: wp.array[wp.vec3],
+    geom_margin0: wp.array[float],
+    geom_margin1: wp.array[float],
 ):
-    """Differentiable analytic contact witnesses and normals anchored to the collision pipeline values."""
+    """Differentiable analytic contact witnesses, normals and margins anchored to the collision pipeline values.
+
+    A sphere or capsule margin holds its radius: ``margin + (radius - radius_ref)`` keeps the value and passes the
+    radius gradient to ``shape_scale``.
+    """
     c = wp.tid()
     if c < wp.min(contact_count[0], point0.shape[0]):
+        s0 = shape0[c]
+        s1 = shape1[c]
+        m0 = margin0[c]
+        m1 = margin1[c]
+        if geom_radius0[c] >= 0.0:
+            m0 = m0 + (shape_scale[s0][0] - geom_radius0[c])
+        if geom_radius1[c] >= 0.0:
+            m1 = m1 + (shape_scale[s1][0] - geom_radius1[c])
+        geom_margin0[c] = m0
+        geom_margin1[c] = m1
         kind = geom_kind[c]
         if kind > 0:
-            s0 = shape0[c]
-            s1 = shape1[c]
             p0_calc, p1_calc, n_calc = _eval_analytic_contact_geom(
                 kind,
                 shape_body[s0],
                 shape_body[s1],
                 s0,
                 s1,
+                shape_type[s0],
+                shape_type[s1],
                 margin0[c],
                 margin1[c],
-                geom_seg0[c],
-                geom_seg1[c],
-                point0[c],
-                point1[c],
+                geom_loc0[c],
+                geom_snap0[c],
+                geom_loc1[c],
+                geom_snap1[c],
+                geom_edge[c],
                 body_q,
                 shape_scale,
                 shape_transform,
@@ -7459,6 +10488,80 @@ def _scatter_contact_row_mu_grad(
         )
 
 
+@wp.func
+def _restitution_clamp_partial(value: float) -> float:
+    """d/d value of mixed_contact_restitution's per-shape clamp to [0, 1]; zero at and outside the bounds."""
+    if wp.isfinite(value) and value > 0.0 and value < 1.0:
+        return 1.0
+    return 0.0
+
+
+@wp.kernel
+def _scatter_contact_restitution_grad(
+    contact_count: wp.array[int],
+    contact_normal: wp.array[wp.vec3],
+    shape0: wp.array[int],
+    shape1: wp.array[int],
+    contact_world: wp.array[int],
+    contact_slot: wp.array[int],
+    contact_path: wp.array[int],
+    shape_restitution: wp.array[float],
+    restitution_combine: int,
+    row_rebound_velocity: wp.array2d[float],
+    row_rebound_velocity_grad: wp.array2d[float],
+    world_flags: wp.array[int],
+    rejected_flags: int,
+    # outputs, accumulated
+    shape_material_restitution_grad: wp.array[float],
+):
+    """Chain each contact's rebound-target adjoint to its shapes' ``shape_material_restitution`` (_dense_contact_rows).
+
+    A nonzero rebound target is ``-e * u_start`` with the pair coefficient ``e > 0``, so ``d rebound / d e =
+    rebound / e``; a zero target does not depend on ``e``. ``e`` combines the two shapes' coefficients, each clamped
+    to [0, 1], from the solver's copy ``shape_restitution`` that the forward read. A world with a ``rejected_flags`` bit
+    in ``world_flags`` adds nothing, as in _scatter_contact_row_mu_grad.
+    """
+    c = wp.tid()
+    if c >= wp.min(contact_count[0], contact_normal.shape[0]):
+        return
+    slot = contact_slot[c]
+    if contact_path[c] < 0 or contact_path[c] > 1 or slot < 0:
+        return
+    world = contact_world[c]
+    if world_flags:
+        if (world_flags[world] & rejected_flags) != 0:
+            return
+    rebound = row_rebound_velocity[world, slot]
+    if rebound == 0.0:
+        return
+    a = shape0[c]
+    b = shape1[c]
+    raw_a = float(0.0)
+    raw_b = float(0.0)
+    value_a = float(0.0)
+    value_b = float(0.0)
+    if a >= 0:
+        raw_a = shape_restitution[a]
+        if wp.isfinite(raw_a):
+            value_a = wp.clamp(raw_a, 0.0, 1.0)
+    if b >= 0:
+        raw_b = shape_restitution[b]
+        if wp.isfinite(raw_b):
+            value_b = wp.clamp(raw_b, 0.0, 1.0)
+    e = combine_coefficient_pair(value_a, a >= 0, value_b, b >= 0, restitution_combine)
+    if e <= 0.0:
+        return
+    g = row_rebound_velocity_grad[world, slot] * (rebound / e)
+    if g == 0.0:
+        return
+    if a >= 0:
+        partial = _restitution_clamp_partial(raw_a) * _combine_partial(value_a, value_b, b >= 0, restitution_combine)
+        wp.atomic_add(shape_material_restitution_grad, a, g * partial)
+    if b >= 0:
+        partial = _restitution_clamp_partial(raw_b) * _combine_partial(value_b, value_a, a >= 0, restitution_combine)
+        wp.atomic_add(shape_material_restitution_grad, b, g * partial)
+
+
 # The taped row kernels stay apart: one kernel's adjoint would pass more than the 4 KB of launch parameters that a
 # CUDA graph capture takes on older drivers.
 @wp.kernel
@@ -7591,7 +10694,10 @@ def _dense_contact_friction_rows(
     patch_delta_row: wp.array[wp.vec3],
     patch_local_a: wp.array[wp.vec3],
     patch_local_b: wp.array[wp.vec3],
+    patch_weight_a: wp.array[float],
+    patch_location_map: wp.array2d[wp.mat33],
     patch_q0: wp.array[wp.transform],
+    patch_pressure: _PatchPressure,
     # outputs
     row_phi: wp.array2d[float],
     row_target_velocity: wp.array2d[float],
@@ -7621,8 +10727,25 @@ def _dense_contact_friction_rows(
                 friction_b = anchor
             spring = wp.vec2(0.0)
             if patches != 0:
-                friction_a = _patch_point(body_q, patch_q0, body_a, patch_point[c], patch_local_a[c])
-                friction_b = _patch_point(body_q, patch_q0, body_b, patch_point[c], patch_local_b[c])
+                friction_a = _patch_anchor_point(
+                    body_q,
+                    patch_q0,
+                    body_a,
+                    body_b,
+                    patch_point[c],
+                    patch_point[c],
+                    patch_local_a[c],
+                    patch_local_b[c],
+                    normal,
+                    patch_weight_a[c],
+                    patch_location_map,
+                    c,
+                )
+                moving, moving_local = _patch_moving_side(body_a, body_b, patch_local_a[c], patch_local_b[c])
+                friction_a += _patch_pressure_shift(
+                    body_q, patch_q0, moving, normal, patch_point[c], moving_local, patch_pressure, c
+                )
+                friction_b = friction_a
                 spring = patch_phi[c]
                 if patch_source[c] >= 0:
                     # Zero-valued; carries the carried displacement's derivative (_patch_history_delta).
@@ -7742,7 +10865,10 @@ def _dense_contact_jacobian(
     patch_point_b: wp.array[wp.vec3],
     patch_local_a: wp.array[wp.vec3],
     patch_local_b: wp.array[wp.vec3],
+    patch_weight_a: wp.array[float],
+    patch_location_map: wp.array2d[wp.mat33],
     patch_q0: wp.array[wp.transform],
+    patch_pressure: _PatchPressure,
     # outputs
     J_group: wp.array3d[float],
 ):
@@ -7775,8 +10901,25 @@ def _dense_contact_jacobian(
                 friction_a = anchor
                 friction_b = anchor
             if patches != 0:
-                friction_a = _patch_point(body_q, patch_q0, body_a, patch_point_a[c], patch_local_a[c])
-                friction_b = _patch_point(body_q, patch_q0, body_b, patch_point_b[c], patch_local_b[c])
+                friction_a = _patch_anchor_point(
+                    body_q,
+                    patch_q0,
+                    body_a,
+                    body_b,
+                    patch_point_a[c],
+                    patch_point_b[c],
+                    patch_local_a[c],
+                    patch_local_b[c],
+                    normal,
+                    patch_weight_a[c],
+                    patch_location_map,
+                    c,
+                )
+                moving, moving_local = _patch_moving_side(body_a, body_b, patch_local_a[c], patch_local_b[c])
+                friction_a += _patch_pressure_shift(
+                    body_q, patch_q0, moving, normal, patch_point_a[c], moving_local, patch_pressure, c
+                )
+                friction_b = friction_a
             art_a = contact_art_a[c]
             art_b = contact_art_b[c]
             a_matches = art_a >= 0 and articulation_response_dof_count[art_a] == target_size
@@ -7907,7 +11050,10 @@ def _dense_contact_jacobian_adj(
     patch_point_b: wp.array[wp.vec3],
     patch_local_a: wp.array[wp.vec3],
     patch_local_b: wp.array[wp.vec3],
+    patch_weight_a: wp.array[float],
+    patch_location_map: wp.array2d[wp.mat33],
     patch_q0: wp.array[wp.transform],
+    patch_pressure: _PatchPressure,
     J_bar: wp.array3d[float],
     # outputs, accumulated
     body_q_bar: wp.array[wp.transform],
@@ -7954,8 +11100,21 @@ def _dense_contact_jacobian_adj(
     fric_pt_a = anchor if (contact_shared_anchor != 0 or contact_friction_shared_anchor != 0) else point_a
     fric_pt_b = anchor if (contact_shared_anchor != 0 or contact_friction_shared_anchor != 0) else point_b
     if patches != 0:
-        fric_pt_a = _patch_point(body_q, patch_q0, body_a, patch_point_a[c], patch_local_a[c])
-        fric_pt_b = _patch_point(body_q, patch_q0, body_b, patch_point_b[c], patch_local_b[c])
+        fric_pt_a = _patch_anchor_point(
+            body_q,
+            patch_q0,
+            body_a,
+            body_b,
+            patch_point_a[c],
+            patch_point_b[c],
+            patch_local_a[c],
+            patch_local_b[c],
+            normal,
+            patch_weight_a[c],
+            patch_location_map,
+            c,
+        )
+        fric_pt_b = fric_pt_a
 
     t0, t1 = contact_tangent_basis(normal)
     row_total = 3 if n_slots >= 3 else 1
@@ -8076,11 +11235,60 @@ def _dense_contact_jacobian_adj(
 
     d_pt_a = 0.5 * (d_row_a + d_row_b) if contact_shared_anchor != 0 else d_row_a
     d_pt_b = 0.5 * (d_row_a + d_row_b) if contact_shared_anchor != 0 else d_row_b
-    if patches != 0:
+    if patches != 0 and patch_weight_a[c] < 0.0:
+        # _patch_mapped_point: the value is point a's; each map entry carries its share of the adjoint to its point.
+        d_fric = d_fric_a + d_fric_b
+        if patch_point_a_bar and (d_fric[0] != 0.0 or d_fric[1] != 0.0 or d_fric[2] != 0.0):
+            wp.atomic_add(patch_point_a_bar, c, d_fric)
+        for j in range(4):
+            offset = wp.vec3(0.0)
+            if j > 0:
+                offset[j - 1] = 1.0
+            d_a = wp.transpose(patch_location_map[c, j]) * d_fric
+            d_b = wp.transpose(patch_location_map[c, 4 + j]) * d_fric
+            wp.atomic_add(body_q_bar, body_a, _transform_point_adj(body_q[body_a], patch_local_a[c] + offset, d_a))
+            wp.atomic_add(body_q_bar, body_b, _transform_point_adj(body_q[body_b], patch_local_b[c] + offset, d_b))
+    elif patches != 0:
+        # _patch_friction_point: each body's material point carries its weight of the shared point's adjoint.
+        weight_a, weight_b = _patch_point_weights(body_a, body_b, patch_weight_a[c])
+        d_fric = d_fric_a + d_fric_b
+        d_fric_a = weight_a * d_fric
+        d_fric_b = weight_b * d_fric
         if patch_point_a_bar and (d_fric_a[0] != 0.0 or d_fric_a[1] != 0.0 or d_fric_a[2] != 0.0):
             wp.atomic_add(patch_point_a_bar, c, d_fric_a)
         if patch_point_b_bar and (d_fric_b[0] != 0.0 or d_fric_b[1] != 0.0 or d_fric_b[2] != 0.0):
             wp.atomic_add(patch_point_b_bar, c, d_fric_b)
+        # Against static geometry the moving body's material point carries half the normal component, and an
+        # anchor moved across onto the center of mass follows it across (_patch_pressure_shift).
+        moving, moving_local = _patch_moving_side(body_a, body_b, patch_local_a[c], patch_local_b[c])
+        if moving >= 0:
+            d_moving = d_fric_a
+            if moving == body_b:
+                d_moving = d_fric_b
+            d_moving -= _patch_static_normal_weight() * normal * wp.dot(normal, d_moving)
+            if moving == body_a:
+                d_fric_a = d_moving
+            else:
+                d_fric_b = d_moving
+            if (patch_pressure.flags[c] & _PRESSURE_ASIDE) != 0:
+                com_local = patch_pressure.com_local[c]
+                across, length, ratio = _patch_pressure_frame(
+                    normal,
+                    patch_point_a[c],
+                    patch_pressure.partner_point[c],
+                    wp.transform_point(body_q[moving], com_local),
+                )
+                weight = wp.dot(across, d_fric)
+                if length > 0.0 and weight != 0.0:
+                    d_across = weight * across
+                    pose = body_q[moving]
+                    wp.atomic_add(
+                        body_q_bar,
+                        moving,
+                        _transform_point_adj(pose, com_local, d_across)
+                        - (0.5 + ratio) * _transform_point_adj(pose, moving_local, d_across)
+                        - (0.5 - ratio) * _transform_point_adj(pose, patch_pressure.partner_local[c], d_across),
+                    )
         if body_a >= 0 and (d_fric_a[0] != 0.0 or d_fric_a[1] != 0.0 or d_fric_a[2] != 0.0):
             wp.atomic_add(body_q_bar, body_a, _transform_point_adj(body_q[body_a], patch_local_a[c], d_fric_a))
         if body_b >= 0 and (d_fric_b[0] != 0.0 or d_fric_b[1] != 0.0 or d_fric_b[2] != 0.0):
@@ -8273,6 +11481,136 @@ def _sweep_patches(solver: SolverSteel, patches: bool) -> int:
 
 
 @wp.kernel
+def _mirrored_warmstart_gather(
+    contact_count: wp.array[int],
+    contact_path: wp.array[int],
+    contact_slot: wp.array[int],
+    contact_world: wp.array[int],
+    match_index: wp.array[int],
+    match_generation: wp.array[wp.int32],
+    prev_slot: wp.array[int],
+    prev_row_type: wp.array2d[int],
+    prev_row_parent: wp.array2d[int],
+    row_count: wp.array[int],
+    row_type: wp.array2d[int],
+    row_parent: wp.array2d[int],
+    contact_normal: wp.array[wp.vec3],
+    previous_normal: wp.array[wp.vec3],
+    row_mu: wp.array2d[float],
+    decay: float,
+    dt: float,
+    history: wp.array[float],
+    contact_generation: wp.array[wp.int32],
+    contact_stream: int,
+    history_generation: wp.array[wp.int32],
+    history_stream: wp.array[wp.int32],
+    max_rows: int,
+    prev_impulses: wp.array2d[float],
+    # outputs
+    impulses: wp.array2d[float],
+):
+    """gather_contact_warmstart for the mirrored dense rows, with the carried impulses as a differentiable input.
+
+    Each seeded row is written once from ``prev_impulses``: the normal impulse is scaled by the decay and the step
+    ratio and kept non-negative, and the tangent impulse is rotated into the current tangent frame and clamped to the
+    current friction cone. Rows of unmatched contacts keep their cold (zero) value.
+    """
+    c = wp.tid()
+    if c >= wp.min(contact_count[0], contact_normal.shape[0]):
+        return
+    path = contact_path[c]
+    slot = contact_slot[c]
+    if path < 0 or path > 1 or slot < 0:
+        return
+    world = contact_world[c]
+    count = row_count[world]
+    if slot >= count:
+        return
+    relation = warmstart_history_relation(
+        contact_generation, match_generation, contact_stream, history_generation, history_stream
+    )
+    if relation == 0:
+        return
+    mi = match_index[c]
+    if relation == 1:
+        mi = c
+    if mi < 0 or mi >= prev_slot.shape[0]:
+        return
+    prev = prev_slot[mi]
+    if prev < 0 or prev >= max_rows:
+        return
+    scale = decay * warmstart_dt_scale(dt, history)
+    normal_impulse = float(0.0)
+    if (
+        row_type[world, slot] == PGS_CONSTRAINT_TYPE_CONTACT
+        and prev_row_type[world, prev] == PGS_CONSTRAINT_TYPE_CONTACT
+    ):
+        normal_impulse = scale * prev_impulses[world, prev]
+    if not wp.isfinite(normal_impulse) or wp.dot(contact_normal[c], previous_normal[mi]) <= 0.0:
+        normal_impulse = 0.0
+    normal_impulse = wp.max(normal_impulse, 0.0)
+    impulses[world, slot] = normal_impulse
+    if slot + 2 >= count:
+        return
+    if (
+        row_type[world, slot + 1] != PGS_CONSTRAINT_TYPE_FRICTION
+        or row_type[world, slot + 2] != PGS_CONSTRAINT_TYPE_FRICTION
+        or row_parent[world, slot + 1] != slot
+        or row_parent[world, slot + 2] != slot
+    ):
+        return
+    carried0 = float(0.0)
+    carried1 = float(0.0)
+    if (
+        prev + 1 < max_rows
+        and prev_row_type[world, prev + 1] == PGS_CONSTRAINT_TYPE_FRICTION
+        and prev_row_parent[world, prev + 1] == prev
+    ):
+        carried0 = scale * prev_impulses[world, prev + 1]
+    if (
+        prev + 2 < max_rows
+        and prev_row_type[world, prev + 2] == PGS_CONSTRAINT_TYPE_FRICTION
+        and prev_row_parent[world, prev + 2] == prev
+    ):
+        carried1 = scale * prev_impulses[world, prev + 2]
+    # Collision normals are A-to-B; every contact Jacobian uses B-to-A.
+    old_t0, old_t1 = contact_tangent_basis(-previous_normal[mi])
+    new_t0, new_t1 = contact_tangent_basis(-contact_normal[c])
+    tangent_world = carried0 * old_t0 + carried1 * old_t1
+    tangent = wp.vec2(wp.dot(tangent_world, new_t0), wp.dot(tangent_world, new_t1))
+    magnitude = wp.length(tangent)
+    radius = wp.max(row_mu[world, slot + 1] * normal_impulse, 0.0)
+    if not wp.isfinite(magnitude) or radius <= 0.0:
+        tangent = wp.vec2(0.0)
+    elif magnitude > radius:
+        tangent = tangent * (radius / magnitude)
+    impulses[world, slot + 1] = tangent[0]
+    impulses[world, slot + 2] = tangent[1]
+
+
+@wp.kernel
+def _snapshot_mirrored_warmstart_contacts(
+    contact_count: wp.array[int],
+    contact_path: wp.array[int],
+    contact_slot: wp.array[int],
+    contact_normal: wp.array[wp.vec3],
+    # outputs
+    previous_slot: wp.array[int],
+    previous_normal: wp.array[wp.vec3],
+):
+    """snapshot_contact_warmstart for the mirrored rows, where every contact row, free-body ones included, is dense."""
+    contact = wp.tid()
+    count = contact_count[0]
+    slot = int(-1)
+    if contact < count and count <= contact_normal.shape[0]:
+        path = contact_path[contact]
+        if path == 0 or path == 1:
+            slot = contact_slot[contact]
+        previous_normal[contact] = contact_normal[contact]
+    previous_slot[contact] = slot
+
+
+@wp.kernel
 def _dense_pgs_sweep(
     row_count: wp.array[int],
     diag: wp.array2d[float],
@@ -8306,8 +11644,13 @@ def _dense_pgs_sweep(
     m = row_count[world]
     for i in range(m):
         kind = row_type[world, i]
-        if kind == PGS_CONSTRAINT_TYPE_TORSION or kind == PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT:
-            # Torsion and velocity-limit rows follow every other row of the sweep, as in the matrix-free kernel.
+        if (
+            kind == PGS_CONSTRAINT_TYPE_TORSION
+            or kind == PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT
+            or kind == PGS_CONSTRAINT_TYPE_JOINT_FRICTION
+        ):
+            # Torsion, joint-friction and velocity-limit rows follow every other row of the sweep, as in the
+            # matrix-free kernel.
             impulses_out[world, i] = impulses_in[world, i]
         elif _is_friction_row(kind) and skip_friction != 0:
             impulses_out[world, i] = 0.0
@@ -8532,8 +11875,13 @@ def _dense_pgs_sweep_tiled(
     m = row_count[world]
     for i in range(m):
         kind = row_type[world, i]
-        if kind == PGS_CONSTRAINT_TYPE_TORSION or kind == PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT:
-            # Torsion and velocity-limit rows follow every other row of the sweep, as in the matrix-free kernel.
+        if (
+            kind == PGS_CONSTRAINT_TYPE_TORSION
+            or kind == PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT
+            or kind == PGS_CONSTRAINT_TYPE_JOINT_FRICTION
+        ):
+            # Torsion, joint-friction and velocity-limit rows follow every other row of the sweep, as in the
+            # matrix-free kernel.
             impulses_out[world, i] = impulses_in[world, i]
         elif _is_friction_row(kind) and skip_friction != 0:
             impulses_out[world, i] = 0.0
@@ -9494,6 +12842,59 @@ def _reserve_joint_limit_rows(
             limit_dof[world, slot] = 2 * dof + side
 
 
+@wp.kernel(enable_backward=False)
+def _reserve_joint_friction_rows(
+    articulation_dof_start: wp.array[int],
+    art_to_world: wp.array[int],
+    group_to_art: wp.array[int],
+    articulation_rows_active: wp.array[int],
+    friction_dof_supported: wp.array[int],
+    kinematic_dof_mask: wp.array[int],
+    joint_friction: wp.array[float],
+    dt: float,
+    max_constraints: int,
+    n_dofs: int,
+    row_slot_mode: int,
+    # outputs
+    world_slot_counter: wp.array[int],
+    J_group: wp.array3d[float],
+    world_row_type: wp.array2d[int],
+    world_row_parent: wp.array2d[int],
+    world_row_mu: wp.array2d[float],
+    world_phi: wp.array2d[float],
+    world_target_velocity: wp.array2d[float],
+    element_row_cursor: wp.array[int],
+    world_row_dof: wp.array2d[int],
+):
+    """The default's joint-friction rows: one unit row per DOF with positive friction, its box ``joint_friction * dt``
+    held in ``row_mu`` and its DOF in ``world_row_dof``, in DOF order within each articulation."""
+    group_idx = wp.tid()
+    art = group_to_art[group_idx]
+    if articulation_rows_active[art] == 0:
+        return
+    world = art_to_world[art]
+    dof_start = articulation_dof_start[art]
+    for local_dof in range(n_dofs):
+        dof = dof_start + local_dof
+        if friction_dof_supported[dof] == 0 or kinematic_dof_mask[dof] != 0:
+            continue
+        friction = joint_friction[dof]
+        bound = friction * dt
+        # Non-finite or negative coefficients build no row; the per-step check flags them.
+        if not (bound > 0.0 and wp.isfinite(friction)):
+            continue
+        slot = reserve_world_rows(row_slot_mode, world_slot_counter, world, 1, element_row_cursor, art)
+        if row_slot_mode == ROW_SLOTS_COUNT or slot >= max_constraints:
+            continue
+        J_group[group_idx, slot, local_dof] = 1.0
+        world_row_type[world, slot] = PGS_CONSTRAINT_TYPE_JOINT_FRICTION
+        world_row_parent[world, slot] = -1
+        world_row_mu[world, slot] = bound
+        world_phi[world, slot] = 0.0
+        world_target_velocity[world, slot] = 0.0
+        world_row_dof[world, slot] = dof
+
+
 @wp.kernel
 def _clear_drive_row_bias(row_count: wp.array[int], row_type: wp.array2d[int], rhs: wp.array2d[float]):
     """Zero the drive rows' right-hand side before ``J v_hat`` is added."""
@@ -9565,6 +12966,109 @@ def _dense_velocity_limit_sweep(
                     impulse_out = wp.max(impulses_in[world, row] - residual / diag[world, row], 0.0)
                 elif residual < 0.0:
                     impulse_out = impulses_in[world, row] - residual / diag[world, row]
+            impulses_out[world, row] = impulse_out
+
+
+@wp.kernel
+def _joint_velocity_limit_row_target(
+    articulation_start: wp.array[int],
+    articulation_joint_end: wp.array[int],
+    joint_type: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_dof_dim: wp.array2d[int],
+    joint_velocity_limit: wp.array[float],
+    art_to_world: wp.array[int],
+    velocity_limit_slot: wp.array[int],
+    # outputs
+    world_target_velocity: wp.array2d[float],
+):
+    """The target ``-qdot_max`` of populate_joint_velocity_limit_J_for_size's rows, as a taped write.
+
+    The value is the same as the default's; only the adjoint to ``joint_velocity_limit`` is new.
+    """
+    art = wp.tid()
+    world = art_to_world[art]
+    for j in range(articulation_start[art], articulation_joint_end[art]):
+        jtype = joint_type[j]
+        if jtype != JointType.PRISMATIC and jtype != JointType.REVOLUTE and jtype != JointType.D6:
+            continue
+        for axis in range(joint_dof_dim[j, 0] + joint_dof_dim[j, 1]):
+            dof = joint_qd_start[j] + axis
+            qdot_max = joint_velocity_limit[dof]
+            if qdot_max <= 0.0 or qdot_max >= JOINT_VELOCITY_LIMIT_UNSET:
+                continue
+            for side in range(2):
+                slot = velocity_limit_slot[2 * dof + side]
+                if slot >= 0:
+                    world_target_velocity[world, slot] = -qdot_max
+
+
+@wp.kernel(enable_backward=False)
+def _scatter_joint_friction_row_mu_grad(
+    row_count: wp.array[int],
+    row_type: wp.array2d[int],
+    row_dof: wp.array2d[int],
+    row_mu_grad: wp.array2d[float],
+    dt: float,
+    world_flags: wp.array[int],
+    rejected_flags: int,
+    # outputs, accumulated
+    joint_friction_grad: wp.array[float],
+):
+    """Chain each joint-friction row's box adjoint to ``Model.joint_friction``: ``row_mu = joint_friction * dt``.
+
+    A world with a ``rejected_flags`` bit in ``world_flags`` adds nothing: its step was rejected, as for its
+    input-state and control adjoints.
+    """
+    world, slot = wp.tid()
+    if slot >= row_count[world] or row_type[world, slot] != PGS_CONSTRAINT_TYPE_JOINT_FRICTION:
+        return
+    if world_flags:
+        if (world_flags[world] & rejected_flags) != 0:
+            return
+    g = row_mu_grad[world, slot]
+    if g != 0.0:
+        wp.atomic_add(joint_friction_grad, row_dof[world, slot], g * dt)
+
+
+@wp.kernel
+def _dense_joint_friction_sweep(
+    row_count: wp.array[int],
+    row_type: wp.array2d[int],
+    row_mu: wp.array2d[float],
+    diag: wp.array2d[float],
+    C: wp.array3d[float],
+    rhs: wp.array2d[float],
+    omega: float,
+    impulses_in: wp.array2d[float],
+    # outputs
+    residuals: wp.array2d[float],
+    impulses_out: wp.array2d[float],
+):
+    """The default's joint-friction pass: each row's relaxed update clamped to its box ``[-mu, mu]``, in row order.
+
+    It opens the velocity-limit pass, after every contact and torsion row of the sweep.
+    """
+    world = wp.tid()
+    m = row_count[world]
+    for i in range(m):
+        if row_type[world, i] != PGS_CONSTRAINT_TYPE_JOINT_FRICTION:
+            impulses_out[world, i] = impulses_in[world, i]
+    for row in range(m):
+        if row_type[world, row] == PGS_CONSTRAINT_TYPE_JOINT_FRICTION:
+            w = rhs[world, row]
+            for j in range(m):
+                impulse = impulses_in[world, j]
+                if j < row and row_type[world, j] == PGS_CONSTRAINT_TYPE_JOINT_FRICTION:
+                    impulse = impulses_out[world, j]
+                w += C[world, row, j] * impulse
+            residuals[world, row] = w
+            residual = residuals[world, row]
+            impulse_out = impulses_in[world, row]
+            denom = diag[world, row]
+            if denom > 0.0:
+                bound = row_mu[world, row]
+                impulse_out = wp.clamp(impulses_in[world, row] - omega * residual / denom, -bound, bound)
             impulses_out[world, row] = impulse_out
 
 
@@ -9700,6 +13204,599 @@ def _patch_local_points(
     local_b[c] = b
 
 
+@wp.kernel(enable_backward=False)
+def _patch_share_adjoint(
+    contact_count: wp.array[int],
+    shape0: wp.array[int],
+    shape1: wp.array[int],
+    contact_normal: wp.array[wp.vec3],
+    shape_body: wp.array[int],
+    world: wp.array[int],
+    slot: wp.array[int],
+    point: wp.array[wp.vec3],
+    local_a: wp.array[wp.vec3],
+    local_b: wp.array[wp.vec3],
+    pressure: _PatchPressure,
+    body_q: wp.array[wp.transform],
+    row_mu: wp.array2d[float],
+    row_mu_grad: wp.array2d[float],
+    # outputs, accumulated
+    body_q_bar: wp.array[wp.transform],
+):
+    """Chain an anchor's tangent-row coefficient adjoints through its share to the moving body's pose.
+
+    The build's lever rule gives the anchor share = 1/2 + along, along = o . sigma / |sigma|^2, with sigma the span
+    from the other anchor to this one and o the center of mass's offset from the anchors' midpoint, both projected on
+    the contact plane. The anchors and the center of mass are the moving body's points.
+    """
+    c = wp.tid()
+    if c >= wp.min(contact_count[0], pressure.flags.shape[0]):
+        return
+    if (pressure.flags[c] & _PRESSURE_SHARE) == 0 or slot[c] < 0:
+        return
+    share = pressure.share[c]
+    if share <= 0.0:
+        return
+    w = world[c]
+    g = float(0.0)
+    for t in range(1, 3):
+        g += row_mu_grad[w, slot[c] + t] * (row_mu[w, slot[c] + t] / share)
+    if g == 0.0:
+        return
+    body_a = int(-1)
+    body_b = int(-1)
+    if shape0[c] >= 0:
+        body_a = shape_body[shape0[c]]
+    if shape1[c] >= 0:
+        body_b = shape_body[shape1[c]]
+    body, local = _patch_moving_side(body_a, body_b, local_a[c], local_b[c])
+    if body < 0:
+        return
+    n = contact_normal[c]
+    x = point[c]
+    other = pressure.partner_point[c]
+    pose = body_q[body]
+    com_local = pressure.com_local[c]
+    sigma = x - other
+    sigma -= n * wp.dot(n, sigma)
+    length_sq = wp.dot(sigma, sigma)
+    if length_sq <= 0.0:
+        return
+    offset = wp.transform_point(pose, com_local) - 0.5 * (x + other)
+    offset -= n * wp.dot(n, offset)
+    along = wp.dot(offset, sigma) / length_sq
+    # d along = sigma . d o / |sigma|^2 + (o - 2 along sigma) . d sigma / |sigma|^2; both vectors lie in the plane.
+    d_com = (g / length_sq) * sigma
+    d_span = (g / length_sq) * (offset - 2.0 * along * sigma)
+    wp.atomic_add(
+        body_q_bar,
+        body,
+        _transform_point_adj(pose, com_local, d_com)
+        + _transform_point_adj(pose, local, d_span - 0.5 * d_com)
+        - _transform_point_adj(pose, pressure.partner_local[c], d_span + 0.5 * d_com),
+    )
+
+
+@wp.kernel(enable_backward=False)
+def _patch_pressure_partners(
+    contact_count: wp.array[int],
+    patches: FrictionPatches,
+    shape0: wp.array[int],
+    shape1: wp.array[int],
+    shape_body: wp.array[int],
+    body_com: wp.array[wp.vec3],
+    world: wp.array[int],
+    slot: wp.array[int],
+    path: wp.array[int],
+    slots_needed: wp.array[int],
+    local_a: wp.array[wp.vec3],
+    local_b: wp.array[wp.vec3],
+    # outputs
+    pressure: _PatchPressure,
+):
+    """Each anchor's other anchor and center of mass where link_patch_rows splits its region between two anchors.
+
+    Walks the region's ring as link_patch_rows does: only anchors with rows on the same route and world count.
+    """
+    c = wp.tid()
+    if c >= wp.min(contact_count[0], pressure.flags.shape[0]) or c >= patches.pressure.shape[0]:
+        return
+    pressure.flags[c] = 0
+    bits = patches.pressure[c]
+    if bits == 0 or slot[c] < 0 or patches.weight[c] <= 0.0 or slots_needed[c] < 3:
+        return
+    body_a = int(-1)
+    body_b = int(-1)
+    if shape0[c] >= 0:
+        body_a = shape_body[shape0[c]]
+    if shape1[c] >= 0:
+        body_b = shape_body[shape1[c]]
+    body, _local = _patch_moving_side(body_a, body_b, local_a[c], local_b[c])
+    if body < 0:
+        return
+    anchors = int(1)
+    partner = int(-1)
+    row = patches.next_contact[c]
+    steps = int(0)
+    while row >= 0 and row != c and steps < contact_count[0]:
+        if (
+            slot[row] >= 0
+            and path[row] == path[c]
+            and world[row] == world[c]
+            and patches.weight[row] > 0.0
+            and slots_needed[row] >= 3
+        ):
+            anchors += 1
+            partner = row
+        row = patches.next_contact[row]
+        steps += 1
+    if anchors != 2 or row != c:
+        return
+    partner_local = wp.vec3(0.0)
+    if shape0[partner] >= 0 and shape_body[shape0[partner]] == body:
+        partner_local = local_a[partner]
+    elif shape1[partner] >= 0 and shape_body[shape1[partner]] == body:
+        partner_local = local_b[partner]
+    else:
+        return
+    pressure.flags[c] = bits
+    pressure.partner_point[c] = patches.point_a[partner]
+    pressure.partner_local[c] = partner_local
+    pressure.com_local[c] = body_com[body]
+    pressure.share[c] = patches.share[c]
+
+
+# A location within this fraction of a box face's half extent from the face's edge lies on that edge.
+_PATCH_EDGE_TOLERANCE = wp.constant(1.0e-2)
+# A box face carries the region when its normal is within about 6 degrees of the contact normal.
+_PATCH_FACE_COSINE = wp.constant(0.995)
+
+
+@wp.func
+def _box_face_side(
+    shape: int,
+    shape_type: wp.array[int],
+    shape_scale: wp.array[wp.vec3],
+    shape_transform: wp.array[wp.transform],
+    shape_body: wp.array[int],
+    body_q: wp.array[wp.transform],
+    point: wp.vec3,
+    normal: wp.vec3,
+) -> int:
+    """Where ``point`` lies on the face of box ``shape`` that faces along ``normal``: 1 on its edge, 2 inside it.
+
+    0 when the shape is not a box or no face is parallel to the contact plane.
+    """
+    if shape < 0 or shape_type[shape] != int(GeoType.BOX):
+        return 0
+    frame = shape_transform[shape]
+    body = shape_body[shape]
+    if body >= 0:
+        frame = body_q[body] * frame
+    inverse = wp.transform_inverse(frame)
+    local = wp.transform_point(inverse, point)
+    n = wp.transform_vector(inverse, normal)
+    half = shape_scale[shape]
+    axis = int(0)
+    if wp.abs(n[1]) > wp.abs(n[axis]):
+        axis = 1
+    if wp.abs(n[2]) > wp.abs(n[axis]):
+        axis = 2
+    if wp.abs(n[axis]) < _PATCH_FACE_COSINE * wp.length(n):
+        return 0
+    side = int(2)
+    for k in range(3):
+        if k != axis:
+            if wp.abs(local[k]) >= half[k] * (1.0 - _PATCH_EDGE_TOLERANCE):
+                side = 1
+    return side
+
+
+@wp.kernel
+def _patch_location_weights(
+    contact_count: wp.array[int],
+    shape0: wp.array[int],
+    shape1: wp.array[int],
+    shape_body: wp.array[int],
+    shape_type: wp.array[int],
+    shape_scale: wp.array[wp.vec3],
+    shape_transform: wp.array[wp.transform],
+    body_q: wp.array[wp.transform],
+    contact_normal: wp.array[wp.vec3],
+    location: wp.array[wp.vec3],
+    face_edge: int,
+    # outputs
+    weight_a: wp.array[float],
+):
+    """Body a's weight in the derivative of each anchor's location between two moving bodies (0, 1/2 or 1).
+
+    Between two box faces a region's members are the corners of the faces' overlap, so an anchor at the edge of one
+    face and inside the other is a corner of the first face: it moves with that body, as a small box sliding on a
+    larger one carries its footprint along. Elsewhere, and without ``face_edge``, the midpoint model stays
+    (_patch_point_weights).
+    """
+    c = wp.tid()
+    if c >= contact_count[0]:
+        return
+    weight = float(0.5)
+    a = shape0[c]
+    b = shape1[c]
+    if face_edge != 0 and a >= 0 and b >= 0 and shape_body[a] >= 0 and shape_body[b] >= 0:
+        point = location[c]
+        normal = contact_normal[c]
+        side_a = _box_face_side(a, shape_type, shape_scale, shape_transform, shape_body, body_q, point, normal)
+        side_b = _box_face_side(b, shape_type, shape_scale, shape_transform, shape_body, body_q, point, normal)
+        if side_a == 1 and side_b == 2:
+            weight = 1.0
+        elif side_a == 2 and side_b == 1:
+            weight = 0.0
+    weight_a[c] = weight
+
+
+# Crossing edges closer to parallel than this sine (about 6 degrees) fix no point; the member keeps the midpoint.
+_PATCH_CROSSING_SINE = wp.constant(0.1)
+# The overlap map's entries per anchor: four matrices for shape 0's body, then four for shape 1's
+# (_patch_location_map).
+_PATCH_MAP_ENTRIES = 8
+# The overlap map reads at most this many region members; a larger region keeps the face-edge weight.
+_PATCH_MAP_MEMBERS = wp.constant(64)
+
+
+@wp.func
+def _box_face_edges(
+    shape: int,
+    shape_type: wp.array[int],
+    shape_scale: wp.array[wp.vec3],
+    shape_transform: wp.array[wp.transform],
+    shape_body: wp.array[int],
+    body_q: wp.array[wp.transform],
+    point: wp.vec3,
+    normal: wp.vec3,
+):
+    """The edges of box ``shape``'s face along ``normal`` that ``point`` lies on: (count, outward normal, outward
+    normal), the second normal set only for a corner. Count -1 when the shape is not a box or no face is parallel to
+    the contact plane.
+    """
+    zero = wp.vec3(0.0)
+    if shape < 0 or shape_type[shape] != int(GeoType.BOX):
+        return int(-1), zero, zero
+    frame = shape_transform[shape]
+    body = shape_body[shape]
+    if body >= 0:
+        frame = body_q[body] * frame
+    inverse = wp.transform_inverse(frame)
+    local = wp.transform_point(inverse, point)
+    n = wp.transform_vector(inverse, normal)
+    half = shape_scale[shape]
+    axis = int(0)
+    if wp.abs(n[1]) > wp.abs(n[axis]):
+        axis = 1
+    if wp.abs(n[2]) > wp.abs(n[axis]):
+        axis = 2
+    if wp.abs(n[axis]) < _PATCH_FACE_COSINE * wp.length(n):
+        return int(-1), zero, zero
+    count = int(0)
+    first = wp.vec3(0.0)
+    second = wp.vec3(0.0)
+    for k in range(3):
+        if k != axis:
+            if wp.abs(local[k]) >= half[k] * (1.0 - _PATCH_EDGE_TOLERANCE):
+                direction = wp.vec3(0.0)
+                direction[k] = wp.sign(local[k])
+                outward = wp.transform_vector(frame, direction)
+                outward = wp.normalize(outward - normal * wp.dot(normal, outward))
+                if count == 0:
+                    first = outward
+                else:
+                    second = outward
+                count += 1
+    return count, first, second
+
+
+@wp.func
+def _patch_member_laws(edges_a: int, edge_a: wp.vec3, edges_b: int, edge_b: wp.vec3, normal: wp.vec3):
+    """How a member of a box-face overlap moves: the matrices that take body a's and body b's material-point motion
+    at the member to the member's motion.
+
+    A corner of one face (inside the other) moves with that face's body. A crossing of an edge of each face stays on
+    both edges: with the edges' in-plane outward normals e_a, e_b it moves by u_a e_a^T d_a + u_b e_b^T d_b, where
+    [u_a u_b] inverts [e_a e_b]^T in the plane. Any other member (a point on two parallel edges, an interior point)
+    takes the midpoint. Along the normal the member, the midpoint of the two surface points, takes half of each.
+    """
+    across = wp.outer(normal, normal)
+    plane = wp.identity(n=3, dtype=float) - across
+    law_a = 0.5 * plane
+    law_b = 0.5 * plane
+    if edges_a == 2 and edges_b < 2:
+        law_a = plane
+        law_b = wp.mat33(0.0)
+    elif edges_b == 2 and edges_a < 2:
+        law_a = wp.mat33(0.0)
+        law_b = plane
+    elif edges_a == 1 and edges_b == 1:
+        t0, t1 = contact_tangent_basis(normal)
+        m00 = wp.dot(edge_a, t0)
+        m01 = wp.dot(edge_a, t1)
+        m10 = wp.dot(edge_b, t0)
+        m11 = wp.dot(edge_b, t1)
+        det = m00 * m11 - m01 * m10
+        if wp.abs(det) > _PATCH_CROSSING_SINE:
+            # Columns of the inverse of [[m00, m01], [m10, m11]] in the (t0, t1) basis.
+            u_a = (m11 * t0 - m10 * t1) / det
+            u_b = (-m01 * t0 + m00 * t1) / det
+            law_a = wp.outer(u_a, edge_a)
+            law_b = wp.outer(u_b, edge_b)
+    return law_a + 0.5 * across, law_b + 0.5 * across
+
+
+@wp.kernel(enable_backward=False)
+def _patch_location_map(
+    contact_count: wp.array[int],
+    shape0: wp.array[int],
+    shape1: wp.array[int],
+    shape_body: wp.array[int],
+    shape_type: wp.array[int],
+    shape_scale: wp.array[wp.vec3],
+    shape_transform: wp.array[wp.transform],
+    body_q: wp.array[wp.transform],
+    center: wp.array[wp.vec3],
+    eligible: wp.array[int],
+    contact_normal: wp.array[wp.vec3],
+    location: wp.array[wp.vec3],
+    patch_weight: wp.array[float],
+    next_contact: wp.array[int],
+    # outputs
+    weight_a: wp.array[float],
+    location_map: wp.array2d[wp.mat33],
+):
+    """``patch_location_derivative="overlap"``: each anchor's location derivative from the region's members.
+
+    Between two moving box faces a two-anchor region's members are the corners of the faces' overlap. The build
+    (``FrictionPatchState``) puts an anchor at (f.a) a + (e.b) b + (e.n) n: a is the footprint's principal axis, b
+    across it, f the member farthest along a at the anchor's end and e the mean of the members within the support-edge
+    fraction of that end. Its derivative is a a^T d f + (b b^T + n n^T) d e plus the axis's turn, d a = b d theta
+    with d theta = sum_m ((x_m - c).a b + (x_m - c).b a) . d x_m / spread over the eligible members x_m about their
+    centroid c (a footprint without a principal axis keeps its farthest member: the anchor follows it). Each member
+    moves by its law (_patch_member_laws) applied to the two bodies' material-point motions at the member. A rigid
+    motion's material-point motion at x_m is its motion at the anchor plus omega x (x_m - anchor); the map stores,
+    per body, M_0 for the motion at the anchor's body-fixed point and M_1..M_3 for the motions of the points one unit
+    along the body's axes from it, which carry omega (_patch_mapped_point). A mapped anchor gets ``weight_a`` -1.
+    Others keep the face-edge weight (_patch_location_weights).
+    """
+    c = wp.tid()
+    if c >= contact_count[0] or patch_weight[c] <= 0.0:
+        return
+    a = shape0[c]
+    b = shape1[c]
+    if a < 0 or b < 0:
+        return
+    body_a = shape_body[a]
+    body_b = shape_body[b]
+    if body_a < 0 or body_b < 0:
+        return
+    normal = contact_normal[c]
+    anchor = location[c]
+    # The region's other anchor orients the span.
+    partner = int(-1)
+    member = next_contact[c]
+    steps = int(0)
+    while member >= 0 and member != c and steps < _PATCH_MAP_MEMBERS:
+        if patch_weight[member] > 0.0:
+            partner = member
+        member = next_contact[member]
+        steps += 1
+    if partner < 0 or member != c:
+        return
+    span = anchor - location[partner]
+    span -= normal * wp.dot(normal, span)
+    if wp.length_sq(span) <= 0.0:
+        return
+    span = wp.normalize(span)
+    # The footprint's centroid and in-plane second moments, as friction_patches._build forms them.
+    t0, t1 = contact_tangent_basis(normal)
+    total = wp.vec3(0.0)
+    count = float(0.0)
+    member = c
+    for _k in range(_PATCH_MAP_MEMBERS):
+        if eligible[member] == 0:
+            member = next_contact[member]
+            if member == c:
+                break
+            continue
+        total += center[member]
+        count += 1.0
+        member = next_contact[member]
+        if member == c:
+            break
+    if count <= 0.0 or eligible[c] == 0:
+        return
+    centroid = total / count
+    xx = float(0.0)
+    xy = float(0.0)
+    yy = float(0.0)
+    member = c
+    for _k in range(_PATCH_MAP_MEMBERS):
+        if eligible[member] == 0:
+            member = next_contact[member]
+            if member == c:
+                break
+            continue
+        offset = center[member] - centroid
+        x = wp.dot(offset, t0)
+        y = wp.dot(offset, t1)
+        xx += x * x
+        xy += x * y
+        yy += y * y
+        member = next_contact[member]
+        if member == c:
+            break
+    spread = wp.sqrt((xx - yy) * (xx - yy) + 4.0 * xy * xy)
+    principal = int(0)
+    axis = span
+    if spread > 1.0e-6 * (xx + yy):
+        principal = 1
+        largest = 0.5 * (xx + yy + spread)
+        axis2 = wp.vec2(xy, largest - xx)
+        if xx >= yy:
+            axis2 = wp.vec2(largest - yy, xy)
+        axis2 = wp.normalize(axis2)
+        axis = axis2[0] * t0 + axis2[1] * t1
+        if wp.dot(axis, span) < 0.0:
+            axis = -axis
+    across = wp.normalize(wp.cross(normal, axis))
+    # This anchor's end: its extreme member along the axis and the members within the build's support-edge fraction.
+    high = float(-1.0e30)
+    low = float(1.0e30)
+    extreme = int(-1)
+    member = c
+    for _k in range(_PATCH_MAP_MEMBERS):
+        if eligible[member] == 0:
+            member = next_contact[member]
+            if member == c:
+                break
+            continue
+        projection = wp.dot(center[member] - anchor, axis)
+        if projection > high:
+            high = projection
+            extreme = member
+        low = wp.min(low, projection)
+        member = next_contact[member]
+        if member == c:
+            break
+    tolerance = wp.max(1.0e-7, 0.05 * (high - low))
+    end_total = wp.vec3(0.0)
+    end_count = float(0.0)
+    member = c
+    for _k in range(_PATCH_MAP_MEMBERS):
+        if eligible[member] == 0:
+            member = next_contact[member]
+            if member == c:
+                break
+            continue
+        point = center[member]
+        if wp.dot(point - anchor, axis) >= high - tolerance:
+            end_total += point
+            end_count += 1.0
+        member = next_contact[member]
+        if member == c:
+            break
+    if end_count <= 0.0 or extreme < 0:
+        return
+    end_mean = end_total / end_count
+    gap = center[extreme] - end_mean
+    # The anchor is (f.a) a + (e.b) b + (e.n) n with f the extreme member and e the end mean; a turns with the
+    # footprint's second moments by d theta = sum_m w_m . d x_m, w_m = ((x_m - c).a b + (x_m - c).b a) / spread.
+    turn = wp.dot(gap, across) * axis + wp.dot(gap, axis) * across
+    end_part = wp.outer(across, across) + wp.outer(normal, normal)
+    g_a = wp.mat33(0.0)
+    g_b = wp.mat33(0.0)
+    h_a = wp.mat33(0.0)
+    h_b = wp.mat33(0.0)
+    member = c
+    for _k in range(_PATCH_MAP_MEMBERS):
+        if eligible[member] == 0:
+            member = next_contact[member]
+            if member == c:
+                break
+            continue
+        point = center[member]
+        coefficient = wp.mat33(0.0)
+        used = int(0)
+        if principal != 0:
+            if member == extreme:
+                coefficient += wp.outer(axis, axis)
+            if wp.dot(point - anchor, axis) >= high - tolerance:
+                coefficient += end_part / end_count
+            offset = point - centroid
+            coefficient += wp.outer(turn, wp.dot(offset, axis) * across + wp.dot(offset, across) * axis) / spread
+            used = 1
+        elif member == extreme:
+            # A footprint without a principal axis keeps its farthest pair: the anchor is that member.
+            coefficient = wp.identity(n=3, dtype=float)
+            used = 1
+        if used != 0:
+            edges_a, edge_a, _second_a = _box_face_edges(
+                a, shape_type, shape_scale, shape_transform, shape_body, body_q, point, normal
+            )
+            edges_b, edge_b, _second_b = _box_face_edges(
+                b, shape_type, shape_scale, shape_transform, shape_body, body_q, point, normal
+            )
+            if edges_a < 0 or edges_b < 0:
+                return
+            law_a, law_b = _patch_member_laws(edges_a, edge_a, edges_b, edge_b, normal)
+            lever = wp.skew(point - anchor)
+            g_a += coefficient * law_a
+            g_b += coefficient * law_b
+            h_a -= coefficient * law_a * lever
+            h_b -= coefficient * law_b * lever
+        member = next_contact[member]
+        if member == c:
+            break
+    # omega = 1/2 sum_j e_j x (motion(anchor + e_j) - motion(anchor)) over the body's unit axes e_j.
+    rotation_a = wp.quat_to_matrix(wp.transform_get_rotation(body_q[body_a]))
+    rotation_b = wp.quat_to_matrix(wp.transform_get_rotation(body_q[body_b]))
+    sum_a = wp.mat33(0.0)
+    sum_b = wp.mat33(0.0)
+    for j in range(3):
+        axis_a = wp.vec3(rotation_a[0, j], rotation_a[1, j], rotation_a[2, j])
+        axis_b = wp.vec3(rotation_b[0, j], rotation_b[1, j], rotation_b[2, j])
+        n_a = 0.5 * h_a * wp.skew(axis_a)
+        n_b = 0.5 * h_b * wp.skew(axis_b)
+        location_map[c, 1 + j] = n_a
+        location_map[c, 5 + j] = n_b
+        sum_a += n_a
+        sum_b += n_b
+    location_map[c, 0] = g_a - sum_a
+    location_map[c, 4] = g_b - sum_b
+    weight_a[c] = -1.0
+
+
+@wp.func
+def _patch_mapped_point(
+    body_q: wp.array[wp.transform],
+    body_q0: wp.array[wp.transform],
+    body_a: int,
+    body_b: int,
+    point: wp.vec3,
+    local_a: wp.vec3,
+    local_b: wp.vec3,
+    location_map: wp.array2d[wp.mat33],
+    c: int,
+):
+    """A mapped anchor's friction point (_patch_location_map): the built value; its derivative is the map's."""
+    result = point
+    for j in range(4):
+        offset = wp.vec3(0.0)
+        if j > 0:
+            offset[j - 1] = 1.0
+        result += location_map[c, j] * _patch_motion(body_q, body_q0, body_a, local_a + offset)
+        result += location_map[c, 4 + j] * _patch_motion(body_q, body_q0, body_b, local_b + offset)
+    return result
+
+
+@wp.func
+def _patch_anchor_point(
+    body_q: wp.array[wp.transform],
+    body_q0: wp.array[wp.transform],
+    body_a: int,
+    body_b: int,
+    point_a: wp.vec3,
+    point_b: wp.vec3,
+    local_a: wp.vec3,
+    local_b: wp.vec3,
+    normal: wp.vec3,
+    moving_weight_a: float,
+    location_map: wp.array2d[wp.mat33],
+    c: int,
+):
+    """_patch_friction_point, or _patch_mapped_point for an anchor the overlap map covers (weight -1)."""
+    if moving_weight_a < 0.0:
+        return _patch_mapped_point(body_q, body_q0, body_a, body_b, point_a, local_a, local_b, location_map, c)
+    return _patch_friction_point(
+        body_q, body_q0, body_a, body_b, point_a, point_b, local_a, local_b, normal, moving_weight_a
+    )
+
+
 @wp.func
 def _patch_point(
     body_q: wp.array[wp.transform], body_q0: wp.array[wp.transform], body: int, point: wp.vec3, local: wp.vec3
@@ -9709,6 +13806,136 @@ def _patch_point(
     if body >= 0:
         result = point + (wp.transform_point(body_q[body], local) - wp.transform_point(body_q0[body], local))
     return result
+
+
+@wp.func
+def _patch_point_weights(body_a: int, body_b: int, moving_weight_a: float):
+    """Weights of the two bodies' material points in the derivative of an anchor's location.
+
+    Against static geometry the location follows the moving body, as its contact features do. Between two moving
+    bodies it takes ``moving_weight_a`` for body a (_patch_location_weights): the body whose face edge carries the
+    location (1 or 0), else their midpoint (1/2), the first-order model of point friction's shared anchor: a pinch on
+    two points turns the held body about the contacts, which then stay between the two bodies' material points. The
+    weights are 0, 1/2 or 1, so the location's value is unchanged bit for bit.
+    """
+    weight_a = moving_weight_a
+    weight_b = 1.0 - moving_weight_a
+    if body_a < 0:
+        weight_a = 0.0
+        weight_b = 1.0
+    elif body_b < 0:
+        weight_a = 1.0
+        weight_b = 0.0
+    return weight_a, weight_b
+
+
+@wp.func
+def _patch_pressure_frame(normal: wp.vec3, point: wp.vec3, partner_point: wp.vec3, com: wp.vec3):
+    """The across axis, the span length and the center of mass's offset along the span over that length.
+
+    The span runs from the other anchor to this one, projected on the contact plane; a zero span returns L = 0.
+    """
+    sigma = point - partner_point
+    sigma -= normal * wp.dot(normal, sigma)
+    length = wp.length(sigma)
+    across = wp.vec3(0.0)
+    ratio = float(0.0)
+    if length > 0.0:
+        along = sigma / length
+        across = wp.cross(normal, along)
+        ratio = wp.dot(along, com - 0.5 * (point + partner_point)) / length
+    return across, length, ratio
+
+
+@wp.func
+def _patch_moving_side(body_a: int, body_b: int, local_a: wp.vec3, local_b: wp.vec3):
+    """The moving body and its anchor point of a contact against static geometry, else -1."""
+    body = int(-1)
+    local = wp.vec3(0.0)
+    if body_a >= 0 and body_b < 0:
+        body = body_a
+        local = local_a
+    elif body_b >= 0 and body_a < 0:
+        body = body_b
+        local = local_b
+    return body, local
+
+
+@wp.func
+def _patch_pressure_shift(
+    body_q: wp.array[wp.transform],
+    body_q0: wp.array[wp.transform],
+    body: int,
+    normal: wp.vec3,
+    point: wp.vec3,
+    local: wp.vec3,
+    pressure: _PatchPressure,
+    c: int,
+):
+    """Zero, with the derivative of an anchor's across offset onto its body's center of mass (_PRESSURE_ASIDE).
+
+    The build moves both anchors of a region across, onto the line through the center of mass along their span. The
+    location's across component then follows the center of mass, which a body-fixed point at the contact misses
+    when the body tilts: with the anchors' body-fixed points x_c, x_p, the span length L and the center of mass's
+    offset s along the span, the shift is a a^T (d com - (1/2 + s/L) d x_c - (1/2 - s/L) d x_p).
+    """
+    shift = wp.vec3(0.0)
+    if body >= 0 and (pressure.flags[c] & _PRESSURE_ASIDE) != 0:
+        com_local = pressure.com_local[c]
+        com = wp.transform_point(body_q0[body], com_local)
+        across, length, ratio = _patch_pressure_frame(normal, point, pressure.partner_point[c], com)
+        if length > 0.0:
+            motion = (
+                _patch_motion(body_q, body_q0, body, com_local)
+                - (0.5 + ratio) * _patch_motion(body_q, body_q0, body, local)
+                - (0.5 - ratio) * _patch_motion(body_q, body_q0, body, pressure.partner_local[c])
+            )
+            shift = across * wp.dot(across, motion)
+    return shift
+
+
+@wp.func
+def _patch_friction_point(
+    body_q: wp.array[wp.transform],
+    body_q0: wp.array[wp.transform],
+    body_a: int,
+    body_b: int,
+    point_a: wp.vec3,
+    point_b: wp.vec3,
+    local_a: wp.vec3,
+    local_b: wp.vec3,
+    normal: wp.vec3,
+    moving_weight_a: float,
+):
+    """An anchor's friction point: the built value; its derivative follows the contact (_patch_point_weights).
+
+    The build places both bodies' friction points on one location, the contact's, and places it again every step,
+    so the location moves with the contact, not with one body. The location is the midpoint of the two surface
+    points (``FrictionPatchState`` centers). Against static geometry the static surface point is the moving surface
+    point's projection on that surface: the location follows the moving body along the surface and half its
+    motion along the normal (_patch_static_normal_weight).
+    """
+    weight_a, weight_b = _patch_point_weights(body_a, body_b, moving_weight_a)
+    result = weight_a * _patch_point(body_q, body_q0, body_a, point_a, local_a) + weight_b * _patch_point(
+        body_q, body_q0, body_b, point_b, local_b
+    )
+    moving, local = _patch_moving_side(body_a, body_b, local_a, local_b)
+    if moving >= 0:
+        motion = _patch_motion(body_q, body_q0, moving, local)
+        result -= _patch_static_normal_weight() * normal * wp.dot(normal, motion)
+    return result
+
+
+@wp.func
+def _patch_static_normal_weight():
+    """The share of a moving body's normal motion that an anchor against static geometry does not follow."""
+    return 0.5
+
+
+@wp.func
+def _patch_motion(body_q: wp.array[wp.transform], body_q0: wp.array[wp.transform], body: int, local: wp.vec3):
+    """A body-fixed point's motion between two bitwise-equal poses: zero, with the point's derivative."""
+    return wp.transform_point(body_q[body], local) - wp.transform_point(body_q0[body], local)
 
 
 @wp.func
@@ -9841,6 +14068,10 @@ def _patch_history_delta(
     normal: wp.array[wp.vec3],
     bodies: wp.array[wp.vec3i],
     location: wp.array[wp.vec3],
+    local_a: wp.array[wp.vec3],
+    local_b: wp.array[wp.vec3],
+    moving_weight_a: wp.array[float],
+    location_map: wp.array2d[wp.mat33],
     body_q: wp.array[wp.transform],
     body_q_value: wp.array[wp.transform],
     previous_q: wp.array[wp.transform],
@@ -9852,7 +14083,11 @@ def _patch_history_delta(
 ):
     """Each anchor's carried displacement as a zero value with its derivative in this and the previous step's poses.
 
-    ``body_q_value`` and ``previous_q_value`` are bitwise copies, so the motion difference is exactly zero.
+    ``body_q_value`` and ``previous_q_value`` are bitwise copies, so the motion difference is exactly zero. The build
+    evaluates the motion at the anchor's location, which each build places on the contact again; its derivative
+    follows the anchor's body-fixed points (``local_a`` on shape 0's body, ``local_b`` on shape 1's) as the rows'
+    friction point does (_patch_friction_point). Where the bodies turn about the contact (a pinch on two points),
+    this term is first order.
     """
     c = wp.tid()
     if c >= contact_count[0] or source[c] < 0:
@@ -9861,14 +14096,34 @@ def _patch_history_delta(
     if partner[c] >= 0:
         error += carry_partner[c] * previous_delta[partner[c]]
     ids = bodies[c]
-    point = location[c]
+    point_value = location[c]
+    body0 = ids[0]
+    body1 = ids[1]
+    if ids[2] != 0:
+        body0 = ids[1]
+        body1 = ids[0]
+    n = normal[c]
+    # body0 is shape 0's body, as local_a and the weight are.
+    point = _patch_anchor_point(
+        body_q,
+        body_q_value,
+        body0,
+        body1,
+        point_value,
+        point_value,
+        local_a[c],
+        local_b[c],
+        n,
+        moving_weight_a[c],
+        location_map,
+        c,
+    )
     motion = _pose_motion_smooth(body_q, previous_q, ids[0], point) - _pose_motion_smooth(
         body_q, previous_q, ids[1], point
     )
-    motion -= _pose_motion_smooth(body_q_value, previous_q_value, ids[0], point) - _pose_motion_smooth(
-        body_q_value, previous_q_value, ids[1], point
+    motion -= _pose_motion_smooth(body_q_value, previous_q_value, ids[0], point_value) - _pose_motion_smooth(
+        body_q_value, previous_q_value, ids[1], point_value
     )
-    n = normal[c]
     error += motion - n * wp.dot(motion, n)
     delta[c] = error
     if ids[2] != 0:
@@ -10156,7 +14411,8 @@ _ORDERED_KERNELS: dict[tuple[str, int], wp.Kernel] = {}
 
 
 def _ordered_kernel_set(solver: SolverSteel) -> dict[wp.Kernel, wp.Kernel]:
-    """Deterministic copies of the kernels whose threads share read elements, so their adjoints scatter atomically.
+    """Deterministic copies of the kernels whose threads share read elements, so their adjoints scatter atomically,
+    and of the backward's coefficient scatters, whose threads add into shared shape coefficients.
 
     Warp's deterministic mode records every atomic and reduces the records in a fixed order. The dense row kernels
     (H^-1 J^T, Delassus, rhs, impulse application) record atomic-free adjoints instead.
@@ -10172,6 +14428,15 @@ def _ordered_kernel_set(solver: SolverSteel) -> dict[wp.Kernel, wp.Kernel]:
         _taped_accumulate_contact_wrenches_from_impulses: 0,
         _taped_accumulate_torsion_wrenches_from_impulses: 0,
         _taped_accumulate_free_rigid_angular_wrenches_from_impulses: 0,
+        # Coefficient scatters run in the backward (recorded functions): contacts of many worlds add into one
+        # shape's coefficient adjoint (a shared ground plane), so their forward atomics need the fixed order too.
+        _scatter_contact_row_mu_grad: 0,
+        _scatter_contact_restitution_grad: 0,
+        # Friction patches: each anchor reads its body's pose, so the adjoint of the carried displacement adds into
+        # body_q's adjoint from several anchors of one body, and the share adjoint (a recorded function) adds into it
+        # with forward atomics.
+        _patch_history_delta: 0,
+        _patch_share_adjoint: 0,
     }
     kernels = {}
     for kernel, records in bounds.items():
@@ -10281,6 +14546,12 @@ def _flag_nonfinite_worlds(
             if not wp.isfinite(joint_qd[i]):
                 bad = _NONFINITE_STATE
     flags[world] = (flags[world] & keep_bits) | bad
+
+
+@wp.kernel(enable_backward=False)
+def _clear_world_flag(bit: int, flags: wp.array[int]):
+    world = wp.tid()
+    flags[world] = flags[world] & ~bit
 
 
 @wp.func
@@ -10423,6 +14694,146 @@ def _straight_through_copy(shadow: wp.array[float], forward: wp.array[float], ou
     """``out = forward`` in value, with the adjoint of ``out`` passed to ``shadow``."""
     i = wp.tid()
     out[i] = _straight_through(shadow[i], forward[i])
+
+
+@wp.kernel(enable_backward=False)
+def _warmstart_carry_sources(
+    contact_count: wp.array[int],
+    contact_path: wp.array[int],
+    match_index: wp.array[int],
+    match_generation: wp.array[wp.int32],
+    contact_generation: wp.array[wp.int32],
+    contact_stream: int,
+    history_generation: wp.array[wp.int32],
+    history_stream: wp.array[wp.int32],
+    history_dt: wp.array[float],
+    dt: float,
+    decay: float,
+    previous_dense_slot: wp.array[int],
+    previous_mf_slot: wp.array[int],
+    source: wp.array[int],
+    scale: wp.array[float],
+):
+    """Each contact's index in the previous step's contact set when the default step seeds it from there, else -1.
+
+    Runs before the default step's first sweep, while the warm-start history still describes the previous step;
+    the same relation as ``gather_contact_warmstart``. ``scale[0]`` is the carried impulses' factor.
+    """
+    c = wp.tid()
+    relation = warmstart_history_relation(
+        contact_generation, match_generation, contact_stream, history_generation, history_stream
+    )
+    if c == 0:
+        scale[0] = decay * warmstart_dt_scale(dt, history_dt)
+    result = int(-1)
+    if c < contact_count[0] and relation != 0:
+        mi = match_index[c]
+        if relation == 1:
+            mi = c
+        if mi >= 0:
+            path = contact_path[c]
+            if path == 0 and previous_dense_slot[mi] >= 0:
+                result = mi
+            elif path == 1 and previous_mf_slot[mi] >= 0:
+                result = mi
+    source[c] = result
+
+
+@wp.func
+def _is_friction_of(row_type: wp.array2d[int], row_parent: wp.array2d[int], world: int, normal: int, row: int):
+    return row_type[world, row] == PGS_CONSTRAINT_TYPE_FRICTION and row_parent[world, row] == normal
+
+
+@wp.kernel
+def _carry_warmstart_rows(
+    contact_count: wp.array[int],
+    world_of_contact: wp.array[int],
+    slot: wp.array[int],
+    slots_needed: wp.array[int],
+    row_count: wp.array[int],
+    row_type: wp.array2d[int],
+    row_parent: wp.array2d[int],
+    row_mu: wp.array2d[float],
+    normal: wp.array[wp.vec3],
+    source: wp.array[int],
+    previous_world: wp.array[int],
+    previous_slot: wp.array[int],
+    previous_slots_needed: wp.array[int],
+    previous_row_count: wp.array[int],
+    previous_row_type: wp.array2d[int],
+    previous_row_parent: wp.array2d[int],
+    previous_normal: wp.array[wp.vec3],
+    scale: wp.array[float],
+    tangents: int,
+    previous_impulses: wp.array2d[float],
+    forward: wp.array2d[float],
+    impulses: wp.array2d[float],
+):
+    """The default step's warm-start seed as a function of the previous step's final impulses.
+
+    In value each seeded row keeps the default step's starting impulse ``forward``; its adjoint passes through the
+    seed of ``gather_contact_warmstart``: the scaled normal impulse (dropped when the normal reversed, clamped at
+    zero) and the scaled tangent impulse turned into the new tangent frame and clamped to the new cone. With
+    ``tangents`` zero (friction anchors, which seed the tangent rows from the carried anchors) the tangent rows keep
+    their seed as a constant.
+    """
+    c = wp.tid()
+    if c >= contact_count[0]:
+        return
+    first = slot[c]
+    src = source[c]
+    if first < 0 or src < 0:
+        return
+    world = world_of_contact[c]
+    previous = previous_slot[src]
+    if previous < 0 or previous_world[src] != world:
+        return
+    count = row_count[world]
+    previous_count = previous_row_count[world]
+    if first >= count or previous >= previous_count:
+        return
+    if row_type[world, first] != PGS_CONSTRAINT_TYPE_CONTACT:
+        return
+    if previous_row_type[world, previous] != PGS_CONSTRAINT_TYPE_CONTACT:
+        return
+    s = scale[0]
+    n = normal[c]
+    n_previous = previous_normal[src]
+    normal_impulse = s * previous_impulses[world, previous]
+    if wp.dot(n, n_previous) <= 0.0:
+        normal_impulse = 0.0
+    normal_impulse = wp.max(normal_impulse, 0.0)
+    impulses[world, first] = _straight_through(normal_impulse, forward[world, first])
+    if tangents == 0 or slots_needed[c] < 3 or previous_slots_needed[src] < 3:
+        return
+    if first + 2 >= count or previous + 2 >= previous_count:
+        return
+    if not (
+        _is_friction_of(row_type, row_parent, world, first, first + 1)
+        and _is_friction_of(row_type, row_parent, world, first, first + 2)
+        and _is_friction_of(previous_row_type, previous_row_parent, world, previous, previous + 1)
+        and _is_friction_of(previous_row_type, previous_row_parent, world, previous, previous + 2)
+    ):
+        return
+    # Collision normals are A-to-B; every contact Jacobian uses B-to-A.
+    old_t0, old_t1 = contact_tangent_basis(-n_previous)
+    new_t0, new_t1 = contact_tangent_basis(-n)
+    tangent_world = (
+        s * previous_impulses[world, previous + 1] * old_t0 + s * previous_impulses[world, previous + 2] * old_t1
+    )
+    t0 = wp.dot(tangent_world, new_t0)
+    t1 = wp.dot(tangent_world, new_t1)
+    radius = wp.max(row_mu[world, first + 1] * normal_impulse, 0.0)
+    magnitude_sq = t0 * t0 + t1 * t1
+    if radius <= 0.0:
+        t0 = 0.0
+        t1 = 0.0
+    elif magnitude_sq > radius * radius:
+        ratio = radius / wp.sqrt(magnitude_sq)
+        t0 = t0 * ratio
+        t1 = t1 * ratio
+    impulses[world, first + 1] = _straight_through(t0, forward[world, first + 1])
+    impulses[world, first + 2] = _straight_through(t1, forward[world, first + 2])
 
 
 @wp.func
@@ -10582,12 +14993,239 @@ def _forward_row_residual(
 
 
 @wp.kernel(enable_backward=False)
+def _row_difference(
+    row_count: wp.array[int], a: wp.array2d[float], b: wp.array2d[float], difference: wp.array2d[float]
+):
+    """``b - a`` on the world's rows, zero past them."""
+    world, i = wp.tid()
+    if i < row_count[world]:
+        difference[world, i] = b[world, i] - a[world, i]
+    else:
+        difference[world, i] = 0.0
+
+
+@wp.kernel(enable_backward=False)
 def _flag_unconverged_worlds(residual: wp.array[float], tolerance: float, flags: wp.array[int]):
     """Set or clear FORWARD_UNCONVERGED from the world's residual."""
     world = wp.tid()
     bits = flags[world] - (flags[world] & _FORWARD_UNCONVERGED)
     if residual[world] > tolerance:
         bits = bits | _FORWARD_UNCONVERGED
+    flags[world] = bits
+
+
+@wp.func
+def _loaded_rhs_scale(row_count: wp.array[int], rhs: wp.array2d[float], lam: wp.array2d[float], world: int):
+    """Largest |rhs| of the world's rows with impulse. Separating rows, which can carry a large gap bias, do not count."""
+    scale = float(0.0)
+    for i in range(row_count[world]):
+        if lam[world, i] != 0.0:
+            scale = wp.max(scale, wp.abs(rhs[world, i]))
+    return scale
+
+
+@wp.kernel(enable_backward=False)
+def _truncation_probe_pattern(row_count: wp.array[int], pattern: wp.array2d[float]):
+    """A fixed pseudo-random pattern on the world's rows, zero past them."""
+    world, i = wp.tid()
+    value = float(0.0)
+    if i < row_count[world]:
+        state = wp.rand_init(7919, world * pattern.shape[1] + i)
+        value = wp.randf(state) - 0.5
+    pattern[world, i] = value
+
+
+@wp.kernel(enable_backward=False)
+def _dense_row_matvec(row_count: wp.array[int], C: wp.array3d[float], x: wp.array2d[float], out: wp.array2d[float]):
+    """``C x`` on the world's rows, zero past them."""
+    world, i = wp.tid()
+    m = row_count[world]
+    value = float(0.0)
+    if i < m:
+        for j in range(m):
+            value += C[world, i, j] * x[world, j]
+    out[world, i] = value
+
+
+@wp.kernel(enable_backward=False)
+def _truncation_probe_rhs(
+    row_count: wp.array[int],
+    rhs: wp.array2d[float],
+    lam: wp.array2d[float],
+    direction: wp.array2d[float],
+    scale: float,
+    out: wp.array2d[float],
+):
+    """The rows' velocity targets moved along ``direction`` (``C`` times a pattern, so a change the bodies' velocities
+    can make) by ``scale`` of the loaded rows' largest |rhs|."""
+    world = wp.tid()
+    m = row_count[world]
+    d_max = float(0.0)
+    for i in range(m):
+        d_max = wp.max(d_max, wp.abs(direction[world, i]))
+    step = float(0.0)
+    if d_max > 0.0 and wp.isfinite(d_max):
+        step = scale * _loaded_rhs_scale(row_count, rhs, lam, world) / d_max
+    for i in range(m):
+        out[world, i] = rhs[world, i] + step * direction[world, i]
+
+
+@wp.kernel(enable_backward=False)
+def _truncation_probe_source(
+    row_count: wp.array[int],
+    rhs: wp.array2d[float],
+    lam: wp.array2d[float],
+    base: wp.array2d[float],
+    swept: wp.array2d[float],
+    swept_change: wp.array[float],
+    scale: float,
+    source: wp.array2d[float],
+):
+    """Next probe ``lam + delta d`` of the sweep's linearization at ``lam``, with ``d = swept - base`` the image of the
+    previous probe (``base`` is the sweep of ``lam``). ``delta`` keeps the probe at ``scale`` of the largest impulse and
+    of the loaded rows' largest |rhs| in row velocity: small next to the impulses, and well above float32 rounding."""
+    world = wp.tid()
+    m = row_count[world]
+    lam_max = float(0.0)
+    d_max = float(0.0)
+    for i in range(m):
+        lam_max = wp.max(lam_max, wp.abs(lam[world, i]))
+        d_max = wp.max(d_max, wp.abs(swept[world, i] - base[world, i]))
+    delta = float(0.0)
+    if d_max > 0.0 and wp.isfinite(d_max):
+        delta = scale * lam_max / d_max
+        change = swept_change[world]
+        if change > 0.0 and wp.isfinite(change):
+            delta = wp.min(delta, scale * _loaded_rhs_scale(row_count, rhs, lam, world) / change)
+    for i in range(m):
+        source[world, i] = lam[world, i] + delta * (swept[world, i] - base[world, i])
+
+
+@wp.kernel(enable_backward=False)
+def _truncation_probe_ratio(
+    row_count: wp.array[int],
+    rhs: wp.array2d[float],
+    lam: wp.array2d[float],
+    change_in: wp.array[float],
+    change_out: wp.array[float],
+    scale: float,
+    sweep: int,
+    ratios: wp.array2d[float],
+):
+    """Contraction ``|C G d| / |C d|`` of one probe in row velocity.
+
+    A probe starts at about ``scale`` of the loaded rows' largest |rhs| in row velocity. Below a hundredth of that its
+    row-velocity part has decayed into rounding and impulse shifts that no row velocity sees (redundant contacts):
+    the ratio is taken as zero. A non-finite probe gives one.
+    """
+    world = wp.tid()
+    r_in = change_in[world]
+    r_out = change_out[world]
+    ratio = float(0.0)
+    if not (wp.isfinite(r_in) and wp.isfinite(r_out)):
+        ratio = 1.0
+    elif r_in > 1.0e-2 * scale * _loaded_rhs_scale(row_count, rhs, lam, world):
+        ratio = r_out / r_in
+    ratios[world, sweep] = ratio
+
+
+@wp.kernel(enable_backward=False)
+def _flag_truncated_adjoint(
+    row_count: wp.array[int],
+    rhs: wp.array2d[float],
+    lam: wp.array2d[float],
+    first: wp.array[float],
+    second: wp.array[float],
+    ratios: wp.array2d[float],
+    iterations: int,
+    tolerance: float,
+    executed_residual: int,
+    truncation: wp.array[float],
+    flags: wp.array[int],
+):
+    """Estimate ``rate^iterations``; set or clear ADJOINT_TRUNCATED.
+
+    ``rate`` is the larger of the ratio of two further sweeps' residuals (the error the solve left) and the
+    contraction of the probe sweeps (the geometric mean of their last two ratios), which follows the slowest mode an
+    input can reach even where warm start left no error in it. Once the probe has shrunk below ``1e-4`` of its start,
+    what remains of it is rounding: later ratios are not used.
+
+    Both rates are those of the plain sweep. The propagation response executes another iteration: a sweep moves each
+    body by its own (split) response and reaches the other bodies of its articulation only through the tree pass
+    after the sweep, so it can contract far slower than the plain sweep (two hinged boxes on a plane: about 0.5 per
+    sweep against a plain sweep that converges in one). With ``executed_residual`` the estimate is at least the
+    executed solve's own error reduction, the first further sweep's residual relative to the loaded rows' largest
+    |rhs| (the error of a cold start): ``rate^iterations`` of the executed iteration where it starts from zero.
+    """
+    world = wp.tid()
+    bits = flags[world] - (flags[world] & _ADJOINT_TRUNCATED)
+    rate = float(0.0)
+    size = float(1.0)
+    previous = float(0.0)
+    for j in range(ratios.shape[1]):
+        if size >= 1.0e-4:
+            ratio = ratios[world, j]
+            if j == 0:
+                rate = ratio
+            else:
+                rate = wp.sqrt(ratio * previous)
+            previous = ratio
+            size = size * ratio
+    # Below float32 rounding of the loaded rows' free velocities, the ratio of the residuals is noise.
+    floor = 16.0 * 1.1920929e-7 * _loaded_rhs_scale(row_count, rhs, lam, world)
+    r1 = first[world]
+    r2 = second[world]
+    estimate = float(0.0)
+    if not (wp.isfinite(r1) and wp.isfinite(r2) and wp.isfinite(rate)):
+        estimate = 1.0
+    else:
+        if r1 > floor:
+            rate = wp.max(rate, r2 / r1)
+        if rate > 0.0:
+            estimate = wp.pow(wp.min(rate, 1.0), float(iterations))
+        scale = _loaded_rhs_scale(row_count, rhs, lam, world)
+        if executed_residual != 0 and r1 > floor and scale > 0.0:
+            estimate = wp.max(estimate, wp.min(r1 / scale, 1.0))
+    truncation[world] = estimate
+    if estimate > tolerance:
+        bits = bits | _ADJOINT_TRUNCATED
+    flags[world] = bits
+
+
+@wp.kernel(enable_backward=False)
+def _flag_contact_events(
+    row_count: wp.array[int],
+    row_type: wp.array2d[int],
+    phi: wp.array2d[float],
+    rhs: wp.array2d[float],
+    lam: wp.array2d[float],
+    C_lam: wp.array2d[float],
+    speculative_scale: float,
+    dt: float,
+    events: wp.array[int],
+    flags: wp.array[int],
+):
+    """Count the world's contact rows that closed or opened inside the step; set or clear CONTACT_EVENT."""
+    world = wp.tid()
+    count = int(0)
+    for i in range(row_count[world]):
+        if row_type[world, i] != PGS_CONSTRAINT_TYPE_CONTACT:
+            continue
+        gap = phi[world, i]
+        impulse = lam[world, i]
+        if impulse > 0.0 and gap > 0.0:
+            # The free normal velocity: the row's target without the speculative allowance.
+            approach = wp.max(speculative_scale * gap / dt - rhs[world, i], 0.0)
+            if gap > _CONTACT_EVENT_FRACTION * approach * dt:
+                count += 1
+        elif impulse == 0.0 and gap <= 0.0:
+            w = rhs[world, i] + C_lam[world, i]
+            if w > _CONTACT_EVENT_FRACTION * (wp.abs(rhs[world, i]) + wp.abs(C_lam[world, i])):
+                count += 1
+    events[world] = count
+    bits = flags[world] - (flags[world] & _CONTACT_EVENT)
+    if count > 0:
+        bits = bits | _CONTACT_EVENT
     flags[world] = bits
 
 

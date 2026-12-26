@@ -3,6 +3,7 @@
 
 """Production contact laws in the implicit and barrier adjoints: regularization, torsion, backward-only band."""
 
+import contextlib
 import os
 import unittest
 
@@ -55,6 +56,13 @@ _PRODUCTION_GAP = 0.005
 _BAND_GAP = 0.02
 _GATE = 2.0 * _PRODUCTION_GAP
 _BAND = 2.0 * _BAND_GAP
+# These tests read state and control gradients only. The barrier adjoint gives no friction-coefficient gradient, so they
+# say so (friction_gradients=False) instead of triggering the warning for models whose shape_material_mu requires grad,
+# and check no model-array gradients (checked_parameters=()).
+_STATE_GRADIENTS_ONLY = {
+    "implicit": {"checked_parameters": ()},
+    "barrier": {"checked_parameters": (), "friction_gradients": False},
+}
 
 
 def _report(line):
@@ -84,7 +92,9 @@ def test_adjoints_accept_regularization_and_torsion(test, device):
                 model,
                 differentiable=True,
                 contact_regularization=0.01,
-                differentiable_options=steel.DifferentiableOptions(forward="mirrored", pgs_adjoint=adjoint),
+                differentiable_options=steel.DifferentiableOptions(
+                    forward="mirrored", pgs_adjoint=adjoint, **_STATE_GRADIENTS_ONLY[adjoint]
+                ),
                 friction_anchor_beta=0.0,
             )
 
@@ -262,6 +272,7 @@ def _band_step(model, q, qd, *, adjoint, gate=None, band=None, seed=None, energy
             backward_contact_band=band,
             barrier_band_rows=band_rows,
             world_diagnostics=True,
+            **_STATE_GRADIENTS_ONLY[adjoint],
         ),
         **_FRICTION_OPTIONS,
     )
@@ -407,7 +418,11 @@ def _parity_solver(model, *, differentiable, band=None, gate=None, adjoint="barr
     options = {}
     if differentiable:
         options["differentiable_options"] = steel.DifferentiableOptions(
-            forward="mirrored", pgs_adjoint=adjoint, backward_contact_band=band, world_diagnostics=True
+            forward="mirrored",
+            pgs_adjoint=adjoint,
+            backward_contact_band=band,
+            world_diagnostics=True,
+            **_STATE_GRADIENTS_ONLY[adjoint],
         )
     profile = dict(_PARITY_PROFILE)
     if not model.device.is_cuda:
@@ -519,11 +534,8 @@ def test_parity_gripper_gradients_match_finite_differences(test, device):
                 contacts = pipeline.contacts()
                 pipeline.collide(states[k], contacts)
                 live = k == settle
-                if tape is not None and live:
-                    tape.__enter__()
-                solver.step(states[k], states[k + 1], control if live else settling, contacts, 1.0 / 240.0)
-                if tape is not None and live:
-                    tape.__exit__(None, None, None)
+                with tape if (tape is not None and live) else contextlib.nullcontext():
+                    solver.step(states[k], states[k + 1], control if live else settling, contacts, 1.0 / 240.0)
             final = states[-1]
             per_world = (wq * final.joint_q.numpy()).reshape(worlds, -1).sum(1) + (
                 wqd * final.joint_qd.numpy()

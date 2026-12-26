@@ -76,6 +76,10 @@ _PYRAMID_BUILD_OUTPUT_RE = r"Built 3 pyramids x 5 rows = 45 boxes\n?"
 _STYLE3D_PRECOMPUTE_OUTPUT_RE = r"^SolverStyle3D::precompute\(\) took [\d.]+ ms$"
 _MATPLOTLIB_FONT_CACHE_OUTPUT_RE = r"Matplotlib is building the font cache; this may take a moment\.\n?"
 _DIFFSIM_BALL_GRADIENT_OUTPUT_RE = r"(?:numeric grad: \[[^\n]+\]\nanalytic grad: \[[^\n]+\]\n?){2}"
+_STEEL_DIFF_PUSH_ITER_OUTPUT_RE = r"iter +\d+  loss \d+\.\d{6}  box x -?\d+\.\d{4} m\n?"
+_STEEL_DIFF_PUSH_GRADIENT_OUTPUT_RE = (
+    r"gradient check: tape -?\d\.\d{6}e[+-]\d+  central difference -?\d\.\d{6}e[+-]\d+  loss \d\.\d{6}e[+-]\d+\n?"
+)
 _DIFFSIM_DRONE_LOSS_LINE_RE = r"\[\s*\d{1,3}/360\] loss=-?\d+\.\d{8}\n?"
 _DIFFSIM_DRONE_LOSS_OUTPUT_RE = rf"(?:{_DIFFSIM_DRONE_LOSS_LINE_RE}){{10}}"
 _DIFFSIM_BACKFLIP_GRADIENT_OUTPUT_RE = (
@@ -1649,6 +1653,17 @@ add_example_test(
     devices=cuda_test_devices,
     test_options={"num-frames": 340},
     use_viewer=True,
+)
+
+add_example_test(
+    TestSteelExamples,
+    name="steel.example_steel_diff_push",
+    devices=test_devices,
+    # Each training iteration renders the 31 states of its rollout: three iterations, then the gradient check.
+    test_options={"num-frames": 3 * 31},
+    use_viewer=True,
+    expect_output_regexes=[(_STEEL_DIFF_PUSH_GRADIENT_OUTPUT_RE, "stdout")],
+    allow_output_regexes=[(_STEEL_DIFF_PUSH_ITER_OUTPUT_RE, "stdout")],
 )
 
 

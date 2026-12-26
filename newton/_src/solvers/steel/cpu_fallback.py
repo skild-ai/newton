@@ -30,10 +30,12 @@ from .kernels import (
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 
 
-def reject_cpu_unsupported_features(solver, *, enable_sleeping: bool) -> None:
+def reject_cpu_unsupported_features(solver, *, enable_sleeping: bool, mirrored_differentiable: bool = False) -> None:
     """Raise :class:`NotImplementedError` for matrix-free features that only have native CUDA row kernels.
 
-    Contact torsion rejects CPU devices when it is configured, so it is not repeated here.
+    Contact torsion rejects CPU devices when it is configured, so it is not repeated here. The mirrored
+    differentiable forward builds and sweeps joint-friction rows with its own portable kernels, so
+    ``mirrored_differentiable`` accepts joint friction.
     """
     unsupported = []
     if solver._nesterov_momentum:
@@ -42,7 +44,7 @@ def reject_cpu_unsupported_features(solver, *, enable_sleeping: bool) -> None:
         unsupported.append("contact_compliance=True")
     if solver._friction_mode != "fixed_normal":
         unsupported.append(f"friction_mode={solver._friction_mode!r}")
-    if solver._enable_joint_friction:
+    if solver._enable_joint_friction and not mirrored_differentiable:
         unsupported.append("enable_joint_friction=True")
     if unsupported:
         raise NotImplementedError(

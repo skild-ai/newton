@@ -19,7 +19,16 @@ Use :class:`~newton.solvers.SolverSteel` as the canonical public solver class.
 
 .. rubric:: Classes
 
+.. autoclass:: CheckpointedRollout
+
 .. autoclass:: DifferentiableDiagnostics
 
 .. autoclass:: DifferentiableOptions
 
+.. autoclass:: SmoothedGradient
+
+.. autoclass:: TorchRollout
+
+.. rubric:: Functions
+
+.. autofunction:: smoothed_gradient

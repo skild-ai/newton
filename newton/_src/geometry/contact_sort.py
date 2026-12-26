@@ -516,9 +516,10 @@ class ContactSorter:
             dim=n,
             inputs=[data, contact_count, sort_keys, self._sort_keys_copy, self._sort_indices],
             device=device,
+            record_tape=False,
         )
         perm = self._sort_permutation(_pair_keys_from_pairs_kernel, [data.pair_buf], contact_count, device)
-        wp.launch(_gather_simple_kernel, dim=n, inputs=[data, perm, contact_count], device=device)
+        wp.launch(_gather_simple_kernel, dim=n, inputs=[data, perm, contact_count], device=device, record_tape=False)
 
     def sort_full(
         self,

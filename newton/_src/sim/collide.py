@@ -4085,7 +4085,8 @@ class CollisionPipeline:
         and the live particle positions. Each vertex then contributes its
         barycentric weight times the contact normal to the gap gradient.
 
-        The rigid broad and narrow phases run off the tape.
+        The rigid broad and narrow phases, contact sorting and contact matching
+        run off the tape.
         Call :func:`newton.eval_rigid_contact_kinematics` after collision
         detection for differentiable rigid-contact quantities.
 
