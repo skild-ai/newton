@@ -1,0 +1,1 @@
+Let `SolverSteel.restore_step_history` with `world_source` or `world_mask` merge contact history in a workspace of about 1 GiB chunks with 64-bit addresses, so a model whose contact-row buffers pass 2 GiB in total (about 5.2M contact slots) is no longer refused.

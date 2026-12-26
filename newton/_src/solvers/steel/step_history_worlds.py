@@ -66,8 +66,12 @@ _LIVE_TAGS = (
     "contact_matcher.prev_frame",
 )
 
-# The gather packs every contact-row buffer into one byte array addressed with int32 offsets.
-_GATHER_BYTES_LIMIT = 2**31 - 1
+# The gather stages every contact-row buffer in a workspace of chunks, each an array of 8-byte words that the kernels
+# address with 64-bit pointers. Buffers fill a chunk in order until the next would pass this many bytes; a buffer
+# larger than that takes a chunk of its own, so no restore is refused for its size.
+_GATHER_CHUNK_BYTES = 2**30
+# Words in one chunk: Warp arrays hold at most 2**31 - 1 elements (one buffer past 16 GiB raises before any write).
+_CHUNK_WORDS_MAX = 2**31 - 1
 _PATCH_FRAMES = ("friction_patches.previous.", "friction_patches.current.")
 
 
@@ -402,8 +406,11 @@ class WorldMerge:
             device=self.device,
         )
 
-    def _table(self, name: str, entries) -> tuple[wp.array, ...]:
-        """Device columns of a pointer table, rebuilt only when a buffer moved (never under capture)."""
+    def _table(self, name: str, entries, pointers: int = 2) -> tuple[wp.array, ...]:
+        """Device columns of a pointer table, rebuilt only when a buffer moved (never under capture).
+
+        The first ``pointers`` columns are ``uint64`` addresses, the others ``int32``.
+        """
         cache = self.history._merge_buffers
         key = tuple(entries)
         if cache.get(name + ".key") != key:
@@ -414,7 +421,7 @@ class WorldMerge:
                 )
             columns = list(zip(*entries, strict=True))
             cache[name] = tuple(
-                wp.array(np.asarray(c, dtype=np.uint64 if i < 2 else np.int32), device=self.device)
+                wp.array(np.asarray(c, dtype=np.uint64 if i < pointers else np.int32), device=self.device)
                 for i, c in enumerate(columns)
             )
             cache[name + ".key"] = key
@@ -423,7 +430,7 @@ class WorldMerge:
     def build_contacts(self, fields) -> None:
         """Lay out the merged previous contact frame: kept live rows and each target's moved source rows.
 
-        Every host check, including the size of the gather workspace, runs before the first write to a live buffer.
+        Every host check, and the allocation of the gather workspace, runs before the first write to a live buffer.
         """
         history, solver, layout = self.history, self.solver, self.layout
         matcher = history._matcher
@@ -601,19 +608,53 @@ class WorldMerge:
             if live.shape[0] != self.cap:
                 raise ValueError(f"{name} has {live.shape[0]} rows, not one per contact slot ({self.cap}).")
             gathers.append((field, live))
-        entries, offset = [], 0
-        for field, live in gathers:
+        # Place each buffer's rows in a chunk: (chunk, byte offset in it, unit, units).
+        chunk_bytes, places = [], []
+        for _field, live in gathers:
             unit, units = _units(live)
-            entries.append((live.ptr, field.storage.ptr, units, unit, offset, _gather_op(field.name)))
-            offset += (units * unit * self.cap + 7) // 8 * 8
-        if offset > _GATHER_BYTES_LIMIT:
-            row_bytes = sum(e[2] * e[3] for e in entries)
-            raise ValueError(
-                f"restore_step_history with world_source needs a {offset}-byte merge workspace "
-                f"({self.cap} contact slots of {row_bytes} bytes), past the {_GATHER_BYTES_LIMIT}-byte limit of "
-                "its int32 offsets; lower rigid_contact_max or restore every world. Nothing was restored."
-            )
-        self._gather_entries, self._gather_bytes = entries, offset
+            size = (units * unit * self.cap + 7) // 8 * 8
+            if not chunk_bytes or (chunk_bytes[-1] and chunk_bytes[-1] + size > _GATHER_CHUNK_BYTES):
+                chunk_bytes.append(0)
+            places.append((len(chunk_bytes) - 1, chunk_bytes[-1], unit, units))
+            chunk_bytes[-1] += size
+        self._gather_table = None
+        if not gathers:
+            return
+        for nbytes in chunk_bytes:
+            if nbytes // 8 > _CHUNK_WORDS_MAX:
+                raise ValueError(
+                    f"restore_step_history with world_source needs a {nbytes}-byte merge workspace chunk for one "
+                    f"contact-row buffer ({self.cap} contact slots), past the {_CHUNK_WORDS_MAX * 8} bytes of one "
+                    "array; lower rigid_contact_max or restore every world. Nothing was restored."
+                )
+        chunks = self._workspace(chunk_bytes)
+        entries = [
+            (live.ptr, field.storage.ptr, chunks[c].ptr + offset, units, unit, _gather_op(field.name))
+            for (field, live), (c, offset, unit, units) in zip(gathers, places, strict=True)
+        ]
+        self._gather_table = self._table("contact_row_table", entries, pointers=3)
+
+    def _workspace(self, chunk_bytes: list[int]) -> list[wp.array]:
+        """The gather's chunks of at least ``chunk_bytes`` bytes each, kept by the history between restores.
+
+        Allocated here, before the first write to a live buffer, so a failed allocation restores nothing.
+        """
+        scratch, chunks = self.history._scratch, []
+        for index, nbytes in enumerate(chunk_bytes):
+            name, words = f"rows.{index}", max(nbytes // 8, 1)
+            chunk = scratch.get(name)
+            if chunk is None or chunk.shape[0] < words:
+                if self.device.is_capturing:
+                    raise RuntimeError(
+                        "Run restore_step_history with world_source once outside graph capture before capturing "
+                        "it; the first restore allocates its work buffers."
+                    )
+                # Free a smaller chunk before allocating its replacement.
+                scratch.pop(name, None)
+                chunk = wp.empty(words, dtype=wp.uint64, device=self.device)
+                scratch[name] = chunk
+            chunks.append(chunk)
+        return chunks
 
     def apply_contacts(self) -> None:
         for live in self._counts:
@@ -642,26 +683,16 @@ class WorldMerge:
 
     def _gather(self) -> None:
         """Lay every contact-row buffer out in the merged order: two launches over all buffers."""
-        entries, offset = self._gather_entries, self._gather_bytes
-        if not entries:
+        table = self._gather_table
+        if table is None:
             return
-        scratch = self.history._scratch.get("rows")
-        if scratch is None or scratch.shape[0] < offset:
-            if self.device.is_capturing:
-                raise RuntimeError(
-                    "Run restore_step_history with world_source once outside graph capture before capturing it; "
-                    "the first restore allocates its work buffers."
-                )
-            scratch = wp.empty(max(offset, 8), dtype=wp.uint8, device=self.device)
-            self.history._scratch["rows"] = scratch
-        table = self._table("contact_row_table", entries)
         layout = self.layout
+        fields = table[0].shape[0]
         wp.launch(
             _gather_rows,
-            dim=(self.cap, len(entries)),
+            dim=(self.cap, fields),
             inputs=[
                 *table,
-                wp.uint64(scratch.ptr),
                 self.perm,
                 self.entry_origin,
                 self.entry_row,
@@ -678,12 +709,7 @@ class WorldMerge:
             ],
             device=self.device,
         )
-        wp.launch(
-            _scatter_rows,
-            dim=(self.cap, len(entries)),
-            inputs=[*table, wp.uint64(scratch.ptr), self.status],
-            device=self.device,
-        )
+        wp.launch(_scatter_rows, dim=(self.cap, fields), inputs=[*table, self.status], device=self.device)
 
     def _rebuild_patch_order(self, prefix):
         """Rebuild a patch frame's sorted pair keys and their contact rows for the merged row layout."""
@@ -1192,11 +1218,10 @@ def _copy_world_rows(
 def _gather_rows(
     live: wp.array[wp.uint64],
     saved: wp.array[wp.uint64],
+    scratch: wp.array[wp.uint64],
     units: wp.array[wp.int32],
     unit: wp.array[wp.int32],
-    scratch_offset: wp.array[wp.int32],
     op: wp.array[wp.int32],
-    scratch: wp.uint64,
     perm: wp.array[wp.int32],
     entry_origin: wp.array[wp.int32],
     entry_row: wp.array[wp.int32],
@@ -1227,8 +1252,8 @@ def _gather_rows(
     j, f = wp.tid()
     if _merge_failed(status):
         return
-    row_bytes = units[f] * unit[f]
-    dst = scratch + wp.uint64(scratch_offset[f]) + wp.uint64(j * row_bytes)
+    row_bytes = wp.uint64(units[f] * unit[f])
+    dst = scratch[f] + wp.uint64(j) * row_bytes
     merged = status[0]
     o = op[f]
     if o == 1:
@@ -1238,9 +1263,9 @@ def _gather_rows(
     if j >= merged:
         return
     e = perm[j]
-    src = live[f] + wp.uint64(entry_row[e] * row_bytes)
+    src = live[f] + wp.uint64(entry_row[e]) * row_bytes
     if entry_origin[e] != 0:
-        src = saved[f] + wp.uint64(entry_row[e] * row_bytes)
+        src = saved[f] + wp.uint64(entry_row[e]) * row_bytes
     _copy_units(dst, src, units[f], unit[f])
     if o == 0 or o == 5:
         return
@@ -1267,22 +1292,20 @@ def _gather_rows(
 def _scatter_rows(
     live: wp.array[wp.uint64],
     saved: wp.array[wp.uint64],
+    scratch: wp.array[wp.uint64],
     units: wp.array[wp.int32],
     unit: wp.array[wp.int32],
-    scratch_offset: wp.array[wp.int32],
     op: wp.array[wp.int32],
-    scratch: wp.uint64,
     status: wp.array[wp.int32],
 ):
     j, f = wp.tid()
     if _merge_failed(status):
         return
-    row_bytes = units[f] * unit[f]
+    row = wp.uint64(j) * wp.uint64(units[f] * unit[f])
     if j >= status[0] and op[f] != 1:
         # Past the merged count rows keep their bytes, except that no patch row there is valid.
         if op[f] == 5:
-            value = wp.array(ptr=live[f] + wp.uint64(j * row_bytes), shape=(1,), dtype=wp.int32)
+            value = wp.array(ptr=live[f] + row, shape=(1,), dtype=wp.int32)
             value[0] = 0
         return
-    src = scratch + wp.uint64(scratch_offset[f]) + wp.uint64(j * row_bytes)
-    _copy_units(live[f] + wp.uint64(j * row_bytes), src, units[f], unit[f])
+    _copy_units(live[f] + row, scratch[f] + row, units[f], unit[f])

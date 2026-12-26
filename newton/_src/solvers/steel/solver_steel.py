@@ -7922,8 +7922,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 moved to the target's shapes and bodies, sorted by key. This needs the history allocated
                 with the collision pipeline, a pipeline that sorts its contacts, the full friction-patch
                 history, and the saved and live frames of the same ``Contacts``; a merged frame past the
-                contact capacity, or a merge workspace past 2**31 - 1 bytes (all contact-row buffers at
-                ``rigid_contact_max``), raises and restores nothing. After a full :meth:`reset` of this solver or
+                contact capacity raises and restores nothing. The merge keeps a work copy of every contact-row
+                buffer at ``rigid_contact_max`` (about as many bytes as the saved contact history), in arrays
+                of about 1 GiB, allocated before anything is written. After a full :meth:`reset` of this solver or
                 of the pipeline's contact matcher, whose solver-wide frame tags then name no frame, the merge
                 takes the saved tags, so the restored worlds replay, and the other worlds stay as cold as the
                 reset left them; after a full matcher reset alone, a restore that keeps a world raises and

@@ -1468,34 +1468,115 @@ def test_world_source_rejects_unsplittable_history(test, device):
         sim.solver.restore_step_history(history, world_source=np.array([-1, 0], dtype=np.int32))
 
 
-def test_world_source_refuses_oversized_merge_workspace(test, device):
-    """A merge whose contact-row workspace passes the int32 byte limit raises before it writes anything.
+def _workspace_chunks(history):
+    return sorted(name for name in history._scratch if name.startswith("rows."))
 
-    The limit is lowered so the scene's workspace passes it; a real scene needs millions of contact slots.
+
+def test_world_source_merges_through_a_chunked_workspace(test, device):
+    """A merge whose contact-row workspace spans several chunks gives the same history and steps, bit for bit.
+
+    The chunk size is lowered so a small scene spans many chunks; a real scene needs millions of contact slots. A
+    chunk size below every buffer's rows gives each buffer a chunk of its own. The chunks hold as many bytes in all as
+    the single workspace, and none passes the chunk size unless it holds one buffer. The chunked restore also replays
+    under graph capture. A workspace that cannot be allocated, or one buffer past the size of one array, restores
+    nothing.
     """
     model = _contact_scene(device, BRANCH_WORLDS)
-    options, pipeline_options, _scene = CONTACT_CONFIGS["sticky_report"]
-    sim = _Sim(model, options, pipeline_options)
-    sim.run(20)
-    history = sim.solver.step_history(sim.pipeline)
-    sim.solver.save_step_history(history, state=sim.state_in)
-    sim.run(5)
-    probe = sim.solver.step_history(sim.pipeline)
-    sim.solver.save_step_history(probe, state=sim.state_in)
+    colored = CONTACT_CONFIGS["colored_propagation"]
+    configs = {
+        "sticky_report": CONTACT_CONFIGS["sticky_report"],
+        "colored_contact": ({**colored[0], "propagation_color_order": "contact"}, *colored[1:]),
+    }
     selections = {
-        "world_source": {"world_source": np.array([-1, 1, -1, 2], dtype=np.int32)},
+        "world_source": {"world_source": np.array([-1, 1, 1, 0], dtype=np.int32)},
         "world_mask": {"world_mask": wp.array([False, True, False, True, False], dtype=wp.bool, device=device)},
     }
-    for selection, kwargs in selections.items():
-        with test.subTest(selection):
-            with mock.patch.object(_step_history_worlds, "_GATHER_BYTES_LIMIT", 1024, create=True):
-                with test.assertRaisesRegex(ValueError, "workspace"):
-                    sim.solver.restore_step_history(history, state=sim.state_in, **kwargs)
-            test.assertEqual(sim.solver.step_history_mismatches(probe), {})
-            # Under the real limit the same restore goes through.
-            sim.solver.restore_step_history(history, state=sim.state_in, **kwargs)
-            test.assertTrue(sim.solver.step_history_mismatches(probe))
-            sim.solver.restore_step_history(probe, state=sim.state_in)
+    for config_name, (options, pipeline_options, _scene) in configs.items():
+        sim = _Sim(model, options, pipeline_options)
+        sim.run(20)
+        history = sim.solver.step_history(sim.pipeline)
+        sim.solver.save_step_history(history, state=sim.state_in)
+        sim.run(5)
+        live = sim.solver.step_history(sim.pipeline)
+        sim.solver.save_step_history(live, state=sim.state_in)
+        continued = sim.save_state()
+
+        def restored(kwargs, chunk_bytes=None, sim=sim, continued=continued, live=live, history=history):
+            """Carried buffers, the next steps and the chunk sizes of a restore with the given chunk size."""
+            sim.load_state(continued)
+            sim.solver.restore_step_history(live, state=sim.state_in)
+            # Drop the chunks of the last restore so this one allocates its own.
+            for name in _workspace_chunks(history):
+                del history._scratch[name]
+            with mock.patch.object(_step_history_worlds, "_GATHER_CHUNK_BYTES", chunk_bytes or 2**30):
+                sim.solver.restore_step_history(history, state=sim.state_in, **kwargs)
+            chunks = [history._scratch[name].shape[0] * 8 for name in _workspace_chunks(history)]
+            after = sim.solver.step_history(sim.pipeline)
+            sim.solver.save_step_history(after, state=sim.state_in)
+            carried = {name: after._field(name).storage.numpy().copy() for name in after.buffer_names}
+            return carried, _outputs(sim, 6), chunks
+
+        for selection, kwargs in selections.items():
+            want_carried, want_steps, single = restored(kwargs)
+            test.assertEqual(len(single), 1)
+            largest = 0
+            for chunk_bytes in (8, 4096):
+                with test.subTest(config_name, selection=selection, chunk_bytes=chunk_bytes):
+                    carried, steps, chunks = restored(kwargs, chunk_bytes)
+                    test.assertGreater(len(chunks), 2)
+                    # The same bytes in all; with 8-byte chunks each chunk is one buffer.
+                    test.assertEqual(sum(chunks), single[0])
+                    if chunk_bytes == 8:
+                        largest = max(chunks)
+                    test.assertLessEqual(max(chunks), max(chunk_bytes, largest))
+                    test.assertEqual(carried.keys(), want_carried.keys())
+                    for name, values in carried.items():
+                        np.testing.assert_array_equal(values, want_carried[name], err_msg=name)
+                    for want, got in zip(want_steps, steps, strict=True):
+                        for name, values in got.items():
+                            np.testing.assert_array_equal(values, want[name], err_msg=name)
+
+        if device.is_cuda:
+            # Captured once an eager restore with the same chunks has allocated them.
+            with test.subTest(config_name, captured=True):
+                source = wp.array([-1, 1, 1, 0], dtype=wp.int32, device=device)
+                want_carried, want_steps, _chunks = restored({"world_source": source})
+                with mock.patch.object(_step_history_worlds, "_GATHER_CHUNK_BYTES", 8):
+                    sim.solver.restore_step_history(history, state=sim.state_in, world_source=source)
+                    sim.load_state(continued)
+                    sim.solver.restore_step_history(live, state=sim.state_in)
+                    with wp.ScopedCapture(device=device) as scoped:
+                        sim.solver.restore_step_history(history, state=sim.state_in, world_source=source)
+                wp.capture_launch(scoped.graph)
+                after = sim.solver.step_history(sim.pipeline)
+                sim.solver.save_step_history(after, state=sim.state_in)
+                for name in after.buffer_names:
+                    np.testing.assert_array_equal(after._field(name).storage.numpy(), want_carried[name], err_msg=name)
+                for want, got in zip(want_steps, _outputs(sim, 6), strict=True):
+                    for name, values in got.items():
+                        np.testing.assert_array_equal(values, want[name], err_msg=name)
+
+        # Refusals before the first write: the workspace allocation fails, or one buffer passes one array.
+        refusals = {
+            "allocation": (
+                mock.patch.object(_step_history_worlds.WorldMerge, "_workspace", side_effect=MemoryError("no room")),
+                MemoryError,
+                "no room",
+            ),
+            "one array": (
+                mock.patch.object(_step_history_worlds, "_CHUNK_WORDS_MAX", 4),
+                ValueError,
+                "Nothing was restored",
+            ),
+        }
+        for refusal, (patch, error, message) in refusals.items():
+            for selection, kwargs in selections.items():
+                with test.subTest(config_name, refusal=refusal, selection=selection):
+                    sim.load_state(continued)
+                    sim.solver.restore_step_history(live, state=sim.state_in)
+                    with patch, test.assertRaisesRegex(error, message):
+                        sim.solver.restore_step_history(history, state=sim.state_in, **kwargs)
+                    test.assertEqual(sim.solver.step_history_mismatches(live), {})
 
 
 def test_world_source_rejects_contact_overflow(test, device):
@@ -1875,7 +1956,7 @@ for _fn in (
     test_world_source_restores_contact_history_of_selected_worlds,
     test_world_source_rejects_unsplittable_history,
     test_world_source_rejects_contact_overflow,
-    test_world_source_refuses_oversized_merge_workspace,
+    test_world_source_merges_through_a_chunked_workspace,
     test_closed_solver_rejects_history,
     test_restore_undoes_resets,
     test_restore_replays_patch_frames,
