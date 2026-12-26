@@ -1,0 +1,1 @@
+Add `SolverSteel(restitution_time_of_impact=True)` to time isolated free-body restitution impacts within the step: the rebound and the end-of-step position follow free flight to the surface and the rebound from it, at any impact phase, instead of rebounding over the whole step.

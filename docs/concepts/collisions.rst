@@ -2442,7 +2442,12 @@ Shape material properties control contact resolution. Configure via :class:`~Mod
    step, like conventional PGS. This makes post-impact velocity accurate but
    leaves a first-order, impact-phase-dependent position offset because no
    time-of-impact substep is introduced. Use a smaller timestep when impact
-   position or timing is important.
+   position or timing is important, or construct the solver with
+   ``restitution_time_of_impact=True``: an isolated impact of free rigid
+   bodies then drifts freely to its time of impact within the step, rebounds
+   its impact-time closing velocity and takes the rest of the step's force
+   impulse afterwards, so its position and rebound no longer depend on the
+   impact phase. Other contacts keep the whole-step law.
 
 :class:`~newton.ShapeFrictionMode` selects which friction components a
 contact applies: ``NONE`` (frictionless), ``SLIDING`` (``mu`` only),
