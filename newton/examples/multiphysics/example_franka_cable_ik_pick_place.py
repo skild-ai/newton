@@ -362,6 +362,8 @@ class Example:
                 # Budget rows per world for the cable, two jaw patches, and arm limits.
                 contact_rows=24 * self.payload_segments + 64,
                 enable_joint_limits=True,
+                # The position drives dominate the FR3 URDF's joint friction; enforcing it would slow the solve.
+                enable_joint_friction=False,
                 deterministic=True,
             )
             return
@@ -373,6 +375,8 @@ class Example:
                     v,
                     iterations=int(args.steel_iterations),
                     enable_joint_limits=True,
+                    # The position drives dominate the FR3 URDF's joint friction; enforcing it would slow the solve.
+                    enable_joint_friction=False,
                     articulation_constraint_max=64,
                 )
 

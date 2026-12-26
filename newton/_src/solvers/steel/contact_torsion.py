@@ -41,6 +41,7 @@ from ...utils.deprecation import external_stacklevel
 from .closure_direct_sweep import rows_assign, rows_numpy
 from .kernels import (
     _CONTACT_END_GAP_SLOP,
+    _OVERFLOW_CAUSE_DENSE,
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_FRICTION,
     PGS_CONSTRAINT_TYPE_TORSION,
@@ -567,16 +568,19 @@ def prepare_torsion_rows(solver, state, augmented_state, contacts):
 
 
 def _flag_torsion_overflow(solver, requested, count):
-    """Flag the worlds whose torsion groups did not all get a row, and warn once as the device path does."""
+    """Flag, with the dense cause, the worlds whose torsion groups did not all get a row; warn once as on the device."""
     overflowed = np.flatnonzero(requested > count)
     if not overflowed.size:
         return
-    overflow = solver.constraint_overflow.numpy()
-    overflow[overflowed] = True
     # Global articulations are solved in world 0's rows.
     if overflowed[0] == 0 and solver._has_responding_global:
-        overflow[-1] = True
+        overflowed = np.append(overflowed, solver.constraint_overflow.shape[0] - 1)
+    overflow = solver.constraint_overflow.numpy()
+    overflow[overflowed] = True
     solver.constraint_overflow.assign(overflow)
+    causes = solver._overflow_causes.numpy()
+    causes[overflowed, int(_OVERFLOW_CAUSE_DENSE)] = 1
+    solver._overflow_causes.assign(causes)
     emitted = solver._row_overflow_warning_emitted.numpy()
     if not solver._warn_constraint_overflow or emitted[_TORSION_WARNING]:
         return

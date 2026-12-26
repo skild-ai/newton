@@ -59,6 +59,8 @@ SLOT_ROLL_RADIAL = wp.constant(5)
 SLOT_ROLL_ALIGN = wp.constant(6)
 # A free-body spin row at its bound: tau = s mu p_n.
 SLOT_BOX = wp.constant(7)
+# A held row that repeats or opposes an earlier held row exactly: its impulse stays zero.
+SLOT_PINNED = wp.constant(8)
 
 # Rows of the per-world vector scratch.
 V_P = wp.constant(0)
@@ -366,6 +368,8 @@ def _error(
         scale_b = wp.float64(1.0) + wp.abs(vec[world, V_B, a])
         if kind == SLOT_LIMIT:
             z = wp.max(wp.abs(vec[world, V_V, a]), wp.abs(vec[world, V_MISMATCH, a]))
+        elif kind == SLOT_PINNED:
+            z = wp.max(wp.abs(vec[world, V_P, a]), wp.abs(vec[world, V_MISMATCH, a]))
         elif kind == SLOT_SPIN:
             z = wp.abs(_spin_residual(world, a, k, kinds, slot_row, torsion_group, vec))
             z = wp.max(z, wp.abs(vec[world, V_MISMATCH, a]))
@@ -427,6 +431,9 @@ def _factor(
         if kind == SLOT_LIMIT:
             for j in range(lane, k, lanes):
                 Am[world, a, j] = Wm[world, a, j]
+        elif kind == SLOT_PINNED:
+            for j in range(lane, k, lanes):
+                Am[world, a, j] = wp.where(j == a, wp.float64(1.0), zero)
         elif kind == SLOT_SPIN:
             sr = vec[world, V_SPIN, a]
             for j in range(lane, k, lanes):
@@ -727,6 +734,8 @@ def _direction(
         kind = kinds[world, a]
         if kind == SLOT_LIMIT:
             vec[world, V_RHS, a] = vec[world, V_MISMATCH, a] - vec[world, V_V, a]
+        elif kind == SLOT_PINNED:
+            vec[world, V_RHS, a] = -vec[world, V_P, a]
         elif kind == SLOT_SPIN:
             vec[world, V_RHS, a] = -_spin_residual(world, a, k, kinds, slot_row, torsion_group, vec)
         elif _is_angular(kind):
@@ -1145,6 +1154,29 @@ def pgs_barrier_adjoint(
         return
     _sync()
 
+    # Exactly repeated or opposed held rows, such as the spin rows of a symmetric grasp, would make the Newton matrix
+    # singular; with consistent right-hand sides the first carries the impulse. Decide into perm, then apply.
+    for a in range(lane, k, lanes):
+        pin = int(0)
+        if kinds[world, a] == SLOT_LIMIT:
+            ra = slot_row[world, a]
+            for c in range(a):
+                if kinds[world, c] == SLOT_LIMIT:
+                    rc = slot_row[world, c]
+                    same = rhs[world, ra] == rhs[world, rc]
+                    opposed = rhs[world, ra] == -rhs[world, rc]
+                    for j in range(m):
+                        same = same and C[world, ra, j] == C[world, rc, j]
+                        opposed = opposed and C[world, ra, j] == -C[world, rc, j]
+                    if same or opposed:
+                        pin = 1
+        perm[world, a] = pin
+    _sync()
+    for a in range(lane, k, lanes):
+        if perm[world, a] != 0:
+            kinds[world, a] = SLOT_PINNED
+    _sync()
+
     for i in range(k):
         ri = slot_row[world, i]
         for j in range(lane, k, lanes):
@@ -1217,6 +1249,8 @@ def pgs_barrier_adjoint(
         ia = slot_row[world, a]
         if kind == SLOT_LIMIT or kind == SLOT_SPIN or _is_angular(kind):
             vec[world, V_P, a] = wp.float64(lam[world, ia])
+        elif kind == SLOT_PINNED:
+            vec[world, V_P, a] = zero
         elif kind == SLOT_NORMAL or kind == SLOT_CONE:
             e = vec[world, V_ENERGY, a]
             w = wp.max(Wm[world, a, a], wp.float64(1.0e-9))
@@ -1356,7 +1390,7 @@ def pgs_barrier_adjoint(
         kind = kinds[world, a]
         if kind == SLOT_LIMIT:
             vec[world, V_DV, a] = -vec[world, V_DP, a]
-        elif kind == SLOT_SPIN or kind == SLOT_BOX:
+        elif kind == SLOT_SPIN or kind == SLOT_BOX or kind == SLOT_PINNED:
             vec[world, V_DV, a] = zero
         elif kind == SLOT_ROLL_RADIAL:
             # The partner's equation r1 v2 - r2 v1 has d/dv1 = -r2.

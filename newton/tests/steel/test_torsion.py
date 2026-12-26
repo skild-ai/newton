@@ -45,7 +45,9 @@ from newton._src.solvers.steel.kernels import (
     add_torsion_couples_to_contact_f,
 )
 from newton._src.solvers.steel.solver_steel import (
-    _MFGS_TILE_SHARED_STORAGE_BYTES,
+    _OVERFLOW_CAUSE_CONTACTS,
+    _OVERFLOW_CAUSE_DENSE,
+    _OVERFLOW_CAUSE_VMM_DENSE,
     _get_pgs_solve_mf_gs_kernel,
     _use_mfgs_pair_cache,
     _use_mfgs_torsion_links,
@@ -1873,6 +1875,71 @@ def test_capacity_losses_drop_rows_of_their_world_only(test, device):
                 np.testing.assert_array_equal(values[others], expected[others], err_msg=f"J{size}")
 
 
+def _drop_torsion_row(solver, world, shares_global, rows=None):
+    """Fill ``world`` to ``rows`` dense rows, by default leaving one row for its two torsion groups."""
+    solver._has_responding_global = shares_global
+    counts = solver._constraint_count.numpy()
+    counts[world] = solver._articulation_constraint_max - 1 if rows is None else rows
+    solver._constraint_count.assign(counts)
+    solver._slot_counter.assign(counts)
+
+
+def test_torsion_row_loss_sets_the_dense_cause(test, device):
+    """Record the dense cause of a torsion row loss on both preparations, keeping the other causes of every world."""
+    for preparation, shares_global, mixed in itertools.product(("host", "device"), (False, True), (False, True)):
+        world = 0 if shares_global else 1
+        with test.subTest(preparation=preparation, shares_global=shares_global, mixed=mixed):
+            solver, state, augmented, contacts = synthetic_fixture(device=device)
+            _drop_torsion_row(solver, world, shares_global)
+            causes = np.zeros(solver._overflow_causes.shape, np.int32)
+            overflow = np.zeros(solver.constraint_overflow.shape, bool)
+            if mixed:
+                # A contact loss in the torsion world, and one in a world whose torsion rows all fit.
+                causes[[world, 2], _OVERFLOW_CAUSE_CONTACTS] = 1
+                overflow[[world, 2]] = True
+                solver._overflow_causes.assign(causes)
+                solver.constraint_overflow.assign(overflow)
+            if preparation == "host":
+                run_oracle(solver, state, augmented, contacts)
+            else:
+                DeviceTorsionPreparation(solver).prepare(state, augmented, contacts)
+            slots = [world, -1] if shares_global else [world]
+            causes[slots, _OVERFLOW_CAUSE_DENSE] = 1
+            overflow[slots] = True
+            np.testing.assert_array_equal(solver._overflow_causes.numpy(), causes)
+            np.testing.assert_array_equal(solver.constraint_overflow.numpy(), overflow)
+
+
+def test_cuda_mapped_torsion_row_loss_names_the_mapped_limit(test, device):
+    """Name the virtual-memory limit for rows dropped below articulation_constraint_max, and both above it."""
+    for beyond_hard, shares_global in itertools.product((False, True), (False, True)):
+        world = 0 if shares_global else 1
+        with test.subTest(beyond_hard=beyond_hard, shares_global=shares_global):
+            solver, state, augmented, contacts = synthetic_fixture(device=device)
+            preparer = DeviceTorsionPreparation(solver)
+            hard = solver._articulation_constraint_max
+            # The world's two torsion rows end past the mapped rows, and with ``beyond_hard`` past both limits;
+            # the other worlds' rows fit.
+            rows = hard - 1 if beyond_hard else int(solver._constraint_count.numpy()[world]) + 1
+            _drop_torsion_row(solver, world, shares_global, rows)
+            mapped = rows if beyond_hard else rows + 1
+            # A replay-style emission against a partially mapped dense range.
+            solver._vmm_dense_enabled = True
+            solver._vmm_mapped_dense_rows = mapped
+            solver._virtual_memory_growth = "next_step"
+            solver._vmm_dense_sticky_demand = wp.zeros(1, dtype=wp.int32, device=device)
+            solver._vmm_dense_sticky_overflow = wp.zeros(1, dtype=wp.int32, device=device)
+            preparer._vmm_step_max = wp.zeros(1, dtype=wp.int32, device=device)
+            preparer.prepare(state, augmented, contacts)
+            slots = [world, -1] if shares_global else [world]
+            expected = np.zeros(solver._overflow_causes.shape, np.int32)
+            expected[slots, _OVERFLOW_CAUSE_VMM_DENSE] = 1
+            if beyond_hard:
+                expected[slots, _OVERFLOW_CAUSE_DENSE] = 1
+            np.testing.assert_array_equal(solver._overflow_causes.numpy(), expected)
+            test.assertEqual(int(solver._vmm_dense_sticky_overflow.numpy()[0]), 1)
+
+
 def test_deferred_failure_is_not_partial_success(test, device):
     """Latch failure, suppress row solves and restore public dynamic state."""
     solver, state, augmented, contacts = synthetic_fixture(device=device)
@@ -2252,6 +2319,7 @@ for _fn in (
     test_empty_and_larger_preallocated_buffer,
     test_ring_and_input_errors_are_latched,
     test_capacity_losses_drop_rows_of_their_world_only,
+    test_torsion_row_loss_sets_the_dense_cause,
     test_patch_segments_match_world_scan,
     test_patch_eligibility_and_point_cluster_edges,
     test_hydroelastic_groups_match_host,
@@ -2270,6 +2338,7 @@ for _fn in (
     test_cuda_solver_profiles,
     test_cuda_preparation_graph_changes_and_failure,
     test_cuda_captured_capacity_errors,
+    test_cuda_mapped_torsion_row_loss_names_the_mapped_limit,
     test_public_api_noop_and_fail_stop,
     test_cuda_cold_capture_reports_errors_until_reset,
     test_cuda_status_snapshot_reports_a_replay_error,
@@ -2384,7 +2453,14 @@ def test_overflowing_world_is_flagged_and_others_are_unchanged(test, device):
             torsion = (solver._row_type.numpy() == PGS_CONSTRAINT_TYPE_TORSION).sum(axis=1)
             np.testing.assert_array_equal(torsion, [1, 1, 1])
             test.assertEqual(int(solver._constraint_count.numpy()[2]), capacity)
-            with test.assertRaisesRegex(RuntimeError, r"Steel dropped contacts or constraint rows in worlds \[2\]"):
+            causes = np.zeros(solver._overflow_causes.shape, np.int32)
+            causes[2, _OVERFLOW_CAUSE_DENSE] = 1
+            np.testing.assert_array_equal(solver._overflow_causes.numpy(), causes)
+            with test.assertRaisesRegex(
+                RuntimeError,
+                r"Steel dropped contacts or constraint rows in worlds \[2\] .*"
+                r"For the flagged worlds: raise articulation_constraint_max\.$",
+            ):
                 solver.check_constraint_capacity()
             # The watermarks count the torsion rows the world requested, beyond the ones it kept.
             marks = solver.constraint_row_watermarks()
@@ -3150,7 +3226,7 @@ def test_propagation_dropped_members_leave_the_highest_kept_host(test, device):
         test.assertRegex(
             lines[0],
             r"Warning: Steel propagation constraint-row overflow in world 0: requested 16 rows, limit 10; "
-            r"dropped 8 contact, friction or torsion rows\.",
+            r"dropped 8 contact, friction, torsion or connect rows\.",
         )
     count = int(contacts.rigid_contact_count.numpy()[0])
     slots = solver._contact_slot.numpy()[:count]
@@ -3613,19 +3689,20 @@ def test_colored_contact_order_changes_the_result_no_more_than_on_immediate(test
 
 def test_colored_serial_tail_hosts_the_group_after_its_members(test, device):
     """Solve a group whose members overflow a two-color cap in the serial tail, host last, on each variant."""
-    for initial_spin in (1.0, 10.0):
-        uncapped, reference, *_ = fixture(0.01, device=device, spin=initial_spin, **_COLORED_TORSION)
+    for initial_spin, momentum in ((10.0, False), (1.0, True), (10.0, True)):
+        options = dict(_COLORED_TORSION, nesterov_momentum=momentum)
+        uncapped, reference, *_ = fixture(0.01, device=device, spin=initial_spin, **options)
         reference_spin = next(iter(_propagation_torsion_rows(reference)))
         expected = float(reference._propagation_impulses.numpy()[0, reference_spin])
         if initial_spin == 1.0:
             # Sliding can consume the whole torsion budget at the higher speed.
             test.assertGreater(abs(expected), 1.0e-6)
         for variant in ("packed", "block"):
-            with test.subTest(variant=variant, initial_spin=initial_spin):
+            with test.subTest(variant=variant, initial_spin=initial_spin, momentum=momentum):
                 with patch.object(solver_steel, "PROPAGATION_COLOR_TAIL", 2):
                     with _colored_variant(variant):
                         _, solver, model, state, contacts = fixture(
-                            0.01, device=device, spin=initial_spin, step=False, **_COLORED_TORSION
+                            0.01, device=device, spin=initial_spin, step=False, **options
                         )
                     output = model.state()
                     solver.step(state, output, model.control(), contacts, 0.0025)
@@ -3641,7 +3718,10 @@ def test_colored_serial_tail_hosts_the_group_after_its_members(test, device):
                 test.assertEqual(spin, _spare_rows(solver, count)[host])
                 # The tail solves its units in slot order, which places the host's rows after its members'.
                 test.assertEqual(int(slots[host]), max(int(slots[c]) for c in tail))
-                test.assertAlmostEqual(float(solver._propagation_impulses.numpy()[0, spin]), expected, delta=1.0e-7)
+                actual = float(solver._propagation_impulses.numpy()[0, spin])
+                if not momentum:
+                    test.assertNotEqual(actual, 0.0)
+                test.assertAlmostEqual(actual, expected, delta=1.0e-7)
                 np.testing.assert_allclose(output.body_qd.numpy(), uncapped["body_qd"], rtol=0.0, atol=1.0e-5)
 
 
@@ -4383,8 +4463,8 @@ class TestTorsionLinkSharedMemory(unittest.TestCase):
             _use_mfgs_torsion_links(8192, 512, 32, device_limit, shared_metadata=False, pair_cache=False, **options)
         )
         self.assertFalse(_use_mfgs_torsion_links(64, 16, 12, 0, shared_metadata=False, pair_cache=False, **options))
-        # tile storage + 4 * (16 + 8 + rows) + 4 * rows is 48 KiB at 6116 rows with Warp 1.19's 128 B, 6132 without.
-        largest = (48 * 1024 - _MFGS_TILE_SHARED_STORAGE_BYTES - 4 * (16 + 8)) // 8
+        # 4 * (16 + 8 + rows) + 4 * rows is 48 KiB at 6132 rows.
+        largest = (48 * 1024 - 4 * (16 + 8)) // 8
         for rows, limit, admitted in (
             (largest, device_limit, True),
             (largest + 1, device_limit, False),
@@ -4560,13 +4640,25 @@ class TestTorsionSweepLinks(unittest.TestCase):
         # The solver launches this kernel with one warp per block, which sets its tile storage.
         wp.load_module(kernel.module, device=device, block_dim=32)
 
-    def test_large_capacity_keeps_global_links(self):
-        """Keep the lists in global memory past the static limit; the forced-global test above solves with them."""
+    def test_large_capacity_falls_back(self):
+        """Select the scan when the lists exceed the static limit; the forced-fallback test above solves with it."""
         _, solver, *_ = fixture(0.0075, articulation_constraint_max=8192, free_body_constraint_max=512, step=False)
         self.assertFalse(solver._mfgs_torsion_links)
-        self.assertEqual(solver._mfgs_torsion_link_rows.shape, (1, 2 * 8192))
-        self.assertIn("_torsion_links", solver._pgs_solve_mf_gs_kernel.key)
+        self.assertNotIn("_links", solver._pgs_solve_mf_gs_kernel.key)
+
+    def test_batched_global_links_match_scan(self):
+        """Check oversized torsion lists against a dense scan in uneven worlds."""
+        linked, loss, solver = _pad_rollout([1, 2], 8192, device="cuda:0")
+        self.assertFalse(loss.any())
+        self.assertEqual(solver._mfgs_torsion_link_rows.shape, (2, 2 * 8192))
         self.assertTrue(solver._pgs_solve_mf_gs_kernel.key.endswith("_global"))
+        with _scanning_torsion_sweep():
+            scanned, loss, reference = _pad_rollout([1, 2], 8192, device="cuda:0")
+        self.assertFalse(loss.any())
+        self.assertNotIn("_links", reference._pgs_solve_mf_gs_kernel.key)
+        for actual, expected in zip(linked, scanned, strict=True):
+            np.testing.assert_array_equal(actual, expected)
+        np.testing.assert_array_equal(solver._impulses.numpy(), reference._impulses.numpy())
 
     def test_links_take_precedence_over_pair_cache(self):
         """Keep the lists and drop the pair cache when the two do not fit the static limit together."""
@@ -4601,18 +4693,13 @@ _LINK_SOLVER_OPTIONS = {
 
 
 def _global_torsion_links():
-    """Build solvers whose torsion row lists live in global memory, as past the static shared-memory limit."""
-    return patch.object(solver_steel, "_use_mfgs_torsion_links", return_value=False)
+    """Force global lists for the single-world reference fixture."""
+    return patch.object(solver_steel, "_mfgs_torsion_storage", return_value=(False, True))
 
 
 def _scanning_torsion_sweep():
-    """Build solvers whose torsion sweep scans every dense row instead of walking row lists."""
-    build = solver_steel._get_pgs_solve_mf_gs_kernel
-
-    def scan(*args, **kwargs):
-        return build(*args, **{**kwargs, "torsion_links": False, "global_torsion_links": False})
-
-    return patch.object(solver_steel, "_get_pgs_solve_mf_gs_kernel", scan)
+    """Force a dense row scan for the reference fixture."""
+    return patch.object(solver_steel, "_mfgs_torsion_storage", return_value=(False, False))
 
 
 def _link_layouts():

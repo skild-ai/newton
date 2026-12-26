@@ -192,6 +192,8 @@ class Example:
                 # Contact rows are reserved per world, including jaw patches and limits.
                 contact_rows=24 * self.payload_segments + 64,
                 enable_joint_limits=True,
+                # The position drives dominate the FR3 URDF's joint friction; enforcing it would slow the solve.
+                enable_joint_friction=False,
                 deterministic=True,
             )
         else:
@@ -260,6 +262,8 @@ class Example:
                 v,
                 iterations=int(args.steel_iterations),
                 enable_joint_limits=True,
+                # The position drives dominate the FR3 URDF's joint friction; enforcing it would slow the solve.
+                enable_joint_friction=False,
                 articulation_constraint_max=64,
             )
         mujoco_contact_budget = max(64, 16 * self.world_count)

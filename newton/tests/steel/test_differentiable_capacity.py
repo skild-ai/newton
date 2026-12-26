@@ -9,6 +9,13 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.steel.solver_steel import (
+    _OVERFLOW_CAUSE_DENSE,
+    _OVERFLOW_CAUSE_VMM_DENSE,
+    _OVERFLOW_CAUSE_VMM_MF,
+    _OVERFLOW_CAUSE_VMM_PATCH,
+    _OVERFLOW_CAUSE_VMM_PROP,
+)
 from newton.solvers import steel
 from newton.tests.steel.test_differentiable import _DT, SolverSteel
 from newton.tests.unittest_utils import add_function_test, get_test_devices
@@ -54,6 +61,31 @@ def test_auto_capacity_counts_free_body_rows(test, device):
             getattr(result, attribute).numpy(), getattr(reference, attribute).numpy(), rtol=0.0, atol=1.0e-5
         )
     test.assertGreaterEqual(solver.articulation_constraint_max, 12 * 4 * 3)
+
+
+def test_mirrored_forward_latches_row_status(test, device):
+    """The mirrored forward latches dense row loss with no mapping-only cause, and enough capacity latches none."""
+    vmm_causes = [
+        _OVERFLOW_CAUSE_VMM_PATCH,
+        _OVERFLOW_CAUSE_VMM_MF,
+        _OVERFLOW_CAUSE_VMM_DENSE,
+        _OVERFLOW_CAUSE_VMM_PROP,
+    ]
+    for capacity, overflows in ((8, True), (256, False)):
+        model = _build_free_boxes(device, 4)
+        solver = SolverSteel(
+            model,
+            differentiable_options=steel.DifferentiableOptions(pgs_adjoint="unrolled", forward="mirrored"),
+            differentiable=True,
+            friction_anchor_beta=0.0,
+            articulation_constraint_max=capacity,
+        )
+        _contact_rollout(model, solver, 1)
+        causes = solver._overflow_causes.numpy()
+        with test.subTest(capacity=capacity):
+            test.assertEqual(bool(solver.constraint_overflow.numpy().any()), overflows)
+            test.assertEqual(bool(causes[:, _OVERFLOW_CAUSE_DENSE].any()), overflows)
+            test.assertFalse(causes[:, vmm_causes].any())
 
 
 def _build_pendulums(device, count, limited, *, requires_grad=True):
@@ -216,12 +248,8 @@ class TestSteelDifferentiableCapacity(unittest.TestCase):
 
 
 for _device in get_test_devices():
-    add_function_test(
-        TestSteelDifferentiableCapacity,
-        "test_auto_capacity_counts_free_body_rows",
-        test_auto_capacity_counts_free_body_rows,
-        devices=[_device],
-    )
+    for _test in (test_auto_capacity_counts_free_body_rows, test_mirrored_forward_latches_row_status):
+        add_function_test(TestSteelDifferentiableCapacity, _test.__name__, _test, devices=[_device])
     if _device.is_cuda:
         # A CPU launch of 2**31 Delassus threads takes minutes; graph capture is CUDA only.
         for _test in (test_row_blocks_past_int32_launch_range, test_captured_backward_matches_eager):

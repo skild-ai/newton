@@ -60,25 +60,22 @@ class _Window:
         rng = np.random.default_rng(0)
         self.weights_q = wp.array(rng.normal(size=model.joint_coord_count).astype(np.float32), device=device)
         self.weights_qd = wp.array(rng.normal(size=model.joint_dof_count).astype(np.float32), device=device)
-        self.history = {key: wp.clone(array) for key, array in self._history_arrays()}
-        self.steel_history = self.solver.save_step_history()
+        self.contacts_start = {key: wp.clone(array) for key, array in self._contact_arrays()}
+        self.steel_history = self.solver.step_history(self.pipeline)
+        self.solver.save_step_history(self.steel_history)
 
-    def _history_arrays(self):
-        owners = [self.contacts]
-        if self.pipeline._contact_matcher is not None:
-            owners.append(self.pipeline._contact_matcher)
+    def _contact_arrays(self):
         return [
-            (f"{type(owner).__name__}.{key}", value)
-            for owner in owners
-            for key, value in sorted(vars(owner).items())
+            (key, value)
+            for key, value in sorted(vars(self.contacts).items())
             if isinstance(value, wp.array) and value.device == wp.get_device(self.device) and value.size
         ]
 
     def restore_history(self):
-        """The window-start history: the collision pipeline's contact matching and the solver's step history."""
-        for key, array in self._history_arrays():
-            wp.copy(array, self.history[key])
-        self.solver.restore_step_history(self.steel_history)
+        """The window-start history: the contact buffer, and the step history of the solver and contact matching."""
+        for key, array in self._contact_arrays():
+            wp.copy(array, self.contacts_start[key])
+        self.solver.restore_step_history(self.steel_history, contacts=self.contacts)
 
     def forward(self, tape):
         for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
@@ -163,6 +160,14 @@ def test_captured_window_matches_eager(test, device):
         test.assertGreater(window.spin_rows(), 0)
 
 
+def test_captured_restore_rejects_patch_chain(test, device):
+    """Refuse to capture a restore that breaks the host's patch history chain, which a graph replay cannot repeat."""
+    window = _Window(device, "implicit", anchor_beta=0.2)
+    with test.assertRaisesRegex(RuntimeError, "differentiable"), wp.ScopedCapture(device=device):
+        window.solver.restore_step_history(window.steel_history)
+    window.eager()
+
+
 class TestSteelDifferentiableGraph(unittest.TestCase):
     pass
 
@@ -170,7 +175,11 @@ class TestSteelDifferentiableGraph(unittest.TestCase):
 for _device in get_test_devices():
     if _device.is_cuda:
         # Device torsion grouping and graph capture run on CUDA only.
-        for _test in (test_production_torsion_gather_matches_host_grouping, test_captured_window_matches_eager):
+        for _test in (
+            test_production_torsion_gather_matches_host_grouping,
+            test_captured_window_matches_eager,
+            test_captured_restore_rejects_patch_chain,
+        ):
             add_function_test(TestSteelDifferentiableGraph, _test.__name__, _test, devices=[_device])
 
 

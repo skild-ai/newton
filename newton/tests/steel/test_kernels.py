@@ -13,12 +13,14 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers import constraint_schedule
 from newton._src.solvers.steel import kernels as steel_kernels
 from newton._src.solvers.steel import solver_steel
 from newton._src.solvers.steel._testing import kernel_overrides
 from newton._src.solvers.steel.solver_steel import (
     _DENSE_META_MAX_PARENT,
     _estimate_cholesky_shared_memory,
+    _estimate_trisolve_shared_memory,
     _get_pgs_solve_mf_gs_kernel,
     _select_hinv_jt_chunk_size,
     _SteelExecutionPlan,
@@ -78,6 +80,25 @@ def test_kernel_overrides_are_scoped_to_construction(test, device):
     # Some serial kernels do not launch on CUDA with 1024 threads per block.
     with kernel_overrides({"serial_kernel_block_dim": 1024}), test.assertRaises(ValueError):
         SolverSteel(model)
+
+
+def test_large_world_kernel_overrides(test, device):
+    """Apply overrides to solvers built inside the block only, and keep them on that instance."""
+    model = _build_contact_scene(device)
+    with kernel_overrides({"tile_threads": 32, "serial_kernel_block_dim": 64.0}):
+        pinned = SolverSteel(model, substeps=1)
+        with kernel_overrides({"tile_threads": 128}):
+            nested = SolverSteel(model, substeps=1)
+    default = SolverSteel(model, substeps=1)
+    test.assertIs(type(pinned._serial_kernel_block_dim), int)
+    test.assertEqual((pinned._tile_threads, pinned._serial_kernel_block_dim), (32, 64))
+    test.assertEqual((nested._tile_threads, nested._serial_kernel_block_dim), (128, "auto"))
+    test.assertEqual((default._tile_threads, default._serial_kernel_block_dim), (64, "auto"))
+    test.assertEqual(pinned._kernel_overrides, {"tile_threads": 32, "serial_kernel_block_dim": 64})
+    test.assertEqual(default._kernel_overrides, {})
+    # Some serial kernels do not launch on CUDA with 1024 threads per block.
+    with kernel_overrides({"serial_kernel_block_dim": 1024}), test.assertRaises(ValueError):
+        SolverSteel(model, substeps=1)
 
 
 def test_serial_block_dim_is_bitwise(test, device):
@@ -191,6 +212,7 @@ class TestSteelAdvancedOptions(unittest.TestCase):
 for _fn in (
     test_default_launch_settings,
     test_kernel_overrides_are_scoped_to_construction,
+    test_large_world_kernel_overrides,
     test_kernel_overrides_validate_their_values,
     test_serial_launch_block_dim_spreads_threads_over_the_sms,
     test_profile_annotates_every_stage_without_changing_results,
@@ -359,6 +381,40 @@ def test_compact_world_dof_mapping_pads_heterogeneous_worlds(test, device):
     np.testing.assert_array_equal(indices[1, 1:], np.full(5, -1, dtype=np.int32))
 
 
+def test_compact_split_momentum_mapping(test, device):
+    """Keep all responding velocities in world order across interleaved free and hinge joints."""
+    for limited in (False, True):
+        builder = newton.ModelBuilder()
+        SolverSteel.register_custom_attributes(builder)
+        for count in (64, 2):
+            builder.begin_world()
+            for i in range(count):
+                attrs = {"steel:rigid_body_max_linear_velocity": 0.5} if limited else {}
+                body = builder.add_link(custom_attributes=attrs)
+                builder.add_shape_sphere(body, radius=0.1)
+                builder.add_articulation([builder.add_joint_free(body)])
+                if i == 0:
+                    hinge = builder.add_link()
+                    builder.add_shape_sphere(hinge, radius=0.1)
+                    builder.add_articulation([builder.add_joint_revolute(-1, hinge, axis=newton.Axis.Z)])
+            builder.end_world()
+        model = builder.finalize(device=device)
+        for mode in ("serial", "colored"):
+            solver = SolverSteel(
+                model,
+                solve_mode=mode,
+                articulated_contact_response="propagation",
+                nesterov_momentum=True,
+                velocity_limit_activation_fraction=0.9,
+            )
+            test.assertEqual(solver._max_world_dofs, 1)
+            test.assertEqual(solver._compact_velocity_limits, limited)
+            indices = solver._split_momentum_state.dofs.numpy()
+            np.testing.assert_array_equal(indices[0], np.arange(385))
+            np.testing.assert_array_equal(indices[1, :13], np.arange(385, 398))
+            np.testing.assert_array_equal(indices[1, 13:], -1)
+
+
 def test_diagonal_fusion_requires_nonaliased_world_response(test, device):
     """Compute the row diagonal in H^-1 J^T only when it writes separate world storage."""
     aliased = SolverSteel(
@@ -401,6 +457,8 @@ def test_tiled_and_loop_kernels_step_identically(test, device):
 def _build_box_with_equality(device, *, enabled: bool, target_kind: int = 0, target: int = -1):
     """Build a free box held to the world by a MuJoCo CONNECT equality row."""
     builder = newton.ModelBuilder()
+    # Raw equality rows need the MuJoCo equality attributes registered first.
+    newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
     body = builder.add_body(xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()))
     builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
     builder.add_custom_values(
@@ -465,6 +523,7 @@ def test_equality_link_must_name_the_projected_constraint(test, device):
 
     def build_pendulum_with_connect(eq_type: int, joint_kind: str, row_names_world: bool, torquescale: float = 1.0):
         builder = newton.ModelBuilder()
+        newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
         link = builder.add_link(xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()))
         builder.add_shape_box(link, hx=0.1, hy=0.1, hz=0.1)
         hinge = builder.add_joint_revolute(-1, link, axis=newton.Axis.Y)
@@ -501,6 +560,7 @@ def test_equality_link_must_name_the_projected_constraint(test, device):
     # A tree joint between the row's bodies is not a projection either: the row's anchor is
     # not enforced by it.
     builder = newton.ModelBuilder()
+    newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
     root = builder.add_link(xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()))
     tip = builder.add_link(xform=wp.transform((0.5, 0.0, 1.0), wp.quat_identity()))
     for body in (root, tip):
@@ -766,6 +826,7 @@ class TestSteelLaunchConfig(unittest.TestCase):
                         max_constraints=1024,
                         max_shared_memory=budget,
                         cholesky_kernel="auto",
+                        trisolve_kernel="auto",
                         hinv_jt_kernel="auto",
                         small_dof_threshold=12,
                         tile_threads=64,
@@ -785,7 +846,12 @@ class TestSteelLaunchConfig(unittest.TestCase):
 
     def test_hinv_execution_plan_falls_back_or_rejects_safely(self):
         """Fall back to the row-parallel H^-1 J^T for oversized groups and reject forced invalid tiles."""
-        plan_args = {"max_shared_memory": 101376, "cholesky_kernel": "auto", "small_dof_threshold": 12}
+        plan_args = {
+            "max_shared_memory": 101376,
+            "cholesky_kernel": "auto",
+            "trisolve_kernel": "auto",
+            "small_dof_threshold": 12,
+        }
         fallback = _SteelExecutionPlan.build(
             [160], max_constraints=384, hinv_jt_kernel="auto", tile_threads=64, **plan_args
         )
@@ -805,6 +871,7 @@ class TestSteelLaunchConfig(unittest.TestCase):
             max_constraints=0,
             max_shared_memory=101376,
             cholesky_kernel="auto",
+            trisolve_kernel="auto",
             hinv_jt_kernel="auto",
             small_dof_threshold=12,
             tile_threads=64,
@@ -817,10 +884,34 @@ class TestSteelLaunchConfig(unittest.TestCase):
                 max_constraints=0,
                 max_shared_memory=101376,
                 cholesky_kernel="tiled",
+                trisolve_kernel="auto",
                 hinv_jt_kernel="auto",
                 small_dof_threshold=12,
                 tile_threads=64,
             )
+
+    def test_trisolve_execution_plan_respects_shared_memory(self):
+        """Fall back to the per-articulation solve for oversized auto tiles and reject forced invalid launches."""
+        # 99 KiB per block holds the tiled solve of 157 DOFs but not 158.
+        self.assertLessEqual(_estimate_trisolve_shared_memory(157, tile_threads=64), 101376)
+        self.assertEqual(_estimate_trisolve_shared_memory(158, tile_threads=64), 102032)
+        plan_args = {
+            "max_constraints": 0,
+            "max_shared_memory": 101376,
+            "cholesky_kernel": "auto",
+            "hinv_jt_kernel": "auto",
+            "small_dof_threshold": 12,
+            "tile_threads": 64,
+        }
+        automatic = _SteelExecutionPlan.build([8, 23, 157, 158], trisolve_kernel="auto", **plan_args)
+        self.assertFalse(automatic.use_tiled_trisolve(8))
+        self.assertTrue(automatic.use_tiled_trisolve(23))
+        self.assertTrue(automatic.use_tiled_trisolve(157))
+        self.assertFalse(automatic.use_tiled_trisolve(158))
+        loop = _SteelExecutionPlan.build([158], trisolve_kernel="loop", **plan_args)
+        self.assertFalse(loop.use_tiled_trisolve(158))
+        with self.assertRaisesRegex(ValueError, "trisolve_kernel='tiled'.*102032.*101376"):
+            _SteelExecutionPlan.build([158], trisolve_kernel="tiled", **plan_args)
 
     def test_mfgs_metadata_storage_respects_resource_budget(self):
         """Keep the dense row metadata resident only when its working set fits."""
@@ -941,6 +1032,7 @@ for _name, _func in (
     ("test_constructor_validates_options", test_constructor_validates_options),
     ("test_unsupported_model_features_raise", test_unsupported_model_features_raise),
     ("test_default_kernel_selection_is_cached", test_default_kernel_selection_is_cached),
+    ("test_compact_split_momentum_mapping", test_compact_split_momentum_mapping),
     (
         "test_compact_world_dof_mapping_pads_heterogeneous_worlds",
         test_compact_world_dof_mapping_pads_heterogeneous_worlds,
@@ -1142,7 +1234,19 @@ def test_streams_and_double_buffer_step_identically(test, device, solve_mode="se
     """Match the serial single-buffer trajectory bitwise with streams and double buffering."""
     model = _scene(device)
     reference_solver, reference = _stream_trajectory(model)
-    test.assertEqual(reference_solver._size_streams, {})
+    streams = reference_solver._size_streams
+    test.assertEqual(set(streams), set(reference_solver._size_groups))
+    main = wp.get_stream(device)
+    scratch = {size: wp.empty(1, dtype=float, device=device) for size in streams}
+    for _size in reference_solver._for_sizes(independent=True):
+        test.assertEqual(wp.get_stream(device).cuda_stream, main.cuda_stream)
+    with wp.ScopedCapture(device) as capture:
+        for independent in (False, True):
+            for size in reference_solver._for_sizes(independent=independent):
+                expected_stream = streams[size] if independent else main
+                test.assertEqual(wp.get_stream(device).cuda_stream, expected_stream.cuda_stream)
+                scratch[size].zero_()
+    wp.capture_launch(capture.graph)
     test.assertFalse(reference_solver._double_buffered)
     test.assertGreater(len(reference_solver._size_groups), 1)
     for options in (
@@ -1153,7 +1257,10 @@ def test_streams_and_double_buffer_step_identically(test, device, solve_mode="se
     ):
         with test.subTest(**options):
             solver, joint_q = _stream_trajectory(model, **options)
-            test.assertEqual(bool(solver._size_streams), options.get("use_parallel_streams", False))
+            test.assertEqual(set(solver._size_streams), set(solver._size_groups))
+            for size in solver._for_sizes(independent=True):
+                expected_stream = solver._size_streams[size] if options.get("use_parallel_streams") else main
+                test.assertEqual(wp.get_stream(device).cuda_stream, expected_stream.cuda_stream)
             test.assertEqual(solver._double_buffered, options.get("double_buffer", False))
             if solver._double_buffered:
                 # Both buffer sets were cleared on the memset stream after their last use.
@@ -1171,12 +1278,99 @@ def test_streams_and_double_buffer_step_identically(test, device, solve_mode="se
             np.testing.assert_array_equal(joint_q, expected)
 
 
+def test_large_world_streams(test, device, solve_mode="serial"):
+    """Match the serial single-buffer trajectory bitwise with streams and double buffering.
+
+    A captured step forks its independent per-size loops even without ``use_parallel_streams``.
+    """
+    model = _scene(device)
+    reference_solver, reference = _stream_trajectory(model, substeps=1, solve_mode=solve_mode)
+    test.assertFalse(reference_solver._double_buffered)
+    test.assertGreater(len(reference_solver._size_groups), 1)
+    test.assertTrue(reference_solver._size_streams)
+    for options in (
+        {"capture": True},
+        {"use_parallel_streams": True},
+        {"double_buffer": True},
+        {"use_parallel_streams": True, "double_buffer": True},
+        {"use_parallel_streams": True, "double_buffer": True, "update_mass_matrix_interval": 3},
+    ):
+        with test.subTest(**options):
+            solver, joint_q = _stream_trajectory(model, substeps=1, solve_mode=solve_mode, **options)
+            test.assertEqual(solver._double_buffered, options.get("double_buffer", False))
+            if solver._double_buffered:
+                # Both buffer sets were cleared on the memset stream after their last use.
+                wp.synchronize_device(device)
+                used = 1 - solver._buffer_index
+                test.assertIs(solver._J_bufs[used], solver._J_by_size)
+                for index in (0, 1):
+                    for size in solver._size_groups:
+                        test.assertFalse(solver._J_bufs[index][size].numpy().any())
+                        if "update_mass_matrix_interval" not in options:
+                            test.assertFalse(solver._H_bufs[index][size].numpy().any())
+            expected = reference
+            if "update_mass_matrix_interval" in options:
+                _, expected = _stream_trajectory(
+                    model, substeps=1, solve_mode=solve_mode, update_mass_matrix_interval=3
+                )
+            np.testing.assert_array_equal(joint_q, expected)
+
+
 def test_captured_double_buffer_matches_eager(test, device, solve_mode="serial"):
     """Replay a two-step graph of the double-buffered solve with the eager result."""
     model = _scene(device)
     _, eager = _stream_trajectory(model, use_parallel_streams=True, double_buffer=True)
     _, captured = _stream_trajectory(model, use_parallel_streams=True, double_buffer=True, capture=True)
     np.testing.assert_array_equal(captured, eager)
+
+
+def test_captured_streams_join_only_factored_sizes(test, device):
+    """Capture a parallel-stream step whose factored sizes are a strict subset of its size groups.
+
+    Predicted dense trees factor in the tile, so the free bodies' size group forks no stream;
+    the capture must not wait on that unforked stream.
+    """
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    for _ in range(4):
+        parent, joints = -1, []
+        for _ in range(32):
+            child = builder.add_link()
+            builder.add_shape_sphere(child, radius=0.1)
+            joints.append(
+                builder.add_joint_prismatic(parent, child, axis=newton.Axis.X, limit_lower=-0.1, limit_upper=0.1)
+            )
+            parent = child
+        builder.add_articulation(joints)
+    for _ in range(64):
+        builder.add_shape_sphere(builder.add_body(), radius=0.1)
+    model = builder.finalize(device=device)
+    results = []
+    for streams in (False, True):
+        state_0, state_1 = model.state(), model.state()
+        q, qd = state_0.joint_q.numpy(), state_0.joint_qd.numpy()
+        q[:128:32], qd[:128:32] = 0.1, 1.0
+        state_0.joint_q.assign(q)
+        state_0.joint_qd.assign(qd)
+        solver = SolverSteel(
+            model,
+            substeps=1,
+            solve_mode="colored",
+            articulated_contact_response="propagation",
+            propagation_same_articulation_rows=True,
+            articulation_constraint_max=256,
+            iterations=1,
+            enable_joint_limits=True,
+            cfm=0.0,
+            use_parallel_streams=streams,
+        )
+        if streams:
+            test.assertTrue(solver._size_streams)
+            test.assertLess(set(solver._factor_sizes), set(solver._size_groups))
+        with wp.ScopedCapture(device) as capture:
+            solver.step(state_0, state_1, None, None, 0.01)
+        wp.capture_launch(capture.graph)
+        results.append(state_1.joint_qd.numpy())
+    np.testing.assert_array_equal(results[1], results[0])
 
 
 @wp.kernel
@@ -1410,7 +1604,12 @@ for _fn in (
     add_function_test(TestSteelStreams, _fn.__name__, _fn, devices=cuda_devices)
 
 
-for _fn in (test_streams_and_double_buffer_step_identically, test_captured_double_buffer_matches_eager):
+for _fn in (
+    test_streams_and_double_buffer_step_identically,
+    test_captured_double_buffer_matches_eager,
+    test_captured_streams_join_only_factored_sizes,
+    test_large_world_streams,
+):
     add_function_test(TestSteelStreams, _fn.__name__, _fn, devices=cuda_devices)
 
 
@@ -1504,8 +1703,37 @@ def test_fused_assembly_is_selected_only_where_supported(test, device):
             test.assertIsNone(solver._crba_cholesky_warp_kernels_by_size[solver._size_groups[0]])
 
 
+def test_scaled_propagation_mass_with_closure(test, device):
+    """A closure has no mass-matrix column, even when it follows a driven tree."""
+    for links in (6, 10):
+        with test.subTest(links=links):
+            model = _tree(device, links, worlds=1, loop=True, loop_hinge=True)
+            model.joint_effort_limit.fill_(0.25)
+            options = {"drive_mode": "scaled", "articulated_contact_response": "propagation", "local_d6": "ordered"}
+            with kernel_overrides({"cholesky_kernel": "loop"}):
+                reference, q_ref, qd_ref = _trajectory(model, steps=8, **options)
+            fused, q, qd = _trajectory(model, steps=8, **options)
+            size = fused._size_groups[0]
+            test.assertEqual(fused._execution_plan.use_tiled_cholesky(size), links == 10)
+            kernels = fused._crba_cholesky_kernels_by_size if links == 10 else fused._crba_cholesky_warp_kernels_by_size
+            test.assertIsNotNone(kernels[size])
+            test.assertIsNone(reference._crba_cholesky_kernels_by_size[size])
+            test.assertIsNone(reference._crba_cholesky_warp_kernels_by_size[size])
+            np.testing.assert_allclose(fused._L_by_size[size].numpy(), reference._L_by_size[size].numpy(), atol=2.0e-5)
+            np.testing.assert_allclose(q, q_ref, rtol=0.0, atol=2.0e-5)
+            np.testing.assert_allclose(qd, qd_ref, rtol=0.0, atol=2.0e-4)
+
+
 class TestSteelFusedCrba(unittest.TestCase):
     pass
+
+
+add_function_test(
+    TestSteelFusedCrba,
+    "test_scaled_propagation_mass_with_closure",
+    test_scaled_propagation_mass_with_closure,
+    devices=cuda_devices,
+)
 
 
 add_function_test(
@@ -2794,7 +3022,7 @@ def test_world_row_slot_reservation_matches_prefix_sums(test, device):
         world_counters = wp.array(counters, dtype=int, device=device)
         if block_dim is None:
             wp.launch(
-                steel_kernels.reserve_world_row_slots_serial,
+                constraint_schedule.reserve_world_row_slots_serial,
                 dim=len(sizes),
                 inputs=inputs,
                 outputs=[world_counters, cursor],
@@ -2802,7 +3030,7 @@ def test_world_row_slot_reservation_matches_prefix_sums(test, device):
             )
         else:
             wp.launch_tiled(
-                steel_kernels.reserve_world_row_slots,
+                constraint_schedule.reserve_world_row_slots,
                 dim=[listed_worlds.shape[0]],
                 inputs=[listed_worlds, *inputs],
                 outputs=[world_counters, cursor],

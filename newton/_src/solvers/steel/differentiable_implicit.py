@@ -176,8 +176,8 @@ def pair_sticks(
         return False
     # A point-friction pair at its edge that barely slips along its force holds its slip: redundant contacts, such as
     # a capsule's two ends, can carry a free squeezing force out to the edge, and sliding would tie it to the load.
-    rho = wp.sqrt(t0 * t0 + t1 * t1)
-    return -(t0 * w0 + t1 * w1) / rho < slide_tolerance * rho * 0.5 * (c0 + c1)
+    # The slip along the force, -(t . w) / |t|, against slide_tolerance |t| mean(C_tt), multiplied through by |t|.
+    return -(t0 * w0 + t1 * w1) < slide_tolerance * (t0 * t0 + t1 * t1) * 0.5 * (c0 + c1)
 
 
 @wp.func

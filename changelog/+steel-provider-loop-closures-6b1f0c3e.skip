@@ -1,0 +1,1 @@
+Internal: SolverSteel's private response_provider kernel override accepts BALL, REVOLUTE and FIXED loop closures; solvers without a provider are unchanged.
