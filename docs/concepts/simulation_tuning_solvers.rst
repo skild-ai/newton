@@ -320,8 +320,11 @@ repository examples spend tuning effort, not a shared solver API.
        bodies sink. ``contact_warmstart_support_sweeps`` (for example ``4`` with
        ``contact_warmstart_decay=0.5``) decays the free-body normal impulses toward a
        carried estimate of the static support instead of toward zero, which keeps
-       both stacks and resting contacts steady; articulated contacts such as a
-       grasp then carry their impulses without decay. A grasped object carried farther than the matching threshold per
+       stacks resting on free bodies or static shapes from sinking; articulated
+       contacts such as a grasp then carry their impulses without decay. Friction
+       rows get no support, so contacts held by friction alone can still creep
+       with few sweeps, and under ``articulated_contact_response="propagation"``
+       the estimate does not reach free-body contacts at all. A grasped object carried farther than the matching threshold per
        step can lose its contact matches; ``contact_matching_body_frame=True`` on
        the pipeline also matches contacts in their bodies' frames. ``contact_gap_gate`` and ``contact_speculative_scale`` bound
        the work and the closing allowance of speculative contacts.

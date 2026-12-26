@@ -4142,9 +4142,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 estimate, which depends on the loads and the configuration only, keeps resting contacts
                 from sinking. ``4`` with ``contact_warmstart_decay=0.5`` is a balanced choice. Friction rows
                 and the contact rows of articulated bodies get no support; so that a grasp keeps its carried
-                impulses, ``contact_warmstart_decay`` then applies to free-body rows only. ``0`` (default)
-                decays all rows toward zero. On CUDA, one warp visits the touching rows of a world
-                in sequence, so each sweep costs more as contacts per world increase.
+                impulses, ``contact_warmstart_decay`` then applies to free-body rows only. Friction-held
+                contacts can therefore still creep with decay below one. Under
+                ``articulated_contact_response="propagation"`` the contacts of free bodies are propagation rows,
+                which the estimate does not reach: they decay toward zero as without this option (the solver
+                warns). ``0`` (default) decays all rows toward zero. On CUDA, one warp visits the touching
+                rows of a world in sequence, so each sweep costs more as contacts per world increase.
             contact_patch_jacobi: Experimental, off by default. Solve each free-body friction patch with
                 order-free steps instead of one row after another: once per sweep, every normal row of the patch
                 takes its own projected update from the same velocity and the rows move together by the exact
@@ -5985,6 +5988,19 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._has_free_rigid_bodies
             and (not self._propagation_active or (self._has_rigid_body_velocity_limits and not self._compact_free))
         )
+        if (
+            self._contact_warmstart_support_sweeps
+            and self._has_free_rigid_bodies
+            and not self._mf_contact_rows_possible
+        ):
+            warnings.warn(
+                "SolverSteel: contact_warmstart_support_sweeps does not reach free-body contacts under "
+                "articulated_contact_response='propagation' (they are propagation rows): their carried impulses "
+                "still decay toward zero with contact_warmstart_decay, while articulated contacts carry theirs "
+                "without decay.",
+                NewtonWarning,
+                stacklevel=2,
+            )
         # The propagation response leaves the free-body rows to velocity limits, at most two per axis of a free body.
         self._mf_row_capacity = self._free_body_constraint_max
         if (
