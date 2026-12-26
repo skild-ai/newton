@@ -326,9 +326,12 @@ repository examples spend tuning effort, not a shared solver API.
        the pipeline also matches contacts in their bodies' frames. ``contact_gap_gate`` and ``contact_speculative_scale`` bound
        the work and the closing allowance of speculative contacts.
        Steel enables ``nesterov_momentum`` by default on CUDA. CPU uses
-       plain Gauss-Seidel sweeps. At a fixed iteration count the two defaults
+       plain Gauss-Seidel sweeps by default. At a fixed iteration count the two defaults
        can produce different trajectories. Set ``nesterov_momentum=False`` on
-       CUDA to compare plain sweeps across devices. The accelerated sweeps use
+       CUDA, or ``nesterov_momentum=True`` on CPU, to run the same sweeps on both devices. CPU momentum covers
+       only sweeps that run whole in one launch: with ``row_schedule="phased"``, propagation contact response or
+       mimic-star worlds, CUDA splits or alternates the momentum and the CPU raises ``NotImplementedError`` for
+       ``nesterov_momentum=True``, so set ``nesterov_momentum=False`` on both devices. The accelerated sweeps use
        Nesterov momentum and restart, which can reduce the ``iterations``
        needed on stacks, large mass ratios and long chains. Velocity-limit rows
        are not extrapolated, so measure convergence on the scene before
