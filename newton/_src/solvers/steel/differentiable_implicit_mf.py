@@ -21,6 +21,8 @@ from .differentiable_implicit import (
     LIMIT_ROW_INACTIVE,
     LIMIT_ROW_STUCK,
     ROW_ACTIVE,
+    ROW_DRIVE,
+    ROW_DRIVE_HELD,
     ROW_FROZEN,
     ROW_SLIDE_RADIAL,
     ROW_SLIDE_TANGENT,
@@ -35,6 +37,9 @@ from .differentiable_implicit import (
     _is_equality_kind,
     _solve_transposed,
     _solve_transposed_tiled,
+    drive_row_bar,
+    drive_row_class,
+    drive_row_compliance,
     pair_first_row,
     pair_sticks,
     regularized_compliance,
@@ -50,6 +55,7 @@ from .kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT_SPIN,
     PGS_CONSTRAINT_TYPE_FRICTION,
     PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
+    PGS_CONSTRAINT_TYPE_JOINT_TARGET,
     PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT,
     PGS_CONSTRAINT_TYPE_MIMIC,
     PGS_CONSTRAINT_TYPE_TORSION,
@@ -433,13 +439,19 @@ def mf_classify_rows(
     freeze_stuck: int,
     ell_class: wp.array2d[int],
     ell_alpha: wp.array2d[float],
+    drive_velocity_scale: wp.array2d[float],
+    drive_impulse_scale: wp.array2d[float],
+    drive_max_impulse: wp.array2d[float],
     # outputs
     row_class: wp.array2d[int],
     alpha_buf: wp.array2d[float],
     row_to_active: wp.array2d[int],
     unsupported_flag: wp.array[int],
 ):
-    """Classify each (world, row) independently in parallel; ``ell_class`` rows take their class and shift from it."""
+    """Classify each (world, row) independently in parallel; ``ell_class`` rows take their class and shift from it.
+
+    A drive row inside its effort bound stores its compliance ``D`` in ``alpha_buf``.
+    """
     world, i = wp.tid()
     m = row_count[world]
     if i >= m:
@@ -524,6 +536,10 @@ def mf_classify_rows(
                 cls = ROW_SPIN_STICK
             else:
                 cls = ROW_SPIN_SLIDE
+    elif kind == PGS_CONSTRAINT_TYPE_JOINT_TARGET:
+        cls = drive_row_class(lam[world, i], drive_velocity_scale[world, i], drive_max_impulse[world, i])
+        if cls == ROW_DRIVE:
+            alpha_buf[world, i] = drive_row_compliance(drive_velocity_scale[world, i], drive_impulse_scale[world, i])
     else:
         cls = ROW_UNSUPPORTED
         wp.atomic_add(unsupported_flag, world, 1)
@@ -832,6 +848,9 @@ def mf_compact_qr_solve(
     u_small: wp.array2d[float],
     z_small: wp.array2d[float],
     r_small: wp.array2d[float],
+    split_count: wp.array[int],
+    split_z: wp.array3d[float],
+    split_y: wp.array3d[float],
     # outputs
     u_full: wp.array2d[float],
     singular_flag: wp.array[int],
@@ -864,6 +883,13 @@ def mf_compact_qr_solve(
             reg = regularization * diag_raw[world, i]
             for b in range(m_act):
                 M_small[world, b, a] = C_small[world, a, b] + wp.where(a == b, reg, 0.0)
+        elif cls == ROW_DRIVE:
+            reg = alpha_buf[world, i]
+            for b in range(m_act):
+                M_small[world, b, a] = C_small[world, a, b] + wp.where(a == b, reg, 0.0)
+        elif cls == ROW_DRIVE_HELD:
+            for b in range(m_act):
+                M_small[world, b, a] = wp.where(a == b, 1.0, 0.0)
         elif cls == ROW_SLIDE_RADIAL:
             sib = i + 1
             a_sib = a + 1
@@ -905,6 +931,15 @@ def mf_compact_qr_solve(
                     M_small[world, b, a] = spin_slide_entry(
                         world, i, j, m, sign_radius, row_type, row_parent, row_mu, torsion_group, lam
                     )
+
+    # The sweep-conserved split (differentiable_split): M_AA + Z Y^T, stored transposed.
+    if split_count:
+        for l in range(split_count[world]):
+            for a in range(m_act):
+                za = split_z[world, l, a]
+                if za != 0.0:
+                    for b in range(m_act):
+                        M_small[world, b, a] = M_small[world, b, a] + za * split_y[world, l, b]
 
     # Row equilibration preserves the unscaled min-norm solution u.
     op_sq = float(0.0)
@@ -1105,6 +1140,9 @@ def mf_compact_qr_solve_tiled(
     u_small: wp.array2d[float],
     z_small: wp.array2d[float],
     r_small: wp.array2d[float],
+    split_count: wp.array[int],
+    split_z: wp.array3d[float],
+    split_y: wp.array3d[float],
     # outputs
     u_full: wp.array2d[float],
     singular_flag: wp.array[int],
@@ -1136,6 +1174,13 @@ def mf_compact_qr_solve_tiled(
             reg = regularization * diag_raw[world, i]
             for b in range(lane, m_act, LANES):
                 M_small[world, b, a] = C_small[world, a, b] + wp.where(a == b, reg, 0.0)
+        elif cls == ROW_DRIVE:
+            reg = alpha_buf[world, i]
+            for b in range(lane, m_act, LANES):
+                M_small[world, b, a] = C_small[world, a, b] + wp.where(a == b, reg, 0.0)
+        elif cls == ROW_DRIVE_HELD:
+            for b in range(lane, m_act, LANES):
+                M_small[world, b, a] = wp.where(a == b, 1.0, 0.0)
         elif cls == ROW_SLIDE_RADIAL:
             sib = i + 1
             a_sib = a + 1
@@ -1177,6 +1222,14 @@ def mf_compact_qr_solve_tiled(
                     M_small[world, b, a] = spin_slide_entry(
                         world, i, j, m, sign_radius, row_type, row_parent, row_mu, torsion_group, lam
                     )
+    # The sweep-conserved split (differentiable_split): M_AA + Z Y^T, stored transposed.
+    if split_count:
+        for l in range(split_count[world]):
+            for a in range(m_act):
+                za = split_z[world, l, a]
+                if za != 0.0:
+                    for b in range(lane, m_act, LANES):
+                        M_small[world, b, a] = M_small[world, b, a] + za * split_y[world, l, b]
     _barrier()
 
     # Row equilibration and initial RHS/permutation.
@@ -1371,6 +1424,163 @@ def mf_compact_qr_solve_tiled(
         rank_def_flag[world] = ((m_act - rank) | incompat_bit) if failed == 0 else 0
 
 
+IMPLICIT_UNDETERMINED = wp.constant(8192)
+# A null direction of the undamped system counts as moving the bodies when its velocity energy n^T C n exceeds this
+# fraction of |n|^2 max(C_aa). Redundant rows that share one body point (four corners of a box, a pinch) give
+# 1e-12 to 1e-9 in float32; a pusher's friction sharing the load of a sliding box gives 1e-2.
+UNDETERMINED_VELOCITY_TOLERANCE = wp.constant(1.0e-5)
+# Largest null space of the undamped compact system that mf_compact_null_projection handles.
+NULL_MAX = wp.constant(16)
+
+
+@wp.kernel
+def mf_compact_null_projection(
+    active_count: wp.array[int],
+    active_rows: wp.array2d[int],
+    unsupported_flag: wp.array[int],
+    singular_flag: wp.array[int],
+    rank_def_flag: wp.array[int],
+    M_small: wp.array3d[float],
+    row_scale: wp.array2d[float],
+    q_tau: wp.array2d[float],
+    C_small: wp.array3d[float],
+    lam_bar: wp.array2d[float],
+    # outputs
+    lam_bar_out: wp.array2d[float],
+    null_q: wp.array3d[float],
+):
+    """Project the right side of the damped compact solve onto the range of the undamped ``M_AA^T``.
+
+    Reads the factors ``mf_compact_qr_solve`` left for ``eps = 0``: ``S^-1 M_AA^T P = Q R`` with ``rank`` Householder
+    reflectors. Each trailing column ``q = Q e_k``, ``k >= rank``, is a direction of ``S^-1 lam_bar`` that no ``u``
+    reaches, and ``n = S^-1 q`` is a null direction of ``M_AA``. The undamped solve drops that part of the right side
+    (least squares); the damped solve ``(M_AA + E)^T u = lam_bar`` instead puts about ``(q . S^-1 lam_bar) / eps``
+    along the null direction, which grows as the damping shrinks. The kernel removes it for the null directions that
+    do not move the bodies (velocity energy ``n^T C n`` at most ``UNDETERMINED_VELOCITY_TOLERANCE`` of
+    ``|n|^2 max(C_aa)``, as redundant rows on one body point give); a direction that moves them (a sliding split) keeps
+    the damped solve's choice. Writes ``lam_bar - S sum_k q_k q_k^T S^-1 lam_bar`` on the active rows (other rows are
+    the caller's copy of ``lam_bar``); ``null_q`` is scratch for the ``q_k``. The corrections of
+    ``implicit_refinement`` are not projected: their right side ``E u`` is of order ``eps`` along a null direction, so
+    the damped solve does not amplify it. A null space larger than ``NULL_MAX`` is left unprojected.
+    """
+    world = wp.tid()
+    m_act = active_count[world]
+    if m_act == 0 or m_act > COMPACT_MAX or unsupported_flag[world] > 0 or singular_flag[world] != 0:
+        return
+    nullity = rank_def_flag[world] & 65535
+    if nullity == 0 or nullity > NULL_MAX:
+        return
+    rank = m_act - nullity
+    c_max = float(0.0)
+    for a in range(m_act):
+        c_max = wp.max(c_max, C_small[world, a, a])
+    if c_max <= 0.0:
+        return
+    count = int(0)
+    for kk in range(nullity):
+        k = rank + kk
+        # q = Q e_k = H_0 ... H_(rank-1) e_k, H_j = I - tau_j v_j v_j^T, v_j = e_j + sum_(i > j) M[i, j] e_i.
+        for i in range(m_act):
+            null_q[world, count, i] = wp.where(i == k, 1.0, 0.0)
+        for jj in range(rank):
+            j = rank - 1 - jj
+            dot = null_q[world, count, j]
+            for i in range(j + 1, m_act):
+                dot += M_small[world, i, j] * null_q[world, count, i]
+            s = q_tau[world, j] * dot
+            null_q[world, count, j] = null_q[world, count, j] - s
+            for i in range(j + 1, m_act):
+                null_q[world, count, i] = null_q[world, count, i] - s * M_small[world, i, j]
+        n_sq = float(0.0)
+        energy = float(0.0)
+        for a in range(m_act):
+            na = null_q[world, count, a] / row_scale[world, a]
+            n_sq += na * na
+            cn = float(0.0)
+            for b in range(m_act):
+                cn += C_small[world, a, b] * (null_q[world, count, b] / row_scale[world, b])
+            energy += na * cn
+        if n_sq > 0.0 and energy <= UNDETERMINED_VELOCITY_TOLERANCE * n_sq * c_max:
+            count += 1
+    for kk in range(count):
+        dot = float(0.0)
+        for i in range(m_act):
+            dot += null_q[world, kk, i] * (lam_bar_out[world, active_rows[world, i]] / row_scale[world, i])
+        for i in range(m_act):
+            row = active_rows[world, i]
+            lam_bar_out[world, row] = lam_bar_out[world, row] - dot * null_q[world, kk, i] * row_scale[world, i]
+
+
+@wp.kernel
+def mf_compact_undetermined_velocity(
+    active_count: wp.array[int],
+    unsupported_flag: wp.array[int],
+    singular_flag: wp.array[int],
+    rank_def_flag: wp.array[int],
+    M_small: wp.array3d[float],
+    row_scale: wp.array2d[float],
+    q_tau: wp.array2d[float],
+    C_small: wp.array3d[float],
+    y: wp.array2d[float],
+    # outputs
+    measure: wp.array[float],
+    flags: wp.array[int],
+):
+    """Whether the rank-deficient undamped compact solve leaves undetermined a direction that moves the bodies.
+
+    Reads the factors ``mf_compact_qr_solve`` (or its tiled form) left for ``eps = 0``: ``S^-1 M_AA^T P = Q R`` with
+    row scales ``S`` and ``rank`` Householder reflectors below the diagonal. The trailing columns ``Q e_k``,
+    ``k >= rank``, span the null space of ``M_AA S^-1``, so ``n = S^-1 Q e_k`` are the null directions of ``M_AA``:
+    impulse changes that satisfy every linearized row equation. One whose velocity energy ``n^T C n`` is not about
+    zero changes the step's velocities, so the forward's split along it is set by the sweeps' path (their start and
+    order), not by the fixed point the adjoint linearizes. ``measure`` gets the largest
+    ``n^T C n / (|n|^2 max(C_aa))`` and ``flags`` the IMPLICIT_UNDETERMINED bit above the tolerance.
+    """
+    world = wp.tid()
+    measure[world] = 0.0
+    m_act = active_count[world]
+    if m_act == 0 or m_act > COMPACT_MAX or unsupported_flag[world] > 0 or singular_flag[world] != 0:
+        return
+    nullity = rank_def_flag[world] & 65535
+    if nullity == 0:
+        return
+    rank = m_act - nullity
+    c_max = float(0.0)
+    for a in range(m_act):
+        c_max = wp.max(c_max, C_small[world, a, a])
+    if c_max <= 0.0:
+        return
+    largest = float(0.0)
+    for k in range(rank, m_act):
+        for i in range(m_act):
+            y[world, i] = wp.where(i == k, 1.0, 0.0)
+        # Q e_k = H_0 ... H_(rank-1) e_k, H_j = I - tau_j v_j v_j^T, v_j = e_j + sum_(i > j) M[i, j] e_i.
+        for jj in range(rank):
+            j = rank - 1 - jj
+            dot = y[world, j]
+            for i in range(j + 1, m_act):
+                dot += M_small[world, i, j] * y[world, i]
+            s = q_tau[world, j] * dot
+            y[world, j] = y[world, j] - s
+            for i in range(j + 1, m_act):
+                y[world, i] = y[world, i] - s * M_small[world, i, j]
+        for i in range(m_act):
+            y[world, i] = y[world, i] / row_scale[world, i]
+        n_sq = float(0.0)
+        energy = float(0.0)
+        for a in range(m_act):
+            n_sq += y[world, a] * y[world, a]
+            row = float(0.0)
+            for b in range(m_act):
+                row += C_small[world, a, b] * y[world, b]
+            energy += y[world, a] * row
+        if n_sq > 0.0:
+            largest = wp.max(largest, energy / (n_sq * c_max))
+    measure[world] = largest
+    if largest > UNDETERMINED_VELOCITY_TOLERANCE:
+        flags[world] = flags[world] | IMPLICIT_UNDETERMINED
+
+
 @wp.kernel
 def mf_compact_lu_solve(
     row_count: wp.array[int],
@@ -1428,6 +1638,13 @@ def mf_compact_lu_solve(
             reg = regularization * diag_raw[world, i]
             for b in range(m_act):
                 M_small[world, a, b] = C_small[world, a, b] + wp.where(a == b, reg, 0.0)
+        elif cls == ROW_DRIVE:
+            reg = alpha_buf[world, i]
+            for b in range(m_act):
+                M_small[world, a, b] = C_small[world, a, b] + wp.where(a == b, reg, 0.0)
+        elif cls == ROW_DRIVE_HELD:
+            for b in range(m_act):
+                M_small[world, a, b] = wp.where(a == b, 1.0, 0.0)
         elif cls == ROW_SLIDE_RADIAL:
             sib = i + 1
             a_sib = a + 1
@@ -1590,6 +1807,13 @@ def mf_compact_lu_solve_tiled(
             reg = regularization * diag_raw[world, i]
             for b in range(lane, m_act, LANES):
                 M_small[world, a, b] = C_small[world, a, b] + wp.where(a == b, reg, 0.0)
+        elif cls == ROW_DRIVE:
+            reg = alpha_buf[world, i]
+            for b in range(lane, m_act, LANES):
+                M_small[world, a, b] = C_small[world, a, b] + wp.where(a == b, reg, 0.0)
+        elif cls == ROW_DRIVE_HELD:
+            for b in range(lane, m_act, LANES):
+                M_small[world, a, b] = wp.where(a == b, 1.0, 0.0)
         elif cls == ROW_SLIDE_RADIAL:
             sib = i + 1
             a_sib = a + 1
@@ -1759,6 +1983,14 @@ def gmres_vk_precond_to_q(
         z = V[world, k, i] / d if d > 1.0e-20 else V[world, k, i]
         z_out[world, i] = z
         q_out[world, i] = z
+    elif cls == ROW_DRIVE:
+        d = diag_raw[world, i] + alpha_buf[world, i]
+        z = V[world, k, i] / d if d > 1.0e-20 else V[world, k, i]
+        z_out[world, i] = z
+        q_out[world, i] = z
+    elif cls == ROW_DRIVE_HELD:
+        z_out[world, i] = V[world, k, i]
+        q_out[world, i] = 0.0
     elif cls == ROW_SPIN_SLIDE:
         z_out[world, i] = V[world, k, i]
         q_out[world, i] = 0.0
@@ -1824,6 +2056,11 @@ def gmres_apply_precond(
     elif cls == ROW_STICK or cls == ROW_SPIN_STICK:
         d = diag_raw[world, i] * (1.0 + regularization)
         z_out[world, i] = x_in[world, i] / d if d > 1.0e-20 else x_in[world, i]
+    elif cls == ROW_DRIVE:
+        d = diag_raw[world, i] + alpha_buf[world, i]
+        z_out[world, i] = x_in[world, i] / d if d > 1.0e-20 else x_in[world, i]
+    elif cls == ROW_DRIVE_HELD:
+        z_out[world, i] = x_in[world, i]
     elif cls == ROW_SPIN_SLIDE:
         z_out[world, i] = x_in[world, i]
     elif cls == ROW_SLIDE_RADIAL:
@@ -1869,7 +2106,7 @@ def gmres_form_q_and_zero_y(
         return
     cls = row_class[world, i]
     q = float(0.0)
-    if cls == ROW_ACTIVE or cls == ROW_STICK or cls == ROW_SPIN_STICK:
+    if cls == ROW_ACTIVE or cls == ROW_STICK or cls == ROW_SPIN_STICK or cls == ROW_DRIVE:
         q = x_in[world, i]
     elif cls == ROW_SLIDE_RADIAL:
         t0 = lam[world, i]
@@ -1928,6 +2165,10 @@ def gmres_add_sparse_mt(
             y_io[world, i] = y_io[world, i] + reg * xi
         elif cls == ROW_STICK or cls == ROW_SPIN_STICK:
             y_io[world, i] = y_io[world, i] + regularization * diag_raw[world, i] * xi
+        elif cls == ROW_DRIVE:
+            y_io[world, i] = y_io[world, i] + alpha_buf[world, i] * xi
+        elif cls == ROW_DRIVE_HELD:
+            y_io[world, i] = y_io[world, i] + xi
         elif cls == ROW_SLIDE_RADIAL:
             sib = i + 1
             xs = x_in[world, sib]
@@ -1977,6 +2218,18 @@ def gmres_add_sparse_mt(
                         y_io[world, j] = y_io[world, j] + val * xi
 
 
+@wp.func
+def _gmres_record_residual(residual: wp.array[float], world: int, res_norm: float, b_norm: float):
+    """Raise ``residual[world]`` to the relative residual ``res_norm / ||b||``; a non-finite one stores NaN."""
+    rel = float(0.0)
+    if res_norm > 1.0e-30:
+        rel = res_norm / wp.max(b_norm, 1.0e-30)
+    if not wp.isfinite(rel):
+        residual[world] = wp.nan
+    elif rel > residual[world]:
+        residual[world] = rel
+
+
 @wp.kernel
 def gmres_init_restart(
     active_rows: wp.array2d[int],
@@ -1990,8 +2243,12 @@ def gmres_init_restart(
     beta_buf: wp.array[float],
     b_norm_buf: wp.array[float],
     converged: wp.array[int],
+    residual: wp.array[float],
 ):
-    """Initialize GMRES Arnoldi vector V[world, 0, :] = r / ||r|| where r = b - A u."""
+    """Initialize GMRES Arnoldi vector V[world, 0, :] = r / ||r|| where r = b - A u.
+
+    A converged world raises ``residual`` (optional) to its relative residual ``||r|| / ||b||``.
+    """
     world = wp.tid()
     m_act = active_count[world]
     if m_act <= COMPACT_MAX or unsupported_flag[world] > 0 or singular_flag[world] > 0:
@@ -2015,6 +2272,8 @@ def gmres_init_restart(
     beta_buf[world] = beta
     if beta <= GMRES_TOL * wp.max(b_norm_buf[world], 1.0e-30) or beta <= 1.0e-30:
         converged[world] = 1
+        if residual:
+            _gmres_record_residual(residual, world, beta, b_norm_buf[world])
         return
     converged[world] = 0
     inv_beta = 1.0 / beta
@@ -2223,8 +2482,12 @@ def gmres_check_final_residual(
     b_norm_buf: wp.array[float],
     converged: wp.array[int],
     singular_flag: wp.array[int],
+    residual: wp.array[float],
 ):
-    """Verify final relative residual ||b - A u|| / ||b|| for m_act > 64; flag non-converged worlds as singular."""
+    """Verify final relative residual ||b - A u|| / ||b|| for m_act > 64; flag non-converged worlds as singular.
+
+    Raises ``residual`` (optional) to the world's relative residual.
+    """
     world = wp.tid()
     m_act = active_count[world]
     if m_act <= COMPACT_MAX or unsupported_flag[world] > 0 or singular_flag[world] > 0:
@@ -2238,6 +2501,8 @@ def gmres_check_final_residual(
         r_sq += diff * diff
     res_norm = wp.sqrt(r_sq)
     b_norm = b_norm_buf[world]
+    if residual:
+        _gmres_record_residual(residual, world, res_norm, b_norm)
     if (not wp.isfinite(res_norm)) or res_norm > GMRES_FAIL_TOL * wp.max(b_norm, 1.0e-30):
         singular_flag[world] = singular_flag[world] + 1
     else:
@@ -2380,7 +2645,7 @@ def mf_compute_b_bar(
     for i in range(m):
         cls = row_class[world, i]
         b = float(0.0)
-        if cls == ROW_ACTIVE or cls == ROW_STICK or cls == ROW_SPIN_STICK:
+        if cls == ROW_ACTIVE or cls == ROW_STICK or cls == ROW_SPIN_STICK or cls == ROW_DRIVE:
             b = -u_full[world, i]
             if cls == ROW_ACTIVE:
                 compliance = regularized_compliance(world, i, regularize, row_type, row_w)
@@ -2399,6 +2664,47 @@ def mf_compute_b_bar(
         b_bar[world, i] = b
         if b != 0.0:
             rhs_bar[world, i] = rhs_bar[world, i] + b
+
+
+@wp.kernel
+def mf_drive_row_bar(
+    row_count: wp.array[int],
+    row_type: wp.array2d[int],
+    row_class: wp.array2d[int],
+    lam: wp.array2d[float],
+    u_full: wp.array2d[float],
+    unsupported_flag: wp.array[int],
+    singular_flag: wp.array[int],
+    drive_bias: wp.array2d[float],
+    drive_velocity_scale: wp.array2d[float],
+    drive_impulse_scale: wp.array2d[float],
+    # outputs, accumulated
+    drive_bias_bar: wp.array2d[float],
+    drive_velocity_scale_bar: wp.array2d[float],
+    drive_impulse_scale_bar: wp.array2d[float],
+    drive_max_impulse_bar: wp.array2d[float],
+):
+    """The drive update's parameter adjoints of each drive row; failed worlds get NaN, as their rhs adjoint does."""
+    world, i = wp.tid()
+    if i >= row_count[world] or row_type[world, i] != PGS_CONSTRAINT_TYPE_JOINT_TARGET:
+        return
+    if unsupported_flag[world] > 0 or singular_flag[world] > 0:
+        drive_bias_bar[world, i] = wp.nan
+        return
+    drive_row_bar(
+        world,
+        i,
+        row_class[world, i],
+        lam[world, i],
+        u_full[world, i],
+        drive_bias,
+        drive_velocity_scale,
+        drive_impulse_scale,
+        drive_bias_bar,
+        drive_velocity_scale_bar,
+        drive_impulse_scale_bar,
+        drive_max_impulse_bar,
+    )
 
 
 @wp.kernel
@@ -2930,6 +3236,10 @@ def mf_forward_residual_gs_sweep(
     wg_groups1: wp.array[int],
     n_dofs1: int,
     dv1: wp.array2d[float],
+    drive_bias: wp.array2d[float],
+    drive_velocity_scale: wp.array2d[float],
+    drive_impulse_scale: wp.array2d[float],
+    drive_max_impulse: wp.array2d[float],
     # outputs
     lam_out: wp.array2d[float],
     dlam_out: wp.array2d[float],
@@ -3096,6 +3406,7 @@ def mf_forward_residual_gs_sweep(
             or kind == PGS_CONSTRAINT_TYPE_JOINT_LIMIT
             or kind == PGS_CONSTRAINT_TYPE_MIMIC
             or kind == PGS_CONSTRAINT_TYPE_CONTACT_SPIN
+            or kind == PGS_CONSTRAINT_TYPE_JOINT_TARGET
         ):
             wi = rhs[world, i]
             for e in range(wg_start0[world], wg_start0[world + 1]):
@@ -3108,7 +3419,15 @@ def mf_forward_residual_gs_sweep(
                     for k in range(n_dofs1):
                         wi += J1[g, i, k] * dv1[g, k]
             li = lam_out[world, i]
-            if kind == PGS_CONSTRAINT_TYPE_MIMIC:
+            if kind == PGS_CONSTRAINT_TYPE_JOINT_TARGET:
+                # The force-drive update of _dense_pgs_sweep: a drive row's rhs is J v_hat, so wi is J v.
+                max_impulse = drive_max_impulse[world, i]
+                target = wp.clamp(
+                    li * drive_impulse_scale[world, i] + wi * drive_velocity_scale[world, i] + drive_bias[world, i],
+                    -max_impulse,
+                    max_impulse,
+                )
+            elif kind == PGS_CONSTRAINT_TYPE_MIMIC:
                 target = li - wi / d
             elif kind == PGS_CONSTRAINT_TYPE_CONTACT_SPIN:
                 spin_load = lam_out[world, row_parent[world, i]]
@@ -3319,6 +3638,11 @@ def _gmres_apply_precond_world(
         elif cls == ROW_STICK or cls == ROW_SPIN_STICK:
             d = diag_raw[world, i] * (1.0 + regularization)
             z_out[world, i] = x_in[world, i] / d if d > 1.0e-20 else x_in[world, i]
+        elif cls == ROW_DRIVE:
+            d = diag_raw[world, i] + alpha_buf[world, i]
+            z_out[world, i] = x_in[world, i] / d if d > 1.0e-20 else x_in[world, i]
+        elif cls == ROW_DRIVE_HELD:
+            z_out[world, i] = x_in[world, i]
         elif cls == ROW_SPIN_SLIDE:
             z_out[world, i] = x_in[world, i]
         elif cls == ROW_SLIDE_RADIAL:
@@ -3387,7 +3711,7 @@ def _gmres_apply_mt_world(
         i = active_rows[world, a]
         cls = row_class[world, i]
         q = float(0.0)
-        if cls == ROW_ACTIVE or cls == ROW_STICK or cls == ROW_SPIN_STICK:
+        if cls == ROW_ACTIVE or cls == ROW_STICK or cls == ROW_SPIN_STICK or cls == ROW_DRIVE:
             q = x_in[world, i]
         elif cls == ROW_SLIDE_RADIAL:
             t0 = lam[world, i]
@@ -3443,6 +3767,10 @@ def _gmres_apply_mt_world(
             y_out[world, i] = y_out[world, i] + reg * xi
         elif cls == ROW_STICK or cls == ROW_SPIN_STICK:
             y_out[world, i] = y_out[world, i] + regularization * diag_raw[world, i] * xi
+        elif cls == ROW_DRIVE:
+            y_out[world, i] = y_out[world, i] + alpha_buf[world, i] * xi
+        elif cls == ROW_DRIVE_HELD:
+            y_out[world, i] = y_out[world, i] + xi
         elif cls == ROW_SLIDE_RADIAL:
             sib = i + 1
             xs = x_in[world, sib]
@@ -3539,8 +3867,12 @@ def mf_gmres_solve_large(
     sol_out: wp.array2d[float],
     converged: wp.array[int],
     singular_flag: wp.array[int],
+    residual: wp.array[float],
 ):
-    """Single-kernel restarted preconditioned GMRES for worlds with m_act > COMPACT_MAX (avoids graph launch explosion)."""
+    """Single-kernel restarted preconditioned GMRES for worlds with m_act > COMPACT_MAX (avoids graph launch explosion).
+
+    Raises ``residual`` (optional) to the world's final relative residual, as the launched kernels do.
+    """
     world = wp.tid()
     m_act = active_count[world]
     if m_act <= COMPACT_MAX or unsupported_flag[world] > 0 or singular_flag[world] > 0:
@@ -3607,6 +3939,8 @@ def mf_gmres_solve_large(
         beta_buf[world] = beta
         if beta <= GMRES_TOL * wp.max(b_norm_buf[world], 1.0e-30) or beta <= 1.0e-30:
             converged[world] = 1
+            if residual:
+                _gmres_record_residual(residual, world, beta, b_norm_buf[world])
             break
         inv_beta = 1.0 / beta
         for a in range(m_act):
@@ -3797,6 +4131,8 @@ def mf_gmres_solve_large(
             diff = b_vec[world, i] - y_tmp[world, i]
             r_sq += diff * diff
         res_norm = wp.sqrt(r_sq)
+        if residual:
+            _gmres_record_residual(residual, world, res_norm, b_norm_buf[world])
         if (not wp.isfinite(res_norm)) or res_norm > GMRES_FAIL_TOL * wp.max(b_norm_buf[world], 1.0e-30):
             singular_flag[world] = singular_flag[world] + 1
         else:
@@ -3855,7 +4191,7 @@ def _apply_damping_transposed_island(
             s = regularization * 0.5 * (diag_raw[world, i] + diag_raw[world, i + 1]) * r_small[world, a + 1]
             r_small[world, a] = s * p0
             r_small[world, a + 1] = s * p1
-        elif cls == ROW_SPIN_SLIDE:
+        elif cls == ROW_SPIN_SLIDE or cls == ROW_DRIVE or cls == ROW_DRIVE_HELD:
             r_small[world, a] = 0.0
 
 
@@ -4074,6 +4410,7 @@ def mf_islands_qr_solve(
     singular_flag: wp.array[int],
     rank_def_flag: wp.array[int],
     error: wp.array[float],
+    delta_full: wp.array2d[float],
 ):
     """Per-island compact column-pivoted QR + RZ min-norm solve for m_act > COMPACT_MAX worlds (CPU/non-tiled)."""
     world = wp.tid()
@@ -4133,6 +4470,13 @@ def mf_islands_qr_solve(
                 reg = regularization * diag_raw[world, i]
                 for b in range(isl_m):
                     M_small[world, b, a] = C_small[world, a, b] + wp.where(a == b, reg, 0.0)
+            elif cls == ROW_DRIVE:
+                reg = alpha_buf[world, i]
+                for b in range(isl_m):
+                    M_small[world, b, a] = C_small[world, a, b] + wp.where(a == b, reg, 0.0)
+            elif cls == ROW_DRIVE_HELD:
+                for b in range(isl_m):
+                    M_small[world, b, a] = wp.where(a == b, 1.0, 0.0)
             elif cls == ROW_SLIDE_RADIAL:
                 sib = i + 1
                 a_sib = a + 1
@@ -4325,6 +4669,8 @@ def mf_islands_qr_solve(
             if not wp.isfinite(ua):
                 failed = 1
             u_full[world, island_rows[world, isl_off + a]] = ua
+            if delta_full and error and regularization > 0.0:
+                delta_full[world, island_rows[world, isl_off + a]] = r_small[world, a]
         if failed != 0:
             world_failed = 1
         world_rank_def += isl_m - rank
@@ -4399,6 +4745,7 @@ def mf_islands_qr_solve_tiled(
     singular_flag: wp.array[int],
     rank_def_flag: wp.array[int],
     error: wp.array[float],
+    delta_full: wp.array2d[float],
 ):
     """Warp-tiled per-island compact QR + RZ min-norm solve for m_act > COMPACT_MAX worlds (one warp per world)."""
     world, lane = wp.tid()
@@ -4459,6 +4806,13 @@ def mf_islands_qr_solve_tiled(
                 reg = regularization * diag_raw[world, i]
                 for b in range(lane, isl_m, LANES):
                     M_small[world, b, a] = C_small[world, a, b] + wp.where(a == b, reg, 0.0)
+            elif cls == ROW_DRIVE:
+                reg = alpha_buf[world, i]
+                for b in range(lane, isl_m, LANES):
+                    M_small[world, b, a] = C_small[world, a, b] + wp.where(a == b, reg, 0.0)
+            elif cls == ROW_DRIVE_HELD:
+                for b in range(lane, isl_m, LANES):
+                    M_small[world, b, a] = wp.where(a == b, 1.0, 0.0)
             elif cls == ROW_SLIDE_RADIAL:
                 sib = i + 1
                 a_sib = a + 1
@@ -4686,6 +5040,8 @@ def mf_islands_qr_solve_tiled(
             if not wp.isfinite(ua):
                 bad_part = 1
             u_full[world, island_rows[world, isl_off + a]] = ua
+            if delta_full and error and regularization > 0.0:
+                delta_full[world, island_rows[world, isl_off + a]] = r_small[world, a]
         failed = int(wp.tile_extract(wp.tile_sum(wp.tile(bad_part)), 0) > 0)
         if failed != 0:
             world_failed = 1

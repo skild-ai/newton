@@ -485,7 +485,7 @@ def test_material_fallbacks_and_units(test, device):
 
 def test_unsupported_solver_modes_rejected(test, device):
     """Reject settings whose compliant update has not been wired or validated, before any allocation."""
-    model = SimpleNamespace(device=SimpleNamespace(is_cuda=True))
+    model = SimpleNamespace(device=SimpleNamespace(is_cuda=True), requires_grad=False)
     for key, value in (
         ("velocity_iterations", 1),
         ("contact_regularization", 0.01),

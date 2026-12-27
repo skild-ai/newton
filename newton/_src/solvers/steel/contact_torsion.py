@@ -140,8 +140,10 @@ def _validate_torsion_mode(solver):
     """Reject unsupported construction and runtime mode combinations."""
     # Torsion rows carry no history: every step clears its rows before the warm-start gather, which seeds only
     # contact and friction rows, so a warm-started solve starts each torsion row cold.
-    if not solver.model.device.is_cuda or (solver.model.requires_grad and not solver._differentiable):
-        raise ValueError("Contact torsion requires a non-differentiable CUDA model unless differentiable=True")
+    # The CPU fallback has no torsion rows, with or without differentiable=True. (A model finalized with
+    # requires_grad=True and differentiable=False is refused before torsion is configured.)
+    if not solver.model.device.is_cuda:
+        raise ValueError("Contact torsion requires a CUDA device; the CPU solver does not support it")
     if solver._differentiable and solver._contact_warmstart:
         raise ValueError("Differentiable contact torsion requires contact_warmstart=False")
     if solver._friction_mode != "fixed_normal":

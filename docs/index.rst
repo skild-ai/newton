@@ -59,6 +59,7 @@ Newton Physics
    Style3D <solvers/style3d>
    VBD <solvers/vbd>
    Steel <solvers/steel>
+   Steel Differentiability <solvers/steel_differentiable>
 
 .. toctree::
    :maxdepth: 1

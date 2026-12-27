@@ -25,6 +25,7 @@ Within the Newton documentation, the :class:`~newton.solvers.SolverSteel` API
 reference describes construction, supported features and the constructor
 options, the Steel rows of the :ref:`Tuning Solver Reference` cover its tuning
 knobs, and :doc:`/concepts/determinism` covers its run-to-run determinism.
+:doc:`steel_differentiable` covers the experimental differentiable step.
 
 Large single worlds
 -------------------

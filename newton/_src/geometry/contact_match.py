@@ -977,6 +977,7 @@ class ContactMatcher:
             inputs=[contact_count, shape0, shape1, self._shape_index_bits, self._sub_key_bits],
             outputs=[self._order_keys, self._order_rows],
             device=device,
+            record_tape=False,
         )
         wp.utils.radix_sort_pairs(self._order_keys, self._order_rows, self._capacity)
         return self._order_keys[: self._capacity], self._order_rows[: self._capacity]
@@ -1016,6 +1017,7 @@ class ContactMatcher:
             dim=world_mask.shape[0],
             inputs=[world_mask, self._reset_world_mask],
             device=self._reset_world_mask.device,
+            record_tape=False,
         )
 
     def buffer_id(self, contacts: object) -> int:
@@ -1132,7 +1134,7 @@ class ContactMatcher:
         data.pair_sub_key_mask = self._pair_sub_key_mask
         data.pair_key_stride = self._pair_key_stride
 
-        wp.launch(_match_contacts_kernel, dim=self._capacity, inputs=[data], device=device)
+        wp.launch(_match_contacts_kernel, dim=self._capacity, inputs=[data], device=device, record_tape=False)
         if order is not None:
             wp.launch(
                 _resolve_ordered_claims_kernel,
@@ -1140,6 +1142,7 @@ class ContactMatcher:
                 inputs=[self._candidate, order, self._prev_claim, self._prev_row, contact_count],
                 outputs=[match_index_out],
                 device=device,
+                record_tape=False,
             )
             return
         wp.launch(
@@ -1153,6 +1156,7 @@ class ContactMatcher:
                 1 if self._has_report else 0,
             ],
             device=device,
+            record_tape=False,
         )
 
     def save_sorted_state(
@@ -1269,6 +1273,7 @@ class ContactMatcher:
             dim=max(self._capacity, self._reset_world_mask.shape[0], 1),
             inputs=[data, self._reset_world_mask],
             device=device,
+            record_tape=False,
         )
 
     def replay_matched(
@@ -1342,7 +1347,7 @@ class ContactMatcher:
         data.pos_threshold_sq = self._pos_threshold_sq
         data.normal_dot_threshold = self._normal_dot_threshold
 
-        wp.launch(_replay_matched_kernel, dim=self._capacity, inputs=[data], device=device)
+        wp.launch(_replay_matched_kernel, dim=self._capacity, inputs=[data], device=device, record_tape=False)
 
     def build_report(
         self,
@@ -1403,4 +1408,5 @@ class ContactMatcher:
                 broken_count,
             ],
             device=device,
+            record_tape=False,
         )

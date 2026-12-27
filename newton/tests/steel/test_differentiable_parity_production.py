@@ -38,8 +38,14 @@ def test_production_free_rigid_angular_forward_is_default(test, device):
             model = _build_free_shape(device, shape, requires_grad=adjoint is not None)
             kwargs = {}
             if adjoint is not None:
+                # Velocity gradients only: check no model-array gradients; the barrier gives no friction-coefficient
+                # gradient, so it says so instead of warning.
                 kwargs["differentiable_options"] = steel.DifferentiableOptions(
-                    pgs_adjoint=adjoint, forward="production", world_diagnostics=True
+                    pgs_adjoint=adjoint,
+                    forward="production",
+                    world_diagnostics=True,
+                    checked_parameters=(),
+                    friction_gradients=False if adjoint == "barrier" else None,
                 )
             solver = SolverSteel(model, differentiable=adjoint is not None, **options, **kwargs)
             pipeline = newton.CollisionPipeline(model, rigid_contact_max=64)
@@ -78,8 +84,14 @@ def test_production_band_forward_is_default(test, device):
         band_model,
         differentiable=True,
         contact_gap_gate=_GATE,
+        # Velocity gradients only, and the barrier gives no friction-coefficient gradient: say so instead of warning.
         differentiable_options=steel.DifferentiableOptions(
-            pgs_adjoint="barrier", forward="production", backward_contact_band=_BAND, world_diagnostics=True
+            pgs_adjoint="barrier",
+            forward="production",
+            backward_contact_band=_BAND,
+            world_diagnostics=True,
+            checked_parameters=(),
+            friction_gradients=False,
         ),
         **_PROFILE,
     )

@@ -419,7 +419,8 @@ def crba_adjoint_dof(
         if d == dof:
             total += h * (wp.transpose(inertia) * joint_S_s[a])
     joint_S_s_bar[dof] = joint_S_s_bar[dof] + total
-    if drive_K_bar and drive_K[dof] > 0.0:
+    # A zero diagonal (drive gains and damping at zero) takes the adjoint too: its derivative toward positive values.
+    if drive_K_bar and drive_K[dof] >= 0.0:
         drive_K_bar[dof] = drive_K_bar[dof] + H_bar[group, local, local]
 
 

@@ -281,7 +281,10 @@ def test_dense_contact_jacobian_custom_adjoint_matches_native_raw_grads(test, de
                         c.patch_view.point_b if patches else c.patch_local_b,
                         c.patch_local_a,
                         c.patch_local_b,
+                        c.patch_weight_a,
+                        c.patch_location_map,
                         c.patch_q0,
+                        c.patch_pressure,
                     ],
                     outputs=[c.J[size]],
                     device=device,
@@ -329,7 +332,7 @@ def test_dense_contact_jacobian_custom_adjoint_matches_native_raw_grads(test, de
 
 
 def test_unordered_and_ordered_implicit_grad_fd(test, device):
-    """Unordered (NOT_GUARANTEED, custom RHS/apply/J) and ordered (RUN_TO_RUN) routes match FD and mirrored ref."""
+    """Unordered (NOT_GUARANTEED, custom RHS/apply/J) routes match FD; the ordered (RUN_TO_RUN) route matches them."""
     model = _build_multiworld_arm_box_model(device, worlds=2)
     # Unordered path exercises custom RHS/apply/J adjoints with patches off and on.
     for use_patches in (False, True):
@@ -347,7 +350,9 @@ def test_unordered_and_ordered_implicit_grad_fd(test, device):
         rel_fd = float(np.linalg.norm(ana_vals - fd_vals) / (np.linalg.norm(fd_vals) + 1e-6))
         test.assertLess(rel_fd, 5e-2)
 
-    # Ordered route parity check (no redundant FD).
+    # Ordered route parity check (no redundant FD). The reference is the unordered route on the same production
+    # forward, not the mirrored forward: on CUDA the default step can solve the arm's rows with its articulation-local
+    # kernels, whose impulses move the damped adjoint's bias (about 0.05 here; both match FD without damping).
     solver_o, g_qd_o, g_tq_o, _, _ = _run_implicit_grad(
         model,
         device,
@@ -359,9 +364,9 @@ def test_unordered_and_ordered_implicit_grad_fd(test, device):
     _, g_qd_ref, g_tq_ref, _, _ = _run_implicit_grad(
         model,
         device,
-        forward="mirrored",
+        forward="production",
         friction_patches=False,
-        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        deterministic=wp.DeterministicMode.NOT_GUARANTEED,
         compute_fd=False,
     )
     test.assertTrue(solver_o._ordered_rows)

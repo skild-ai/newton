@@ -110,6 +110,10 @@ class FrictionPatches:
     ellipsoid: int
     # Per anchor with ``ellipsoid``: the anchor span over the footprint's uniform-pressure mean radius.
     kappa: wp.array[float]
+    # Per contact, written only when allocated (differentiable steps): which parts of a two-anchor region's placement
+    # follow its body's center of mass. Bit _PRESSURE_SHARE: the shares come from the lever rule and lie inside
+    # (0, 1). Bit _PRESSURE_ASIDE: the anchor line moved across onto the center of mass.
+    pressure: wp.array[int]
     next_contact: wp.array[int]
     point_a: wp.array[wp.vec3]
     point_b: wp.array[wp.vec3]
@@ -276,6 +280,8 @@ def _prepare(
     patches.weight[c] = 0.0
     patches.next_contact[c] = -1
     patches.phi[c] = wp.vec2(0.0)
+    if c < patches.pressure.shape[0]:
+        patches.pressure[c] = 0
     if count[0] > shape0.shape[0] or c >= count[0] or c >= shape0.shape[0]:
         return
     if recovery_phi and wp.isinf(recovery_phi[c]):
@@ -733,6 +739,10 @@ Beyond it the new anchor carries its source's displacement alone, as in a one-an
 _SHARE_TOLERANCE = wp.constant(1.0e-3)
 """Offset of a region's center of pressure from its anchors' midpoint, as a fraction of their span, below which the two
 anchors keep equal shares of the region's Coulomb budget."""
+
+# FrictionPatches.pressure bits.
+_PRESSURE_SHARE = wp.constant(1)
+_PRESSURE_ASIDE = wp.constant(2)
 
 _CENTERING_TOLERANCE = wp.constant(1.0e-4)
 """Offset of an isotropic footprint's farthest pair from the centroid, relative to the region radius, beyond which its
@@ -1350,6 +1360,7 @@ def _build(
         # line across onto the center. Both shares lie in [0, 1] and sum to 1, so a pure slide still holds mu N.
         share0 = 1.0 / float(anchors)
         share1 = share0
+        pressure = int(0)
         body_a = frame.body_a[first]
         body_b = frame.body_b[first]
         # Only a body held by contacts alone (no joint but a free one) against static geometry, with a friction
@@ -1506,14 +1517,19 @@ def _build(
                     if wp.abs(along) > _SHARE_TOLERANCE:
                         share1 = wp.clamp(0.5 + along, 0.0, 1.0)
                         share0 = 1.0 - share1
+                        if share1 > 0.0 and share1 < 1.0:
+                            pressure = pressure | _PRESSURE_SHARE
                     if aside * aside > _SHARE_TOLERANCE * _SHARE_TOLERANCE * span_sq:
                         location0 = location0 + aside * across
                         location1 = location1 + aside * across
+                        pressure = pressure | _PRESSURE_ASIDE
         if wp.static(_SOLVED_PRESSURE):
             location0 = solved_location0
             location1 = solved_location1
             share0 = solved_share0
             share1 = solved_share1
+            # The solved center replaces the center-of-mass placement, so no part of it follows the body's pose.
+            pressure = int(0)
         kappa = float(0.0)
         if patches.ellipsoid != 0 and anchors == 2 and carry_only == 0:
             if wp.static(_SOLVED_PRESSURE):
@@ -1701,6 +1717,8 @@ def _build(
             patches.share[c] = share0
             if aidx == 1:
                 patches.share[c] = share1
+            if c < patches.pressure.shape[0]:
+                patches.pressure[c] = pressure
             if carry_only != 0:
                 patches.weight[c] = 0.0
             if frame.flipped[c] != 0:
@@ -2180,9 +2198,12 @@ class _FrictionPatchState:
         initial_capacity: int | None = None,
         world_count: int = 1,
         pack_pairs: bool = False,
+        placement: bool = False,
     ):
         self.view = FrictionPatches()
         self.view.enabled = int(enabled)
+        # FrictionPatches.pressure: allocated for differentiable steps only; empty arrays skip its writes.
+        self._placement = bool(placement) and bool(enabled)
         self.capacity = capacity
         self._active_capacity = capacity
         # Compact history keeps one carried record per friction location, packed in sorted order
@@ -2225,6 +2246,7 @@ class _FrictionPatchState:
         self.view.weight = wp.zeros(n, dtype=float, device=device)
         self.view.share = wp.zeros(n, dtype=float, device=device)
         self.view.kappa = wp.zeros(n if self.view.ellipsoid else 0, dtype=float, device=device)
+        self.view.pressure = wp.zeros(n if self._placement else 0, dtype=int, device=device)
         self.view.next_contact = wp.full(n, -1, dtype=int, device=device)
         self.view.point_a = wp.zeros(n, dtype=wp.vec3, device=device)
         self.view.point_b = wp.zeros(n, dtype=wp.vec3, device=device)
@@ -2311,6 +2333,10 @@ class _FrictionPatchState:
             _add(self.view, "kappa", wp.float32, 4)
         else:
             self.view.kappa = wp.zeros(0, dtype=float, device=device)
+        if self._placement:
+            _add(self.view, "pressure", wp.int32, 4)
+        else:
+            self.view.pressure = wp.zeros(0, dtype=int, device=device)
         _add(self.view, "next_contact", wp.int32, 4, init_byte=0xFF)
         _add(self.view, "point_a", wp.vec3, 12)
         _add(self.view, "point_b", wp.vec3, 12)

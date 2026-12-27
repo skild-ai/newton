@@ -20,6 +20,9 @@ add its compliance ``D_i`` to their mobility. A bounded Mehrotra predictor-corre
 impulses lifted into the cone interior, solves the equations; the implicit derivative at its lowest-residual iterate
 gives the VJP. This follows the serial Metal backward of skild-ai/steel-metal (``ContactBlocks.metal``,
 ``solve_contact_world``).
+
+With ``redundant_split="sweep"``, redundant normal rows next to sliding point friction keep the forward's impulse
+split in the solve and the VJP (``differentiable_split``).
 """
 
 from __future__ import annotations
@@ -90,7 +93,14 @@ V_SPIN = wp.constant(20)
 V_PARENT = wp.constant(21)
 # Ring label of normal and cone slots: friction patches pool a region's normal impulses in its cones' radius.
 V_RING = wp.constant(22)
-VECTOR_ROWS = 23
+# Normal slots' complementarity residuals with the sweep-conserved split's combination replaced (_error).
+V_SPLIT = wp.constant(23)
+VECTOR_ROWS = 24
+
+# The sweep-conserved split in slot order (redundant_split="sweep"): rows l < SPLIT_SLOTS of ``split_slot`` hold the
+# split's z vectors, rows SPLIT_SLOTS + l its y vectors, and row 2 SPLIT_SLOTS the targets c_l = y_l^T lambda of the
+# forward's impulses. SPLIT_SLOTS is differentiable_split's SPLIT_MAX.
+SPLIT_SLOTS = wp.constant(8)
 
 BARRIER_DAMPED = wp.constant(4)
 BARRIER_HARD_ROWS = wp.constant(8)
@@ -277,6 +287,69 @@ def _row_dot(
 
 
 @wp.func
+def _split_load(kind: int) -> bool:
+    return kind == SLOT_NORMAL or kind == SLOT_CONE
+
+
+@wp.func
+def _split_project(
+    world: int,
+    k: int,
+    lane: int,
+    lanes: int,
+    kinds: wp.array2d[int],
+    vec: wp.array3d[wp.float64],
+    split_n: int,
+    split_slot: wp.array3d[wp.float64],
+    src: int,
+    with_target: int,
+):
+    """Replace the redundant split's equations in ``vec[src]`` (normal-slot residuals ``p_a v_a - e`` or their
+    Newton right-hand side) by the sweep's condition: ``r -= Zs (Z'^T r)`` with ``Zs_a = z_a p_a`` and
+    ``Z'_a = z_a / p_a``, which removes exactly the combination the barrier's soft terms decide; with
+    ``with_target`` it adds ``Zs (c - Y^T p)``, the Newton step's part that moves ``y^T p`` to the forward's ``c``."""
+    zero = wp.float64(0.0)
+    for l in range(split_n):
+        part = zero
+        drift = zero
+        for a in range(lane, k, lanes):
+            za = split_slot[world, l, a]
+            if za != zero and _split_load(kinds[world, a]):
+                part += za / vec[world, V_P, a] * vec[world, src, a]
+            drift += split_slot[world, SPLIT_SLOTS + l, a] * vec[world, V_P, a]
+        gamma = _sum(part, lanes)
+        coefficient = -gamma
+        if with_target != 0:
+            coefficient += split_slot[world, 2 * SPLIT_SLOTS, l] - _sum(drift, lanes)
+        _sync()
+        for a in range(lane, k, lanes):
+            za = split_slot[world, l, a]
+            if za != zero and _split_load(kinds[world, a]):
+                vec[world, src, a] = vec[world, src, a] + za * vec[world, V_P, a] * coefficient
+        _sync()
+
+
+@wp.func
+def _split_drift(
+    world: int,
+    k: int,
+    lane: int,
+    lanes: int,
+    vec: wp.array3d[wp.float64],
+    split_n: int,
+    split_slot: wp.array3d[wp.float64],
+) -> wp.float64:
+    """Largest ``|y_l^T p - c_l|`` (velocity units): how far the barrier's split is from the forward's."""
+    worst = wp.float64(0.0)
+    for l in range(split_n):
+        drift = wp.float64(0.0)
+        for a in range(lane, k, lanes):
+            drift += split_slot[world, SPLIT_SLOTS + l, a] * vec[world, V_P, a]
+        worst = wp.max(worst, wp.abs(_sum(drift, lanes) - split_slot[world, 2 * SPLIT_SLOTS, l]))
+    return worst
+
+
+@wp.func
 def _cone_slot(kinds: wp.array2d[int], world: int, tangent: int) -> int:
     if kinds[world, tangent - 1] == SLOT_CONE:
         return tangent - 1
@@ -351,8 +424,13 @@ def _error(
     vec: wp.array3d[wp.float64],
     slot_row: wp.array2d[int],
     torsion_group: wp.array2d[int],
+    split_n: int,
+    split_slot: wp.array3d[wp.float64],
 ) -> wp.float64:
-    """Largest scaled residual in velocity units; also stores the mismatch ``v - b - W p``."""
+    """Largest scaled residual in velocity units; also stores the mismatch ``v - b - W p``.
+
+    With the sweep-conserved split, the normal slots' complementarity residuals are taken with the split's
+    combination replaced by the condition ``y^T p = c`` (see ``_split_project``)."""
     for i in range(lane, k, lanes):
         value = vec[world, V_V, i] - vec[world, V_B, i]
         for j in range(k):
@@ -360,6 +438,12 @@ def _error(
         vec[world, V_MISMATCH, i] = value
     _sync()
     worst = wp.float64(0.0)
+    if split_n > 0:
+        for a in range(lane, k, lanes):
+            vec[world, V_SPLIT, a] = vec[world, V_P, a] * vec[world, V_V, a] - vec[world, V_ENERGY, a]
+        _sync()
+        _split_project(world, k, lane, lanes, kinds, vec, split_n, split_slot, V_SPLIT, 0)
+        worst = _split_drift(world, k, lane, lanes, vec, split_n, split_slot)
     for a in range(lane, k, lanes):
         kind = kinds[world, a]
         if kind == SLOT_TANGENT:
@@ -380,7 +464,10 @@ def _error(
             pn = vec[world, V_P, a]
             vn = vec[world, V_V, a]
             floor = wp.sqrt(e / Wm[world, a, a])
-            z = wp.abs(pn * vn - e) / (pn + floor)
+            complementarity = pn * vn - e
+            if split_n > 0:
+                complementarity = vec[world, V_SPLIT, a]
+            z = wp.abs(complementarity) / (pn + floor)
             z = wp.max(z, wp.abs(vec[world, V_MISMATCH, a]))
             if kind == SLOT_CONE:
                 mu = vec[world, V_MU, a]
@@ -423,8 +510,15 @@ def _factor(
     perm: wp.array2d[int],
     slot_row: wp.array2d[int],
     torsion_group: wp.array2d[int],
+    split_n: int,
+    split_slot: wp.array3d[wp.float64],
 ) -> bool:
-    """Newton matrix of the reduced equations at the current iterate, LU-factored in place with partial pivoting."""
+    """Newton matrix of the reduced equations at the current iterate, LU-factored in place with partial pivoting.
+
+    ``split_n > 0`` adds ``Zs Y^T`` with ``Zs_a = z_a p_a`` on the normal slots (``split_slot``): the
+    sweep-conserved split's condition in place of the barrier's own choice of a redundant split (see
+    ``pgs_barrier_adjoint``).
+    """
     zero = wp.float64(0.0)
     for a in range(k):
         kind = kinds[world, a]
@@ -540,6 +634,15 @@ def _factor(
                 Am[world, a + 1, j] = c1
                 Am[world, a + 2, j] = c2
     _sync()
+    if split_n > 0:
+        for a in range(k):
+            if _split_load(kinds[world, a]):
+                for l in range(split_n):
+                    za = split_slot[world, l, a] * vec[world, V_P, a]
+                    if za != zero:
+                        for j in range(lane, k, lanes):
+                            Am[world, a, j] = Am[world, a, j] + za * split_slot[world, SPLIT_SLOTS + l, j]
+        _sync()
     if damping > zero:
         # Row-relative damping keeps each equation's units and scale.
         for i in range(k):
@@ -727,8 +830,13 @@ def _direction(
     correct: int,
     slot_row: wp.array2d[int],
     torsion_group: wp.array2d[int],
+    split_n: int,
+    split_slot: wp.array3d[wp.float64],
 ):
-    """Newton direction towards ``p_n v_n = scale e``; ``correct`` adds the affine step's second-order terms."""
+    """Newton direction towards ``p_n v_n = scale e``; ``correct`` adds the affine step's second-order terms.
+
+    With the sweep-conserved split (``split_n > 0``, factors from ``_factor`` with the same split), the split's
+    combination of the normal equations is replaced by ``y^T p = c``."""
     zero = wp.float64(0.0)
     for a in range(lane, k, lanes):
         kind = kinds[world, a]
@@ -790,6 +898,8 @@ def _direction(
                 for i in range(a, a + _block(kind)):
                     vec[world, V_RHS, i] = zero
     _sync()
+    if split_n > 0:
+        _split_project(world, k, lane, lanes, kinds, vec, split_n, split_slot, V_RHS, 1)
     _solve(world, k, lane, lanes, Am, perm, vec)
     for i in range(lane, k, lanes):
         value = -vec[world, V_MISMATCH, i]
@@ -1001,6 +1111,13 @@ def pgs_barrier_adjoint(
     slot_row: wp.array2d[int],
     kinds: wp.array2d[int],
     perm: wp.array2d[int],
+    split_count: wp.array[int],
+    split_z: wp.array3d[float],
+    split_y: wp.array3d[float],
+    active_rows: wp.array2d[int],
+    active_count: wp.array[int],
+    split_slot: wp.array3d[wp.float64],
+    split_u: wp.array2d[float],
     # outputs, accumulated
     C_bar: wp.array3d[float],
     rhs_bar: wp.array2d[float],
@@ -1302,9 +1419,42 @@ def pgs_barrier_adjoint(
             vec[world, V_ETA, a] = wp.sqrt(v1 * v1 + v2 * v2) + wp.max(vec[world, V_V, a], floor)
     _sync()
 
+    # The sweep-conserved split (redundant_split="sweep"): with z a left null vector of the held normal rows' C
+    # (differentiable_split), z_a / p_a is a left null vector of the hard part of the normal equations
+    # p_a (C dp)_a + v_a dp_a, so the barrier's choice of the split rests on the small v_a / p_a terms alone, and
+    # its solution can carry another split than the forward's. The solve and its derivative replace that combination
+    # of the equations by y^T p = c = y^T lambda (Newton matrix plus (z_a p_a) y^T), so both keep the forward's split.
+    split_n = int(0)
+    if split_count:
+        split_n = split_count[world]
+    if split_n > 0:
+        for a in range(lane, k, lanes):
+            b_act = int(-1)
+            for c_act in range(active_count[world]):
+                if active_rows[world, c_act] == slot_row[world, a]:
+                    b_act = c_act
+            for l in range(split_n):
+                za = zero
+                ya = zero
+                if b_act >= 0:
+                    ya = wp.float64(split_y[world, l, b_act])
+                    if _split_load(kinds[world, a]):
+                        za = wp.float64(split_z[world, l, b_act])
+                split_slot[world, l, a] = za
+                split_slot[world, SPLIT_SLOTS + l, a] = ya
+        _sync()
+        for l in range(split_n):
+            target = zero
+            for a in range(lane, k, lanes):
+                target += split_slot[world, SPLIT_SLOTS + l, a] * wp.float64(lam[world, slot_row[world, a]])
+            target = _sum(target, lanes)
+            if lane == 0:
+                split_slot[world, 2 * SPLIT_SLOTS, l] = target
+        _sync()
+
     best = wp.float64(1.0e300)
     for it in range(max_iterations + 1):
-        norm = _error(world, k, lane, lanes, kinds, Wm, vec, slot_row, torsion_group)
+        norm = _error(world, k, lane, lanes, kinds, Wm, vec, slot_row, torsion_group, split_n, split_slot)
         if norm < best or it == 0:
             best = norm
             _copy_row(world, k, lane, lanes, vec, V_P, V_BEST_P)
@@ -1312,11 +1462,15 @@ def pgs_barrier_adjoint(
             _copy_row(world, k, lane, lanes, vec, V_ETA, V_BEST_ETA)
         if norm < wp.float64(tolerance) or it == max_iterations:
             break
-        if not _factor(world, k, lane, lanes, kinds, Wm, vec, zero, Am, perm, slot_row, torsion_group):
+        if not _factor(
+            world, k, lane, lanes, kinds, Wm, vec, zero, Am, perm, slot_row, torsion_group, split_n, split_slot
+        ):
             break
         # Predict the attainable complementarity, then reuse the factors for the centred direction.
         gap = _gap(world, k, lane, lanes, kinds, Wm, vec, zero)
-        _direction(world, k, lane, lanes, kinds, Wm, Am, perm, vec, zero, 0, slot_row, torsion_group)
+        _direction(
+            world, k, lane, lanes, kinds, Wm, Am, perm, vec, zero, 0, slot_row, torsion_group, split_n, split_slot
+        )
         _copy_row(world, k, lane, lanes, vec, V_DP, V_AFFINE_DP)
         _copy_row(world, k, lane, lanes, vec, V_DV, V_AFFINE_DV)
         _copy_row(world, k, lane, lanes, vec, V_DETA, V_AFFINE_DETA)
@@ -1330,7 +1484,23 @@ def pgs_barrier_adjoint(
         correct = int(0)
         if scale > wp.float64(1.0):
             correct = 1
-        _direction(world, k, lane, lanes, kinds, Wm, Am, perm, vec, scale, correct, slot_row, torsion_group)
+        _direction(
+            world,
+            k,
+            lane,
+            lanes,
+            kinds,
+            Wm,
+            Am,
+            perm,
+            vec,
+            scale,
+            correct,
+            slot_row,
+            torsion_group,
+            split_n,
+            split_slot,
+        )
         alpha = _step(world, k, lane, lanes, kinds, Wm, vec)
         if alpha < wp.float64(1.0):
             alpha *= wp.float64(0.98)
@@ -1349,12 +1519,44 @@ def pgs_barrier_adjoint(
     damped = not (best <= wp.float64(damped_residual))
     ready = False
     if not damped:
-        ready = _factor(world, k, lane, lanes, kinds, Wm, vec, zero, Am, perm, slot_row, torsion_group)
+        ready = _factor(
+            world, k, lane, lanes, kinds, Wm, vec, zero, Am, perm, slot_row, torsion_group, split_n, split_slot
+        )
     if not ready:
         damped = True
-        ready = _factor(world, k, lane, lanes, kinds, Wm, vec, wp.float64(1.0e-4), Am, perm, slot_row, torsion_group)
+        ready = _factor(
+            world,
+            k,
+            lane,
+            lanes,
+            kinds,
+            Wm,
+            vec,
+            wp.float64(1.0e-4),
+            Am,
+            perm,
+            slot_row,
+            torsion_group,
+            split_n,
+            split_slot,
+        )
         if not ready:
-            ready = _factor(world, k, lane, lanes, kinds, Wm, vec, wp.float64(2.0), Am, perm, slot_row, torsion_group)
+            ready = _factor(
+                world,
+                k,
+                lane,
+                lanes,
+                kinds,
+                Wm,
+                vec,
+                wp.float64(2.0),
+                Am,
+                perm,
+                slot_row,
+                torsion_group,
+                split_n,
+                split_slot,
+            )
     if not ready:
         if lane == 0:
             handled[world] = 0
@@ -1384,6 +1586,13 @@ def pgs_barrier_adjoint(
     for i in range(lane, k, lanes):
         vec[world, V_DP, perm[world, i]] = vec[world, V_RHS, i]
     _sync()
+    if split_n > 0:
+        # The condition's coefficient -Zs^T u, per normal row (differentiable_split.split_scatter reads it).
+        for a in range(lane, k, lanes):
+            kind_a = kinds[world, a]
+            if kind_a == SLOT_NORMAL or kind_a == SLOT_CONE:
+                split_u[world, slot_row[world, a]] = float(vec[world, V_P, a] * vec[world, V_DP, a])
+        _sync()
     # b_bar = -Q^T u: Q is the derivative of the reduced equations in the row velocities.
     bad = wp.float64(0.0)
     for a in range(lane, k, lanes):

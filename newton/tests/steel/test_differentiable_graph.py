@@ -39,8 +39,14 @@ class _Window:
             self.solver = SolverSteel(
                 model,
                 differentiable=True,
+                # State and target gradients only: check no model-array gradients; the barrier gives no
+                # friction-coefficient gradient, so it says so instead of warning.
                 differentiable_options=steel.DifferentiableOptions(
-                    pgs_adjoint=adjoint, forward="production", world_diagnostics=True
+                    pgs_adjoint=adjoint,
+                    forward="production",
+                    world_diagnostics=True,
+                    checked_parameters=(),
+                    friction_gradients=False if adjoint == "barrier" else None,
                 ),
                 **{**_PROFILE, "friction_anchor_beta": anchor_beta},
             )

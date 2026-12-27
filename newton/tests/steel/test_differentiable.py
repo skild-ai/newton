@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import contextlib
+import dataclasses
 import gc
 import math
 import unittest
@@ -32,6 +33,10 @@ from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 _DT = 1.0 / 120.0
 _MIRRORED = steel.DifferentiableOptions(pgs_adjoint="unrolled", forward="mirrored")
+# The same backward for tests that read state and control gradients only: it checks no model-array gradients.
+_MIRRORED_STATE_GRADIENTS = steel.DifferentiableOptions(
+    pgs_adjoint="unrolled", forward="mirrored", checked_parameters=()
+)
 
 
 def SolverSteel(model, **kwargs):
@@ -198,11 +203,9 @@ def _weighted_loss(
 def test_rejects_unsupported_configs(test, device):
     model = _build_chain(device)
     for kwargs in (
-        {"contact_warmstart": True},
         {"articulated_contact_response": "propagation"},
         {"solve_mode": "colored", "articulated_contact_response": "propagation"},
         {"update_mass_matrix_interval": 2},
-        {"enable_joint_friction": True},
         {"contact_compliance": True},
         {"row_schedule": "phased"},
         {"friction_mode": "bisection"},
@@ -326,7 +329,11 @@ def test_rejects_free_body_rolling_with_articulations(test, device):
     barrier = steel.DifferentiableOptions(pgs_adjoint="barrier")
     fine = steel.DifferentiableOptions(implicit_regularization=1.0e-4, implicit_refinement=2)
     chain = _build_chain_and_ball(device, 4)
-    Steel(chain, differentiable=True, differentiable_options=barrier, friction_anchor_beta=0.2)
+    # With the defaults, the barrier adjoint warns that the friction coefficients (they require grad) get no gradient.
+    with test.assertWarnsRegex(
+        newton.NewtonWarning, r'pgs_adjoint="barrier" does not differentiate friction coefficients'
+    ):
+        Steel(chain, differentiable=True, differentiable_options=barrier, friction_anchor_beta=0.2)
     if not wp.get_device(device).is_cuda:
         # Free-body angular friction runs on CUDA only.
         return
@@ -335,6 +342,8 @@ def test_rejects_free_body_rolling_with_articulations(test, device):
     builder.add_shape_sphere(ball, radius=0.1)
     builder.add_ground_plane()
     lone = builder.finalize(device=device, requires_grad=True)
+    # The barrier gives no friction-coefficient gradient; the cases below test refusals, so they say so instead of warning.
+    barrier = steel.DifferentiableOptions(pgs_adjoint="barrier", friction_gradients=False)
     Steel(lone, differentiable=True, free_rigid_rolling_friction=0.001)
     Steel(lone, differentiable=True, differentiable_options=barrier, free_rigid_rolling_friction=0.001)
     Steel(chain, differentiable=True, free_rigid_rolling_friction=0.0)
@@ -389,6 +398,165 @@ def test_rejects_response_provider(test, device):
             with test.assertRaisesRegex(ValueError, "no response_provider kernel override"):
                 newton.solvers.SolverSteel(model, differentiable=True, differentiable_options=options)
     newton.solvers.SolverSteel(model, differentiable=True)
+
+
+def test_rejects_total_drive_saturation(test, device):
+    """drive_effort_saturation="total" changes the augmented drive terms in a way the adjoints do not see.
+
+    Without the refusal the effort-limit gradient of a saturated chain differs from central differences by up to
+    60 percent, and the mirrored forward leaves the default step by more than 1e-3.
+    """
+    model = _build_chain(device, drives=True)
+    model.joint_effort_limit.fill_(0.5)
+    for options in (steel.DifferentiableOptions(), _MIRRORED):
+        with kernel_overrides({"drive_effort_saturation": "total"}):
+            with test.assertRaisesRegex(ValueError, 'drive_effort_saturation="explicit"'):
+                newton.solvers.SolverSteel(model, differentiable=True, differentiable_options=options)
+    # The override has no effect on drive rows, which bound the complete force inside the solve.
+    with kernel_overrides({"drive_effort_saturation": "total"}):
+        newton.solvers.SolverSteel(model, differentiable=True, differentiable_options=_MIRRORED, drive_mode="rows")
+    newton.solvers.SolverSteel(model, differentiable=True)
+
+
+def test_rejects_patch_jacobi_without_its_sweeps(test, device):
+    """contact_patch_jacobi needs the production forward with the implicit or barrier adjoint.
+
+    The mirrored forward and the unrolled replay sweep without the patch step: on a spinning, bouncing box the mirrored
+    states followed the default step without the option (2.5e-6) and left the default step with it (1.1e-4 after
+    8 steps), and at 8 iterations the replay's gradient stayed that of the plain sweeps (0.036 against FD 0.130).
+    """
+
+    def build(requires_grad):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+        cfg = newton.ModelBuilder.ShapeConfig(mu=0.5, restitution=0.5, density=1000.0)
+        body = builder.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.06), wp.quat_identity()))
+        builder.add_shape_box(body, hx=0.08, hy=0.05, hz=0.05, cfg=cfg)
+        builder.add_articulation([builder.add_joint_free(parent=-1, child=body)])
+        builder.add_ground_plane(cfg=cfg)
+        return builder.finalize(device=device, requires_grad=requires_grad)
+
+    for options in (
+        _MIRRORED,
+        steel.DifferentiableOptions(forward="mirrored"),
+        steel.DifferentiableOptions(forward="production", pgs_adjoint="unrolled"),
+    ):
+        with test.subTest(forward=options.forward, pgs_adjoint=options.pgs_adjoint):
+            with test.assertRaisesRegex(ValueError, "contact_patch_jacobi=False"):
+                SolverSteel(build(True), differentiable=True, differentiable_options=options, contact_patch_jacobi=True)
+
+    def rollout(model, solver):
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=64)
+        state_in = model.state(requires_grad=model.requires_grad)
+        state_out = model.state(requires_grad=model.requires_grad)
+        state_in.joint_qd.assign(np.array([-0.4, 0.3, -0.6, 0.0, 0.0, 4.0], dtype=np.float32))
+        newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
+        for _ in range(8):
+            contacts = pipeline.contacts()
+            pipeline.collide(state_in, contacts)
+            solver.step(state_in, state_out, model.control(), contacts, _DT)
+            state_in, state_out = state_out, state_in
+        return state_in.joint_qd.numpy()
+
+    reference_model = build(False)
+    reference = rollout(reference_model, SolverSteel(reference_model, iterations=48, contact_patch_jacobi=True))
+    # The barrier adjoint gives no friction-coefficient gradient; this forward check says so instead of warning.
+    for options in (
+        steel.DifferentiableOptions(),
+        steel.DifferentiableOptions(pgs_adjoint="barrier", friction_gradients=False),
+    ):
+        with test.subTest(pgs_adjoint=options.pgs_adjoint):
+            model = build(True)
+            solver = SolverSteel(
+                model, iterations=48, contact_patch_jacobi=True, differentiable=True, differentiable_options=options
+            )
+            np.testing.assert_array_equal(rollout(model, solver), reference)
+
+
+def test_collide_inside_tape_matches_collide_outside(test, device):
+    """CollisionPipeline.collide on the tape records none of its rigid work, contact matching included.
+
+    The matching kernels were recorded; one of them takes a struct with an unset array, and ``tape.backward``
+    raised ``AttributeError: 'NoneType' object has no attribute 'grad'``.
+    """
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.5, restitution=0.0, density=100.0)
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    builder.add_ground_plane(cfg=cfg)
+    body = builder.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.0995), wp.quat_identity()))
+    builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1, cfg=cfg)
+    builder.add_articulation([builder.add_joint_free(parent=-1, child=body)])
+    model = builder.finalize(device=device, requires_grad=True)
+    qd0 = np.array([0.3, -0.2, 0.0, 0.0, 0.0, 1.5], dtype=np.float32)
+
+    def gradient(pipeline_options, inside):
+        # The comparison is bitwise: the default (not RUN_TO_RUN) solver's CUDA atomics can change the last bits.
+        solver = SolverSteel(
+            model, differentiable=True, friction_anchor_beta=0.0, deterministic=wp.DeterministicMode.RUN_TO_RUN
+        )
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, **pipeline_options)
+        states = [model.state(requires_grad=True) for _ in range(4)]
+        states[0].joint_qd.assign(qd0)
+        newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+        control = model.control()
+        tape = wp.Tape()
+        for k in range(3):
+            contacts = pipeline.contacts()
+            if not inside:
+                pipeline.collide(states[k], contacts)
+            with tape:
+                if inside:
+                    pipeline.collide(states[k], contacts)
+                solver.step(states[k], states[k + 1], control, contacts, _DT)
+        tape.backward(grads={states[-1].joint_qd: wp.ones_like(states[-1].joint_qd)})
+        return states[0].joint_qd.grad.numpy()
+
+    for options in (
+        {"contact_matching": "latest"},
+        {"contact_matching": "latest", "contact_matching_sort": "keys"},
+        {"contact_matching": "latest", "contact_report": True},
+        {"contact_matching": "latest", "deterministic": wp.DeterministicMode.RUN_TO_RUN},
+    ):
+        with test.subTest(**{key: str(value) for key, value in options.items()}):
+            outside = gradient(options, inside=False)
+            test.assertGreater(float(np.abs(outside).max()), 0.0)
+            np.testing.assert_array_equal(gradient(options, inside=True), outside)
+
+
+def test_sleeping_option_warns(test, device):
+    """enable_sleeping=True with differentiable=True warns that every island stays awake.
+
+    It was accepted with no message: on a resting box chain the default step put the chain to sleep (z 0.09934)
+    while the differentiable step kept it awake (z 0.10000), 6.6e-4 m apart after 120 steps.
+    """
+    options = {**_CONTACT_OPTIONS, "enable_sleeping": True, "sleep_quiet_time": 0.05}
+    with test.assertWarnsRegex(newton.NewtonWarning, "keeps every island awake"):
+        solver = SolverSteel(_build_box_chain_on_plane(device), differentiable=True, **options)
+    test.assertIsNone(solver._sleeping)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", newton.NewtonWarning)
+        test.assertIsNotNone(SolverSteel(_build_box_chain_on_plane(device, requires_grad=False), **options)._sleeping)
+        SolverSteel(_build_box_chain_on_plane(device), differentiable=True, **_CONTACT_OPTIONS)
+
+
+def test_contact_torsion_refusal_names_the_cause(test, device):
+    """On CPU, contact torsion's refusal names the device, also with differentiable=True.
+
+    The message was "requires a non-differentiable CUDA model unless differentiable=True", also for a CPU solver
+    constructed with differentiable=True.
+    """
+    if wp.get_device(device).is_cuda:
+        SolverSteel(_build_torsion_scene(device, "sphere"), differentiable=True, **_TORSION_OPTIONS)
+        return
+    for requires_grad, differentiable in ((True, True), (False, False)):
+        with test.subTest(requires_grad=requires_grad, differentiable=differentiable):
+            with test.assertRaises(ValueError) as raised:
+                SolverSteel(
+                    _build_torsion_scene(device, "sphere", requires_grad=requires_grad),
+                    differentiable=differentiable,
+                    **_TORSION_OPTIONS,
+                )
+            message = str(raised.exception)
+            test.assertRegex(message, "Contact torsion requires a CUDA device")
+            test.assertNotIn("unless differentiable=True", message)
 
 
 def test_forward_matches_default(test, device):
@@ -586,17 +754,14 @@ def test_gradient_matches_finite_difference(test, device):
         def loss_of(values, tape=None, solver=solver, model=model, wq=wq, wqd=wqd):
             final, initial, control = _rollout(model, solver, values, steps, tape=tape)
             loss = wp.zeros(1, dtype=float, device=device, requires_grad=True)
-            if tape is not None:
-                tape.__enter__()
-            wp.launch(
-                _weighted_loss,
-                dim=max(model.joint_coord_count, model.joint_dof_count),
-                inputs=[final.joint_q, wq, final.joint_qd, wqd],
-                outputs=[loss],
-                device=device,
-            )
-            if tape is not None:
-                tape.__exit__(None, None, None)
+            with tape if tape is not None else contextlib.nullcontext():
+                wp.launch(
+                    _weighted_loss,
+                    dim=max(model.joint_coord_count, model.joint_dof_count),
+                    inputs=[final.joint_q, wq, final.joint_qd, wqd],
+                    outputs=[loss],
+                    device=device,
+                )
             return loss, initial, control
 
         tape = wp.Tape()
@@ -773,7 +938,15 @@ def test_model_parameter_gradients_match_finite_difference(test, device):
             return final, float(wq @ final.joint_q.numpy() + wqd @ final.joint_qd.numpy())
 
         tape = wp.Tape()
-        final, _ = loss_of(tape=tape)
+        # Drive rows build no row for a DOF whose gains are both zero, so its gain gradient stays zero; the
+        # directions are zero on those DOFs, and the solver says so at the first taped step.
+        zero_gain_rows = (
+            test.assertWarnsRegex(newton.NewtonWarning, r'joint_target_ke \(drive_mode="rows" builds no drive row')
+            if mode == "mirrored_drive_rows"
+            else contextlib.nullcontext()
+        )
+        with zero_gain_rows:
+            final, _ = loss_of(tape=tape)
         tape.backward(
             grads={
                 final.joint_q: wp.array(wq.astype(np.float32), dtype=float, device=device),
@@ -907,11 +1080,8 @@ def _contact_rollout(model, pipeline, inputs, steps, *, differentiable, use_cont
     for k in range(steps):
         pipeline.collide(states[k], contacts)
         counts.append(int(contacts.rigid_contact_count.numpy()[0]))
-        if tape is not None:
-            tape.__enter__()
-        solver.step(states[k], states[k + 1], control, contacts if use_contacts else None, _DT)
-        if tape is not None:
-            tape.__exit__(None, None, None)
+        with tape if tape is not None else contextlib.nullcontext():
+            solver.step(states[k], states[k + 1], control, contacts if use_contacts else None, _DT)
     return states, control, counts
 
 
@@ -982,17 +1152,14 @@ def test_contact_gradient_matches_finite_difference(test, device):
             model, pipeline, values, steps, differentiable=True, use_contacts=use_contacts, tape=tape
         )
         loss = wp.zeros(1, dtype=float, device=device, requires_grad=True)
-        if tape is not None:
-            tape.__enter__()
-        wp.launch(
-            _weighted_loss,
-            dim=max(model.joint_coord_count, model.joint_dof_count),
-            inputs=[states[-1].joint_q, wq, states[-1].joint_qd, wqd],
-            outputs=[loss],
-            device=device,
-        )
-        if tape is not None:
-            tape.__exit__(None, None, None)
+        with tape if tape is not None else contextlib.nullcontext():
+            wp.launch(
+                _weighted_loss,
+                dim=max(model.joint_coord_count, model.joint_dof_count),
+                inputs=[states[-1].joint_q, wq, states[-1].joint_qd, wqd],
+                outputs=[loss],
+                device=device,
+            )
         return loss, states, control, counts
 
     gradients = {}
@@ -1099,23 +1266,17 @@ def test_friction_gradient_matches_finite_difference(test, device):
         contacts = pipeline.contacts()
         for k in range(steps):
             pipeline.collide(states[k], contacts)
-            if tape is not None:
-                tape.__enter__()
-            solver.step(states[k], states[k + 1], control, contacts, _DT)
-            if tape is not None:
-                tape.__exit__(None, None, None)
+            with tape if tape is not None else contextlib.nullcontext():
+                solver.step(states[k], states[k + 1], control, contacts, _DT)
         loss = wp.zeros(1, dtype=float, device=device, requires_grad=True)
-        if tape is not None:
-            tape.__enter__()
-        wp.launch(
-            _weighted_loss,
-            dim=3,
-            inputs=[states[-1].joint_q, wq, states[-1].joint_qd, wqd],
-            outputs=[loss],
-            device=device,
-        )
-        if tape is not None:
-            tape.__exit__(None, None, None)
+        with tape if tape is not None else contextlib.nullcontext():
+            wp.launch(
+                _weighted_loss,
+                dim=3,
+                inputs=[states[-1].joint_q, wq, states[-1].joint_qd, wqd],
+                outputs=[loss],
+                device=device,
+            )
         return loss, states, control
 
     # Coulomb budget mu * m_sphere * g is about 22 N: 2 N sticks, 60 N slides.
@@ -1156,6 +1317,112 @@ def test_friction_gradient_matches_finite_difference(test, device):
                 test.assertAlmostEqual(float(gradient @ direction), fd, delta=2.0e-3 * max(1.0, abs(fd)))
 
 
+def test_substeps_gradient_matches_finite_difference(test, device):
+    """substeps=2: a taped step records both substeps. The production forward equals the default substep loop
+    bitwise, and the tape matches central differences of that loop in the stick and slide regimes."""
+    model = _build_slider_on_plane(device)
+    reference_model = _build_slider_on_plane(device, requires_grad=False)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=16)
+    steps = 3
+    eps = 1.0e-3
+    rng = np.random.default_rng(11)
+    wq = wp.array(rng.normal(size=3).astype(np.float32), device=device)
+    wqd = wp.array(rng.normal(size=3).astype(np.float32), device=device)
+    options = {**_CONTACT_OPTIONS, "contact_friction_gap_max": None, "iterations": 8, "substeps": 2}
+    forwards = {
+        "production": steel.DifferentiableOptions(forward="production", implicit_regularization=1.0e-6),
+        "mirrored": _MIRRORED,
+    }
+
+    def rollout(values, *, forward=None, tape=None):
+        stepped = model if forward else reference_model
+        if forward:
+            solver = SolverSteel(stepped, differentiable=True, differentiable_options=forwards[forward], **options)
+        else:
+            solver = SolverSteel(stepped, **options)
+        states = [stepped.state(requires_grad=forward is not None) for _ in range(steps + 1)]
+        states[0].joint_qd.assign(values["joint_qd"])
+        states[0].joint_q.assign(values["joint_q"])
+        newton.eval_fk(stepped, states[0].joint_q, states[0].joint_qd, states[0])
+        control = stepped.control()
+        control.joint_f.assign(values["joint_f"])
+        contacts = pipeline.contacts()
+        for k in range(steps):
+            pipeline.collide(states[k], contacts)
+            with tape if tape is not None else contextlib.nullcontext():
+                solver.step(states[k], states[k + 1], control, contacts, _DT)
+        loss = wp.zeros(1, dtype=float, device=device, requires_grad=True)
+        with tape if tape is not None else contextlib.nullcontext():
+            wp.launch(
+                _weighted_loss,
+                dim=3,
+                inputs=[states[-1].joint_q, wq, states[-1].joint_qd, wqd],
+                outputs=[loss],
+                device=device,
+            )
+        return loss, states, control
+
+    for regime, push in (("stick", 2.0), ("slide", 60.0)):
+        inputs = {
+            "joint_q": np.zeros(3, np.float32),
+            "joint_qd": np.array([0.02, -0.01, 0.0], np.float32),
+            "joint_f": np.array([push, 0.4 * push, 0.0], np.float32),
+        }
+        _, reference, _ = rollout(inputs)
+        directions = {}
+        fds = {}
+        for key in ("joint_q", "joint_qd", "joint_f"):
+            direction = rng.normal(size=3).astype(np.float32)
+            direction /= np.linalg.norm(direction)
+            plus = rollout(dict(inputs, **{key: inputs[key] + eps * direction}))[0]
+            minus = rollout(dict(inputs, **{key: inputs[key] - eps * direction}))[0]
+            directions[key] = direction
+            fds[key] = (plus.numpy()[0] - minus.numpy()[0]) / (2.0 * eps)
+        for forward in forwards:
+            tape = wp.Tape()
+            loss, states, control = rollout(inputs, forward=forward, tape=tape)
+            tape.backward(loss)
+            with test.subTest(regime=regime, forward=forward, check="forward"):
+                if forward == "production":
+                    np.testing.assert_array_equal(states[-1].joint_q.numpy(), reference[-1].joint_q.numpy())
+                    np.testing.assert_array_equal(states[-1].joint_qd.numpy(), reference[-1].joint_qd.numpy())
+                else:
+                    np.testing.assert_allclose(states[-1].joint_qd.numpy(), reference[-1].joint_qd.numpy(), atol=1.0e-6)
+            gradients = {
+                "joint_q": states[0].joint_q.grad.numpy(),
+                "joint_qd": states[0].joint_qd.grad.numpy(),
+                "joint_f": control.joint_f.grad.numpy(),
+            }
+            for key, gradient in gradients.items():
+                fd = fds[key]
+                # Float32 rounding of the loss gives about 1e-4 of noise in each difference quotient; the bound
+                # stays below the smallest nonzero difference quotient (about 2e-3), so a dropped substep fails.
+                with test.subTest(regime=regime, forward=forward, input=key):
+                    test.assertAlmostEqual(float(gradient @ directions[key]), fd, delta=5.0e-4 + 2.0e-3 * abs(fd))
+
+
+def test_substeps_shared_contact_batch_requires_untaped_steps(test, device):
+    """Propagation substeps that share one contact batch run untaped but raise on a taped step."""
+    model = _build_slider_on_plane(device)
+    solver = SolverSteel(
+        model,
+        differentiable=True,
+        differentiable_options=steel.DifferentiableOptions(forward="production"),
+        substeps=2,
+        articulated_contact_response="propagation",
+        propagation_same_articulation_rows=True,
+        **{**_CONTACT_OPTIONS, "contact_friction_gap_max": None},
+    )
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=16)
+    contacts = pipeline.contacts()
+    state_in, state_out = model.state(requires_grad=True), model.state(requires_grad=True)
+    newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
+    pipeline.collide(state_in, contacts)
+    solver.step(state_in, state_out, model.control(), contacts, _DT)
+    with test.assertRaisesRegex(ValueError, "share one contact batch"), wp.Tape():
+        solver.step(state_in, state_out, model.control(), contacts, _DT)
+
+
 @wp.kernel
 def _body_height_loss(body_q: wp.array[wp.transform], target: wp.vec3, loss: wp.array[float]):
     delta = wp.transform_get_translation(body_q[0]) - target
@@ -1187,16 +1454,10 @@ def test_sphere_multistep_gradient_flow(test, device):
         for k in range(substeps):
             pipeline.collide(states[k], contacts)
             counts.append(int(contacts.rigid_contact_count.numpy()[0]))
-            if tape is not None:
-                tape.__enter__()
-            solver.step(states[k], states[k + 1], None, contacts, dt)
-            if tape is not None:
-                tape.__exit__(None, None, None)
-        if tape is not None:
-            tape.__enter__()
-        wp.launch(_body_height_loss, dim=1, inputs=[states[-1].body_q, target], outputs=[loss], device=device)
-        if tape is not None:
-            tape.__exit__(None, None, None)
+            with tape if tape is not None else contextlib.nullcontext():
+                solver.step(states[k], states[k + 1], None, contacts, dt)
+        with tape if tape is not None else contextlib.nullcontext():
+            wp.launch(_body_height_loss, dim=1, inputs=[states[-1].body_q, target], outputs=[loss], device=device)
         return loss, states, counts
 
     tape = wp.Tape()
@@ -1250,23 +1511,17 @@ def test_sphere_friction_matches_default_and_finite_difference(test, device):
         for k in range(steps):
             pipeline.collide(states[k], contacts)
             counts.append(int(contacts.rigid_contact_count.numpy()[0]))
-            if tape is not None:
-                tape.__enter__()
-            solver.step(states[k], states[k + 1], control, contacts, _DT)
-            if tape is not None:
-                tape.__exit__(None, None, None)
+            with tape if tape is not None else contextlib.nullcontext():
+                solver.step(states[k], states[k + 1], control, contacts, _DT)
         loss = wp.zeros(1, dtype=float, device=device, requires_grad=True)
-        if tape is not None:
-            tape.__enter__()
-        wp.launch(
-            _weighted_loss,
-            dim=7,
-            inputs=[states[-1].joint_q, wq, states[-1].joint_qd, wqd],
-            outputs=[loss],
-            device=device,
-        )
-        if tape is not None:
-            tape.__exit__(None, None, None)
+        with tape if tape is not None else contextlib.nullcontext():
+            wp.launch(
+                _weighted_loss,
+                dim=7,
+                inputs=[states[-1].joint_q, wq, states[-1].joint_qd, wqd],
+                outputs=[loss],
+                device=device,
+            )
         return loss, states, control, counts
 
     _, reference, _, reference_counts = rollout(inputs, differentiable=False)
@@ -1370,7 +1625,9 @@ def test_restitution_bounce_matches_default_and_finite_difference(test, device):
 
     def rollout(qd, *, differentiable, tape=None):
         stepped = model if differentiable else reference_model
-        solver = SolverSteel(stepped, differentiable=differentiable, **options)
+        # The loss reads state gradients only; restitution coefficients get no gradient here.
+        backward = {"differentiable_options": _MIRRORED_STATE_GRADIENTS} if differentiable else {}
+        solver = SolverSteel(stepped, differentiable=differentiable, **options, **backward)
         states = [stepped.state(requires_grad=True) for _ in range(steps + 1)]
         states[0].joint_qd.assign(qd)
         newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
@@ -1378,28 +1635,22 @@ def test_restitution_bounce_matches_default_and_finite_difference(test, device):
         fired = []
         for k in range(steps):
             pipeline.collide(states[k], contacts)
-            if tape is not None:
-                tape.__enter__()
-            solver.step(states[k], states[k + 1], None, contacts, dt)
-            if tape is not None:
-                tape.__exit__(None, None, None)
+            with tape if tape is not None else contextlib.nullcontext():
+                solver.step(states[k], states[k + 1], None, contacts, dt)
             if differentiable:
                 rows = states[k + 1]._steel_differentiable_buffers.contacts
                 count = int(rows.row_count.numpy()[0])
                 if not np.array_equal(rows.rhs.numpy()[0, :count], rows.rhs_restituted.numpy()[0, :count]):
                     fired.append(k)
         loss = wp.zeros(1, dtype=float, device=device, requires_grad=True)
-        if tape is not None:
-            tape.__enter__()
-        wp.launch(
-            _weighted_loss,
-            dim=7,
-            inputs=[states[-1].joint_q, wq, states[-1].joint_qd, wqd],
-            outputs=[loss],
-            device=device,
-        )
-        if tape is not None:
-            tape.__exit__(None, None, None)
+        with tape if tape is not None else contextlib.nullcontext():
+            wp.launch(
+                _weighted_loss,
+                dim=7,
+                inputs=[states[-1].joint_q, wq, states[-1].joint_qd, wqd],
+                outputs=[loss],
+                device=device,
+            )
         return loss, states, fired
 
     _, reference, _ = rollout(qd0, differentiable=False)
@@ -1486,11 +1737,9 @@ def _free_body_rollout(model, solver, q0, qd0, steps, dt, contacts=None, tape=No
     for k in range(steps):
         if contacts is None:
             pipeline.collide(states[k], frozen[k])
-        if tape is not None:
-            tape.__enter__()
-        solver.step(states[k], states[k + 1], None, frozen[k], dt)
-        if tape is not None:
-            tape.__exit__(None, None, None)
+        # ``with tape`` exits the tape even when the step raises, so a failing test leaves no active tape behind.
+        with tape if tape is not None else contextlib.nullcontext():
+            solver.step(states[k], states[k + 1], None, frozen[k], dt)
     return states, frozen
 
 
@@ -1543,8 +1792,13 @@ def test_frictional_impact_matches_default(test, device):
     test.assertGreater(abs(results[True][4]), 1.0)
     np.testing.assert_allclose(results[True], results[False], rtol=0.0, atol=1.0e-6)
     model = _build_free_shape(device, "sphere", restitution=0.5)
+    # The Jacobian is a state gradient: check no model-array gradients (restitution coefficients get none here).
     tape_jacobian, fd_jacobian = _velocity_jacobians(
-        model, {"friction_anchor_beta": 0.0}, [0.0, 0.0, 0.102, 0, 0, 0, 1], qd0, dt
+        model,
+        {"friction_anchor_beta": 0.0, "differentiable_options": _MIRRORED_STATE_GRADIENTS},
+        [0.0, 0.0, 0.102, 0, 0, 0, 1],
+        qd0,
+        dt,
     )
     np.testing.assert_allclose(tape_jacobian, fd_jacobian, rtol=0.0, atol=2.0e-3)
 
@@ -1599,6 +1853,63 @@ def test_contact_law_options(test, device):
             if clamp is not None:
                 # The 1 cm penetration recovers at the clamped speed.
                 test.assertAlmostEqual(float(results[True].joint_qd.numpy()[2]), clamp, delta=1.0e-3)
+
+
+def test_contact_hertz_bias_matches_default(test, device):
+    """contact_hertz=30: the differentiable contact bias uses the default step's frequency factor, not baumgarte.
+
+    A free box starts 8 mm deep with frozen contacts. The mirrored forward must equal the default step, and the tape
+    derivative of a velocity loss with respect to the start pose must match central differences of the default step.
+    """
+    dt = 1.0 / 120.0
+    q0 = np.array([0.0, 0.0, 0.092, 0.0, 0.0, 0.0, 1.0], np.float32)
+    qd0 = np.array([0.2, 0.0, -0.3, 0.0, 0.0, 0.0], np.float32)
+    weights = np.array([0.3, 0.2, 1.0, 0.1, -0.2, 0.05])
+    options = {"friction_anchor_beta": 0.0, "enable_restitution": False, "iterations": 16, "contact_hertz": 30.0}
+    model = _build_free_shape(device, "box", requires_grad=False)
+    solver = SolverSteel(model, **options)
+    _, contacts = _free_body_rollout(model, solver, q0, qd0, 1, dt)
+
+    def loss(q):
+        return float(_free_body_rollout(model, solver, q, qd0, 1, dt, contacts)[0][1].joint_qd.numpy() @ weights)
+
+    reference = _free_body_rollout(model, solver, q0, qd0, 1, dt, contacts)[0][1].joint_qd.numpy()
+    step = np.array([0.0, 0.0, 1.0e-3, 0.0, 0.0, 0.0, 0.0], np.float32)
+    fd = (loss(q0 + step) - loss(q0 - step)) / 2.0e-3
+    # The contact bias -beta phi / dt dominates: beta from contact_hertz is about twice baumgarte here.
+    test.assertLess(fd, -30.0)
+    # The derivative read is a state gradient: check no model-array gradients; the barrier adjoint gives no
+    # friction-coefficient gradient, so it says so instead of warning.
+    cases = (
+        ("mirrored", "unrolled", {"checked_parameters": ()}),
+        ("mirrored", "implicit", {"implicit_regularization": 1.0e-6, "checked_parameters": ()}),
+        ("mirrored", "barrier", {"checked_parameters": (), "friction_gradients": False}),
+        ("production", "implicit", {"implicit_regularization": 1.0e-6, "checked_parameters": ()}),
+    )
+    for forward, adjoint, extra in cases:
+        taped_model = _build_free_shape(device, "box")
+        taped = SolverSteel(
+            taped_model,
+            differentiable=True,
+            differentiable_options=steel.DifferentiableOptions(pgs_adjoint=adjoint, forward=forward, **extra),
+            **options,
+        )
+        tape = wp.Tape()
+        states, _ = _free_body_rollout(taped_model, taped, q0, qd0, 1, dt, contacts, tape)
+        tape.backward(grads={states[1].joint_qd: wp.array(weights.astype(np.float32), dtype=float, device=device)})
+        derivative = float(states[0].joint_q.grad.numpy()[2])
+        with test.subTest(forward=forward, adjoint=adjoint):
+            np.testing.assert_allclose(states[1].joint_qd.numpy(), reference, rtol=0.0, atol=1.0e-5)
+            # Float32 central differences of a loss near 1 with a 1 mm step carry about 1e-4 relative noise;
+            # the baumgarte bias was 55 % off.
+            test.assertAlmostEqual(derivative, fd, delta=1.0e-3 * abs(fd))
+    # Joint-limit rows keep baumgarte under contact_hertz, as the default step does.
+    limit_options = {"iterations": 12, "enable_joint_limits": True, "contact_hertz": 30.0}
+    model = _build_limited_chain(device, requires_grad=False)
+    reference = _limited_rollout(model, SolverSteel(model, **limit_options), _LIMIT_FORCE, 40)[0][-1]
+    model = _build_limited_chain(device)
+    result = _limited_rollout(model, SolverSteel(model, differentiable=True, **limit_options), _LIMIT_FORCE, 40)[0][-1]
+    np.testing.assert_allclose(result.joint_q.numpy(), reference.joint_q.numpy(), rtol=0.0, atol=1.0e-5)
 
 
 def test_isotropic_friction_orientation_gradient(test, device):
@@ -2119,23 +2430,17 @@ def test_contact_torsion_gradient_matches_finite_difference(test, device):
                 contacts = pipeline.contacts()
                 pipeline.collide(states[k], contacts)
                 counts.append(int(contacts.rigid_contact_count.numpy()[0]))
-                if tape is not None:
-                    tape.__enter__()
-                solver.step(states[k], states[k + 1], None, contacts, _DT)
-                if tape is not None:
-                    tape.__exit__(None, None, None)
+                with tape if tape is not None else contextlib.nullcontext():
+                    solver.step(states[k], states[k + 1], None, contacts, _DT)
             loss = wp.zeros(1, dtype=float, device=device, requires_grad=True)
-            if tape is not None:
-                tape.__enter__()
-            wp.launch(
-                _weighted_loss,
-                dim=max(model.joint_coord_count, model.joint_dof_count),
-                inputs=[states[-1].joint_q, wq, states[-1].joint_qd, wqd],
-                outputs=[loss],
-                device=device,
-            )
-            if tape is not None:
-                tape.__exit__(None, None, None)
+            with tape if tape is not None else contextlib.nullcontext():
+                wp.launch(
+                    _weighted_loss,
+                    dim=max(model.joint_coord_count, model.joint_dof_count),
+                    inputs=[states[-1].joint_q, wq, states[-1].joint_qd, wqd],
+                    outputs=[loss],
+                    device=device,
+                )
             return float(loss.numpy()[0]), states, counts
 
         tape = wp.Tape()
@@ -2294,23 +2599,17 @@ def _check_arm_on_box_gradient(test, device, options):
             contacts = pipeline.contacts()
             pipeline.collide(states[k], contacts)
             counts.append(int(contacts.rigid_contact_count.numpy()[0]))
-            if tape is not None:
-                tape.__enter__()
-            solver.step(states[k], states[k + 1], control, contacts, _DT)
-            if tape is not None:
-                tape.__exit__(None, None, None)
+            with tape if tape is not None else contextlib.nullcontext():
+                solver.step(states[k], states[k + 1], control, contacts, _DT)
         loss = wp.zeros(1, dtype=float, device=device, requires_grad=True)
-        if tape is not None:
-            tape.__enter__()
-        wp.launch(
-            _weighted_loss,
-            dim=max(model.joint_coord_count, model.joint_dof_count),
-            inputs=[states[-1].joint_q, wq, states[-1].joint_qd, wqd],
-            outputs=[loss],
-            device=device,
-        )
-        if tape is not None:
-            tape.__exit__(None, None, None)
+        with tape if tape is not None else contextlib.nullcontext():
+            wp.launch(
+                _weighted_loss,
+                dim=max(model.joint_coord_count, model.joint_dof_count),
+                inputs=[states[-1].joint_q, wq, states[-1].joint_qd, wqd],
+                outputs=[loss],
+                device=device,
+            )
         return loss, control, counts
 
     tape = wp.Tape()
@@ -2421,12 +2720,9 @@ def _limited_rollout(model, solver, joint_f, steps, joint_qd=None, tape=None):
     newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
     control = model.control()
     control.joint_f.assign(joint_f)
-    if tape is not None:
-        tape.__enter__()
-    for k in range(steps):
-        solver.step(states[k], states[k + 1], control, None, _DT)
-    if tape is not None:
-        tape.__exit__(None, None, None)
+    with tape if tape is not None else contextlib.nullcontext():
+        for k in range(steps):
+            solver.step(states[k], states[k + 1], control, None, _DT)
     return states, control
 
 
@@ -2580,7 +2876,11 @@ def test_sleeping_option_keeps_islands_awake(test, device):
     reference, _ = _contact_scene_rollout(
         _build_arm_on_box_stack(device, requires_grad=False), options, inputs, 20, differentiable=False
     )
-    result, solver = _contact_scene_rollout(_build_arm_on_box_stack(device), options, inputs, 20, differentiable=True)
+    # The option is accepted and the solver says that it has no effect.
+    with test.assertWarnsRegex(newton.NewtonWarning, "differentiable=True keeps every island awake"):
+        result, solver = _contact_scene_rollout(
+            _build_arm_on_box_stack(device), options, inputs, 20, differentiable=True
+        )
     test.assertIsNone(solver._sleeping)
     np.testing.assert_allclose(result.joint_qd.numpy(), reference.joint_qd.numpy(), rtol=1.0e-5, atol=2.0e-5)
 
@@ -2693,11 +2993,8 @@ def test_friction_patches_gradient_matches_finite_difference(test, device):
                 contacts = pipeline.contacts()
                 pipeline.collide(states[k], contacts)
                 live = k >= settle
-                if tape is not None and live:
-                    tape.__enter__()
-                solver.step(states[k], states[k + 1], control if live else settling, contacts, _DT)
-                if tape is not None and live:
-                    tape.__exit__(None, None, None)
+                with tape if (tape is not None and live) else contextlib.nullcontext():
+                    solver.step(states[k], states[k + 1], control if live else settling, contacts, _DT)
                 if live:
                     rows.append(int(states[k + 1]._steel_differentiable_buffers.contacts.row_count.numpy()[0]))
             carried = int(np.count_nonzero(solver._friction_patches.current.source.numpy() >= 0))
@@ -2819,6 +3116,16 @@ def _patch_box_loss(model, options, force, weights, *, settle=20, steps=4, tape=
 
     A fresh solver repeats the same settling steps, so every evaluation starts from the same patch history.
     """
+    backward = options.get("differentiable_options")
+    if backward is not None and options.get("friction_patch_limit_surface") == "ellipsoid":
+        # These tests read force and state gradients only. The ellipsoid gives no friction-coefficient gradient, so
+        # say so instead of warning, and check no model-array gradients, unless a test sets these itself.
+        backward = dataclasses.replace(
+            backward,
+            friction_gradients=False if backward.friction_gradients is None else backward.friction_gradients,
+            checked_parameters=() if backward.checked_parameters is None else backward.checked_parameters,
+        )
+        options = {**options, "differentiable_options": backward}
     solver = newton.solvers.SolverSteel(model, **options)
     pipeline = newton.CollisionPipeline(model, rigid_contact_max=64 * model.body_count, deterministic=deterministic)
     states = [model.state(requires_grad=True) for _ in range(settle + steps + 1)]
@@ -2856,7 +3163,10 @@ def test_friction_patch_ellipsoid_matches_default(test, device):
             40,
             differentiable=False,
         )
-        mirrored = steel.DifferentiableOptions(pgs_adjoint=adjoint, forward="mirrored")
+        # The ellipsoid gives no friction-coefficient gradient and this forward check reads no gradients: say so.
+        mirrored = steel.DifferentiableOptions(
+            pgs_adjoint=adjoint, forward="mirrored", friction_gradients=False, checked_parameters=()
+        )
         result, _ = _contact_scene_rollout(
             _build_arm_on_box_stack(device, stack=False),
             {**options, "differentiable_options": mirrored},
@@ -3008,7 +3318,13 @@ def test_friction_patch_ellipsoid_forward_residual(test, device):
     force = np.array([32.0, 8.0, 0.0, 0.0, 0.0, 2.4], np.float32)
     weights = (np.zeros(model.joint_coord_count), np.zeros(model.joint_dof_count))
     for policy in ("flag", "refine"):
-        differentiable_options = steel.DifferentiableOptions(world_diagnostics=True, forward_residual_policy=policy)
+        # The ellipsoid gives no friction-coefficient gradient and this residual check reads none: say so.
+        differentiable_options = steel.DifferentiableOptions(
+            world_diagnostics=True,
+            forward_residual_policy=policy,
+            friction_gradients=False,
+            checked_parameters=(),
+        )
         options = {
             **_ELLIPSOID_OPTIONS,
             "iterations": 64,
@@ -3337,7 +3653,10 @@ def _check_production_profile_gradient(test, device, profile):
     base = np.array([0.1, 0.03, 0.03], np.float32)
 
     def loss_of(target, tape=None):
-        solver = _production_solver(model, profile, differentiable=True)
+        # The test reads target (control) gradients only: check no model-array gradients.
+        solver = _production_solver(
+            model, {**profile, "differentiable_options": _MIRRORED_STATE_GRADIENTS}, differentiable=True
+        )
         pipeline = _production_pipeline(model)
         states = [model.state(requires_grad=True) for _ in range(settle + steps + 1)]
         newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
@@ -3351,11 +3670,8 @@ def _check_production_profile_gradient(test, device, profile):
             contacts = pipeline.contacts()
             pipeline.collide(states[k], contacts)
             live = k >= settle
-            if tape is not None and live:
-                tape.__enter__()
-            solver.step(states[k], states[k + 1], control if live else settling, contacts, 1.0 / 240.0)
-            if tape is not None and live:
-                tape.__exit__(None, None, None)
+            with tape if (tape is not None and live) else contextlib.nullcontext():
+                solver.step(states[k], states[k + 1], control if live else settling, contacts, 1.0 / 240.0)
             if live:
                 rows.append(int(states[k + 1]._steel_differentiable_buffers.contacts.row_count.numpy()[0]))
         final = states[-1]
@@ -3417,7 +3733,14 @@ def test_drive_rows_gradient_matches_finite_difference(test, device):
     steps, eps = 3, 1.0e-2
     for effort_limit in (None, 10.0):
         model = _build_effort_limited_chain(device, effort_limit)
-        solver = SolverSteel(model, differentiable=True, iterations=12, drive_mode="rows")
+        # Input gradients only: zero-gain DOFs get no drive row (so no gain gradient), and the test reads none.
+        solver = SolverSteel(
+            model,
+            differentiable=True,
+            iterations=12,
+            drive_mode="rows",
+            differentiable_options=_MIRRORED_STATE_GRADIENTS,
+        )
         inputs = _random_inputs(model, seed=1)
         rng = np.random.default_rng(2)
         wq = rng.normal(size=model.joint_coord_count)
@@ -3543,11 +3866,8 @@ def test_rigid_velocity_limits_gradient_matches_finite_difference(test, device):
         for k in range(4):
             contacts = pipeline.contacts()
             pipeline.collide(states[k], contacts)
-            if tape is not None:
-                tape.__enter__()
-            solver.step(states[k], states[k + 1], None, contacts, _DT)
-            if tape is not None:
-                tape.__exit__(None, None, None)
+            with tape if tape is not None else contextlib.nullcontext():
+                solver.step(states[k], states[k + 1], None, contacts, _DT)
         return float(weights @ states[-1].joint_qd.numpy()), states
 
     tape = wp.Tape()
@@ -3905,6 +4225,11 @@ for _device in get_test_devices():
         test_rejects_unsupported_configs,
         test_rejects_free_body_rolling_with_articulations,
         test_rejects_response_provider,
+        test_rejects_total_drive_saturation,
+        test_rejects_patch_jacobi_without_its_sweeps,
+        test_collide_inside_tape_matches_collide_outside,
+        test_sleeping_option_warns,
+        test_contact_torsion_refusal_names_the_cause,
         test_forward_matches_default,
         test_gradient_matches_finite_difference,
         test_gradient_matches_analytic_pendulum,
@@ -3917,6 +4242,8 @@ for _device in get_test_devices():
         test_non_root_free_joint_matches_default,
         test_contact_gradient_matches_finite_difference,
         test_friction_gradient_matches_finite_difference,
+        test_substeps_gradient_matches_finite_difference,
+        test_substeps_shared_contact_batch_requires_untaped_steps,
         test_gradient_view_keeps_pool_alive,
         test_sphere_multistep_gradient_flow,
         test_sphere_friction_matches_default_and_finite_difference,
@@ -3926,6 +4253,7 @@ for _device in get_test_devices():
         test_sliding_box_velocity_jacobian,
         test_frictional_impact_matches_default,
         test_contact_law_options,
+        test_contact_hertz_bias_matches_default,
         test_frictionless_mode_matches_default,
         test_isotropic_friction_orientation_gradient,
         test_friction_pair_off_diagonal_gradient,

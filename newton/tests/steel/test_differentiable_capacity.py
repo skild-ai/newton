@@ -164,7 +164,14 @@ class _TapedContactStep:
         self.solver = SolverSteel(
             model,
             differentiable=True,
-            differentiable_options=steel.DifferentiableOptions(forward="mirrored", pgs_adjoint=adjoint),
+            # State and force gradients only: check no model-array gradients; the barrier gives no
+            # friction-coefficient gradient, so it says so instead of warning.
+            differentiable_options=steel.DifferentiableOptions(
+                forward="mirrored",
+                pgs_adjoint=adjoint,
+                checked_parameters=(),
+                friction_gradients=False if adjoint == "barrier" else None,
+            ),
             friction_anchor_beta=0.0,
             iterations=16,
             articulation_constraint_max=64,

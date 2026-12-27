@@ -3,6 +3,7 @@
 
 """Friction-coefficient gradients of the differentiable Steel step (``DifferentiableOptions.friction_gradients``)."""
 
+import contextlib
 import unittest
 import warnings
 
@@ -58,6 +59,10 @@ def _slider_loss(q: wp.array[float], qd: wp.array[float], loss: wp.array[float])
     loss[0] = q[0] + 0.3 * qd[0] - 0.2 * qd[1]
 
 
+# Turning friction gradients off while shape_material_mu requires grad is reported at the first taped step.
+_MU_UNCHECKED = r"requires_grad: shape_material_mu \(friction_gradients=False\)"
+
+
 def _slider_rollout(device, mu, adjoint, push, *, combine="average", friction_gradients=True, tape=None, steps=6):
     model = _build_slider(device)
     model.shape_material_mu.assign(np.asarray(mu, dtype=np.float32))
@@ -83,17 +88,11 @@ def _slider_rollout(device, mu, adjoint, push, *, combine="average", friction_gr
     contacts = pipeline.contacts()
     for k in range(steps):
         pipeline.collide(states[k], contacts)
-        if tape is not None:
-            tape.__enter__()
-        solver.step(states[k], states[k + 1], control, contacts, _DT)
-        if tape is not None:
-            tape.__exit__(None, None, None)
+        with tape if tape is not None else contextlib.nullcontext():
+            solver.step(states[k], states[k + 1], control, contacts, _DT)
     loss = wp.zeros(1, dtype=float, device=device, requires_grad=True)
-    if tape is not None:
-        tape.__enter__()
-    wp.launch(_slider_loss, 1, inputs=[states[-1].joint_q, states[-1].joint_qd], outputs=[loss], device=device)
-    if tape is not None:
-        tape.__exit__(None, None, None)
+    with tape if tape is not None else contextlib.nullcontext():
+        wp.launch(_slider_loss, 1, inputs=[states[-1].joint_q, states[-1].joint_qd], outputs=[loss], device=device)
     return loss, model
 
 
@@ -124,9 +123,93 @@ def test_friction_coefficient_gradient_matches_finite_difference(test, device):
                     if regime == "slide":
                         test.assertGreater(np.abs(gradient).max(), 0.04)
     tape = wp.Tape()
-    loss, model = _slider_rollout(device, mu, "implicit", [60.0, 20.0, 0.0], friction_gradients=False, tape=tape)
+    with test.assertWarnsRegex(newton.NewtonWarning, _MU_UNCHECKED):
+        loss, model = _slider_rollout(device, mu, "implicit", [60.0, 20.0, 0.0], friction_gradients=False, tape=tape)
     tape.backward(loss)
     np.testing.assert_array_equal(model.shape_material_mu.grad.numpy(), np.zeros(2, np.float32))
+
+
+def test_default_options_differentiate_friction_coefficient(test, device):
+    """Default options give the friction-coefficient gradient wherever it is supported; it matches central differences.
+
+    The default leaves the forward and every other gradient bitwise as with ``friction_gradients=False``.
+    """
+    mu = [0.5, 0.7]
+    eps = 1.0e-3
+    push = [60.0, 20.0, 0.0]
+    for adjoint in ("unrolled", "truncated", "implicit"):
+        results = {}
+        for setting in (None, False, True):
+            tape = wp.Tape()
+            warns = test.assertWarnsRegex(newton.NewtonWarning, _MU_UNCHECKED) if setting is False else None
+            with warns or contextlib.nullcontext():
+                loss, model = _slider_rollout(device, mu, adjoint, push, friction_gradients=setting, tape=tape)
+            tape.backward(loss)
+            results[setting] = (
+                loss.numpy().copy(),
+                model.shape_material_mu.grad.numpy().copy(),
+                model.body_mass.grad.numpy().copy(),
+            )
+        fd = np.zeros(2)
+        for shape in range(2):
+            values = []
+            for sign in (1.0, -1.0):
+                shifted = list(mu)
+                shifted[shape] += sign * eps
+                values.append(_slider_rollout(device, shifted, adjoint, push, friction_gradients=None)[0].numpy()[0])
+            fd[shape] = (values[0] - values[1]) / (2.0 * eps)
+        with test.subTest(adjoint=adjoint):
+            default_loss, default_mu, default_mass = results[None]
+            np.testing.assert_allclose(default_mu, fd, rtol=0.0, atol=2.0e-5 + 1.0e-3 * np.abs(fd).max())
+            test.assertGreater(np.abs(default_mu).max(), 0.04)
+            np.testing.assert_array_equal(default_mu, results[True][1])
+            np.testing.assert_array_equal(results[False][1], np.zeros(2, np.float32))
+            np.testing.assert_array_equal(default_loss, results[False][0])
+            np.testing.assert_array_equal(default_mass, results[False][2])
+            test.assertGreater(np.abs(default_mass).max(), 0.0)
+
+
+def test_default_friction_gradients_warns_where_unsupported(test, device):
+    """Where friction coefficients are not differentiated, default options warn once that their gradient stays zero.
+
+    ``friction_gradients=False`` silences the warning, and supported configurations do not warn.
+    """
+    message = r"shape_material_mu\.grad stays zero"
+
+    def make(model, solver_options=None, **options):
+        return SolverSteel(
+            model,
+            differentiable=True,
+            differentiable_options=steel.DifferentiableOptions(**options),
+            **(solver_options or {}),
+        )
+
+    with test.assertWarnsRegex(newton.NewtonWarning, message):
+        solver = make(_build_slider(device), pgs_adjoint="barrier")
+    test.assertFalse(solver._differentiable_step.friction_gradients)
+    ellipsoid = {"friction_patch_limit_surface": "ellipsoid", "friction_anchor_beta": 0.2}
+    with test.assertWarnsRegex(newton.NewtonWarning, message):
+        solver = make(_build_boxes(device, 2), ellipsoid, pgs_adjoint="implicit")
+    test.assertFalse(solver._differentiable_step.friction_gradients)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*shape_material_mu", category=newton.NewtonWarning)
+        make(_build_slider(device), pgs_adjoint="barrier", friction_gradients=False)
+        make(_build_boxes(device, 2), ellipsoid, pgs_adjoint="implicit", friction_gradients=False)
+        for adjoint in ("unrolled", "truncated", "implicit"):
+            solver = make(_build_slider(device), pgs_adjoint=adjoint)
+            test.assertTrue(solver._differentiable_step.friction_gradients)
+        # No shapes, or no gradient requested on the coefficients: nothing to differentiate, no warning.
+        shapeless = newton.ModelBuilder()
+        link = shapeless.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01))
+        shapeless.add_articulation([shapeless.add_joint_revolute(-1, link, axis=(0.0, 1.0, 0.0))])
+        for adjoint in ("implicit", "barrier"):
+            solver = make(shapeless.finalize(device=device, requires_grad=True), pgs_adjoint=adjoint)
+            test.assertFalse(solver._differentiable_step.friction_gradients)
+        model = _build_slider(device)
+        model.shape_material_mu.requires_grad = False
+        solver = make(model, pgs_adjoint="barrier")
+        test.assertFalse(solver._differentiable_step.friction_gradients)
+    test.assertIsNone(steel.DifferentiableOptions().friction_gradients)
 
 
 def _box_losses(device, mu, adjoint, *, tape=False):
@@ -168,11 +251,8 @@ def _box_losses(device, mu, adjoint, *, tape=False):
         contacts = pipeline.contacts()
         pipeline.collide(states[k], contacts)
         live = k >= settle
-        if tape and live:
-            recording.__enter__()
-        solver.step(states[k], states[k + 1], control if live else settling, contacts, _DT)
-        if tape and live:
-            recording.__exit__(None, None, None)
+        with recording if (tape and live) else contextlib.nullcontext():
+            solver.step(states[k], states[k + 1], control if live else settling, contacts, _DT)
     final = states[-1]
     rng = np.random.default_rng(42)
     weights_q = np.tile(rng.normal(size=7), worlds)
@@ -210,6 +290,212 @@ def test_patch_friction_coefficient_gradient_matches_finite_difference(test, dev
             expected = fd if group is boxes else fd.sum()
             with test.subTest(adjoint=adjoint, group="boxes" if group is boxes else "ground"):
                 np.testing.assert_allclose(tape_value, expected, rtol=1.0e-2, atol=2.0e-4)
+
+
+def _build_patch_box(device, mu, requires_grad=True):
+    """One free box resting 0.5 mm deep on a plane: four corner contacts, one two-anchor patch region."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    cfg = newton.ModelBuilder.ShapeConfig(mu=mu, restitution=0.0, density=1000.0)
+    box = builder.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.0495), wp.quat_identity()))
+    builder.add_shape_box(box, hx=0.08, hy=0.05, hz=0.05, cfg=cfg)
+    builder.add_articulation([builder.add_joint_free(parent=-1, child=box)])
+    builder.add_ground_plane(cfg=cfg)
+    return builder.finalize(device=device, requires_grad=requires_grad)
+
+
+def _patch_box_loss(device, case, adjoint, q0=None, qd0=None, tape=None):
+    """Loss of a kicked, pushed, spinning box after the case's steps; with ``tape``, also the initial-state adjoints."""
+    mu, steps, contact_options = case
+    model = _build_patch_box(device, mu)
+    extra = {
+        "implicit": {"implicit_regularization": 1.0e-6},
+        # The barrier adjoint does not differentiate friction coefficients; the test reads no coefficient gradient.
+        "barrier": {"barrier_energy": 1.0e-9, "parameter_check": "off"},
+    }.get(adjoint, {})
+    options = steel.DifferentiableOptions(pgs_adjoint=adjoint, **extra)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        solver = SolverSteel(
+            model,
+            differentiable=True,
+            differentiable_options=options,
+            iterations=64,
+            nesterov_momentum=False,
+            velocity_limit_mode="stateless",
+            enable_restitution=False,
+            **contact_options,
+        )
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64)
+    states = [model.state(requires_grad=True) for _ in range(steps + 1)]
+    states[0].joint_q.assign(model.joint_q.numpy() if q0 is None else q0)
+    states[0].joint_qd.assign(np.array([0.4, 0.15, 0.0, 0.0, 0.0, 2.0], np.float32) if qd0 is None else qd0)
+    newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+    control = model.control()
+    control.joint_f.assign(np.array([3.0, 1.0, 0.0, 0.0, 0.0, 0.05], np.float32))
+    for k in range(steps):
+        contacts = pipeline.contacts()
+        pipeline.collide(states[k], contacts)
+        with tape if tape is not None else contextlib.nullcontext():
+            solver.step(states[k], states[k + 1], control, contacts, _DT)
+    rng = np.random.default_rng(1)
+    weights_q = rng.normal(size=7).astype(np.float32)
+    weights_qd = (0.3 * rng.normal(size=6)).astype(np.float32)
+    final = states[-1]
+    loss = float(final.joint_q.numpy() @ weights_q + final.joint_qd.numpy() @ weights_qd)
+    if tape is None:
+        return loss
+    tape.backward(
+        grads={final.joint_q: wp.array(weights_q, device=device), final.joint_qd: wp.array(weights_qd, device=device)}
+    )
+    return states[0].joint_q.grad.numpy()[:3].astype(np.float64), states[0].joint_qd.grad.numpy().astype(np.float64)
+
+
+def test_patch_contact_geometry_gradient_matches_finite_difference(test, device):
+    """Initial-state gradients through patch friction against a static plane, against central differences.
+
+    The patch build places each anchor at the midpoint of the two surface points, so the anchor follows the box along
+    the plane but only half its motion along the normal; once the box tilts, the build also moves the anchors across
+    onto the center of mass and splits the region's budget by the lever rule. Before the step differentiated those
+    three placements, a sticking box was off by 8 % in d/dz after one step, and soft contacts by 1 % to 4 % after six.
+    The barrier adjoint holds the shares constant, so it runs on the level box only, where they are equal.
+    """
+    cases = {
+        "stick": (5.0, 1, {}),
+        "regularized": (0.5, 6, {"contact_regularization": 0.5}),
+        "hertz": (0.5, 6, {"contact_hertz": 10.0}),
+    }
+    q0 = _build_patch_box(device, 0.5, requires_grad=False).joint_q.numpy()
+    qd0 = np.array([0.4, 0.15, 0.0, 0.0, 0.0, 2.0], np.float32)
+    for name, case in cases.items():
+        for adjoint in ("unrolled", "implicit", "barrier") if name == "stick" else ("unrolled", "implicit"):
+            grad_q, grad_qd = _patch_box_loss(device, case, adjoint, tape=wp.Tape())
+            fd_q = np.zeros(3)
+            fd_qd = np.zeros(6)
+            for index, eps in [(i, 3.0e-4) for i in range(3)]:
+                values = []
+                for sign in (1.0, -1.0):
+                    shifted = q0.copy()
+                    shifted[index] += sign * eps
+                    values.append(_patch_box_loss(device, case, adjoint, q0=shifted))
+                fd_q[index] = (values[0] - values[1]) / (2.0 * eps)
+            for index in range(6):
+                values = []
+                for sign in (1.0, -1.0):
+                    shifted = qd0.copy()
+                    shifted[index] += sign * 1.0e-2
+                    values.append(_patch_box_loss(device, case, adjoint, qd0=shifted))
+                fd_qd[index] = (values[0] - values[1]) / 2.0e-2
+            with test.subTest(case=name, adjoint=adjoint):
+                test.assertLess(np.linalg.norm(grad_q - fd_q) / np.linalg.norm(fd_q), 2.0e-3, (grad_q, fd_q))
+                test.assertLess(np.linalg.norm(grad_qd - fd_qd) / np.linalg.norm(fd_qd), 2.0e-3, (grad_qd, fd_qd))
+
+
+def test_patch_jacobian_custom_adjoint_matches_native(test, device):
+    """The Jacobian's custom adjoint matches Warp's adjoint of the kernel where the anchors follow the center of mass.
+
+    After a few steps the soft box tilts, so its patch anchors sit on the center-of-mass line (_PRESSURE_ASIDE) and
+    the friction points' derivative takes the across term.
+    """
+    from newton._src.solvers.steel import differentiable as steel_diff  # noqa: PLC0415
+
+    model = _build_patch_box(device, 0.5)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        solver = SolverSteel(
+            model,
+            differentiable=True,
+            differentiable_options=steel.DifferentiableOptions(pgs_adjoint="implicit"),
+            iterations=64,
+            nesterov_momentum=False,
+            velocity_limit_mode="stateless",
+            enable_restitution=False,
+            contact_hertz=10.0,
+            deterministic=wp.DeterministicMode.NOT_GUARANTEED,
+        )
+    test.assertFalse(solver._ordered_rows)
+    helper = solver._differentiable_step
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64)
+    states = [model.state(requires_grad=True) for _ in range(6)]
+    states[0].joint_qd.assign(np.array([0.4, 0.15, 0.0, 0.0, 0.0, 2.0], np.float32))
+    newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+    control = model.control()
+    control.joint_f.assign(np.array([3.0, 1.0, 0.0, 0.0, 0.0, 0.05], np.float32))
+    tape = wp.Tape()
+    for k in range(5):
+        contacts = pipeline.contacts()
+        pipeline.collide(states[k], contacts)
+        with tape:
+            solver.step(states[k], states[k + 1], control, contacts, _DT)
+    tape.zero()
+    b = states[5]._steel_differentiable_buffers
+    c = b.contacts
+    route = c.forward_route
+    flags = c.patch_pressure.flags.numpy()[: int(c.count.numpy()[0])]
+    test.assertTrue(np.any(flags & int(steel_diff._PRESSURE_ASIDE)), flags)
+    rng = np.random.default_rng(3)
+    j_bars = {size: rng.normal(size=c.J[size].shape).astype(np.float32) for size in solver._size_groups}
+    gradients = []
+    for native in (True, False):
+        b.body_q.grad.zero_()
+        b.articulation_origin.grad.zero_()
+        b.joint_S_s.grad.zero_()
+        recording = wp.Tape()
+        with recording:
+            for size in solver._size_groups:
+                if native:
+                    wp.launch(
+                        steel_diff._dense_contact_jacobian,
+                        dim=(c.capacity, size),
+                        inputs=[
+                            c.count,
+                            c.point0,
+                            c.point1,
+                            c.normal,
+                            c.shape0,
+                            c.shape1,
+                            c.margin0,
+                            c.margin1,
+                            route.slot,
+                            route.art_a,
+                            route.art_b,
+                            route.path,
+                            route.slots_needed,
+                            size,
+                            solver._articulation_response_dof_count,
+                            solver._art_group_idx,
+                            solver._articulation_dof_start,
+                            b.articulation_origin,
+                            helper.body_dof_chain,
+                            b.joint_S_s,
+                            model.shape_body,
+                            b.body_q,
+                            int(solver._contact_shared_anchor),
+                            steel_diff.free_rigid_friction_modes(solver),
+                            solver._free_rigid_mu_torsional,
+                            solver._free_rigid_mu_rolling,
+                            int(solver._contact_friction_shared_anchor),
+                            1,
+                            c.patch_view.point_a,
+                            c.patch_view.point_b,
+                            c.patch_local_a,
+                            c.patch_local_b,
+                            c.patch_weight_a,
+                            c.patch_location_map,
+                            c.patch_q0,
+                            c.patch_pressure,
+                        ],
+                        outputs=[c.J[size]],
+                        device=device,
+                    )
+                else:
+                    helper._record_dense_contact_jacobian_adjoint(b, c, route, c.point0, c.point1, c.normal, size, True)
+        for size, j_bar in j_bars.items():
+            c.J[size].grad.assign(j_bar)
+        recording.backward()
+        gradients.append(b.body_q.grad.numpy().copy())
+        recording.zero()
+    test.assertGreater(float(np.abs(gradients[0]).max()), 1.0e-2)
+    np.testing.assert_allclose(gradients[1], gradients[0], rtol=0.0, atol=1.0e-4)
 
 
 def _build_torsion_scene(device, shape):
@@ -266,17 +552,11 @@ def _torsion_loss_of(device, shape, spin, mu, adjoint, tape=None):
     for k in range(4):
         contacts = pipeline.contacts()
         pipeline.collide(states[k], contacts)
-        if tape is not None:
-            tape.__enter__()
-        solver.step(states[k], states[k + 1], None, contacts, _DT)
-        if tape is not None:
-            tape.__exit__(None, None, None)
+        with tape if tape is not None else contextlib.nullcontext():
+            solver.step(states[k], states[k + 1], None, contacts, _DT)
     loss = wp.zeros(1, dtype=float, device=device, requires_grad=True)
-    if tape is not None:
-        tape.__enter__()
-    wp.launch(_torsion_loss, 1, inputs=[states[-1].joint_q, states[-1].joint_qd], outputs=[loss], device=device)
-    if tape is not None:
-        tape.__exit__(None, None, None)
+    with tape if tape is not None else contextlib.nullcontext():
+        wp.launch(_torsion_loss, 1, inputs=[states[-1].joint_q, states[-1].joint_qd], outputs=[loss], device=device)
     return loss, model
 
 
@@ -421,7 +701,11 @@ for _device in get_test_devices():
     for _test in (
         test_friction_coefficient_gradient_matches_finite_difference,
         test_patch_friction_coefficient_gradient_matches_finite_difference,
+        test_patch_contact_geometry_gradient_matches_finite_difference,
+        test_patch_jacobian_custom_adjoint_matches_native,
         test_friction_gradients_rejects_unsupported,
+        test_default_options_differentiate_friction_coefficient,
+        test_default_friction_gradients_warns_where_unsupported,
         test_rejected_world_drops_friction_coefficient_gradient,
         test_unconverged_world_drops_friction_coefficient_gradient,
     ):

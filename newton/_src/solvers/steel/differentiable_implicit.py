@@ -17,6 +17,12 @@ per world. Row equations:
 - sliding spin row: ``dtau = s r (mu sum dlambda_n - sum d|lambda_t|)`` with ``s = sign(tau)``
 - free-body rolling pairs as sliding pairs (radius ``mu_r lambda_n``); a free-body spin row as a sticking spin row, or
   ``dtau = s mu_s dlambda_n`` at its bound
+- ``drive_mode="rows"`` drive row inside its effort bound: the force-drive update
+  ``lambda = s lambda + g w + h`` (``s`` = drive_impulse_scale, ``g`` = drive_velocity_scale < 0, ``h`` = drive_bias)
+  has the fixed point ``w + D lambda + h / g = 0`` with the drive compliance ``D = (s - 1) / g = 1 / (dt (dt ke + kd))``,
+  so ``dw + D dlambda = -dD lambda - d(h / g)``; the row takes no backward damping. A drive row at its effort bound
+  ``|lambda| = lambda_max`` keeps ``dlambda = sign(lambda) dlambda_max``; a drive row the solve skips (``g = 0``,
+  no unit response) keeps its impulse
 
 where ``w = rhs + C lambda``, ``lambda_n`` is the pair's normal load (with friction patches, the sum over its region's
 ring of normal rows) and ``eps_i = regularization * C_ii`` damps the backward system only. A contact row regularized
@@ -41,6 +47,7 @@ from .kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT_SPIN,
     PGS_CONSTRAINT_TYPE_FRICTION,
     PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
+    PGS_CONSTRAINT_TYPE_JOINT_TARGET,
     PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT,
     PGS_CONSTRAINT_TYPE_MIMIC,
     PGS_CONSTRAINT_TYPE_TORSION,
@@ -57,6 +64,10 @@ ROW_SLIDE_TANGENT = wp.constant(5)
 ROW_UNSUPPORTED = wp.constant(6)
 ROW_SPIN_STICK = wp.constant(7)
 ROW_SPIN_SLIDE = wp.constant(8)
+# A drive row inside its effort bound: w + D lambda + h / g = 0, with D in the row's alpha (see the module docstring).
+ROW_DRIVE = wp.constant(9)
+# A drive row at its effort bound: dlambda = sign(lambda) dlambda_max.
+ROW_DRIVE_HELD = wp.constant(10)
 
 
 @wp.func
@@ -215,6 +226,55 @@ def regularized_compliance(
     return (1.0 - w) / w
 
 
+@wp.func
+def drive_row_class(lam: float, velocity_scale: float, max_impulse: float) -> int:
+    """ROW_DRIVE, ROW_DRIVE_HELD at the effort bound, or ROW_FROZEN for a row the solve skips (no unit response)."""
+    if velocity_scale >= 0.0:
+        return ROW_FROZEN
+    if wp.abs(lam) >= max_impulse:
+        return ROW_DRIVE_HELD
+    return ROW_DRIVE
+
+
+@wp.func
+def drive_row_compliance(velocity_scale: float, impulse_scale: float) -> float:
+    """``D = (s - 1) / g`` of a drive row the solve updates (``g < 0``)."""
+    return (impulse_scale - 1.0) / velocity_scale
+
+
+@wp.func
+def drive_row_bar(
+    world: int,
+    i: int,
+    cls: int,
+    lam: float,
+    u: float,
+    drive_bias: wp.array2d[float],
+    drive_velocity_scale: wp.array2d[float],
+    drive_impulse_scale: wp.array2d[float],
+    drive_bias_bar: wp.array2d[float],
+    drive_velocity_scale_bar: wp.array2d[float],
+    drive_impulse_scale_bar: wp.array2d[float],
+    drive_max_impulse_bar: wp.array2d[float],
+):
+    """Accumulate the drive update's parameter adjoints of row ``i`` for its impulse adjoint ``u``.
+
+    With ``b = -u`` (the row's right-hand-side adjoint), ``D = (s - 1) / g`` and ``h / g``:
+    ``s_bar = b lambda / g``, ``h_bar = b / g`` and ``g_bar = b ((1 - s) lambda - h) / g^2``.
+    """
+    if cls == ROW_DRIVE:
+        g = drive_velocity_scale[world, i]
+        s = drive_impulse_scale[world, i]
+        b = -u
+        drive_impulse_scale_bar[world, i] = drive_impulse_scale_bar[world, i] + b * lam / g
+        drive_bias_bar[world, i] = drive_bias_bar[world, i] + b / g
+        drive_velocity_scale_bar[world, i] = drive_velocity_scale_bar[world, i] + b * (
+            (1.0 - s) * lam - drive_bias[world, i]
+        ) / (g * g)
+    elif cls == ROW_DRIVE_HELD:
+        drive_max_impulse_bar[world, i] = drive_max_impulse_bar[world, i] + wp.sign(lam) * u
+
+
 VELOCITY_LIMIT_HELD_TOLERANCE = wp.constant(1.0e-4)
 LIMIT_ROW_INACTIVE = wp.constant(0)
 LIMIT_ROW_HELD = wp.constant(1)
@@ -331,6 +391,24 @@ def _apply_damping_transposed(
             r[world, i] = 0.0
 
 
+@wp.func
+def implicit_rhs_bar(world: int, i: int, row_class: wp.array2d[int], lam: wp.array2d[float], u: wp.array2d[float]):
+    """Row ``i`` of ``-B^T u``: the adjoint of the row's right-hand side for the impulse adjoint ``u``."""
+    cls = row_class[world, i]
+    b = float(0.0)
+    if cls == ROW_ACTIVE or cls == ROW_STICK or cls == ROW_SPIN_STICK:
+        b = -u[world, i]
+    elif cls == ROW_SLIDE_RADIAL:
+        t0 = lam[world, i]
+        t1 = lam[world, i + 1]
+        b = (t1 / wp.sqrt(t0 * t0 + t1 * t1)) * u[world, i + 1]
+    elif cls == ROW_SLIDE_TANGENT:
+        t0 = lam[world, i - 1]
+        t1 = lam[world, i]
+        b = -(t0 / wp.sqrt(t0 * t0 + t1 * t1)) * u[world, i]
+    return b
+
+
 @wp.kernel
 def pgs_implicit_adjoint(
     row_count: wp.array[int],
@@ -354,6 +432,10 @@ def pgs_implicit_adjoint(
     freeze_stuck: int,
     refinement: int,
     skip_world: wp.array[int],
+    drive_bias: wp.array2d[float],
+    drive_velocity_scale: wp.array2d[float],
+    drive_impulse_scale: wp.array2d[float],
+    drive_max_impulse: wp.array2d[float],
     M: wp.array3d[float],
     row_class: wp.array2d[int],
     perm: wp.array2d[int],
@@ -366,6 +448,10 @@ def pgs_implicit_adjoint(
     row_diag_bar: wp.array2d[float],
     status: wp.array[int],
     error: wp.array[float],
+    drive_bias_bar: wp.array2d[float],
+    drive_velocity_scale_bar: wp.array2d[float],
+    drive_impulse_scale_bar: wp.array2d[float],
+    drive_max_impulse_bar: wp.array2d[float],
 ):
     """One world: build M, factor it with partial pivoting, solve M^T u = lambda_bar, scatter -B^T u.
 
@@ -484,6 +570,17 @@ def pgs_implicit_adjoint(
                         world, i, j, m, sign_radius, row_type, row_parent, row_mu, torsion_group, lam
                     )
                 row_class[world, i] = ROW_SPIN_SLIDE
+        elif kind == PGS_CONSTRAINT_TYPE_JOINT_TARGET:
+            drive = drive_row_class(lam[world, i], drive_velocity_scale[world, i], drive_max_impulse[world, i])
+            if drive == ROW_DRIVE:
+                for j in range(m):
+                    M[world, i, j] = C[world, i, j]
+                M[world, i, i] = M[world, i, i] + drive_row_compliance(
+                    drive_velocity_scale[world, i], drive_impulse_scale[world, i]
+                )
+            else:
+                M[world, i, i] = 1.0
+            row_class[world, i] = drive
         else:
             M[world, i, i] = 1.0
             row_class[world, i] = ROW_UNSUPPORTED
@@ -555,7 +652,22 @@ def pgs_implicit_adjoint(
     for i in range(m):
         cls = row_class[world, i]
         b = float(0.0)
-        if cls == ROW_ACTIVE or cls == ROW_STICK or cls == ROW_SPIN_STICK:
+        if cls == ROW_DRIVE or cls == ROW_DRIVE_HELD:
+            drive_row_bar(
+                world,
+                i,
+                cls,
+                lam[world, i],
+                u[world, i],
+                drive_bias,
+                drive_velocity_scale,
+                drive_impulse_scale,
+                drive_bias_bar,
+                drive_velocity_scale_bar,
+                drive_impulse_scale_bar,
+                drive_max_impulse_bar,
+            )
+        if cls == ROW_ACTIVE or cls == ROW_STICK or cls == ROW_SPIN_STICK or cls == ROW_DRIVE:
             b = -u[world, i]
             if cls == ROW_ACTIVE:
                 compliance = regularized_compliance(world, i, regularize, row_type, row_w)
@@ -579,6 +691,8 @@ def pgs_implicit_adjoint(
         # The linearization does not hold for this world: poison its gradient rather than return a surrogate.
         for i in range(m):
             rhs_bar[world, i] = wp.nan
+            if row_type[world, i] == PGS_CONSTRAINT_TYPE_JOINT_TARGET:
+                drive_bias_bar[world, i] = wp.nan
         if error:
             error[world] = wp.nan
         wp.atomic_add(status, 0, unsupported)

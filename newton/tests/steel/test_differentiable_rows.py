@@ -73,8 +73,15 @@ def _chain_rollout(model, solver, joint_f, joint_qd, steps, tape=None):
 
 def _adjoint_options(adjoint):
     # A small backward damping: mimic rows are always held, so the default damping biases their adjoint.
+    # The tests read state and control gradients only (no model-array checks); the barrier adjoint gives no
+    # friction-coefficient gradient, so it says so instead of warning.
     return steel.DifferentiableOptions(
-        forward="mirrored", pgs_adjoint=adjoint, truncated_sweeps=1, implicit_regularization=1.0e-6
+        forward="mirrored",
+        pgs_adjoint=adjoint,
+        truncated_sweeps=1,
+        implicit_regularization=1.0e-6,
+        checked_parameters=(),
+        friction_gradients=False if adjoint == "barrier" else None,
     )
 
 
@@ -171,6 +178,167 @@ def test_velocity_limits_under_every_adjoint(test, device):
                 adjoints=("implicit", "barrier"),
                 eps=1.0e-3,
             )
+
+
+def test_velocity_limit_parameter_gradient(test, device):
+    """The joint_velocity_limit gradient has the row bound's part, not only the prescale part, per DOF.
+
+    The middle hinge stays inside its limit (gradient zero); the first and third hold their rows.
+    """
+    steps = 10
+    eps = 1.0e-2  # the central difference changes by less than 3e-4 from 1e-3 to 3e-2
+    options = {
+        "iterations": 24,
+        "friction_anchor_beta": 0.0,
+        "enable_joint_velocity_limits": True,
+        "velocity_limit_activation_fraction": 0.7,
+    }
+    rng = np.random.default_rng(7)
+    weights_q = rng.normal(size=3)
+    weights_qd = rng.normal(size=3)
+    # The stateless rows here stay held inside their limits, which the implicit and barrier adjoints refuse
+    # (test_stuck_velocity_limit_rows_are_unsupported); the mirrored forward uses the unrolled adjoint.
+    cases = [("mirrored-unrolled", {**options, "velocity_limit_mode": "stateless"}, _adjoint_options("unrolled"))]
+    cases.extend(
+        (
+            f"production-releasable-{adjoint}",
+            {**options, "velocity_limit_mode": "releasable"},
+            steel.DifferentiableOptions(pgs_adjoint=adjoint, implicit_regularization=1.0e-6),
+        )
+        for adjoint in ("implicit", "barrier")
+    )
+    for name, solver_options, differentiable_options in cases:
+
+        def loss_of(
+            delta=None, tape=None, solver_options=solver_options, differentiable_options=differentiable_options
+        ):
+            model = _build_chain(device, velocity_limits=(1.0, 1.5, 1.0))
+            if delta is not None:
+                model.joint_velocity_limit.assign((model.joint_velocity_limit.numpy() + delta).astype(np.float32))
+            solver = SolverSteel(
+                model, differentiable=True, differentiable_options=differentiable_options, **solver_options
+            )
+            states, _ = _chain_rollout(model, solver, _VELOCITY_LIMIT_FORCE, _VELOCITY_LIMIT_QD, steps, tape)
+            final = states[-1]
+            return float(weights_q @ final.joint_q.numpy() + weights_qd @ final.joint_qd.numpy()), model, states
+
+        tape = wp.Tape()
+        _, model, states = loss_of(tape=tape)
+        tape.backward(
+            grads={
+                states[-1].joint_q: wp.array(weights_q.astype(np.float32), dtype=float, device=device),
+                states[-1].joint_qd: wp.array(weights_qd.astype(np.float32), dtype=float, device=device),
+            }
+        )
+        gradient = model.joint_velocity_limit.grad.numpy()
+        for dof in range(3):
+            delta = np.zeros(3)
+            delta[dof] = eps
+            fd = (loss_of(delta)[0] - loss_of(-delta)[0]) / (2.0 * eps)
+            with test.subTest(case=name, dof=dof):
+                test.assertAlmostEqual(float(gradient[dof]), fd, delta=2.0e-3 * max(1.0, abs(fd)))
+
+
+def _build_switching_chain(device, *, requires_grad=True):
+    """Revolute, prismatic, z-revolute and revolute links whose velocity-limit rows switch off during a rollout."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    parent = -1
+    joints = []
+    for i, limit in enumerate((0.9, 0.6, 1.4, 1.1)):
+        body = builder.add_link(
+            mass=0.8 + 0.4 * i, inertia=wp.mat33(np.diag([0.02, 0.025, 0.018])), com=wp.vec3(0.2, 0.0, 0.0)
+        )
+        xform = wp.transform(wp.vec3(0.4 if parent >= 0 else 0.0, 0.0, 0.0), wp.quat_identity())
+        if i == 1:
+            joint = builder.add_joint_prismatic(
+                parent,
+                body,
+                parent_xform=xform,
+                axis=(1.0, 0.0, 0.0),
+                armature=0.02,
+                limit_lower=-1.0e10,
+                limit_upper=1.0e10,
+                velocity_limit=limit,
+            )
+        else:
+            joint = builder.add_joint_revolute(
+                parent,
+                body,
+                parent_xform=xform,
+                axis=(0.0, 0.0, 1.0) if i == 2 else (0.0, 1.0, 0.0),
+                armature=0.01,
+                limit_lower=-1.0e10,
+                limit_upper=1.0e10,
+                velocity_limit=limit,
+            )
+        joints.append(joint)
+        parent = body
+    builder.add_articulation(joints)
+    return builder.finalize(device=device, requires_grad=requires_grad)
+
+
+def test_velocity_limit_parameter_gradient_with_changing_rows(test, device):
+    """The joint_velocity_limit gradient per DOF when the velocity-limit rows switch off during the rollout.
+
+    Each step's taped bound must read that step's slot map: rows move to other slots when earlier rows switch off.
+    """
+    steps = 12
+    # The central difference agrees with the tape to 4e-5 per Jacobian entry at 3e-3; at 1e-2 a row switch inside
+    # the step biases it by 2e-3.
+    eps = 3.0e-3
+    joint_f = np.array([-5.0, -4.0, 3.5, -2.0], np.float32)
+    joint_qd = np.array([-0.85, -0.55, 1.3, -1.05], np.float32)
+    options = {
+        "iterations": 24,
+        "friction_anchor_beta": 0.0,
+        "enable_joint_velocity_limits": True,
+        "velocity_limit_activation_fraction": 0.7,
+    }
+    # The final positions integrate every step's bound, so a bound adjoint read from a wrong slot shows in them.
+    # The weights keep the last two links' terms from cancelling (with the last step's slot map, 0.008 and 0.03 off).
+    weights_q = np.array([0.5, -0.7, 1.0, 1.0])
+    cases = [("mirrored-unrolled", {**options, "velocity_limit_mode": "stateless"}, _adjoint_options("unrolled"))]
+    cases.extend(
+        (
+            f"production-releasable-{adjoint}",
+            {**options, "velocity_limit_mode": "releasable"},
+            steel.DifferentiableOptions(pgs_adjoint=adjoint, implicit_regularization=1.0e-6),
+        )
+        for adjoint in ("implicit", "barrier")
+    )
+    for name, solver_options, differentiable_options in cases:
+
+        def loss_of(
+            delta=None, tape=None, solver_options=solver_options, differentiable_options=differentiable_options
+        ):
+            model = _build_switching_chain(device)
+            if delta is not None:
+                model.joint_velocity_limit.assign((model.joint_velocity_limit.numpy() + delta).astype(np.float32))
+            solver = SolverSteel(
+                model, differentiable=True, differentiable_options=differentiable_options, **solver_options
+            )
+            states, _ = _chain_rollout(model, solver, joint_f, joint_qd, steps, tape)
+            return float(weights_q @ states[-1].joint_q.numpy()), model, states
+
+        tape = wp.Tape()
+        _, model, states = loss_of(tape=tape)
+        # The scene is only a test of the per-step slot map if the velocity-limit row layout changes.
+        layouts = set()
+        for state in states[1:]:
+            c = state._steel_differentiable_buffers.contacts
+            count = int(c.row_count.numpy()[0])
+            kinds = c.row_type.numpy()[0, :count]
+            layouts.add(tuple(np.flatnonzero(kinds == PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT).tolist()))
+        with test.subTest(case=name, check="layout changes"):
+            test.assertGreater(len(layouts), 1)
+        tape.backward(grads={states[-1].joint_q: wp.array(weights_q.astype(np.float32), dtype=float, device=device)})
+        gradient = model.joint_velocity_limit.grad.numpy()
+        for dof in range(4):
+            delta = np.zeros(4)
+            delta[dof] = eps
+            fd = (loss_of(delta)[0] - loss_of(-delta)[0]) / (2.0 * eps)
+            with test.subTest(case=name, dof=dof):
+                test.assertAlmostEqual(float(gradient[dof]), fd, delta=2.0e-3 * max(1.0, abs(fd)))
 
 
 def _build_speed_limited_box(device, *, requires_grad=True):
@@ -400,6 +568,8 @@ class TestSteelDifferentiableRows(unittest.TestCase):
 for _device in get_test_devices():
     for _test in (
         test_velocity_limits_under_every_adjoint,
+        test_velocity_limit_parameter_gradient,
+        test_velocity_limit_parameter_gradient_with_changing_rows,
         test_stuck_velocity_limit_rows_are_unsupported,
         test_rigid_velocity_limits_under_implicit_adjoints,
         test_velocity_prescale_gradient_follows_the_limiting_dof,

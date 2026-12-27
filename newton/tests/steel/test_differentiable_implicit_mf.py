@@ -227,6 +227,7 @@ def test_matrix_free_gmres_unconverged_poisons_gradients(test, device):
     zeros_i = wp.zeros((1, rows), dtype=wp.int32, device=device)
     zeros_f = wp.zeros((1, rows), dtype=wp.float32, device=device)
     error = wp.zeros(1, dtype=wp.float32, device=device)
+    gmres_residual = wp.zeros(1, dtype=wp.float32, device=device)
 
     solver_stub = SimpleNamespace(
         model=SimpleNamespace(device=device),
@@ -271,7 +272,11 @@ def test_matrix_free_gmres_unconverged_poisons_gradients(test, device):
         ring=zeros_i,
     )
     b_stub = SimpleNamespace(
-        diagnostics=lambda: SimpleNamespace(implicit_error=error, flags=wp.zeros(1, dtype=wp.int32, device=device))
+        diagnostics=lambda: SimpleNamespace(
+            implicit_error=error,
+            implicit_gmres_residual=gmres_residual,
+            flags=wp.zeros(1, dtype=wp.int32, device=device),
+        )
     )
 
     tape = wp.Tape()
@@ -285,6 +290,219 @@ def test_matrix_free_gmres_unconverged_poisons_gradients(test, device):
     test.assertGreater(int(status[1]), 0, f"Expected singular/non-converged status > 0, got {status}")
     test.assertTrue(np.all(np.isnan(rhs.grad.numpy())), "Expected NaN rhs.grad on unconverged GMRES solve")
     test.assertTrue(np.isnan(float(error.numpy()[0])), "Expected NaN implicit_error on unconverged GMRES solve")
+    residual = float(gmres_residual.numpy()[0])
+    test.assertTrue(
+        np.isnan(residual) or residual > float(imf.GMRES_FAIL_TOL),
+        f"Expected implicit_gmres_residual above the failure tolerance, got {residual}",
+    )
+
+
+def _gmres_stub_solve(device, condition):
+    """Run the matrix-free implicit adjoint of one world with a coupled ``COMPACT_MAX + 16``-row held system.
+
+    Returns the world's ``implicit_gmres_residual``, the implicit status, the solved adjoint ``u`` and the float64
+    relative residual of ``C^T u = seed``.
+    """
+    rows = int(imf.COMPACT_MAX) + 16
+    rng = np.random.default_rng(0)
+    Q, _ = np.linalg.qr(rng.standard_normal((rows, rows)))
+    L = (Q * np.sqrt(np.geomspace(1.0, condition, rows))).astype(np.float32)
+    C = L.astype(np.float64) @ L.T.astype(np.float64)
+    diag = np.sum(L * L, axis=1)[None]
+    lam = wp.zeros((1, rows), dtype=wp.float32, device=device, requires_grad=True)
+    rhs = wp.zeros((1, rows), dtype=wp.float32, device=device, requires_grad=True)
+    residual = wp.zeros(1, dtype=wp.float32, device=device)
+    zeros_i = wp.zeros((1, rows), dtype=wp.int32, device=device)
+    zeros_f = wp.zeros((1, rows), dtype=wp.float32, device=device)
+
+    diff = object.__new__(DifferentiableStep)
+    diff.solver = SimpleNamespace(
+        model=SimpleNamespace(device=device),
+        _world_count=1,
+        _size_groups=[rows],
+        _n_arts_by_size={rows: 1},
+        _group_to_art={rows: wp.array([0], dtype=wp.int32, device=device)},
+        _art_to_world=wp.array([0], dtype=wp.int32, device=device),
+        _iterations=0,
+        _regularization_enabled=False,
+        _contact_torsion_enabled=False,
+        _friction_patch_ellipsoid=False,
+        _friction_anchors_enabled=False,
+    )
+    diff._mf_implicit_scratch = None
+    diff._tiled_sweeps = wp.get_device(device).is_cuda
+    diff.implicit_regularization = 0.0
+    diff.implicit_slide_tolerance = 1.0e-3
+    diff.implicit_refinement = 0
+    diff.production_forward = True
+    diff.world_diagnostics = True
+    diff.implicit_status = wp.zeros(2, dtype=wp.int32, device=device)
+    diff.implicit_rank_deficient = wp.zeros(2, dtype=wp.int32, device=device)
+    diff.world_groups_by_size = {
+        rows: (wp.array([0, 1], dtype=wp.int32, device=device), wp.array([0], dtype=wp.int32, device=device))
+    }
+    c_stub = SimpleNamespace(
+        rows=rows,
+        J={rows: wp.array(L[None], dtype=wp.float32, device=device, requires_grad=True)},
+        Y={rows: wp.array(L[None], dtype=wp.float32, device=device, requires_grad=True)},
+        impulses=[lam],
+        row_type=wp.full((1, rows), int(PGS_CONSTRAINT_TYPE_MIMIC), dtype=wp.int32, device=device),
+        row_parent=zeros_i,
+        row_mu=zeros_f,
+        diag=wp.array(diag, dtype=wp.float32, device=device, requires_grad=True),
+        diag_raw=wp.array(diag, dtype=wp.float32, device=device),
+        torsion_group=zeros_i,
+        torsion_radius=zeros_f,
+        ring=zeros_i,
+    )
+    b_stub = SimpleNamespace(
+        diagnostics=lambda: SimpleNamespace(
+            implicit_error=wp.zeros(1, dtype=wp.float32, device=device),
+            implicit_gmres_residual=residual,
+            flags=wp.zeros(1, dtype=wp.int32, device=device),
+        )
+    )
+    tape = wp.Tape()
+    with tape:
+        diff._record_implicit_adjoint(
+            b_stub,
+            c_stub,
+            wp.array([rows], dtype=wp.int32, device=device),
+            rhs,
+            wp.ones((1, rows), dtype=wp.float32, device=device),
+        )
+    seed = rng.standard_normal((1, rows)).astype(np.float32)
+    lam.grad.assign(seed)
+    tape.backward()
+    u = -rhs.grad.numpy()[0].astype(np.float64)
+    true_residual = np.linalg.norm(C.T @ u - seed[0]) / np.linalg.norm(seed[0])
+    return float(residual.numpy()[0]), diff.implicit_status.numpy().tolist(), u, float(true_residual)
+
+
+def test_matrix_free_gmres_residual_diagnostic(test, device):
+    """``implicit_gmres_residual`` reports the GMRES residual the adjoint accepts, which no output showed before.
+
+    GMRES stops at a relative residual of 1e-6 and fails a world only above 1e-3. On a held system of condition
+    number 1e3 it ends at 4e-4 with no flag; the adjoint's relative error was 8e-4.
+    """
+    residual, status, u, true_residual = _gmres_stub_solve(device, 10.0)
+    test.assertEqual(status, [0, 0])
+    test.assertGreater(residual, 0.0)
+    test.assertLess(residual, 1.0e-5)
+    residual, status, u, true_residual = _gmres_stub_solve(device, 1.0e3)
+    test.assertEqual(status, [0, 0])
+    test.assertTrue(np.all(np.isfinite(u)))
+    test.assertGreater(residual, float(imf.GMRES_TOL))
+    test.assertLess(residual, float(imf.GMRES_FAIL_TOL))
+    # The reported residual is that of the returned adjoint.
+    test.assertAlmostEqual(residual, true_residual, delta=0.05 * true_residual)
+    residual, status, u, _ = _gmres_stub_solve(device, 1.0e6)
+    test.assertEqual(status, [0, 1])
+    test.assertTrue(np.all(np.isnan(u)))
+    test.assertGreater(residual, float(imf.GMRES_FAIL_TOL))
+
+    # A world solved directly reports zero.
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.add_ground_plane()
+    body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.0495), wp.quat_identity()), mass=1.0)
+    builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05, cfg=newton.ModelBuilder.ShapeConfig(mu=0.6))
+    model = builder.finalize(device=device, requires_grad=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64)
+    solver = SolverSteel(
+        model, differentiable=True, differentiable_options=DifferentiableOptions(world_diagnostics=True)
+    )
+    s0, s1 = model.state(requires_grad=True), model.state(requires_grad=True)
+    s0.joint_qd.assign(np.array([0.3, 0.0, -0.2, 0.0, 0.0, 1.0], dtype=np.float32))
+    newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+    contacts = pipeline.contacts()
+    pipeline.collide(s0, contacts)
+    tape = wp.Tape()
+    with tape:
+        solver.step(s0, s1, model.control(), contacts, 1.0 / 120.0)
+    tape.backward(grads={s1.joint_qd: wp.ones_like(s1.joint_qd)})
+    test.assertEqual(float(solver.differentiable_diagnostics(s1).implicit_gmres_residual.numpy()[0]), 0.0)
+
+
+def _gmres_tower_backward(device, restarts: int):
+    """One taped step of a 14-box tower (one 162-row island per world) with ``restarts`` GMRES restarts."""
+    world = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.6)
+    world.add_ground_plane(cfg=cfg)
+    for i in range(14):
+        body = world.add_body(xform=wp.transform((0.0, 0.0, 0.0495 + i * 0.0995), wp.quat_identity()), mass=1.0)
+        world.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05, cfg=cfg)
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.replicate(world, 2)
+    model = builder.finalize(device=device, requires_grad=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=2048)
+    solver = SolverSteel(
+        model,
+        iterations=64,
+        articulation_constraint_max=512,
+        nesterov_momentum=False,
+        contact_warmstart=False,
+        friction_anchor_beta=0.0,
+        differentiable=True,
+        differentiable_options=DifferentiableOptions(
+            pgs_adjoint="implicit", forward="production", world_diagnostics=True, checked_parameters=()
+        ),
+    )
+    s_init, s_tmp = model.state(), model.state()
+    qd = np.zeros(model.joint_dof_count, np.float32)
+    qd[0::6] = 0.3
+    s_init.joint_qd.assign(qd)
+    newton.eval_fk(model, s_init.joint_q, s_init.joint_qd, s_init)
+    contacts = pipeline.contacts()
+    control = model.control(requires_grad=True)
+    for _ in range(3):
+        pipeline.collide(s_init, contacts)
+        solver.step(s_init, s_tmp, control, contacts, 1.0 / 120.0)
+        for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
+            wp.copy(getattr(s_init, name), getattr(s_tmp, name))
+    s0, s1 = model.state(requires_grad=True), model.state(requires_grad=True)
+    for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
+        wp.copy(getattr(s0, name), getattr(s_init, name))
+    pipeline.collide(s0, contacts)
+    tape = wp.Tape()
+    with tape:
+        solver.step(s0, s1, control, contacts, 1.0 / 120.0)
+    seed = np.random.default_rng(5).normal(size=model.joint_dof_count).astype(np.float32)
+    saved = imf.GMRES_RESTARTS
+    imf.GMRES_RESTARTS = restarts
+    try:
+        tape.backward(grads={s1.joint_qd: wp.array(seed, device=device)})
+    finally:
+        imf.GMRES_RESTARTS = saved
+    scratch = solver._differentiable_step._mf_implicit_scratch
+    d = solver.differentiable_diagnostics(s1)
+    return (
+        s0.joint_qd.grad.numpy().copy(),
+        d.implicit_gmres_residual.numpy().copy(),
+        scratch["active_count"].numpy().copy(),
+        solver._differentiable_step.implicit_status.numpy().copy(),
+    )
+
+
+def test_gmres_tower_residual_floor_is_the_error_estimate(test, device):
+    """On a 162-row island the reported GMRES residual stays above 1e-6, but the gradient's own solve converged.
+
+    ``implicit_gmres_residual`` is the largest residual of the step's solves. The gradient's solve reaches 3e-7 and
+    7e-7 (eager, CPU): with twice the restarts its result is bitwise the same. The error estimate's correction
+    solve, run only with ``world_diagnostics``, ends at 1.2e-5 and 5.9e-6 and does not go lower with 2x or 4x the
+    restarts, nor with a Krylov space larger than the island: a float32 limit of that solve, not an early stop.
+    """
+    if wp.get_device(device).is_cuda:
+        test.skipTest("the measured residuals are the CPU's; CUDA sums in another order")
+    g4, r4, active, status = _gmres_tower_backward(device, int(imf.GMRES_RESTARTS))
+    test.assertTrue(np.all(active > int(imf.COMPACT_MAX)), f"active rows {active}")
+    test.assertEqual(status.tolist()[:2], [0, 0])
+    test.assertTrue(np.all(np.isfinite(g4)))
+    test.assertGreater(float(r4.max()), float(imf.GMRES_TOL))
+    test.assertLess(float(r4.max()), 1.0e-4)
+    g8, r8, _, _ = _gmres_tower_backward(device, 2 * int(imf.GMRES_RESTARTS))
+    np.testing.assert_array_equal(g8, g4)
+    # More restarts leave the error estimate's residual in the same band: it does not converge further.
+    test.assertGreater(float(r8.max()), float(imf.GMRES_TOL))
 
 
 def test_matrix_free_three_size_groups_production(test, device):
@@ -508,12 +726,13 @@ def test_matrix_free_gmres_unconverged_correction_poisons_gradients(test, device
 
     step = DifferentiableStep.__new__(DifferentiableStep)
     step.solver = SimpleNamespace(
-        model=SimpleNamespace(device=device),
+        model=SimpleNamespace(device=device, joint_dof_count=n),
         _world_count=1,
         _size_groups=[n],
         _n_arts_by_size={n: 1},
         _group_to_art={n: _arr([0], wp.int32)},
         _art_to_world=_arr([0], wp.int32),
+        _articulation_dof_start=_arr([0], wp.int32),
         _iterations=1,
         _regularization_enabled=False,
         _contact_torsion_enabled=False,
@@ -545,13 +764,20 @@ def test_matrix_free_gmres_unconverged_correction_poisons_gradients(test, device
         torsion_group=_zeros((1, n), wp.int32),
         torsion_radius=_zeros((1, n)),
         ring=_zeros((1, n), wp.int32),
+        v_out=_zeros(n, grad=True),
     )
     rhs = _arr(-(C @ np.ones(n, dtype=np.float32))[None], grad=True)
     count = _arr([n], wp.int32)
     row_w = _zeros((1, n))
     error = _zeros(1)
     buf = SimpleNamespace(
-        diagnostics=lambda: SimpleNamespace(implicit_error=error, flags=wp.zeros(1, dtype=wp.int32, device=device))
+        diagnostics=lambda: SimpleNamespace(
+            implicit_error=error,
+            implicit_force_error=_zeros(1),
+            implicit_gmres_residual=_zeros(1),
+            flags=wp.zeros(1, dtype=wp.int32, device=device),
+        ),
+        L={n: _arr(np.eye(n, dtype=np.float32)[None])},
     )
 
     tape = wp.Tape()
@@ -875,7 +1101,9 @@ def test_matrix_free_qr_redundant_rows_min_norm_no_damping(test, device):
     row_w = _zeros((1, n))
     error = _zeros(1)
     buf = SimpleNamespace(
-        diagnostics=lambda: SimpleNamespace(implicit_error=error, flags=wp.zeros(1, dtype=wp.int32, device=device))
+        diagnostics=lambda: SimpleNamespace(
+            implicit_error=error, implicit_gmres_residual=_zeros(1), flags=wp.zeros(1, dtype=wp.int32, device=device)
+        )
     )
 
     tape = wp.Tape()
@@ -1588,11 +1816,16 @@ def test_matrix_free_scratch_grows_after_contact_free_step(test, device):
             forward="production",
             forward_residual_policy="refine",
             world_diagnostics=True,
+            checked_parameters=(),
         ),
+        # The scratch test reads no model-array gradients, and the barrier adjoint gives no friction-coefficient
+        # gradient: both say so instead of warning.
         DifferentiableOptions(
             pgs_adjoint="barrier",
             forward="production",
             world_diagnostics=True,
+            friction_gradients=False,
+            checked_parameters=(),
         ),
     ):
         solver = SolverSteel(
@@ -1724,6 +1957,8 @@ def test_matrix_free_contact_spin_residual_matches_dense(test, device):
             forward_residual_policy="zero",
             forward_residual_tolerance=1e-6,
             world_diagnostics=True,
+            # The residual check reads no model-array gradients (the torsional and rolling coefficients get none).
+            checked_parameters=(),
         )
         solver = SolverSteel(
             model,
@@ -2161,7 +2396,7 @@ def test_implicit_least_squares_diagnostic_flag(test, device):
 
         diag_flags = _zeros(1, wp.int32)
         diag_err = _zeros(1, wp.float32)
-        diag = SimpleNamespace(flags=diag_flags, implicit_error=diag_err)
+        diag = SimpleNamespace(flags=diag_flags, implicit_error=diag_err, implicit_gmres_residual=_zeros(1))
 
         lam = _arr(np.ones((1, n), dtype=np.float32), grad=True)
         c = SimpleNamespace(
@@ -2217,11 +2452,12 @@ def test_implicit_least_squares_diagnostic_flag(test, device):
         test.assertTrue(np.all(np.isfinite(u)))
 
 
-def test_contact_geometry_skips_box_plane_only_model(test, device):
-    """contact_geometry_derivatives defaults to False and skips BOX-PLANE-only models even when enabled."""
+def test_contact_geometry_box_plane_model_enabled(test, device):
+    """contact_geometry_derivatives defaults to False; box-plane models use it (box corner witnesses follow the box's
+    shape_transform and shape_scale), and a model of single boxes without a plane skips it."""
     test.assertFalse(DifferentiableOptions().contact_geometry_derivatives)
 
-    # 1. BOX-PLANE only (1 box per world + ground plane): skipped even when enabled.
+    # 1. BOX-PLANE only (1 box per world + ground plane): enabled.
     w_bp = newton.ModelBuilder(up_axis=newton.Axis.Z)
     b = w_bp.add_body(xform=wp.transform((0.0, 0.0, 0.1), wp.quat_identity()), mass=1.0)
     w_bp.add_shape_box(b, hx=0.05, hy=0.05, hz=0.05)
@@ -2236,7 +2472,23 @@ def test_contact_geometry_skips_box_plane_only_model(test, device):
             pgs_adjoint="implicit", forward="production", contact_geometry_derivatives=True
         ),
     )
-    test.assertFalse(s_bp._differentiable_step.contact_geometry_derivatives)
+    test.assertTrue(s_bp._differentiable_step.contact_geometry_derivatives)
+
+    # 1b. One box per world and no plane: no supported pair, skipped.
+    w_b = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    b = w_b.add_body(xform=wp.transform((0.0, 0.0, 0.1), wp.quat_identity()), mass=1.0)
+    w_b.add_shape_box(b, hx=0.05, hy=0.05, hz=0.05)
+    b_b = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    b_b.replicate(w_b, 4)
+    m_b = b_b.finalize(device=device, requires_grad=True)
+    s_b = SolverSteel(
+        m_b,
+        differentiable=True,
+        differentiable_options=DifferentiableOptions(
+            pgs_adjoint="implicit", forward="production", contact_geometry_derivatives=True
+        ),
+    )
+    test.assertFalse(s_b._differentiable_step.contact_geometry_derivatives)
 
     # 2. Two boxes in the same world: stays enabled when requested.
     w_bb = newton.ModelBuilder(up_axis=newton.Axis.Z)
@@ -2546,6 +2798,18 @@ add_function_test(
 )
 add_function_test(
     TestSteelDifferentiableImplicitMF,
+    "test_matrix_free_gmres_residual_diagnostic",
+    test_matrix_free_gmres_residual_diagnostic,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableImplicitMF,
+    "test_gmres_tower_residual_floor_is_the_error_estimate",
+    test_gmres_tower_residual_floor_is_the_error_estimate,
+    devices=devices,
+)
+add_function_test(
+    TestSteelDifferentiableImplicitMF,
     "test_matrix_free_three_size_groups_production",
     test_matrix_free_three_size_groups_production,
     devices=devices,
@@ -2690,8 +2954,8 @@ add_function_test(
 )
 add_function_test(
     TestSteelDifferentiableImplicitMF,
-    "test_contact_geometry_skips_box_plane_only_model",
-    test_contact_geometry_skips_box_plane_only_model,
+    "test_contact_geometry_box_plane_model_enabled",
+    test_contact_geometry_box_plane_model_enabled,
     devices=devices,
 )
 add_function_test(

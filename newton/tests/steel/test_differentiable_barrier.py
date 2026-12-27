@@ -20,6 +20,13 @@ from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 _FRICTION_OPTIONS = {**_CONTACT_OPTIONS, "contact_friction_gap_max": None}
 _ROWS = 12
+# These tests read state and control gradients only. The barrier adjoint gives no friction-coefficient gradient, so they
+# say so (friction_gradients=False) instead of triggering the warning for models whose shape_material_mu requires grad,
+# and check no model-array gradients (checked_parameters=()).
+_STATE_GRADIENTS_ONLY = {
+    "implicit": {"checked_parameters": ()},
+    "barrier": {"checked_parameters": (), "friction_gradients": False},
+}
 
 
 class _Problem:
@@ -139,6 +146,8 @@ class _Problem:
                 wp.zeros((n, _ROWS), dtype=wp.int32, device=device),
                 wp.zeros((n, _ROWS), dtype=wp.int32, device=device),
                 wp.zeros((n, _ROWS), dtype=wp.int32, device=device),
+                # No sweep-conserved split (redundant_split="min_norm").
+                *([None] * 7),
             ],
             outputs=list(outputs.values()),
             device=device,
@@ -305,7 +314,11 @@ def _one_step_jacobian(model, adjoint, *, joint_q, joint_qd, joint_f, seed_qd, d
         differentiable=True,
         iterations=64,
         differentiable_options=steel.DifferentiableOptions(
-            forward="mirrored", pgs_adjoint=adjoint, barrier_energy=energy, world_diagnostics=True
+            forward="mirrored",
+            pgs_adjoint=adjoint,
+            barrier_energy=energy,
+            world_diagnostics=True,
+            **_STATE_GRADIENTS_ONLY[adjoint],
         ),
         **{**_FRICTION_OPTIONS, **options},
     )
@@ -403,7 +416,11 @@ def test_barrier_redundant_supports_stay_finite(test, device):
             differentiable=True,
             iterations=24,
             differentiable_options=steel.DifferentiableOptions(
-                forward="mirrored", pgs_adjoint=adjoint, implicit_regularization=regularization, world_diagnostics=True
+                forward="mirrored",
+                pgs_adjoint=adjoint,
+                implicit_regularization=regularization,
+                world_diagnostics=True,
+                **_STATE_GRADIENTS_ONLY[adjoint],
             ),
             **_FRICTION_OPTIONS,
         )
@@ -583,7 +600,9 @@ def test_barrier_forward_is_bitwise_hard(test, device):
             model,
             differentiable=True,
             iterations=12,
-            differentiable_options=steel.DifferentiableOptions(forward="mirrored", pgs_adjoint=adjoint),
+            differentiable_options=steel.DifferentiableOptions(
+                forward="mirrored", pgs_adjoint=adjoint, **_STATE_GRADIENTS_ONLY[adjoint]
+            ),
             **_FRICTION_OPTIONS,
         )
         states = [model.state(requires_grad=True) for _ in range(13)]
@@ -646,14 +665,16 @@ def test_barrier_options(test, device):
     for residual in (float("nan"), float("inf"), -1.0):
         with test.subTest(barrier_damped_residual=residual), test.assertRaisesRegex(ValueError, "barrier_damped"):
             steel.DifferentiableOptions(forward="mirrored", pgs_adjoint="barrier", barrier_damped_residual=residual)
+    # Worlds with drive rows take the implicit adjoint (test_differentiable_drive_rows checks the gradients).
     model = _build_box_chain_on_plane(device)
-    with test.assertRaisesRegex(NotImplementedError, "barrier"):
-        SolverSteel(
-            model,
-            differentiable=True,
-            differentiable_options=steel.DifferentiableOptions(forward="mirrored", pgs_adjoint="barrier"),
-            drive_mode="rows",
-        )
+    SolverSteel(
+        model,
+        differentiable=True,
+        differentiable_options=steel.DifferentiableOptions(
+            forward="mirrored", pgs_adjoint="barrier", **_STATE_GRADIENTS_ONLY["barrier"]
+        ),
+        drive_mode="rows",
+    )
 
 
 class TestDifferentiableBarrier(unittest.TestCase):
