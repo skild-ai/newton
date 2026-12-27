@@ -798,8 +798,6 @@ class DifferentiableStep:
             self.validate_contacts(contacts)
         if solver._contact_torsion_enabled:
             validate_torsion_step(solver)
-        if state_in is state_out:
-            raise ValueError("differentiable=True requires distinct input and output states")
         if control is None:
             control = model.control(clone_variables=False)
         if self.production_forward:

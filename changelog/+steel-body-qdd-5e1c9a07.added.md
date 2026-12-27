@@ -1,0 +1,1 @@
+Add the `BODY_QDD` solver observable to `SolverSteel`, so `SensorIMU` and `SolverCoupled` report body accelerations with Steel. It is the step average `(body_qd_out - body_qd_in) / dt`, as in `SolverKamino`. A step that requests it raises `ValueError` when `dt` is zero, negative or not finite.

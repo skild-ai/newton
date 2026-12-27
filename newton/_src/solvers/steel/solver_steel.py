@@ -988,6 +988,19 @@ def _zero_disabled_gravity_acceleration(disable_gravity: wp.array[wp.bool], acce
         acceleration[body] = wp.vec3(0.0)
 
 
+@wp.kernel(enable_backward=True)
+def _step_average_body_qdd(
+    bodies: wp.array[wp.int32],
+    body_qd_start: wp.array[wp.spatial_vector],
+    body_qd_end: wp.array[wp.spatial_vector],
+    inv_dt: float,
+    body_qdd: wp.array[wp.spatial_vector],
+):
+    """Step-average acceleration ``(end - start) / dt`` of ``bodies``; ``body_qd_start`` may be ``body_qdd``."""
+    body = bodies[wp.tid()]
+    body_qdd[body] = (body_qd_end[body] - body_qd_start[body]) * inv_dt
+
+
 @wp.kernel
 def _clear_row_allocation(
     slot_counter: wp.array[int],
@@ -3003,6 +3016,18 @@ class SolverSteel(SolverBase, CouplingInterface):
     make the state diverge.
 
     Solver observables:
+        :attr:`~newton.solvers.SolverBase.Observables.body_qdd` is populated when
+        :attr:`~newton.solvers.SolverBase.ObservableKind.BODY_QDD` is requested, so
+        :class:`~newton.sensors.SensorIMU` works with this solver. Like
+        :class:`~newton.solvers.SolverKamino`, it is the discrete step average
+        ``(body_qd_out - body_qd_in) / dt`` of each body's center-of-mass twist in the world frame
+        [m/s², rad/s²], so an impact reports its velocity jump divided by ``dt``. Bodies that keep
+        their twist through the step, such as sleeping bodies, report zero. The requested array
+        holds the input twist during the step, so in-place steps (``state_in is state_out``)
+        report correctly, and the differentiable step records the acceleration on the tape. A step
+        that requests it must use a finite positive ``dt``; a zero, negative or non-finite ``dt``
+        raises :class:`ValueError` before the step changes any state.
+
         :attr:`~newton.solvers.SolverBase.Observables.body_parent_f` is populated when
         :attr:`~newton.solvers.SolverBase.ObservableKind.BODY_PARENT_F` is requested from
         :meth:`~newton.solvers.SolverBase.observables`. It is the wrench the parent applies to
@@ -3141,6 +3166,7 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     SUPPORTED_OBSERVABLES = frozenset(
         {
+            SolverBase.ObservableKind.BODY_QDD,
             SolverBase.ObservableKind.BODY_PARENT_F,
             SolverBase.ObservableKind.CONTACT_F,
             ObservableKind.BODY_AWAKE,
@@ -8310,6 +8336,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         else:
             unarticulated = np.flatnonzero(self._body_to_articulation.numpy() < 0).astype(np.int32)
         self._unarticulated_bodies = wp.array(unarticulated, dtype=wp.int32, device=model.device)
+        articulated = np.setdiff1d(np.arange(model.body_count, dtype=np.int32), unarticulated).astype(np.int32)
+        self._articulated_bodies = wp.array(articulated, dtype=wp.int32, device=model.device)
         self._unplaced_parents = wp.array(self._find_unplaced_parents(model), dtype=wp.int32, device=model.device)
         self._unplaced_parent_qd = wp.zeros(self._unplaced_parents.size, dtype=wp.spatial_vector, device=model.device)
         self._classify_free_rigid_bodies(model)
@@ -14673,16 +14701,23 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ``state_out``; contacts treat their velocity as zero.
             state_out: Output state receiving ``joint_q``, ``joint_qd``, ``body_q``, and
                 ``body_qd``. Parent wrenches go to ``observables.body_parent_f`` when
-                :attr:`~newton.solvers.SolverBase.ObservableKind.BODY_PARENT_F` is requested.
+                :attr:`~newton.solvers.SolverBase.ObservableKind.BODY_PARENT_F` is requested, and
+                step-average body accelerations to ``observables.body_qdd`` when
+                :attr:`~newton.solvers.SolverBase.ObservableKind.BODY_QDD` is requested.
             control: Control input; ``None`` uses the model's default control.
             contacts: Rigid contacts from :class:`~newton.CollisionPipeline`, or ``None``.
                 The buffer must not hold more contacts than ``model.rigid_contact_max``
                 allowed when the solver was constructed.
-            dt: Time step [s].
+            dt: Time step [s]. Must be finite and positive when
+                :attr:`~newton.solvers.SolverBase.ObservableKind.BODY_QDD` is requested.
             observables: Optional solver observable arrays allocated by :meth:`observables`.
 
         Returns:
             ``state_out``.
+
+        Raises:
+            ValueError: If :attr:`~newton.solvers.SolverBase.ObservableKind.BODY_QDD` is requested
+                and ``dt`` is not finite and positive.
         """
         if self._contact_compliance:
             _contact_compliance.validate_step(self)
@@ -14699,6 +14734,19 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._contact_compliance and contacts is not None and not self._warned_constant_speculative:
             self._warn_constant_speculative(contacts)
         self.validate_observables(observables, contacts)
+        if (
+            observables is not None
+            and observables.is_requested(SolverBase.ObservableKind.BODY_QDD)
+            and (not math.isfinite(dt) or dt <= 0.0)
+        ):
+            raise ValueError("BODY_QDD requires a finite positive timestep")
+        if self._differentiable_step is not None:
+            # Rejected before any write, so a caught error leaves observables such as BODY_QDD unchanged.
+            rejection = self._differentiable_rejection
+            if rejection is None and state_in is state_out:
+                rejection = "differentiable=True requires distinct input and output states"
+            if rejection is not None:
+                raise ValueError(rejection)
         if contacts is not None and contacts.rigid_contact_max > self._max_contacts_alloc:
             raise ValueError(
                 "Steel contact capacity mismatch: received "
@@ -14724,11 +14772,47 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._collision_pipeline.collide(state_in, contacts, dt=dt, body_active=mask)
             elif frequency != SolverBase.CollisionFrequencyType.NONE:
                 raise ValueError("Steel supports only AUTO, PRE_INIT and NONE for rigid collision detection")
+        body_qdd = (
+            observables.body_qdd
+            if observables is not None
+            and observables.is_requested(SolverBase.ObservableKind.BODY_QDD)
+            and self.model.body_count
+            else None
+        )
+        body_qd_start = None
+        if body_qdd is not None:
+            if self._differentiable_step is not None and state_in.body_qd.ptr != state_out.body_qd.ptr:
+                # The differentiable step leaves the input twists untouched; reading them keeps the tape exact.
+                body_qd_start = state_in.body_qd
+            else:
+                # The preallocated output holds the input twists through the step, so in-place steps stay correct.
+                wp.copy(body_qdd, state_in.body_qd)
+                body_qd_start = body_qdd
         if self._differentiable_step is not None:
-            if self._differentiable_rejection is not None:
-                raise ValueError(self._differentiable_rejection)
-            return self._differentiable_step.step(state_in, state_out, control, contacts, dt, observables)
-        return self._default_step(state_in, state_out, control, contacts, dt, observables)
+            result = self._differentiable_step.step(state_in, state_out, control, contacts, dt, observables)
+        else:
+            result = self._default_step(state_in, state_out, control, contacts, dt, observables)
+        if body_qdd is not None:
+            if self._articulated_bodies.size:
+                wp.launch(
+                    _step_average_body_qdd,
+                    dim=self._articulated_bodies.size,
+                    inputs=[self._articulated_bodies, body_qd_start, state_out.body_qd, 1.0 / dt],
+                    outputs=[body_qdd],
+                    device=self.model.device,
+                )
+            if self._unarticulated_bodies.size:
+                # These bodies pass their prescribed twist through the step as stop-gradient state, so their
+                # acceleration carries no gradient to the input twist either.
+                wp.launch(
+                    _step_average_body_qdd,
+                    dim=self._unarticulated_bodies.size,
+                    inputs=[self._unarticulated_bodies, body_qd_start, state_out.body_qd, 1.0 / dt],
+                    outputs=[body_qdd],
+                    device=self.model.device,
+                    record_tape=False,
+                )
+        return result
 
     def _default_step(
         self,

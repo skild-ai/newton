@@ -82,8 +82,9 @@ Standard observables
      - Solvers
    * - ``BODY_QDD`` / ``observables.body_qdd``
      - Rigid-body center-of-mass spatial accelerations in the world frame
-     - :class:`~newton.solvers.SolverMuJoCo` and
-       :class:`~newton.solvers.SolverKamino`
+     - :class:`~newton.solvers.SolverMuJoCo`,
+       :class:`~newton.solvers.SolverKamino`, and
+       :class:`~newton.solvers.SolverSteel`
    * - ``BODY_PARENT_F`` / ``observables.body_parent_f``
      - Incoming parent-joint wrenches on rigid bodies
      - :class:`~newton.solvers.SolverMuJoCo`,
@@ -111,9 +112,10 @@ Standard observables
      - :class:`~newton.solvers.SolverXPBD` and :class:`~newton.solvers.SolverVBD`
        (with at least one VBD iteration and native rigid-body integration)
 
-:class:`~newton.solvers.SolverKamino` computes acceleration as the discrete
-step-average ``(body_qd_out - body_qd_in) / dt``. Across an impact, this includes
-the velocity impulse divided by ``dt``. MuJoCo computes ``BODY_QDD`` and
+:class:`~newton.solvers.SolverKamino` and :class:`~newton.solvers.SolverSteel` compute
+acceleration as the discrete step-average ``(body_qd_out - body_qd_in) / dt``. Across an
+impact, this includes the velocity impulse divided by ``dt``. Steel raises :class:`ValueError`
+when ``BODY_QDD`` is requested and ``dt`` is zero, negative or not finite. MuJoCo computes ``BODY_QDD`` and
 ``BODY_PARENT_F`` even with ``disable_sensors=True`` by enabling the
 post-constraint RNE stage independently of sensors.
 With ``use_mujoco_cpu=True``, body and contact observables are exported
