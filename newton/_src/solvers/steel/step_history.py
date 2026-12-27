@@ -348,10 +348,8 @@ class StepHistory:
             # saved and live steps agree; the other worlds keep the live one.
             color_step = self._field("propagation.color_step")
             merge.check_color_step(color_step.storage, color_step.live(solver))
-        contact = [field for field in self._fields if field.rows == _ROWS_CONTACT]
-        if contact:
-            merge.build_contacts(contact)
-            merge.apply_contacts()
+        # Queue every world-row copy first: the merge allocates its work buffers, including the copies' pointer
+        # table, before its first write to a live buffer, so a failed allocation restores nothing.
         for field in self._fields:
             if field.rows in _WORLD_ROWS and field.name not in _KINEMATICS_SOURCE:
                 values = _ENTITY_VALUES.get(field.name)
@@ -361,6 +359,10 @@ class StepHistory:
                     layout.kind(field.rows),
                     None if values is None else layout.kind(values),
                 )
+        contact = [field for field in self._fields if field.rows == _ROWS_CONTACT]
+        if contact:
+            merge.build_contacts(contact)
+            merge.apply_contacts()
         merge.flush_world_rows()
         if contact:
             merge.adopt_saved_tags()
