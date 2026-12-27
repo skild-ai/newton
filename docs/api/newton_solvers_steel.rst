@@ -23,3 +23,10 @@ Use :class:`~newton.solvers.SolverSteel` as the canonical public solver class.
 
 .. autoclass:: DifferentiableOptions
 
+.. autoclass:: SmoothedGradient
+
+
+.. rubric:: Functions
+
+.. autofunction:: smoothed_gradient
+
