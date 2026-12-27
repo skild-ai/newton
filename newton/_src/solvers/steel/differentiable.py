@@ -234,6 +234,9 @@ def validate_differentiable_model(solver: SolverSteel) -> None:
         ),
         (solver._preelim_active, "enable_bilateral_preelimination=False"),
         (solver._adhesion_enabled, "no steel:adhesion"),
+        # The mirrored forward and the adjoints build kinetic friction bounds only; the static bound of sticking
+        # anchors is applied by the default step alone.
+        (solver._stick_slip_active, "stick_slip_friction=False"),
         (solver._distance_limit_count, "no DISTANCE joint limits"),
         (solver._articulated_rolling_friction, "articulated_rolling_friction=False"),
         # The production forward would run the provider's prepare and finish, which the adjoints do not see.
