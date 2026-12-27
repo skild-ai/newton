@@ -82,7 +82,19 @@ def _anchored_friction_patches(device, rng, count):
     return patches
 
 
-def _contact_directions(normal):
+def _pair_reversed(shape_body, shape_a, shape_b):
+    """Whether a contact lists its bodies against their canonical order: bodies by index, then static shapes."""
+
+    def key(shape):
+        if shape < 0:
+            return (1, len(shape_body))
+        body = int(shape_body[shape])
+        return (0, body) if body >= 0 else (1, int(shape))
+
+    return key(shape_a) > key(shape_b)
+
+
+def _contact_directions(normal, reversed_pair=False):
     """Return the normal and the two friction directions of a contact row triple."""
     tangent0 = np.cross(normal, (1.0, 0.0, 0.0))
     if tangent0 @ tangent0 < 1.0e-12:
@@ -90,6 +102,10 @@ def _contact_directions(normal):
     tangent0 /= np.linalg.norm(tangent0)
     tangent1 = np.cross(normal, tangent0)
     tangent1 /= np.linalg.norm(tangent1)
+    # Both friction directions reverse when the bodies swap. The cross product above is even in
+    # the normal, so a contact listing its bodies against the canonical order negates it.
+    if reversed_pair:
+        tangent1 = -tangent1
     return normal, tangent0, tangent1
 
 
@@ -301,7 +317,9 @@ class TestSparseContacts(unittest.TestCase):
             free_coordinates[block] = not is_articulated
         jacobian = np.zeros((row_count, world_dofs))
         for contact in range(contact_count):
-            directions = _contact_directions(-normal[contact].astype(np.float64))
+            shape_b = body_b[contact] if body_b[contact] >= 0 else len(transforms)
+            reversed_pair = _pair_reversed([*range(len(transforms)), -1], body_a[contact], shape_b)
+            directions = _contact_directions(-normal[contact].astype(np.float64), reversed_pair)
             for body, art, point, sign in (
                 (body_a[contact], art_a[contact], point_a[contact], 1.0),
                 (body_b[contact], art_b[contact], point_b[contact], -1.0),

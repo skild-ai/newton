@@ -16,13 +16,67 @@ import warp as wp
 
 
 @wp.func
-def contact_tangent_basis(n: wp.vec3):
-    """Return the deterministic tangent pair every Steel friction row uses for ``n``."""
+def contact_plane_basis(n: wp.vec3):
+    """Return a right-handed tangent pair ``(t0, t1)`` of the plane normal to ``n``, with ``t0 x t1 = n``.
+
+    Geometry that only needs axes in the contact plane (a footprint's principal extent) uses this pair. Friction rows
+    use :func:`contact_tangent_basis`.
+    """
     tangent0 = wp.cross(n, wp.vec3(1.0, 0.0, 0.0))
     if wp.length_sq(tangent0) < 1.0e-12:
         tangent0 = wp.cross(n, wp.vec3(0.0, 1.0, 0.0))
     tangent0 = wp.normalize(tangent0)
     tangent1 = wp.normalize(wp.cross(n, tangent0))
+    return tangent0, tangent1
+
+
+@wp.func
+def contact_pair_reversed(shape_body: wp.array[int], shape_a: int, shape_b: int) -> bool:
+    """Whether a contact lists its two bodies against their canonical order (the friction patch key's).
+
+    Bodies come first in index order, then static shapes in shape order; ``-1`` sorts after every shape. The result
+    depends only on the pair, never on the normal, and is opposite for the two orders of one pair.
+    """
+    key_a = 1 << 30
+    key_b = 1 << 30
+    if shape_a >= 0:
+        if shape_body[shape_a] >= 0:
+            key_a = shape_body[shape_a]
+        else:
+            key_a += shape_a
+    else:
+        key_a += shape_body.shape[0]
+    if shape_b >= 0:
+        if shape_body[shape_b] >= 0:
+            key_b = shape_body[shape_b]
+        else:
+            key_b += shape_b
+    else:
+        key_b += shape_body.shape[0]
+    return key_a > key_b
+
+
+@wp.func
+def contact_tangent_basis(n: wp.vec3, pair_reversed: bool):
+    """Return the deterministic tangent pair every Steel friction row uses for ``n``.
+
+    ``pair_reversed`` is :func:`contact_pair_reversed` of the contact. The pair is odd under a swap of the bodies:
+    ``contact_tangent_basis(-n, not pair_reversed)`` is ``(-t0, -t1)``. A contact row pushes its body A along ``+d`` and its
+    body B along ``-d``, so two rows that list the same two bodies in opposite orders, and therefore have opposite
+    normals, give their tangent impulses in one frame: impulse ``x`` on either row is the same force on each body.
+    Friction patches mix such rows (one body with several shapes, the other body's shape index between them) and add
+    their anchors' impulses together.
+
+    It is :func:`contact_plane_basis` with ``t1`` negated for a reversed contact, since
+    ``contact_plane_basis(-n) = (-t0, t1)``. The sign comes from the body order, not from the normal: rows of one
+    order keep the plane basis, which is continuous in ``n``, so nearly parallel normals of one patch give nearly equal
+    tangents wherever they point. No row's solve depends on the sign of ``t1``: the row and its impulse change sign
+    together. Negating ``t1`` of the plane basis of ``n`` itself, rather than negating the basis of ``-n``, keeps every
+    result bitwise that of the plane basis up to that sign, however a compiler contracts the products.
+    """
+    tangent0, tangent1 = contact_plane_basis(n)
+    if pair_reversed:
+        tangent1 = -tangent1
     return tangent0, tangent1
 
 

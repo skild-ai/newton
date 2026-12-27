@@ -46,7 +46,13 @@ from .differentiable_implicit import (
     cholesky_adjoint_scatter,
     pgs_implicit_adjoint,
 )
-from .friction import contact_tangent_basis, patch_ellipsoid_root, patch_ellipsoid_solve
+from .friction import (
+    contact_pair_reversed,
+    contact_plane_basis,
+    contact_tangent_basis,
+    patch_ellipsoid_root,
+    patch_ellipsoid_solve,
+)
 from .friction_patches import (
     FrictionPatches,
     _PatchFrame,
@@ -4712,7 +4718,16 @@ class DifferentiableStep:
                 wp.launch(
                     _taped_compute_contact_spatial_force_from_impulses,
                     dim=contact_f.shape[0],
-                    inputs=[c.count, c.normal, *_contact_force_inputs(c), inv_dt, contacts.rigid_contact_max],
+                    inputs=[
+                        c.count,
+                        c.normal,
+                        c.shape0,
+                        c.shape1,
+                        model.shape_body,
+                        *_contact_force_inputs(c),
+                        inv_dt,
+                        contacts.rigid_contact_max,
+                    ],
                     outputs=[force],
                     device=device,
                 )
@@ -4728,6 +4743,9 @@ class DifferentiableStep:
                             c.path,
                             c.slots_needed,
                             c.normal,
+                            c.shape0,
+                            c.shape1,
+                            model.shape_body,
                             c.row_count,
                             c.row_type,
                             c.impulses[-1],
@@ -6084,6 +6102,9 @@ def _contact_f_with_angular_torques(
     contact_path: wp.array[wp.int32],
     contact_slots_needed: wp.array[wp.int32],
     contact_normal: wp.array[wp.vec3],
+    contact_shape0: wp.array[int],
+    contact_shape1: wp.array[int],
+    shape_body: wp.array[int],
     row_count: wp.array[wp.int32],
     row_type: wp.array2d[int],
     impulses: wp.array2d[wp.float32],
@@ -6105,6 +6126,9 @@ def _contact_f_with_angular_torques(
         contact_path,
         contact_slots_needed,
         contact_normal,
+        contact_shape0,
+        contact_shape1,
+        shape_body,
         row_count,
         row_type,
         impulses,
@@ -7349,7 +7373,8 @@ def _dense_contact_row_kinds(
         row_parent[world, slot + 1 + k] = slot
         row_mu[world, slot + 1 + k] = mu
     normal = -contact_normal[c]
-    t0, t1 = contact_tangent_basis(normal)
+    # Only the row kinds are read here, never the axes, so the plane basis serves.
+    t0, t1 = contact_plane_basis(normal)
     torsional, rolling = free_rigid_angular_friction_coefficients(
         shape0[c], shape1[c], shape_material_friction_mode, free_rigid_mu_torsional, free_rigid_mu_rolling
     )
@@ -7613,7 +7638,7 @@ def _dense_contact_friction_rows(
                 c, point0, point1, normal, body_a, body_b, margin0, margin1, body_q
             )
             anchor = 0.5 * (point_a + point_b)
-            t0, t1 = contact_tangent_basis(normal)
+            t0, t1 = contact_tangent_basis(normal, contact_pair_reversed(shape_body, shape0[c], shape1[c]))
             friction_a = point_a
             friction_b = point_b
             if contact_shared_anchor != 0 or contact_friction_shared_anchor != 0:
@@ -7782,7 +7807,7 @@ def _dense_contact_jacobian(
             a_matches = art_a >= 0 and articulation_response_dof_count[art_a] == target_size
             b_matches = art_b >= 0 and articulation_response_dof_count[art_b] == target_size
             row_total = 1
-            t0, t1 = contact_tangent_basis(normal)
+            t0, t1 = contact_tangent_basis(normal, contact_pair_reversed(shape_body, shape0[c], shape1[c]))
             if slots_needed[c] >= 3:
                 row_total = 3
             torsional, rolling = free_rigid_angular_friction_coefficients(
@@ -7957,7 +7982,7 @@ def _dense_contact_jacobian_adj(
         fric_pt_a = _patch_point(body_q, patch_q0, body_a, patch_point_a[c], patch_local_a[c])
         fric_pt_b = _patch_point(body_q, patch_q0, body_b, patch_point_b[c], patch_local_b[c])
 
-    t0, t1 = contact_tangent_basis(normal)
+    t0, t1 = contact_tangent_basis(normal, contact_pair_reversed(shape_body, shape0[c], shape1[c]))
     row_total = 3 if n_slots >= 3 else 1
     if n_slots > 3:
         torsional, rolling = free_rigid_angular_friction_coefficients(

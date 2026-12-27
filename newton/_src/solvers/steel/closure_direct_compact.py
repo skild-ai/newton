@@ -31,7 +31,7 @@ import warp as wp
 from ...core.types import MAXVAL
 from ...geometry.flags import ShapeFlags
 from .closure_direct_sparse import CLOSURE_FLOATS, WARP_STATIC_SMEM, smem_limit
-from .friction import FRICTION_PAIR_CUDA, contact_tangent_basis
+from .friction import FRICTION_PAIR_CUDA, contact_pair_reversed, contact_tangent_basis
 from .friction_patches import WARP_DETERMINISM_OFF, FrictionPatches
 from .kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
@@ -294,7 +294,7 @@ def ds_compact_contact_rows(
         point_a_world, point_b_world = _contact_points_world(
             c, body_a, body_b, normal, contact_point0, contact_point1, contact_thickness0, contact_thickness1, body_q
         )
-        t0, t1 = contact_tangent_basis(normal)
+        t0, t1 = contact_tangent_basis(normal, contact_pair_reversed(shape_body, shape_a, shape_b))
         normal_point_a, normal_point_b = contact_row_points(
             c, 0, point_a_world, point_b_world, contact_shared_anchor, contact_friction_shared_anchor, friction_patches
         )

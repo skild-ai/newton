@@ -1996,6 +1996,9 @@ def test_contact_force_kernel_reads_only_rigid_rows(test, device):
         inputs=[
             wp.array([rows + 4], dtype=wp.int32, device=device),
             rigid_view([[0.0, 0.0, -1.0]] * rows, wp.vec3),
+            rigid_view([0] * rows, int),
+            rigid_view([0] * rows, int),
+            wp.array([-1], dtype=int, device=device),
             rigid_view([0] * rows, wp.int32),
             rigid_view([0] * rows, wp.int32),
             rigid_view([0] * rows, wp.int32),
@@ -2014,6 +2017,49 @@ def test_contact_force_kernel_reads_only_rigid_rows(test, device):
     )
     np.testing.assert_allclose(contact_f.numpy()[0], [0.0, 0.0, 30.0, 0.0, 0.0, 0.0])
     np.testing.assert_array_equal(contact_f.numpy()[rigid_capacity:], 0.0)
+
+
+def test_contact_force_is_odd_under_a_body_swap(test, device):
+    """One pair listed in both orders, with opposite normals and equal impulses, reports opposite forces on shape 0.
+
+    The friction directions of a row follow the pair's body order (``contact_pair_reversed``), so the force kernel
+    must read the contact's shapes; with the bodies swapped, the same impulses act on the other body.
+    """
+    normal = np.array([0.3, 1.0, -2.0e-6], dtype=np.float32)
+    normal /= np.linalg.norm(normal)
+    count = 2
+    impulses = wp.array([[1.0, 0.3, 0.7, 1.0, 0.3, 0.7]], dtype=wp.float32, device=device)
+    row_count = wp.array([6], dtype=wp.int32, device=device)
+    contact_f = wp.zeros(count, dtype=wp.spatial_vector, device=device)
+    wp.launch(
+        newton._src.solvers.steel.kernels.compute_contact_spatial_force_from_impulses,
+        dim=count,
+        inputs=[
+            wp.array([count], dtype=wp.int32, device=device),
+            wp.array([normal, -normal], dtype=wp.vec3, device=device),
+            # Shape 0 is on body 1 and shape 1 on body 0; the second contact lists them the other way.
+            wp.array([0, 1], dtype=int, device=device),
+            wp.array([1, 0], dtype=int, device=device),
+            wp.array([1, 0], dtype=int, device=device),
+            wp.zeros(count, dtype=wp.int32, device=device),
+            wp.array([0, 3], dtype=wp.int32, device=device),
+            wp.zeros(count, dtype=wp.int32, device=device),
+            wp.full(count, 3, dtype=wp.int32, device=device),
+            impulses,
+            impulses,
+            impulses,
+            row_count,
+            row_count,
+            row_count,
+            1.0,
+            count,
+        ],
+        outputs=[contact_f],
+        device=device,
+    )
+    force = contact_f.numpy()[:, :3]
+    test.assertGreater(np.linalg.norm(force[0]), 1.0)
+    np.testing.assert_allclose(force[1], -force[0], atol=1.0e-6)
 
 
 class TestSteelContactObservable(unittest.TestCase):
@@ -2080,6 +2126,12 @@ add_function_test(
     TestSteelContactObservable,
     "test_contact_force_kernel_reads_only_rigid_rows",
     test_contact_force_kernel_reads_only_rigid_rows,
+    devices=all_devices,
+)
+add_function_test(
+    TestSteelContactObservable,
+    "test_contact_force_is_odd_under_a_body_swap",
+    test_contact_force_is_odd_under_a_body_swap,
     devices=all_devices,
 )
 
@@ -2270,9 +2322,10 @@ class TestSteelPersistentContacts(unittest.TestCase):
         # Seed both owners of the previous solve's tangent impulse. Persistent
         # anchors take precedence over the contact-matched cache when carried.
         patches = solver._friction_patches
-        tangent, _ = contact_tangent_basis(-old_normal)
+        flipped = bool(patches.current.flipped.numpy()[0])
+        tangent, _ = contact_tangent_basis(-old_normal, flipped)
         tangent *= 0.5
-        if patches.current.flipped.numpy()[0]:
+        if flipped:
             tangent = -tangent
         anchor_body = int(patches.current.body_a.numpy()[0])
         if anchor_body >= 0:

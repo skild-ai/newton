@@ -30,7 +30,7 @@ from ..featherstone.kernels import (
     transform_spatial_inertia,
 )
 from ..solver import contact_friction_mode
-from .friction import contact_tangent_basis
+from .friction import contact_pair_reversed, contact_tangent_basis
 from .friction_patches import (
     WARP_DETERMINISM_OFF,
     FrictionPatches,
@@ -5349,6 +5349,9 @@ def contact_row_impulses(
 def contact_linear_force_from_impulses(
     c: int,
     contact_normal: wp.array[wp.vec3],
+    contact_shape0: wp.array[int],
+    contact_shape1: wp.array[int],
+    shape_body: wp.array[int],
     contact_world: wp.array[wp.int32],
     contact_slot: wp.array[wp.int32],
     contact_path: wp.array[wp.int32],
@@ -5379,7 +5382,8 @@ def contact_linear_force_from_impulses(
         )
         # Rows use the normal from shape 1 toward shape 0, i.e. the force on shape 0.
         normal = -contact_normal[c]
-        tangent0, tangent1 = contact_tangent_basis(normal)
+        pair_reversed = contact_pair_reversed(shape_body, contact_shape0[c], contact_shape1[c])
+        tangent0, tangent1 = contact_tangent_basis(normal, pair_reversed)
         force = lam[0] * normal
         force += lam[1] * tangent0 + lam[2] * tangent1
         force *= inv_dt
@@ -5390,6 +5394,9 @@ def contact_linear_force_from_impulses(
 def compute_contact_spatial_force_from_impulses(
     contact_count: wp.array[wp.int32],
     contact_normal: wp.array[wp.vec3],
+    contact_shape0: wp.array[int],
+    contact_shape1: wp.array[int],
+    shape_body: wp.array[int],
     contact_world: wp.array[wp.int32],
     contact_slot: wp.array[wp.int32],
     contact_path: wp.array[wp.int32],
@@ -5415,6 +5422,9 @@ def compute_contact_spatial_force_from_impulses(
         force = contact_linear_force_from_impulses(
             c,
             contact_normal,
+            contact_shape0,
+            contact_shape1,
+            shape_body,
             contact_world,
             contact_slot,
             contact_path,
@@ -5591,7 +5601,7 @@ def accumulate_contact_wrenches_from_impulses(
         c, 1, point_a, point_b, contact_shared_anchor, contact_friction_shared_anchor, friction_patches
     )
     normal_force = lam[0] * inv_dt * normal
-    tangent0, tangent1 = contact_tangent_basis(normal)
+    tangent0, tangent1 = contact_tangent_basis(normal, contact_pair_reversed(shape_body, shape_a, shape_b))
     friction_force = (lam[1] * tangent0 + lam[2] * tangent1) * inv_dt
     if side_wrench:
         side_wrench[2 * c] = _point_wrench(
@@ -9268,7 +9278,7 @@ def prepare_world_contact_rows(
             phi = recovery_phi[c]
             restitution = 0.0
         mu = _contact_mu(shape_a, shape_b, shape_material_mu, shape_material_friction_mode, friction_combine)
-        tangent0, tangent1 = contact_tangent_basis(normal)
+        tangent0, tangent1 = contact_tangent_basis(normal, contact_pair_reversed(shape_body, shape_a, shape_b))
 
         world_row_type[world, slot] = PGS_CONSTRAINT_TYPE_CONTACT
         world_row_parent[world, slot] = -1
@@ -9426,7 +9436,7 @@ def populate_world_J_for_compact_size(
         )
         direction = normal
         if row > 0:
-            tangent0, tangent1 = contact_tangent_basis(normal)
+            tangent0, tangent1 = contact_tangent_basis(normal, contact_pair_reversed(shape_body, shape_a, shape_b))
             if row == 1:
                 direction = tangent0
             else:
@@ -9524,7 +9534,7 @@ def _populate_world_J_for_size_contact(
     point_a_world, point_b_world = _contact_points_world(
         c, body_a, body_b, normal, contact_point0, contact_point1, contact_thickness0, contact_thickness1, body_q
     )
-    t0, t1 = contact_tangent_basis(normal)
+    t0, t1 = contact_tangent_basis(normal, contact_pair_reversed(shape_body, shape_a, shape_b))
     row_count = contact_slots_needed[c]
     normal_point_a, normal_point_b = contact_row_points(
         c, 0, point_a_world, point_b_world, contact_shared_anchor, contact_friction_shared_anchor, friction_patches
@@ -10177,6 +10187,7 @@ def prepare_world_dense_rows(
 def _transport_warmstart_contact(
     normal: wp.vec3,
     previous_normal: wp.vec3,
+    pair_reversed: bool,
     world: int,
     slot: int,
     count: int,
@@ -10207,8 +10218,8 @@ def _transport_warmstart_contact(
         return
 
     # Collision normals are A-to-B; every contact Jacobian uses B-to-A.
-    old_t0, old_t1 = contact_tangent_basis(-previous_normal)
-    new_t0, new_t1 = contact_tangent_basis(-normal)
+    old_t0, old_t1 = contact_tangent_basis(-previous_normal, pair_reversed)
+    new_t0, new_t1 = contact_tangent_basis(-normal, pair_reversed)
     tangent_world = impulses[world, slot + 1] * old_t0 + impulses[world, slot + 2] * old_t1
     tangent = wp.vec2(wp.dot(tangent_world, new_t0), wp.dot(tangent_world, new_t1))
     magnitude = wp.length(tangent)
@@ -10289,6 +10300,9 @@ def gather_contact_warmstart(
     row_parent: wp.array2d[int],
     contact_normal: wp.array[wp.vec3],
     previous_normal: wp.array[wp.vec3],
+    contact_shape0: wp.array[int],
+    contact_shape1: wp.array[int],
+    shape_body: wp.array[int],
     row_mu: wp.array2d[float],
     row_contact: wp.array2d[int],
     contact_units: wp.array[float],
@@ -10382,6 +10396,7 @@ def gather_contact_warmstart(
     _transport_warmstart_contact(
         contact_normal[c],
         previous_normal[mi],
+        contact_pair_reversed(shape_body, contact_shape0[c], contact_shape1[c]),
         world,
         new_slot,
         count,
@@ -11161,7 +11176,7 @@ def _build_mf_contact_row(
         restitution_velocity_threshold,
         normal_target,
     )
-    t0, t1 = contact_tangent_basis(normal)
+    t0, t1 = contact_tangent_basis(normal, contact_pair_reversed(shape_body, shape_a, shape_b))
 
     # The data-dependent bound keeps this loop from being unrolled, which would change its float rounding.
     for row_offset in range(contact_slots_needed[c]):
@@ -11519,7 +11534,7 @@ def build_mf_angular_friction_rows(
         response_body_a = _response_body(body_a, contact_art_a[c], articulation_response_dof_count)
         response_body_b = _response_body(body_b, contact_art_b[c], articulation_response_dof_count)
         normal = -contact_normal[c]
-        t0, t1 = contact_tangent_basis(normal)
+        t0, t1 = contact_tangent_basis(normal, contact_pair_reversed(shape_body, shape_a, shape_b))
         for row_offset in range(3, slots):
             axis = normal
             row_type = PGS_CONSTRAINT_TYPE_CONTACT_SPIN
@@ -11634,7 +11649,7 @@ def build_propagation_free_rigid_angular_rows(
         if body_b >= 0 and art_b >= 0 and articulation_response_dof_count[art_b] > 0:
             response_body_b = body_b
         normal = -contact_normal[c]
-        t0, t1 = contact_tangent_basis(normal)
+        t0, t1 = contact_tangent_basis(normal, contact_pair_reversed(shape_body, shape_a, shape_b))
         for row_offset in range(3, end):
             axis = normal
             row_type = PGS_CONSTRAINT_TYPE_CONTACT_SPIN
@@ -11679,6 +11694,9 @@ def free_rigid_angular_contact_torque(
     contact_path: wp.array[wp.int32],
     contact_slots_needed: wp.array[wp.int32],
     contact_normal: wp.array[wp.vec3],
+    contact_shape0: wp.array[int],
+    contact_shape1: wp.array[int],
+    shape_body: wp.array[int],
     mf_constraint_count: wp.array[wp.int32],
     mf_row_type: wp.array2d[int],
     mf_impulses: wp.array2d[wp.float32],
@@ -11702,7 +11720,7 @@ def free_rigid_angular_contact_torque(
     world = contact_world[c]
     # Rebuild the row axes from the world contact basis; the rows' J is in each free body's anchor frame.
     normal = -contact_normal[c]
-    t0, t1 = contact_tangent_basis(normal)
+    t0, t1 = contact_tangent_basis(normal, contact_pair_reversed(shape_body, contact_shape0[c], contact_shape1[c]))
     row_count = mf_constraint_count[world]
     if path == 2:
         row_count = propagation_constraint_count[world]
@@ -11775,6 +11793,9 @@ def accumulate_free_rigid_angular_wrenches_from_impulses(
         contact_path,
         contact_slots_needed,
         contact_normal,
+        contact_shape0,
+        contact_shape1,
+        shape_body,
         mf_constraint_count,
         mf_row_type,
         mf_impulses,
@@ -11805,6 +11826,9 @@ def add_free_rigid_angular_torques_to_contact_f(
     contact_path: wp.array[wp.int32],
     contact_slots_needed: wp.array[wp.int32],
     contact_normal: wp.array[wp.vec3],
+    contact_shape0: wp.array[int],
+    contact_shape1: wp.array[int],
+    shape_body: wp.array[int],
     mf_constraint_count: wp.array[wp.int32],
     mf_row_type: wp.array2d[int],
     mf_impulses: wp.array2d[wp.float32],
@@ -11829,6 +11853,9 @@ def add_free_rigid_angular_torques_to_contact_f(
         contact_path,
         contact_slots_needed,
         contact_normal,
+        contact_shape0,
+        contact_shape1,
+        shape_body,
         mf_constraint_count,
         mf_row_type,
         mf_impulses,
@@ -13675,7 +13702,7 @@ def build_propagation_contact_rows(
             phi = recovery_phi[c]
             restitution = 0.0
         mu = _contact_mu(shape_a, shape_b, shape_material_mu, shape_material_friction_mode, friction_combine)
-        tangent0, tangent1 = contact_tangent_basis(normal)
+        tangent0, tangent1 = contact_tangent_basis(normal, contact_pair_reversed(shape_body, shape_a, shape_b))
         com_a = wp.vec3(0.0)
         com_b = wp.vec3(0.0)
         if response_body_a >= 0:
@@ -18226,7 +18253,7 @@ def populate_sparse_diagonal_contact_response(
         point_a_world, point_b_world = _contact_points_world(
             c, body_a, body_b, normal, contact_point0, contact_point1, contact_thickness0, contact_thickness1, body_q
         )
-        tangent0, tangent1 = contact_tangent_basis(normal)
+        tangent0, tangent1 = contact_tangent_basis(normal, contact_pair_reversed(shape_body, shape_a, shape_b))
         world = contact_world[c]
         art_a = contact_art_a[c]
         art_b = contact_art_b[c]

@@ -7,7 +7,7 @@ from functools import cache
 
 import warp as wp
 
-from .friction import contact_tangent_basis
+from .friction import contact_pair_reversed, contact_tangent_basis
 from .friction_patches import FrictionPatches
 from .kernels import (
     PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
@@ -520,7 +520,8 @@ $ART_MASK_BLOCK
                 tangent0 = wp.vec3(0.0)
                 tangent1 = wp.vec3(0.0)
                 if row_count > 1:
-                    tangent0, tangent1 = contact_tangent_basis(normal)
+                    pair_reversed = contact_pair_reversed(shape_body, contact_shape0[c], contact_shape1[c])
+                    tangent0, tangent1 = contact_tangent_basis(normal, pair_reversed)
                 for row in range(3):
                     if row >= row_count:
                         continue
