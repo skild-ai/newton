@@ -89,13 +89,17 @@ def _discard_patches(
     patch_a: wp.array[int],
     patch_b: wp.array[int],
     valid: wp.array[int],
+    slipped: wp.array[int],
 ):
     i = wp.tid()
-    if valid[i] != 0:
+    # A released anchor is invalid but may still carry its slip flag, so clear both.
+    if valid[i] != 0 or (slipped and slipped[i] != 0):
         x = patch_a[i]
         y = patch_b[i]
         if (x >= 0 and bodies[x] == 0) or (y >= 0 and bodies[y] == 0):
             valid[i] = 0
+            if slipped:
+                slipped[i] = 0
 
 
 def apply_membership(solver, state, active):
@@ -160,7 +164,13 @@ def apply_membership(solver, state, active):
         wp.launch(
             _discard_patches,
             dim=patches._active_capacity if patches._vmm_enabled else previous.valid.shape[0],
-            inputs=[solver._slot_bodies, previous.body_a, previous.body_b, previous.valid],
+            inputs=[
+                solver._slot_bodies,
+                previous.body_a,
+                previous.body_b,
+                previous.valid,
+                solver._stick_slip_slipped if solver._stick_slip_active else None,
+            ],
             device=m.device,
         )
     if solver._local_joints is not None:

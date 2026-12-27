@@ -1361,7 +1361,8 @@ class ModelBuilder:
         """The coefficient of static friction [dimensionless], the break-away threshold for sticking
         contacts. ``None`` uses :attr:`mu` (no static/dynamic distinction); a set value must not be
         below :attr:`mu`, so code that overrides :attr:`mu` alone has to resolve this field as well.
-        Built-in solvers use :attr:`mu` for per-shape friction. XPBD supports a separate
+        :class:`~newton.solvers.SolverSteel` uses this coefficient for sticking friction-patch anchors
+        with ``stick_slip_friction=True``. By default it uses :attr:`mu`. XPBD supports a separate
         static coefficient through :ref:`Material pair friction`."""
         restitution: float = 0.0
         """The coefficient of restitution.
