@@ -451,6 +451,21 @@ Sleeping requires distinct input and output states. With
 history. When sleeping skips a contact's rows, its next solve starts
 without a carried impulse. This does not clear the stored friction anchors.
 
+Detecting invalid worlds
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use ``world_health="flag"`` to record faults while preserving the step
+output. Read the bits in ``solver.world_status`` after stepping. For
+example, a non-finite force followed by a non-finite output can set
+both ``WORLD_HEALTH_NONFINITE_FORCE`` and
+``WORLD_HEALTH_NONFINITE_OUTPUT``. Test each bit independently.
+
+Use ``world_health="hold"`` to contain a failed step. Set
+``world_speed_limit`` in metres per second to catch excessive linear
+speed as well. Before resuming the affected worlds, correct the invalid
+inputs and reset their solver history. A hold cannot repair the force
+or control that caused the fault. The default ``"off"`` skips the check.
+
 External resources
 ------------------
 

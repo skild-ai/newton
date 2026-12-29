@@ -244,10 +244,13 @@ from .kernels import (
     build_propagation_connect_rows,
     build_propagation_contact_rows,
     check_fk_id_source,
+    check_world_health,
+    check_world_health_inputs,
     cholesky_loop,
     classify_local_solve_worlds,
     clear_local_solve_diag,
     clear_propagation_rows,
+    clear_world_health,
     collect_propagation_connect_units,
     collect_propagation_connect_units_ordered,
     collect_propagation_units,
@@ -366,6 +369,7 @@ from .kernels import (
     reserve_propagation_connect_rows,
     reserve_propagation_connect_rows_ordered,
     reset_row_warmstart,
+    reset_world_warmstart_rows,
     restore_body_velocities,
     rotate_mf_rows_to_free_root_anchor,
     rotate_propagation_rows_to_free_root_anchor,
@@ -1255,6 +1259,22 @@ def _reset_shape_friction_rejected(
     tid = wp.tid()
     if not world_mask or world_mask[tid]:
         shape_friction_rejected[tid] = shape_mu_invalid_world[tid]
+
+
+@wp.kernel
+def _request_world_refresh(
+    world_mask: wp.array[wp.bool],
+    world_count: int,
+    articulation_world: wp.array[int],
+    # outputs
+    mass_update_requested: wp.array[int],
+    fk_id_valid: wp.array[int],
+):
+    """Request a mass refresh and drop the carried kinematics of the articulations ``world_mask`` selects."""
+    tid = wp.tid()
+    if reset_world_selected(articulation_world[tid], world_mask, world_count):
+        mass_update_requested[tid] = 1
+        fk_id_valid[tid] = 0
 
 
 @wp.kernel
@@ -3255,6 +3275,17 @@ class SolverSteel(SolverBase, CouplingInterface):
     closure_compact_worlds_per_warp = _ConstructionOption()
     virtual_memory_buffers = _ConstructionOption()
     virtual_memory_growth = _ConstructionOption()
+    world_health = _ConstructionOption()
+    world_speed_limit = _ConstructionOption()
+
+    WORLD_HEALTH_NONFINITE_INPUT = 1
+    """:attr:`world_status` bit: the input ``joint_q``, ``joint_qd``, ``body_q`` or ``body_qd`` of the world was not finite."""
+    WORLD_HEALTH_NONFINITE_OUTPUT = 2
+    """:attr:`world_status` bit: the step wrote a ``joint_q``, ``joint_qd``, ``body_q`` or ``body_qd`` that is not finite."""
+    WORLD_HEALTH_SPEED_LIMIT = 4
+    """:attr:`world_status` bit: an output body of the world moved faster than ``world_speed_limit``."""
+    WORLD_HEALTH_NONFINITE_FORCE = 8
+    """:attr:`world_status` bit: ``state_in.body_f`` or ``control.joint_f`` of the world was not finite."""
 
     @classmethod
     def register_custom_attributes(cls, builder: ModelBuilder) -> None:
@@ -3595,6 +3626,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         closure_compact_worlds_per_warp: int | Literal["auto"] = "auto",
         virtual_memory_buffers: bool = False,
         virtual_memory_growth: Literal["auto", "sync", "next_step"] = "auto",
+        world_health: Literal["off", "flag", "hold"] = "off",
+        world_speed_limit: float = math.inf,
     ):
         """Create a Steel solver for a finalized model.
 
@@ -4922,6 +4955,27 @@ class SolverSteel(SolverBase, CouplingInterface):
                 grow outside capture while sticky demand is latched (pending demand and overflow survive
                 :meth:`reset`), restore affected state/history, recapture graphs when
                 :attr:`vmm_mapping_generation` changes, and destroy graphs before :meth:`close`.
+            world_health: Per-world health check at the end of every step. ``"off"`` (the default) adds
+                no work. ``"flag"`` launches two kernels with one thread per world (and one for the global
+                entities): one before the step checks that ``joint_q``, ``joint_qd``, ``body_q`` and
+                ``body_qd`` of the input state and the input forces ``state_in.body_f`` and
+                ``control.joint_f`` are finite (before the step refreshes ``body_q`` from ``joint_q``), and one
+                after the step checks that the same four arrays of the output state are finite and that no
+                output body moves faster than ``world_speed_limit``. It ORs the result into
+                :attr:`world_status`. ``"hold"`` does the
+                same and also holds every world whose output is not finite or passes the speed limit: its
+                output becomes the input pose at zero velocity, or the model's reference pose
+                (``model.joint_q`` and ``model.body_q``) when the input state of that world is not finite
+                or ``state_out`` shares an array with ``state_in``. The held worlds then lose their
+                carried solver history through the same masked clears that :meth:`reset` uses (warm-start
+                impulses, friction-patch anchors, contact matching, rod and closure history, sleep state,
+                carried kinematics and the delayed velocity-terms correction), and their mass matrices refresh
+                on the next step. The check does not synchronize with the host and can be captured in a CUDA
+                graph. The other worlds are not changed. Requires ``differentiable=False``.
+                Construction-only.
+            world_speed_limit: Linear body speed [m/s] above which ``world_health`` sets
+                :attr:`WORLD_HEALTH_SPEED_LIMIT` (and ``"hold"`` holds the world). ``inf`` (the default)
+                disables the speed check. Must be positive. Construction-only.
 
         Raises:
             ValueError: If the world count and the row capacities would pass the ``2**31 - 1`` elements of a
@@ -4937,6 +4991,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             nesterov_momentum = False
         if differentiable_options is not None and not differentiable:
             raise ValueError("differentiable_options requires differentiable=True")
+        if differentiable and world_health != "off":
+            # The differentiable step does not run the check, and a hold would cut the tape.
+            raise ValueError("differentiable=True requires world_health='off'")
         production_forward = (differentiable_options or DifferentiableOptions()).forward == "production"
         if differentiable:
             validate_differentiable_options(
@@ -5222,6 +5279,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._vmm_prop_sticky_overflow: wp.array | None = None
         self._vmm_prop_connect_extra: wp.array | None = None
         self._vmm_closed = False
+        if world_health not in ("off", "flag", "hold"):
+            raise ValueError(f"world_health must be 'off', 'flag' or 'hold', got {world_health!r}")
+        self._world_health = world_health
+        world_speed_limit = float(world_speed_limit)
+        if not world_speed_limit > 0.0:
+            raise ValueError(f"world_speed_limit must be positive, got {world_speed_limit}")
+        self._world_speed_limit = world_speed_limit
         self._ivt_buffers = None
         # D x kernel (override): "serial" (one thread per articulation), "levels" (one block per articulation,
         # one barrier per tree level, CUDA only) or "auto", resolved after the world mapping: levels on CUDA when
@@ -6541,6 +6605,22 @@ class SolverSteel(SolverBase, CouplingInterface):
         than the contact buffer holds, or contacts from which global contact reduction
         dropped candidates, sets every entry. Flags persist until :meth:`reset` clears
         them."""
+        self.world_status = wp.zeros(int(model.world_count) + 1, dtype=wp.int32, device=model.device)
+        """Health bits written by the ``world_health`` check, shape ``[model.world_count + 1]``, dtype ``int32``.
+
+        The layout of :attr:`constraint_overflow`: one entry per world and a final entry for global
+        entities. The bits are :attr:`WORLD_HEALTH_NONFINITE_INPUT`, :attr:`WORLD_HEALTH_NONFINITE_FORCE`,
+        :attr:`WORLD_HEALTH_NONFINITE_OUTPUT` and :attr:`WORLD_HEALTH_SPEED_LIMIT`. Each step ORs its
+        bits in, so an entry keeps them until :meth:`reset` selects its world. Stays zero while
+        ``world_health`` is ``"off"``."""
+        self._world_health_held = wp.zeros(int(model.world_count) + 1, dtype=wp.bool, device=model.device)
+        self._world_health_input = wp.zeros(int(model.world_count) + 1, dtype=wp.int32, device=model.device)
+        self._world_health_ranges = None
+        self._world_health_empty_float = wp.zeros(0, dtype=wp.float32, device=model.device)
+        self._world_health_empty_transform = wp.zeros(0, dtype=wp.transform, device=model.device)
+        self._world_health_empty_twist = wp.zeros(0, dtype=wp.spatial_vector, device=model.device)
+        if self._world_health != "off":
+            self._world_health_ranges = self._world_health_start_arrays(model)
         # Tree joints disabled after construction, which the solver does not simulate.
         self._disabled_tree_joint = wp.zeros(int(model.world_count) + 1, dtype=wp.bool, device=model.device)
         self._coupling_owned_joint = None
@@ -7552,8 +7632,12 @@ class SolverSteel(SolverBase, CouplingInterface):
         world = np.where(world < 0, int(model.world_count), world).astype(np.int32)
         return supported[joint_dof_joint], world[joint_dof_joint]
 
-    def _clear_warmstart_history(self, world_mask: wp.array[wp.bool] | None) -> None:
-        """Discard the carried joint and contact impulses of the selected worlds (all worlds for ``None``)."""
+    def _clear_warmstart_history(self, world_mask: wp.array[wp.bool] | None, per_world: bool = False) -> None:
+        """Discard the carried joint and contact impulses of the selected worlds (all worlds for ``None``).
+
+        ``per_world`` launches one thread per world for the contact rows instead of one per row, which is
+        cheaper when the mask selects few worlds; it requires a mask.
+        """
         if self._local_joints is not None and self._local_d6_warmstart_decay:
             self._local_joints.reset(self.model, world_mask)
         if not self._contact_warmstart or self._world_count == 0:
@@ -7573,8 +7657,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
         for impulses, row_type, row_parent in families:
             wp.launch(
-                reset_row_warmstart,
-                dim=impulses.shape,
+                reset_world_warmstart_rows if per_world else reset_row_warmstart,
+                dim=impulses.shape[0] if per_world else impulses.shape,
                 inputs=[
                     world_mask,
                     int(self.model.world_count),
@@ -7713,7 +7797,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         torsion input error and unnotified rigid-body velocity-limit flag (a limit that is still
         there latches it again on the next step); it clears the disabled-tree-joint, invalid-joint-friction and
         rejected-shape-friction status of the selected worlds, keeping the last while a shape of the
-        world still has a coefficient that is not finite. The reset is launched on the device
+        world still has a coefficient that is not finite. With ``world_health`` on, it also clears the
+        :attr:`world_status` entries of the selected worlds. The reset is launched on the device
         without host synchronization and can be captured in a CUDA graph. A full reset
         (``world_mask=None``) also restarts the device-side mass-matrix refresh cadence, including
         for existing CUDA graphs. It restarts the double-buffer schedule and warm-start history
@@ -7769,6 +7854,14 @@ class SolverSteel(SolverBase, CouplingInterface):
                 invalidate_propagation_connect_anchors,
                 dim=self._connect_count,
                 inputs=[self._connect_world, world_mask, self.model.world_count, self._propagation_connect_anchor],
+                device=self.model.device,
+            )
+        if self._world_health != "off":
+            wp.launch(
+                clear_world_health,
+                dim=self.world_status.shape[0],
+                inputs=[world_mask],
+                outputs=[self.world_status],
                 device=self.model.device,
             )
         if self._ivt_buffers is not None:
@@ -7994,6 +8087,135 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._vmm_closed:
             raise RuntimeError("Cannot read the step history of a closed SolverSteel.")
         return history._mismatches(self)
+
+    def _world_health_start_arrays(self, model: Model) -> tuple[wp.array, wp.array, wp.array]:
+        """Return the ``(world_count + 2,)`` body, coordinate and DOF world starts the health check reads."""
+        starts = (model.body_world_start, model.joint_coord_world_start, model.joint_dof_world_start)
+        if any(a is None or a.shape[0] != int(model.world_count) + 2 for a in starts):
+            raise ValueError(
+                "world_health requires model.body_world_start, joint_coord_world_start and joint_dof_world_start"
+            )
+        return starts
+
+    def _check_world_health_inputs(self, state_in: State, control: Control | None) -> None:
+        """Run the input half of the ``world_health`` check, before the step can overwrite ``state_in``."""
+        model = self.model
+        if control is None:
+            control = model.control(clone_variables=False)
+        empty_f = self._world_health_empty_float
+        empty_x = self._world_health_empty_transform
+        empty_v = self._world_health_empty_twist
+
+        def pick(array, empty):
+            return empty if array is None else array
+
+        wp.launch(
+            check_world_health_inputs,
+            dim=self.world_status.shape[0],
+            inputs=[
+                int(model.world_count),
+                *self._world_health_ranges,
+                pick(state_in.joint_q, empty_f),
+                pick(state_in.joint_qd, empty_f),
+                pick(state_in.body_q, empty_x),
+                pick(state_in.body_qd, empty_v),
+                pick(state_in.body_f, empty_v),
+                pick(control.joint_f, empty_f),
+            ],
+            outputs=[self.world_status, self._world_health_input],
+            device=model.device,
+        )
+
+    def _check_world_health(self, state_in: State, state_out: State) -> None:
+        """Run the output half of the ``world_health`` check after a step; ``"hold"`` holds the failed worlds."""
+        model = self.model
+        empty_f = self._world_health_empty_float
+        empty_x = self._world_health_empty_transform
+        empty_v = self._world_health_empty_twist
+
+        def pick(array, empty):
+            return empty if array is None else array
+
+        arrays = (
+            (state_in.joint_q, state_out.joint_q),
+            (state_in.joint_qd, state_out.joint_qd),
+            (state_in.body_q, state_out.body_q),
+            (state_in.body_qd, state_out.body_qd),
+        )
+        aliased = any(a is not None and b is not None and a.size and a.ptr == b.ptr for a, b in arrays)
+        hold = self._world_health == "hold"
+        speed_limit = self._world_speed_limit
+        check_speed = math.isfinite(speed_limit)
+        wp.launch(
+            check_world_health,
+            dim=self.world_status.shape[0],
+            inputs=[
+                int(model.world_count),
+                *self._world_health_ranges,
+                speed_limit if check_speed else 0.0,
+                int(check_speed),
+                int(hold),
+                int(not aliased),
+                self._world_health_input,
+                pick(state_in.joint_q, empty_f),
+                pick(state_in.body_q, empty_x),
+                pick(model.joint_q, empty_f),
+                pick(model.body_q, empty_x),
+            ],
+            outputs=[
+                pick(state_out.joint_q, empty_f),
+                pick(state_out.joint_qd, empty_f),
+                pick(state_out.body_q, empty_x),
+                pick(state_out.body_qd, empty_v),
+                self.world_status,
+                self._world_health_held,
+            ],
+            device=model.device,
+        )
+        if hold:
+            self._forget_held_world_history(state_out, self._world_health_held)
+
+    def _forget_held_world_history(self, state: State, world_mask: wp.array[wp.bool]) -> None:
+        """Drop the carried history of the worlds a health hold selected, by the masked clears of :meth:`reset`.
+
+        Unlike :meth:`reset` this keeps the solver-wide and per-world capacity status, which still describe the
+        step that failed.
+        """
+        model = self.model
+        world_count = int(model.world_count)
+        if self._collision_pipeline is not None:
+            self._collision_pipeline.reset_contact_matching(world_mask)
+        if self._rod_material is not None:
+            self._rod_material.reset(model, world_mask)
+        if self._connect_count and self._articulated_contact_response != "immediate":
+            wp.launch(
+                invalidate_propagation_connect_anchors,
+                dim=self._connect_count,
+                inputs=[self._connect_world, world_mask, model.world_count, self._propagation_connect_anchor],
+                device=model.device,
+            )
+        if self._ivt_buffers is not None:
+            wp.launch(
+                forget_published_velocity,
+                dim=model.joint_dof_count,
+                inputs=[self._ivt_buffers["dof_art"], self._articulation_model_world, world_mask, world_count],
+                outputs=[self._ivt_buffers["qd_published"]],
+                device=model.device,
+            )
+        if self._sleeping is not None:
+            self._sleeping.wake_worlds(world_mask, state)
+        if self._world_count == 0 or not model.articulation_count:
+            return
+        wp.launch(
+            _request_world_refresh,
+            dim=model.articulation_count,
+            inputs=[world_mask, world_count, self._articulation_model_world],
+            outputs=[self._mass_update_requested, self._fk_id_valid],
+            device=model.device,
+        )
+        if self._friction_anchors_enabled:
+            self._friction_patches.reset(world_mask, world_count)
+        self._clear_warmstart_history(world_mask, per_world=True)
 
     def _retake_status_snapshot(self) -> None:
         """Replace a checked status snapshot taken before a reset, so it does not report what the reset cleared."""
@@ -14751,6 +14973,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             if observables is not None and observables.is_requested(SolverBase.ObservableKind.BODY_PARENT_F)
             else None
         )
+        if self._world_health != "off":
+            # Before the step: it refreshes body_q in place, and a shared state_out overwrites the input.
+            self._check_world_health_inputs(state_in, control)
         try:
             if self._substeps == 1:
                 self._advance(state_in, state_out, control, contacts, dt, body_parent_f)
@@ -14793,6 +15018,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise
         finally:
             self._profile_stage(None)
+        if self._world_health != "off":
+            self._check_world_health(state_in, state_out)
         if observables is not None and observables.is_requested(SolverBase.ObservableKind.CONTACT_F):
             # Rows are built only for articulated models; without articulations every contact reports zero.
             inv_dt = 1.0 / dt if self.model.articulation_count else 0.0

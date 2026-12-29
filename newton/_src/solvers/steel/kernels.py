@@ -10476,6 +10476,32 @@ def reset_row_warmstart(
 
 
 @wp.kernel
+def reset_world_warmstart_rows(
+    world_mask: wp.array[wp.bool],
+    world_count: int,
+    global_shares_world_zero: int,
+    prev_impulses: wp.array2d[float],
+    prev_row_type: wp.array2d[int],
+    prev_row_parent: wp.array2d[int],
+):
+    """:func:`reset_row_warmstart` with one thread per world, for a mask that selects few worlds."""
+    world = wp.tid()
+    selected = bool(False)
+    if world < world_count:
+        selected = world_mask[world]
+    if world == 0 and global_shares_world_zero != 0 and world_mask[world_count]:
+        selected = True
+    if not selected:
+        return
+    clear_rows = prev_row_type.shape[1] > 1
+    for row in range(prev_impulses.shape[1]):
+        prev_impulses[world, row] = 0.0
+        if clear_rows:
+            prev_row_type[world, row] = -1
+            prev_row_parent[world, row] = -1
+
+
+@wp.kernel
 def apply_world_impulses_to_velocity(
     world_constraint_count: wp.array[int],
     world_dof_indices: wp.array2d[int],
@@ -18610,3 +18636,194 @@ def vmm_record_mf_overflow(
         wp.atomic_max(sticky_demand, 0, clamped)
     if active_cap < hard_cap and (requested > active_cap or row_dropped_mf[w] > 0):
         wp.atomic_max(sticky_overflow, 0, 1)
+
+
+# Bits of ``SolverSteel.world_status``; the entries latch until a reset of their world.
+WORLD_HEALTH_NONFINITE_INPUT = wp.constant(1)
+WORLD_HEALTH_NONFINITE_OUTPUT = wp.constant(2)
+WORLD_HEALTH_SPEED_LIMIT = wp.constant(4)
+WORLD_HEALTH_NONFINITE_FORCE = wp.constant(8)
+
+
+@wp.func
+def world_entity_range(world_start: wp.array[wp.int32], world: int, world_count: int, part: int):
+    """Return part ``0`` or ``1`` of the entity ranges of ``world``, as ``(begin, end)``.
+
+    ``world_start`` has the model's ``(world_count + 2,)`` layout. World ``world_count`` selects the
+    global entities, which sit before the first world and after the last; other worlds have one range.
+    """
+    if world < world_count:
+        if part == 0:
+            return world_start[world], world_start[world + 1]
+        return 0, 0
+    if part == 0:
+        return 0, world_start[0]
+    return world_start[world_count], world_start[world_count + 1]
+
+
+@wp.func
+def world_scalars_finite(values: wp.array[float], world_start: wp.array[wp.int32], world: int, world_count: int):
+    finite = bool(True)
+    for part in range(2):
+        begin, end = world_entity_range(world_start, world, world_count, part)
+        for i in range(begin, end):
+            if not wp.isfinite(values[i]):
+                finite = False
+    return finite
+
+
+@wp.func
+def world_transforms_finite(
+    values: wp.array[wp.transform], world_start: wp.array[wp.int32], world: int, world_count: int
+):
+    finite = bool(True)
+    for part in range(2):
+        begin, end = world_entity_range(world_start, world, world_count, part)
+        for i in range(begin, end):
+            x = values[i]
+            if not (wp.isfinite(wp.transform_get_translation(x)) and wp.isfinite(wp.transform_get_rotation(x))):
+                finite = False
+    return finite
+
+
+@wp.func
+def world_twists_finite(
+    values: wp.array[wp.spatial_vector], world_start: wp.array[wp.int32], world: int, world_count: int
+):
+    finite = bool(True)
+    for part in range(2):
+        begin, end = world_entity_range(world_start, world, world_count, part)
+        for i in range(begin, end):
+            if not wp.isfinite(values[i]):
+                finite = False
+    return finite
+
+
+@wp.func
+def world_speed_exceeds(
+    body_qd: wp.array[wp.spatial_vector], world_start: wp.array[wp.int32], world: int, world_count: int, limit: float
+):
+    """Whether a body of ``world`` has a linear speed above ``limit`` (a NaN speed does not count)."""
+    exceeds = bool(False)
+    limit_sq = limit * limit
+    for part in range(2):
+        begin, end = world_entity_range(world_start, world, world_count, part)
+        for i in range(begin, end):
+            if wp.length_sq(wp.spatial_top(body_qd[i])) > limit_sq:
+                exceeds = True
+    return exceeds
+
+
+@wp.kernel
+def check_world_health_inputs(
+    world_count: int,
+    body_world_start: wp.array[wp.int32],
+    coord_world_start: wp.array[wp.int32],
+    dof_world_start: wp.array[wp.int32],
+    joint_q_in: wp.array[float],
+    joint_qd_in: wp.array[float],
+    body_q_in: wp.array[wp.transform],
+    body_qd_in: wp.array[wp.spatial_vector],
+    body_f_in: wp.array[wp.spatial_vector],
+    joint_f_in: wp.array[float],
+    # outputs
+    world_status: wp.array[wp.int32],
+    input_status: wp.array[wp.int32],
+):
+    """Flag the worlds whose step input state or forces are not finite, before the step reads them.
+
+    One thread per ``world_status`` entry (``world_count + 1``, the last for global entities). It runs before the
+    step because the step refreshes ``body_q`` of articulated bodies from ``joint_q`` in place, and because a
+    ``state_out`` that shares arrays with ``state_in`` holds the output afterwards. ``input_status`` receives the
+    bits of this step alone, for :func:`check_world_health`.
+    """
+    w = wp.tid()
+    status = wp.int32(0)
+    if not (
+        world_scalars_finite(joint_q_in, coord_world_start, w, world_count)
+        and world_scalars_finite(joint_qd_in, dof_world_start, w, world_count)
+        and world_transforms_finite(body_q_in, body_world_start, w, world_count)
+        and world_twists_finite(body_qd_in, body_world_start, w, world_count)
+    ):
+        status = status | WORLD_HEALTH_NONFINITE_INPUT
+    if not (
+        world_twists_finite(body_f_in, body_world_start, w, world_count)
+        and world_scalars_finite(joint_f_in, dof_world_start, w, world_count)
+    ):
+        status = status | WORLD_HEALTH_NONFINITE_FORCE
+    input_status[w] = status
+    world_status[w] = world_status[w] | status
+
+
+@wp.kernel
+def check_world_health(
+    world_count: int,
+    body_world_start: wp.array[wp.int32],
+    coord_world_start: wp.array[wp.int32],
+    dof_world_start: wp.array[wp.int32],
+    speed_limit: float,
+    check_speed: int,
+    hold: int,
+    hold_from_input: int,
+    input_status: wp.array[wp.int32],
+    joint_q_in: wp.array[float],
+    body_q_in: wp.array[wp.transform],
+    joint_q_ref: wp.array[float],
+    body_q_ref: wp.array[wp.transform],
+    # outputs
+    joint_q_out: wp.array[float],
+    joint_qd_out: wp.array[float],
+    body_q_out: wp.array[wp.transform],
+    body_qd_out: wp.array[wp.spatial_vector],
+    world_status: wp.array[wp.int32],
+    held: wp.array[wp.bool],
+):
+    """Flag the worlds whose step wrote a non-finite state or passed the speed limit; optionally hold them.
+
+    One thread per ``world_status`` entry (``world_count + 1``, the last for global entities), after
+    :func:`check_world_health_inputs` wrote ``input_status`` before the step. A held world's output is the step's
+    input pose (``hold_from_input``, and only when that input was finite) or else the model's reference pose, at
+    zero velocity. ``held`` receives the reset-layout mask of the worlds held by this step.
+    """
+    w = wp.tid()
+    status = wp.int32(0)
+    if not (
+        world_scalars_finite(joint_q_out, coord_world_start, w, world_count)
+        and world_scalars_finite(joint_qd_out, dof_world_start, w, world_count)
+        and world_transforms_finite(body_q_out, body_world_start, w, world_count)
+        and world_twists_finite(body_qd_out, body_world_start, w, world_count)
+    ):
+        status = status | WORLD_HEALTH_NONFINITE_OUTPUT
+    if check_speed != 0 and world_speed_exceeds(body_qd_out, body_world_start, w, world_count, speed_limit):
+        status = status | WORLD_HEALTH_SPEED_LIMIT
+    world_status[w] = world_status[w] | status
+    hold_world = hold != 0 and (status & (WORLD_HEALTH_NONFINITE_OUTPUT | WORLD_HEALTH_SPEED_LIMIT)) != 0
+    held[w] = hold_world
+    if not hold_world:
+        return
+    from_input = hold_from_input != 0 and (input_status[w] & WORLD_HEALTH_NONFINITE_INPUT) == 0
+    for part in range(2):
+        begin, end = world_entity_range(coord_world_start, w, world_count, part)
+        for i in range(begin, end):
+            if from_input:
+                joint_q_out[i] = joint_q_in[i]
+            else:
+                joint_q_out[i] = joint_q_ref[i]
+        begin, end = world_entity_range(dof_world_start, w, world_count, part)
+        for i in range(begin, end):
+            joint_qd_out[i] = 0.0
+        begin, end = world_entity_range(body_world_start, w, world_count, part)
+        for i in range(begin, end):
+            if from_input:
+                body_q_out[i] = body_q_in[i]
+            else:
+                body_q_out[i] = body_q_ref[i]
+            body_qd_out[i] = wp.spatial_vector()
+
+
+@wp.kernel
+def clear_world_health(world_mask: wp.array[wp.bool], world_status: wp.array[wp.int32]):
+    """Clear the health status of the worlds a ``(world_count + 1,)`` reset mask selects (all for a null mask)."""
+    w = wp.tid()
+    if not world_mask or world_mask[w]:
+        world_status[w] = 0
