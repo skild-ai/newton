@@ -1001,6 +1001,41 @@ def _soft_contact_records(contacts, *, mask=None):
     return {tuple(row) for row in rows.tolist()}, len(indices)
 
 
+def test_mesh_query_partition_depth_fits_launch(test, device):
+    """Many particle-shape pairs take a shallower query partition with the same contacts."""
+    limit = np.iinfo(np.int32).max
+    full = int(soft_contacts_mesh._MESH_QUERY_PARTITION_DEPTH)
+    test.assertEqual(soft_contacts_mesh._mesh_query_partition_depth(0), full)
+    test.assertEqual(soft_contacts_mesh._mesh_query_partition_depth(limit >> full), full)
+    test.assertEqual(soft_contacts_mesh._mesh_query_partition_depth((limit >> full) + 1), full - 1)
+    test.assertEqual(soft_contacts_mesh._mesh_query_partition_depth(limit), 0)
+
+    _model, state, pipeline, contacts = _cloth_over_mesh_contacts(device, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+    data = pipeline._soft_mesh_contact_data
+    test.assertEqual(data.partition_depth, full)
+
+    def rows():
+        count = int(contacts.soft_contact_count.numpy()[0])
+        test.assertGreater(count, 0)
+        return [
+            getattr(contacts, name).numpy()[:count].copy()
+            for name in (
+                "_soft_contact_mesh_features",
+                "soft_contact_shape",
+                "soft_contact_particle",
+                "soft_contact_body_pos",
+                "soft_contact_normal",
+            )
+        ]
+
+    expected = rows()
+    for depth in range(full):
+        data.partition_depth = depth
+        pipeline.collide(state, contacts)
+        for actual, reference in zip(rows(), expected, strict=True):
+            np.testing.assert_array_equal(actual, reference)
+
+
 def test_mesh_detection_reports_every_feature_pair(test, device):
     """Detection keeps redundant feature pairs; the solver-side filter selects a subset of them."""
     model, state, _pipeline, contacts = _cloth_over_mesh_contacts(device, deterministic=wp.DeterministicMode.RUN_TO_RUN)
@@ -2261,6 +2296,7 @@ for device in get_test_devices():
         test_mesh_degenerate_faces_do_not_own_contacts,
         test_mesh_face_contact_uses_maximum_radius,
         test_large_heightfield_task_contacts,
+        test_mesh_query_partition_depth_fits_launch,
         test_mesh_detection_reports_every_feature_pair,
         test_mesh_contact_filter_tracks_current_positions,
         test_mesh_force_mask_preserves_detection,
