@@ -36,6 +36,7 @@ from __future__ import annotations
 import warp as wp
 
 from .kernels import (
+    PGS_CONSTRAINT_TYPE_CONNECT,
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
     PGS_CONSTRAINT_TYPE_CONTACT_SPIN,
@@ -222,12 +223,18 @@ LIMIT_ROW_STUCK = wp.constant(2)
 
 
 @wp.func
+def is_bilateral_kind(kind: int) -> bool:
+    """Mimic and loop-closure rows: unbounded equalities, held at every solve."""
+    return kind == PGS_CONSTRAINT_TYPE_MIMIC or kind == PGS_CONSTRAINT_TYPE_CONNECT
+
+
+@wp.func
 def _is_equality_kind(kind: int) -> bool:
     return (
         kind == PGS_CONSTRAINT_TYPE_CONTACT
         or kind == PGS_CONSTRAINT_TYPE_JOINT_LIMIT
         or kind == PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT
-        or kind == PGS_CONSTRAINT_TYPE_MIMIC
+        or is_bilateral_kind(kind)
     )
 
 
@@ -235,8 +242,9 @@ def _is_equality_kind(kind: int) -> bool:
 def limit_row_state(
     kind: int, world: int, i: int, m: int, C: wp.array3d[float], rhs: wp.array2d[float], lam: wp.array2d[float]
 ) -> int:
-    """LIMIT_ROW_HELD at ``w_i = 0`` (mimic rows always, others while ``lambda_i > 0``), else inactive or stuck."""
-    if kind == PGS_CONSTRAINT_TYPE_MIMIC:
+    """LIMIT_ROW_HELD at ``w_i = 0`` (mimic and closure rows always, others while ``lambda_i > 0``), else inactive
+    or stuck."""
+    if is_bilateral_kind(kind):
         return LIMIT_ROW_HELD
     if lam[world, i] <= 0.0:
         return LIMIT_ROW_INACTIVE

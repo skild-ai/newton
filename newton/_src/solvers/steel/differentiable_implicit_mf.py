@@ -35,6 +35,7 @@ from .differentiable_implicit import (
     _is_equality_kind,
     _solve_transposed,
     _solve_transposed_tiled,
+    is_bilateral_kind,
     pair_first_row,
     pair_sticks,
     regularized_compliance,
@@ -51,7 +52,6 @@ from .kernels import (
     PGS_CONSTRAINT_TYPE_FRICTION,
     PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
     PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT,
-    PGS_CONSTRAINT_TYPE_MIMIC,
     PGS_CONSTRAINT_TYPE_TORSION,
     WARP_DETERMINISM_OFF,
 )
@@ -274,7 +274,7 @@ def _limit_row_state_mf(
     w: wp.array2d[float],
     lam: wp.array2d[float],
 ) -> int:
-    if kind == PGS_CONSTRAINT_TYPE_MIMIC:
+    if is_bilateral_kind(kind):
         return LIMIT_ROW_HELD
     if lam[world, i] <= 0.0:
         return LIMIT_ROW_INACTIVE
@@ -3094,7 +3094,7 @@ def mf_forward_residual_gs_sweep(
         if (
             kind == PGS_CONSTRAINT_TYPE_CONTACT
             or kind == PGS_CONSTRAINT_TYPE_JOINT_LIMIT
-            or kind == PGS_CONSTRAINT_TYPE_MIMIC
+            or is_bilateral_kind(kind)
             or kind == PGS_CONSTRAINT_TYPE_CONTACT_SPIN
         ):
             wi = rhs[world, i]
@@ -3108,7 +3108,7 @@ def mf_forward_residual_gs_sweep(
                     for k in range(n_dofs1):
                         wi += J1[g, i, k] * dv1[g, k]
             li = lam_out[world, i]
-            if kind == PGS_CONSTRAINT_TYPE_MIMIC:
+            if is_bilateral_kind(kind):
                 target = li - wi / d
             elif kind == PGS_CONSTRAINT_TYPE_CONTACT_SPIN:
                 spin_load = lam_out[world, row_parent[world, i]]

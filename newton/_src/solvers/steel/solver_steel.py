@@ -4572,7 +4572,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 world's rows; overflow sets :attr:`constraint_overflow` for :meth:`check_constraint_capacity`,
                 and agreement with the default step excludes overflowing steps. Joint position and velocity
                 limits, rigid-body velocity limits, mimic joints, ``drive_mode="rows"`` and kinematic bodies are
-                supported.
+                supported. Loop-closing BALL, REVOLUTE and FIXED joints are supported with the immediate contact
+                response and without the sparse direct closure solve: their rows are rebuilt on the tape from the
+                step's poses, so gradients reach the closure's parent frame in ``Model.joint_X_p``.
+                The rotation of each closure row group (``closure_row_basis``) is held constant for the derivative.
+                ``BODY_PARENT_F`` is not reported with loop-closing joints.
                 Moving mesh surfaces (``Contacts.rigid_contact_surface_velocity``) set the friction-row targets
                 and are stop-gradient.
                 Both ``contact_torsion_device`` settings are accepted, but contact torsion groups contacts on
@@ -4593,7 +4597,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 differences of the forward.
 
                 Construction raises ``ValueError`` unless the model has ``requires_grad=True`` and no
-                particles, rod joints, loop-closing joints or DISTANCE joint limits, and the solver uses
+                particles, rod joints or DISTANCE joint limits, and the solver uses
                 ``row_schedule="interleaved"``, ``friction_mode="fixed_normal"``, ``velocity_terms_theta=0``,
                 ``virtual_memory_buffers=False``, no joint friction, compliance, adhesion, velocity iterations,
                 fused drive velocity limits, bilateral pre-elimination, articulated rolling friction or

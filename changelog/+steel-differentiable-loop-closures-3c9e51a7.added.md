@@ -1,0 +1,1 @@
+Support loop-closing BALL, REVOLUTE and FIXED joints (four-bar and parallel-linkage mechanisms) in the experimental differentiable Steel step: the closure rows are rebuilt on the tape, so the unrolled and implicit adjoints reach joint forces, drive targets, masses and the closure frames.

@@ -26,6 +26,7 @@ from ...sim.articulation import eval_fk
 from ...sim.enums import FRICTION_ROLLING_BIT, BodyFlags, JointType, ShapeFrictionMode
 from ..featherstone.kernels import spatial_cross
 from ..solver import contact_friction_mode
+from . import differentiable_closures as closures
 from . import differentiable_implicit_mf as implicit_mf
 from . import differentiable_rows_adjoint as rows_adjoint
 from .contact_angular_friction import free_rigid_friction_modes
@@ -56,6 +57,8 @@ from .friction_patches import (
     link_patch_rows,
 )
 from .kernels import (
+    CONNECT_BASIS_WORLD,
+    CONNECT_ROW_REL_TOL,
     MATERIAL_COMBINE_MAX,
     MATERIAL_COMBINE_MIN,
     MATERIAL_COMBINE_MULTIPLY,
@@ -80,6 +83,7 @@ from .kernels import (
     accumulate_free_rigid_angular_wrenches_from_impulses,
     accumulate_torsion_wrenches_from_impulses,
     advance_world_contact_counters,
+    allocate_connect_slots,
     allocate_joint_velocity_limit_slots,
     allocate_mimic_slots,
     allocate_physx_drive_slots,
@@ -218,7 +222,11 @@ def validate_differentiable_model(solver: SolverSteel) -> None:
     # leave the held contact system nearly singular; the default damping then biases the gradient by order one, sign
     # included. The barrier's energy biases it as well, and gave wrong signs in a grasp with four or more links.
     articulated = model.articulation_count > 0 and bool(np.any(np.asarray(plan.is_free_rigid) == 0))
-    links = np.diff(model.articulation_start.numpy()) if model.articulation_count else np.zeros(0, dtype=np.int32)
+    links = (
+        np.asarray(plan.articulation_joint_end) - model.articulation_start.numpy()[:-1]
+        if model.articulation_count
+        else np.zeros(0, dtype=np.int32)
+    )
     long_chain = links.size > 0 and int(links.max()) >= 4
     checks = (
         (solver._velocity_limits_fused, "fuse_joint_velocity_limits=False"),
@@ -227,10 +235,16 @@ def validate_differentiable_model(solver: SolverSteel) -> None:
             mirrored and velocity_limits and not solver._stateless_velocity_limits,
             'velocity_limit_mode="stateless" for velocity limits under forward="mirrored"',
         ),
-        (solver._connect_count, "no loop-closing joints"),
+        # Loop-closing joints are taped as the default's closure rows; a ROD closure (part of the mass matrix) or a
+        # local D6 joint has none.
         (
-            not np.array_equal(plan.articulation_joint_end, solver.model.articulation_start.numpy()[1:]),
-            "no loop-closing joints",
+            int(np.count_nonzero(np.asarray(plan.loop_joint_articulation) >= 0)) != solver._connect_count,
+            'loop-closing joints be BALL, REVOLUTE or FIXED closure rows (no ROD closures, local_d6="off")',
+        ),
+        (solver._connect_count and solver._closure_ds_active, "closure_direct_factor=None with loop-closing joints"),
+        (
+            solver._connect_count and solver._articulated_contact_response != "immediate",
+            'articulated_contact_response="immediate" with loop-closing joints',
         ),
         (solver._preelim_active, "enable_bilateral_preelimination=False"),
         (solver._adhesion_enabled, "no steel:adhesion"),
@@ -300,8 +314,8 @@ class DifferentiableOptions:
     load in the friction cone; with ``friction_patch_limit_surface="ellipsoid"`` a region's two anchors are held on
     its ellipsoid, with the shares and the span ratio constant. The implicit adjoint includes the change in the
     ellipsoid's twist direction in the velocity equations but omits the matching rotation of the applied impulse
-    couple, which can bias gradients when the two anchors differ in height along the contact normal. Mimic rows are
-    held as equalities, and joint and
+    couple, which can bias gradients when the two anchors differ in height along the contact normal. Mimic and
+    loop-closure rows are held as equalities, and joint and
     rigid-body velocity-limit rows while their impulse is positive. Under ``velocity_limit_mode="stateless"`` a
     velocity-limit impulse only grows during the solve, so on coupled DOFs it can stay positive with the row's velocity
     inside the limit; that value depends on the sweep history. The production forward holds such an impulse constant
@@ -547,7 +561,13 @@ class DifferentiableStep:
             dof_joint[joint_qd_start[joint] : joint_qd_start[joint + 1]] = joint
         self.dof_joint = wp.array(dof_joint, dtype=wp.int32, device=device)
 
-        body_to_joint = {int(joint_child[j]): j for j in range(model.joint_count)}
+        # Tree joints only: a loop-closing joint's child already has its tree joint.
+        tree = solver._articulation_joint_end.numpy()
+        start = model.articulation_start.numpy()
+        loop = np.zeros(model.joint_count, dtype=bool)
+        for art in range(model.articulation_count):
+            loop[int(tree[art]) : int(start[art + 1])] = True
+        body_to_joint = {int(joint_child[j]): j for j in range(model.joint_count) if not loop[j]}
 
         # Each body's child joints in ascending order: the motion pass's parent-pose adjoints sum in this order.
         child_joints = np.flatnonzero(joint_parent >= 0)
@@ -610,6 +630,28 @@ class DifferentiableStep:
             valid_m = mimic_world >= 0
             if np.any(valid_m):
                 self._mimics_per_world = int(np.bincount(mimic_world[valid_m], minlength=solver._world_count).max())
+        # Loop closures: each closure's DOF range (its articulation's) and the closure rows per world.
+        self._closure_rows_per_world = 0
+        if solver._connect_count:
+            closure_art = solver._connect_art_np
+            self._closure_dof_start = wp.array(
+                np.asarray(dof_start)[closure_art].astype(np.int32), dtype=wp.int32, device=device
+            )
+            self._closure_dofs = wp.array(
+                np.asarray(solver._model_plan.response_dof_count)[closure_art].astype(np.int32),
+                dtype=wp.int32,
+                device=device,
+            )
+            closure_world = solver._connect_world.numpy()
+            valid_c = closure_world >= 0
+            if np.any(valid_c):
+                self._closure_rows_per_world = int(
+                    np.bincount(
+                        closure_world[valid_c],
+                        weights=solver._connect_rows_np[valid_c],
+                        minlength=solver._world_count,
+                    ).max()
+                )
         self.world_groups_by_size = {}
         self._ordered_impulse_adjoint = solver._ordered_rows or options.pgs_adjoint == "implicit"
         for size in solver._size_groups:
@@ -741,6 +783,7 @@ class DifferentiableStep:
             total += self._dofs_per_world
         if solver._mimic_count:
             total += self._mimics_per_world
+        total += self._closure_rows_per_world
         if solver._enable_joint_limits:
             total += self._limit_rows_per_world
         if solver._enable_joint_velocity_limits:
@@ -800,6 +843,13 @@ class DifferentiableStep:
             validate_torsion_step(solver)
         if state_in is state_out:
             raise ValueError("differentiable=True requires distinct input and output states")
+        if solver._connect_count and observables is not None:
+            # Deferred: the solver module imports this one.
+            from ..solver import SolverBase  # noqa: PLC0415
+
+            if observables.is_requested(SolverBase.ObservableKind.BODY_PARENT_F):
+                # The closure rows' reactions are not taped into the parent wrenches.
+                raise ValueError("differentiable=True reports BODY_PARENT_F only without loop-closing joints")
         if control is None:
             control = model.control(clone_variables=False)
         if self.production_forward:
@@ -903,6 +953,7 @@ class DifferentiableStep:
                 dim=model.articulation_count,
                 inputs=[
                     model.articulation_start,
+                    solver._articulation_joint_end,
                     model.joint_type,
                     model.joint_child,
                     model.joint_qd_start,
@@ -920,6 +971,7 @@ class DifferentiableStep:
                 dim=model.articulation_count,
                 inputs=[
                     model.articulation_start,
+                    solver._articulation_joint_end,
                     model.joint_type,
                     model.joint_child,
                     model.joint_qd_start,
@@ -937,6 +989,7 @@ class DifferentiableStep:
             dim=model.articulation_count,
             inputs=[
                 model.articulation_start,
+                solver._articulation_joint_end,
                 model.joint_type,
                 model.joint_parent,
                 model.joint_child,
@@ -989,7 +1042,14 @@ class DifferentiableStep:
         wp.launch(
             _eval_link_velocities,
             dim=model.articulation_count,
-            inputs=[model.articulation_start, model.joint_parent, model.joint_child, b.joint_v_j, b.joint_c_app],
+            inputs=[
+                model.articulation_start,
+                solver._articulation_joint_end,
+                model.joint_parent,
+                model.joint_child,
+                b.joint_v_j,
+                b.joint_c_app,
+            ],
             outputs=[b.body_v_s, b.body_a_s],
             device=device,
         )
@@ -1017,6 +1077,7 @@ class DifferentiableStep:
             dim=model.articulation_count,
             inputs=[
                 model.articulation_start,
+                solver._articulation_joint_end,
                 model.joint_parent,
                 model.joint_child,
                 model.joint_articulation,
@@ -1472,6 +1533,8 @@ class DifferentiableStep:
             self._reserve_drive_rows(c, state_in, control)
         if solver._mimic_count:
             self._reserve_mimic_rows(c, state_in.joint_q)
+        if solver._connect_count:
+            self._build_closure_rows(b, c, state_in)
         if solver._enable_joint_limits:
             self._reserve_joint_limit_rows(c, state_in.joint_q, v_hat, dt)
         if solver._enable_joint_velocity_limits:
@@ -4299,6 +4362,147 @@ class DifferentiableStep:
                 device=model.device,
             )
 
+    def _build_closure_rows(self, b: _StepBuffers, c: _ContactBuffers, state_in: State) -> None:
+        """The default's loop-closure rows, taped from the step's poses (see :mod:`.differentiable_closures`)."""
+        solver = self.solver
+        model = solver.model
+        device = model.device
+        count = solver._connect_count
+
+        def launch(mode):
+            wp.launch(
+                allocate_connect_slots,
+                dim=count,
+                inputs=[
+                    solver._connect_joint,
+                    solver._connect_rows,
+                    model.joint_enabled,
+                    solver._connect_world,
+                    c.max_rows,
+                ],
+                outputs=[
+                    solver._connect_slot,
+                    c.slot_counter,
+                    solver._dense_first_rejected_slot,
+                    solver._row_dropped_dense,
+                    mode,
+                    solver._row_cursor,
+                ],
+                device=device,
+                record_tape=False,
+            )
+
+        self._reserve_rows(launch, c.slot_counter, solver._connect_world_index, ordered=True)
+        # The step keeps its own slots: the backward replays this step's rows, not the latest step's.
+        wp.copy(c.closure_slot, solver._connect_slot)
+        closure = (
+            c.closure_slot,
+            solver._connect_art,
+            solver._connect_joint,
+            solver._connect_body_p,
+            solver._connect_body_c,
+            solver._connect_rows,
+            solver._connect_parent_prescribed,
+            self._closure_dof_start,
+            self._closure_dofs,
+        )
+        wp.launch(
+            self._ordered(closures.closure_geometry),
+            dim=count,
+            inputs=[
+                *closure,
+                model.joint_axis,
+                model.joint_qd_start,
+                model.joint_X_p,
+                model.joint_X_c,
+                b.body_q,
+                state_in.body_qd,
+                model.body_com,
+                b.articulation_origin,
+                self.body_dof_chain,
+                solver._kinematic_dof_mask,
+            ],
+            outputs=[c.closure_midpoint, c.closure_lever, c.closure_phi_raw, c.closure_target_raw, c.closure_dir_raw],
+            device=device,
+        )
+        wp.launch(
+            self._ordered(closures.closure_raw_jacobian),
+            dim=c.closure_J_raw.shape,
+            inputs=[
+                c.closure_slot,
+                solver._connect_art,
+                solver._connect_body_p,
+                solver._connect_body_c,
+                solver._connect_rows,
+                solver._connect_parent_prescribed,
+                self._closure_dof_start,
+                self._closure_dofs,
+                self.dof_joint,
+                model.joint_type,
+                model.joint_child,
+                model.joint_X_c,
+                b.body_q,
+                model.body_com,
+                b.joint_S_s,
+                b.articulation_origin,
+                self.body_dof_chain,
+                c.closure_lever,
+                c.closure_dir_raw,
+            ],
+            outputs=[c.closure_J_raw],
+            device=device,
+        )
+        wp.launch(
+            closures.closure_row_basis,
+            dim=count,
+            inputs=[
+                c.closure_slot,
+                solver._connect_rows,
+                self._closure_dof_start,
+                self._closure_dofs,
+                solver._kinematic_dof_mask,
+                c.closure_J_raw,
+                int(solver._connect_basis != CONNECT_BASIS_WORLD),
+                CONNECT_ROW_REL_TOL,
+            ],
+            outputs=[c.closure_basis, c.closure_live],
+            device=device,
+            record_tape=False,
+        )
+        c.closure_norm_sq.zero_()
+        for size in solver._connect_sizes:
+            wp.launch(
+                closures.closure_rows_for_size,
+                dim=count,
+                inputs=[
+                    solver._articulation_dof_start,
+                    solver._art_to_world,
+                    solver._group_to_art[size],
+                    solver._art_group_idx,
+                    size,
+                    c.closure_slot,
+                    solver._connect_art,
+                    solver._connect_rows,
+                    c.closure_J_raw,
+                    c.closure_phi_raw,
+                    c.closure_target_raw,
+                    c.closure_basis,
+                    c.closure_live,
+                    c.closure_norm_sq,
+                ],
+                outputs=[
+                    c.closure_inv_norm,
+                    c.closure_phi_scaled,
+                    c.J[size],
+                    c.row_type,
+                    c.row_parent,
+                    c.row_mu,
+                    c.phi,
+                    c.target_velocity,
+                ],
+                device=device,
+            )
+
     def _reserve_drive_rows(self, c: _ContactBuffers, state_in: State, control: Control) -> None:
         """allocate_physx_drive_slots off the tape; the rows' targets and errors are written on it."""
         solver = self.solver
@@ -5940,6 +6144,23 @@ class _ContactBuffers:
         self.pair_load = [zeros((worlds, rows)) for _ in range(patch_iterations)]
         self.pair_load_dummy = zeros((1, 1))
         self.limit_dof = zeros((worlds, rows), wp.int32, False)
+        # Loop closures: the step's slots, the taped raw rows and errors, and the rows' constant basis. The taped
+        # arrays take their own gradients, never the shared row banks.
+        closure_count = max(solver._connect_count, 1)
+        closure_dofs = max(solver._connect_sizes, default=1) if solver._connect_count else 1
+        taped = self.gradients.array
+        self.closure_slot = zeros(closure_count, wp.int32, False)
+        self.closure_midpoint = zeros(closure_count, wp.int32, False)
+        self.closure_lever = taped((closure_count, 2), wp.vec3)
+        self.closure_phi_raw = taped((closure_count, 6), wp.float32)
+        self.closure_target_raw = taped((closure_count, 6), wp.float32)
+        self.closure_dir_raw = taped((closure_count, 6), wp.vec3)
+        self.closure_J_raw = taped((closure_count, 6, closure_dofs), wp.float32)
+        self.closure_basis = zeros((closure_count, 2), wp.mat33, False)
+        self.closure_live = zeros((closure_count, 6), wp.int32, False)
+        self.closure_norm_sq = taped((closure_count, 6), wp.float32)
+        self.closure_inv_norm = taped((closure_count, 6), wp.float32)
+        self.closure_phi_scaled = taped((closure_count, 6), wp.float32)
         drive_shape = (worlds, rows) if solver._has_drive_rows else (1, 1)
         self.drive_slot = zeros(max(solver.model.joint_dof_count, 1), wp.int32, False)
         self.drive_velocity_limit_rows = zeros((1, 1))
@@ -6183,6 +6404,7 @@ def _world_row_bias(
 @wp.kernel
 def _eval_fk_poses(
     articulation_start: wp.array[int],
+    articulation_joint_end: wp.array[int],
     joint_type: wp.array[int],
     joint_parent: wp.array[int],
     joint_child: wp.array[int],
@@ -6200,10 +6422,13 @@ def _eval_fk_poses(
     body_q_com: wp.array[wp.transform],
     articulation_origin: wp.array[wp.vec3],
 ):
-    """The joint-chain pose pass of eval_rigid_fk_id, one articulation per thread, and its solve origin."""
+    """The joint-chain pose pass of eval_rigid_fk_id, one articulation per thread, and its solve origin.
+
+    The pass runs over the tree joints only: a loop-closing joint in the articulation's range is a closure row.
+    """
     index = wp.tid()
     start = articulation_start[index]
-    end = articulation_start[index + 1]
+    end = articulation_joint_end[index]
     for i in range(start, end):
         compute_link_transform(
             i,
@@ -6334,6 +6559,7 @@ def _eval_joint_motion(
 @wp.kernel
 def _eval_link_velocities(
     articulation_start: wp.array[int],
+    articulation_joint_end: wp.array[int],
     joint_parent: wp.array[int],
     joint_child: wp.array[int],
     joint_v_j: wp.array[wp.spatial_vector],
@@ -6344,7 +6570,7 @@ def _eval_link_velocities(
 ):
     """Body velocities and velocity-product accelerations down each articulation's joint chain."""
     index = wp.tid()
-    for i in range(articulation_start[index], articulation_start[index + 1]):
+    for i in range(articulation_start[index], articulation_joint_end[index]):
         parent = joint_parent[i]
         parent_v_s = wp.spatial_vector()
         parent_a_s = wp.spatial_vector()
@@ -6404,6 +6630,7 @@ def _body_dynamics(
 @wp.kernel
 def _accumulate_body_wrenches(
     articulation_start: wp.array[int],
+    articulation_joint_end: wp.array[int],
     joint_parent: wp.array[int],
     joint_child: wp.array[int],
     joint_articulation: wp.array[int],
@@ -6417,10 +6644,10 @@ def _accumulate_body_wrenches(
     body_ft_s: wp.array[wp.spatial_vector],
     body_fnet_s: wp.array[wp.spatial_vector],
 ):
-    """The wrench recursion of accumulate_articulation_tau, storing each joint's net wrench."""
+    """The wrench recursion of accumulate_articulation_tau over the tree joints, storing each joint's net wrench."""
     index = wp.tid()
     start = articulation_start[index]
-    end = articulation_start[index + 1]
+    end = articulation_joint_end[index]
     for offset in range(end - start):
         i = end - offset - 1
         parent = joint_parent[i]
@@ -9571,6 +9798,7 @@ def _dense_velocity_limit_sweep(
 @wp.kernel(enable_backward=False)
 def _limiting_velocity_limit_dof(
     articulation_start: wp.array[int],
+    articulation_joint_end: wp.array[int],
     joint_type: wp.array[int],
     joint_child: wp.array[int],
     joint_qd_start: wp.array[int],
@@ -9585,7 +9813,7 @@ def _limiting_velocity_limit_dof(
     art = wp.tid()
     smallest = float(1.0)
     limiting = int(-1)
-    for j in range(articulation_start[art], articulation_start[art + 1]):
+    for j in range(articulation_start[art], articulation_joint_end[art]):
         jtype = joint_type[j]
         if (body_flags[joint_child[j]] & BodyFlags.KINEMATIC) == 0 and (
             jtype == JointType.PRISMATIC or jtype == JointType.REVOLUTE or jtype == JointType.D6
@@ -9603,6 +9831,7 @@ def _limiting_velocity_limit_dof(
 @wp.kernel
 def _prescale_joint_velocity_limits(
     articulation_start: wp.array[int],
+    articulation_joint_end: wp.array[int],
     joint_type: wp.array[int],
     joint_child: wp.array[int],
     joint_qd_start: wp.array[int],
@@ -9627,8 +9856,11 @@ def _prescale_joint_velocity_limits(
     ratio_out[art] = ratio
     for j in range(articulation_start[art], articulation_start[art + 1]):
         jtype = joint_type[j]
-        scaled = (body_flags[joint_child[j]] & BodyFlags.KINEMATIC) == 0 and (
-            jtype == JointType.PRISMATIC or jtype == JointType.REVOLUTE or jtype == JointType.D6
+        # A loop-closing joint in the range keeps its velocity, as the tree joints alone are prescaled.
+        scaled = (
+            j < articulation_joint_end[art]
+            and (body_flags[joint_child[j]] & BodyFlags.KINEMATIC) == 0
+            and (jtype == JointType.PRISMATIC or jtype == JointType.REVOLUTE or jtype == JointType.D6)
         )
         for dof2 in range(joint_qd_start[j], joint_qd_start[j + 1]):
             value = joint_qd[dof2]
@@ -10172,6 +10404,8 @@ def _ordered_kernel_set(solver: SolverSteel) -> dict[wp.Kernel, wp.Kernel]:
         _taped_accumulate_contact_wrenches_from_impulses: 0,
         _taped_accumulate_torsion_wrenches_from_impulses: 0,
         _taped_accumulate_free_rigid_angular_wrenches_from_impulses: 0,
+        closures.closure_geometry: 0,
+        closures.closure_raw_jacobian: 0,
     }
     kernels = {}
     for kernel, records in bounds.items():

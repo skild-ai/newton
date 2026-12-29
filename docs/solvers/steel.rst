@@ -379,6 +379,23 @@ groups newly dependent joints within each existing color. Independent groups
 run in parallel. A long chain created within one color runs sequentially,
 so author permanent chains with their intended connections.
 
+Gradients through closed mechanisms
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For a four-bar linkage, build the spanning tree first and close the loop
+with a BALL, REVOLUTE or FIXED joint. With ``differentiable=True``, Steel
+rebuilds the closure rows on the tape. Use the unrolled adjoint to
+differentiate the actual sweeps or the implicit adjoint for a converged
+solve.
+
+Use ``articulated_contact_response="immediate"`` and leave
+``closure_direct_factor`` unset. The choice of active rows and their
+basis is held fixed in the backward pass. Near a singular pose, check
+that both perturbations of a finite difference retain the same active
+rows. With the world basis, a small change to an almost degenerate
+anchor can activate a row and produce a discontinuity. ROD closures
+and local D6 joints are outside this path.
+
 Template activation
 ~~~~~~~~~~~~~~~~~~~
 
