@@ -43,7 +43,19 @@ if TYPE_CHECKING:
 
 # One CUDA warp cooperates on each particle query. CPU uses depth zero.
 _MESH_QUERY_PARTITION_DEPTH = wp.constant(5)
-_MESH_QUERY_PARTITIONS = wp.constant(1 << _MESH_QUERY_PARTITION_DEPTH)
+
+
+def _mesh_query_partition_depth(pair_count: int) -> int:
+    """Return the deepest query partition whose launch fits 32-bit indexing.
+
+    A launch has ``pair_count << depth`` threads. Every depth runs the same exact
+    nearest-point query, so a shallower partition changes how many threads share a
+    query and leaves its contacts unchanged.
+    """
+    depth = int(_MESH_QUERY_PARTITION_DEPTH)
+    while depth > 0 and (pair_count << depth) > np.iinfo(np.int32).max:
+        depth -= 1
+    return depth
 
 
 @wp.func_native("""
@@ -1364,7 +1376,7 @@ def launch_soft_mesh_contacts(
     if n_vt > 0:
         # CUDA shares the nearest query within a warp. CPU queries keep one
         # worker and the same exact traversal, without redundant sign queries.
-        partition_depth = _MESH_QUERY_PARTITION_DEPTH if device.is_cuda else 0
+        partition_depth = data.partition_depth if device.is_cuda else 0
         wp.launch(
             _detect_mesh_vertex_contacts,
             dim=n_vt << partition_depth,
@@ -1789,10 +1801,9 @@ class MeshContactData:
             device=model.device,
         )
         vertices, vertex_normals, edges, edge_normals = self.rigid_features
-        if (
-            max(_MESH_QUERY_PARTITIONS * len(vertex_pairs), len(vertices), len(edges), len(self.rigid_faces))
-            > np.iinfo(np.int32).max
-        ):
+        # Many particle-shape pairs take a shallower partition instead of failing.
+        self.partition_depth = _mesh_query_partition_depth(len(vertex_pairs))
+        if max(len(vertex_pairs), len(vertices), len(edges), len(self.rigid_faces)) > np.iinfo(np.int32).max:
             raise ValueError("Mesh contact queries exceed 32-bit indexing capacity.")
         adjacency = _build_feature_adjacency(model, meshes, edges)
         self.adjacency = [*adjacency, vertex_normals, edge_normals]

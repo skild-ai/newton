@@ -1,0 +1,1 @@
+Fix `CollisionPipeline` rejecting full-surface soft contact against meshes and convex hulls with "Mesh contact queries exceed 32-bit indexing capacity" once the particle-shape pairs passed about 67 million. The GPU query now shares each pair among fewer threads when its launch would not fit, with identical contacts.
