@@ -87,6 +87,7 @@ from .contact_angular_friction import (
     validate_free_rigid_angular_friction,
     validate_free_rigid_angular_overrides,
 )
+from .contact_newton import ContactNewton
 from .contact_torsion import (
     configure_contact_torsion,
     prepare_torsion_rows,
@@ -3193,6 +3194,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     friction_mode = _ConstructionOption()
     contact_warmstart = _ConstructionOption()
     contact_patch_jacobi = _ConstructionOption()
+    contact_newton_iterations = _ConstructionOption()
     contact_warmstart_decay = _StepOption(_finite_non_negative)
     contact_warmstart_support_sweeps = _ConstructionOption()
     enable_restitution = _ConstructionOption()
@@ -3535,6 +3537,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         contact_warmstart_decay: float = 1.0,
         contact_warmstart_support_sweeps: int = 0,
         contact_patch_jacobi: bool = False,
+        contact_newton_iterations: int = 0,
         enable_restitution: bool = True,
         restitution_velocity_threshold: float = 0.5,
         contact_speculative_scale: float = 1.0,
@@ -4162,6 +4165,23 @@ class SolverSteel(SolverBase, CouplingInterface):
                 contacts, coupled ellipsoid anchors, angular friction rows and articulated rows are solved as
                 before. This option applies to the matrix-free Gauss-Seidel kernel and the CPU fallback.
                 It has no effect on the CUDA propagation or colored solvers. Incompatible with ``contact_compliance``.
+            contact_newton_iterations: Experimental, off (``0``) by default. Solve the contacts of touching free bodies
+                together before the ``iterations`` sweeps, with up to this many semismooth Newton steps on the
+                bodies' velocities; ``64`` is a good budget (resting contacts take about 10, sliding ones 15 to 60).
+                Gauss-Seidel needs about as many sweeps as the mass ratio of a heavy body to the light one it rests
+                on, so at the default 12 a box sinks under one of 100 times its mass. The Newton steps depend little
+                on that ratio. Each contact island (free bodies that touch, directly or through others) is solved
+                on its own. A converged solve starts the island's sweeps at the solution the sweeps
+                themselves approach. A solve that does not converge within the budget is discarded, and the island
+                runs the plain sweeps, as does an island of more than 16 bodies. In tests at 60 Hz, resting stacks
+                with mass ratios up to 1000 and pairs of sliding boxes with ratios from 1 to 100 converge; piles in
+                which many contacts slide do not always. Impulses act on both bodies of a contact, so the solve
+                conserves momentum. Each step factors a dense system of six unknowns per body of the island. A world without a
+                contact between two free bodies skips the solve. Contacts with articulations stay with the
+                sweeps (see ``pinch_blocks``). Supports up to 64 free bodies per world. Raises :class:`ValueError`
+                with ``contact_compliance``, contact adhesion, a ``friction_mode`` other than ``"fixed_normal"``, the
+                ellipsoid limit surface, the propagation response, temporal iterations, sleeping and
+                ``differentiable``.
             enable_restitution: Apply contact restitution, the only restitution switch. The
                 default ``True`` leaves the shapes' coefficients in charge; they default to
                 zero, so a model that authors no restitution does not bounce.
@@ -5355,6 +5375,25 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._contact_patch_jacobi = bool(contact_patch_jacobi)
         if self._contact_patch_jacobi and contact_compliance:
             raise ValueError("contact_patch_jacobi=True does not support contact_compliance=True")
+        self._contact_newton_iterations = int(contact_newton_iterations)
+        if self._contact_newton_iterations != contact_newton_iterations or self._contact_newton_iterations < 0:
+            raise ValueError("contact_newton_iterations must be a non-negative integer")
+        if self._contact_newton_iterations:
+            unsupported = [
+                name
+                for name, on in (
+                    ("contact_compliance=True", contact_compliance),
+                    (f"friction_mode={friction_mode!r}", friction_mode != "fixed_normal"),
+                    ("friction_patch_limit_surface='ellipsoid'", friction_patch_limit_surface == "ellipsoid"),
+                    ("articulated_contact_response='propagation'", articulated_contact_response == "propagation"),
+                    ("temporal_iterations=True", temporal_iterations),
+                    ("enable_sleeping=True", enable_sleeping),
+                    ("differentiable=True", differentiable),
+                )
+                if on
+            ]
+            if unsupported:
+                raise ValueError(f"contact_newton_iterations does not support {', '.join(unsupported)}")
         # A bisection search starts at the carried load, so a jammed contact would keep the largest load it carried.
         if self._contact_warmstart and friction_mode in ("bisection", "bisection_desaxce"):
             raise ValueError(f"contact_warmstart=True does not support friction_mode={friction_mode!r}")
@@ -5396,6 +5435,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
         configure_contact_torsion(self)
         configure_contact_adhesion(self, bool(enable_sleeping))
+        if self._contact_newton_iterations and self._adhesion_enabled:
+            raise ValueError("contact_newton_iterations does not support contact adhesion")
         # Read by the kernel setup (contact units), before the sleeping buffers below.
         self._enable_sleeping = bool(enable_sleeping)
         if self._enable_joint_friction:
@@ -13560,6 +13601,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             # Without generalized rows (every articulation a rod tree) the row setup above does not run; the
             # propagation sweep still carries Nesterov's history across its launches.
             self._setup_split_momentum(model)
+        self._contact_newton = None
+        if self._contact_newton_iterations and self._has_free_rigid_bodies and self._mf_rows_possible:
+            self._contact_newton = ContactNewton(self, self._contact_newton_iterations)
         self._setup_contact_unit_sweep(model)
         self._setup_latency_fused(model)
         # Pinch blocks of the propagation response (see propagation_block): built wherever a world can hold a contact
@@ -16480,6 +16524,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 if not self._closure_ds_active or self._closure_ds_sweep:
                     # The sparse direct solve has no free-body rows and never reads the packed metadata.
                     self._pack_mf_meta(self._mf_rhs)
+                if self._contact_newton is not None:
+                    self._contact_newton.launch(self, self._regularization_enabled)
                 self._launch_pgs_solve(
                     self._rhs,
                     self._iterations,
