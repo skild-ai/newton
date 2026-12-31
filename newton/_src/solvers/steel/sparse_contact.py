@@ -7,8 +7,7 @@ from functools import cache
 
 import warp as wp
 
-from .friction import contact_tangent_basis
-from .friction_patches import FrictionPatches
+from .friction_patches import FrictionPatches, patch_tangent_basis
 from .kernels import (
     PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
     ROW_SLOTS_ATOMIC,
@@ -520,7 +519,7 @@ $ART_MASK_BLOCK
                 tangent0 = wp.vec3(0.0)
                 tangent1 = wp.vec3(0.0)
                 if row_count > 1:
-                    tangent0, tangent1 = contact_tangent_basis(normal)
+                    tangent0, tangent1 = patch_tangent_basis(friction_patches.frame_normal, c, normal)
                 for row in range(3):
                     if row >= row_count:
                         continue

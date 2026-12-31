@@ -14799,7 +14799,11 @@ class SolverSteel(SolverBase, CouplingInterface):
             wp.launch(
                 compute_contact_spatial_force_from_impulses,
                 dim=observables.contact_f.shape[0],
-                inputs=[*self._contact_force_inputs(contacts, inv_dt), contacts.rigid_contact_max],
+                inputs=[
+                    *self._contact_force_inputs(contacts, inv_dt),
+                    contacts.rigid_contact_max,
+                    self._friction_patches.view.frame_normal,
+                ],
                 outputs=[observables.contact_f],
                 device=self.model.device,
             )
@@ -15343,6 +15347,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                             mu,
                             impulses,
                             dt * self._substeps if batch_input is not None else dt,
+                            self._friction_patches.view.frame_normal,
                         ],
                         device=model.device,
                     )
@@ -16235,6 +16240,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._ws_art_articulated,
                         dt,
                         self._ws_history_dt,
+                        self._friction_patches.view.frame_normal,
                     ],
                     device=model.device,
                 )

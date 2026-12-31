@@ -277,6 +277,7 @@ def test_dense_contact_jacobian_custom_adjoint_matches_native_raw_grads(test, de
                         solver._free_rigid_mu_rolling,
                         int(solver._contact_friction_shared_anchor),
                         int(patches),
+                        c.patch_view.frame_normal,
                         c.patch_view.point_a if patches else c.patch_local_a,
                         c.patch_view.point_b if patches else c.patch_local_b,
                         c.patch_local_a,

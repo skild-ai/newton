@@ -36,6 +36,7 @@ from .friction_patches import (
     FrictionPatches,
     articulated_rolling_coefficient,
     free_rigid_angular_friction_coefficients,
+    patch_tangent_basis,
     warmstart_contact_decay,
     warmstart_dt_scale,
 )
@@ -5360,8 +5361,12 @@ def contact_linear_force_from_impulses(
     mf_constraint_count: wp.array[wp.int32],
     propagation_constraint_count: wp.array[wp.int32],
     inv_dt: float,
+    patch_frame_normal: wp.array[wp.vec3],
 ):
-    """Return the world-frame force on shape 0's body from contact ``c``'s solved impulses."""
+    """Return the world-frame force on shape 0's body from contact ``c``'s solved impulses.
+
+    ``patch_frame_normal`` is :attr:`FrictionPatches.frame_normal` (empty without the ellipsoid limit surface).
+    """
     force = wp.vec3(0.0)
     if contact_slot[c] >= 0 and contact_path[c] >= 0 and inv_dt > 0.0:
         lam = contact_row_impulses(
@@ -5379,7 +5384,7 @@ def contact_linear_force_from_impulses(
         )
         # Rows use the normal from shape 1 toward shape 0, i.e. the force on shape 0.
         normal = -contact_normal[c]
-        tangent0, tangent1 = contact_tangent_basis(normal)
+        tangent0, tangent1 = patch_tangent_basis(patch_frame_normal, c, normal)
         force = lam[0] * normal
         force += lam[1] * tangent0 + lam[2] * tangent1
         force *= inv_dt
@@ -5402,6 +5407,7 @@ def compute_contact_spatial_force_from_impulses(
     propagation_constraint_count: wp.array[wp.int32],
     inv_dt: float,
     rigid_contact_max: int,
+    patch_frame_normal: wp.array[wp.vec3],
     # outputs
     contact_f: wp.array[wp.spatial_vector],
 ):
@@ -5426,6 +5432,7 @@ def compute_contact_spatial_force_from_impulses(
             mf_constraint_count,
             propagation_constraint_count,
             inv_dt,
+            patch_frame_normal,
         )
     contact_f[c] = wp.spatial_vector(force, wp.vec3(0.0))
 
@@ -5591,7 +5598,7 @@ def accumulate_contact_wrenches_from_impulses(
         c, 1, point_a, point_b, contact_shared_anchor, contact_friction_shared_anchor, friction_patches
     )
     normal_force = lam[0] * inv_dt * normal
-    tangent0, tangent1 = contact_tangent_basis(normal)
+    tangent0, tangent1 = patch_tangent_basis(friction_patches.frame_normal, c, normal)
     friction_force = (lam[1] * tangent0 + lam[2] * tangent1) * inv_dt
     if side_wrench:
         side_wrench[2 * c] = _point_wrench(
@@ -9268,7 +9275,7 @@ def prepare_world_contact_rows(
             phi = recovery_phi[c]
             restitution = 0.0
         mu = _contact_mu(shape_a, shape_b, shape_material_mu, shape_material_friction_mode, friction_combine)
-        tangent0, tangent1 = contact_tangent_basis(normal)
+        tangent0, tangent1 = patch_tangent_basis(friction_patches.frame_normal, c, normal)
 
         world_row_type[world, slot] = PGS_CONSTRAINT_TYPE_CONTACT
         world_row_parent[world, slot] = -1
@@ -9426,7 +9433,7 @@ def populate_world_J_for_compact_size(
         )
         direction = normal
         if row > 0:
-            tangent0, tangent1 = contact_tangent_basis(normal)
+            tangent0, tangent1 = patch_tangent_basis(friction_patches.frame_normal, c, normal)
             if row == 1:
                 direction = tangent0
             else:
@@ -9524,7 +9531,7 @@ def _populate_world_J_for_size_contact(
     point_a_world, point_b_world = _contact_points_world(
         c, body_a, body_b, normal, contact_point0, contact_point1, contact_thickness0, contact_thickness1, body_q
     )
-    t0, t1 = contact_tangent_basis(normal)
+    t0, t1 = patch_tangent_basis(friction_patches.frame_normal, c, normal)
     row_count = contact_slots_needed[c]
     normal_point_a, normal_point_b = contact_row_points(
         c, 0, point_a_world, point_b_world, contact_shared_anchor, contact_friction_shared_anchor, friction_patches
@@ -11161,7 +11168,7 @@ def _build_mf_contact_row(
         restitution_velocity_threshold,
         normal_target,
     )
-    t0, t1 = contact_tangent_basis(normal)
+    t0, t1 = patch_tangent_basis(friction_patches.frame_normal, c, normal)
 
     # The data-dependent bound keeps this loop from being unrolled, which would change its float rounding.
     for row_offset in range(contact_slots_needed[c]):
@@ -13675,7 +13682,7 @@ def build_propagation_contact_rows(
             phi = recovery_phi[c]
             restitution = 0.0
         mu = _contact_mu(shape_a, shape_b, shape_material_mu, shape_material_friction_mode, friction_combine)
-        tangent0, tangent1 = contact_tangent_basis(normal)
+        tangent0, tangent1 = patch_tangent_basis(friction_patches.frame_normal, c, normal)
         com_a = wp.vec3(0.0)
         com_b = wp.vec3(0.0)
         if response_body_a >= 0:
@@ -18226,7 +18233,7 @@ def populate_sparse_diagonal_contact_response(
         point_a_world, point_b_world = _contact_points_world(
             c, body_a, body_b, normal, contact_point0, contact_point1, contact_thickness0, contact_thickness1, body_q
         )
-        tangent0, tangent1 = contact_tangent_basis(normal)
+        tangent0, tangent1 = patch_tangent_basis(friction_patches.frame_normal, c, normal)
         world = contact_world[c]
         art_a = contact_art_a[c]
         art_b = contact_art_b[c]

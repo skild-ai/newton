@@ -90,7 +90,7 @@ from ...math.spatial import velocity_at_point
 from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT, JointType, ShapeFrictionMode
 from ..solver import contact_friction_mode
 from . import vmm as _vmm
-from .friction import contact_tangent_basis, patch_ellipsoid_measure
+from .friction import contact_patch_tangent_basis, contact_tangent_basis, patch_ellipsoid_measure
 
 # Steel orders its own order-dependent atomics; Warp's deterministic lowering would overflow on its loops.
 # Every Steel kernel module sets this option.
@@ -110,6 +110,9 @@ class FrictionPatches:
     ellipsoid: int
     # Per anchor with ``ellipsoid``: the anchor span over the footprint's uniform-pressure mean radius.
     kappa: wp.array[float]
+    # Per contact with ``ellipsoid`` (empty otherwise): the reference normal whose tangent pair both anchors of a
+    # coupled patch follow (:func:`patch_tangent_basis`), else zero.
+    frame_normal: wp.array[wp.vec3]
     next_contact: wp.array[int]
     point_a: wp.array[wp.vec3]
     point_b: wp.array[wp.vec3]
@@ -163,6 +166,20 @@ class _PatchFrame:
     # With ``pressure``, current frame only: per anchor, the power of its region's friction (both anchors' impulses
     # dotted with their slip velocities), written by :func:`store_pressure_centers` for coupled regions, else 0.
     region_power: wp.array[float]
+
+
+@wp.func
+def patch_tangent_basis(frame_normal: wp.array[wp.vec3], c: int, n: wp.vec3):
+    """Return the tangent pair of contact ``c``'s rows for their normal ``n``.
+
+    ``frame_normal`` is :attr:`FrictionPatches.frame_normal`. Anchors of a coupled ellipsoid patch take
+    :func:`~newton._src.solvers.steel.friction.contact_patch_tangent_basis` of their patch's reference normal, so the
+    two anchors' impulses add in one frame for every patch orientation. Every other contact (and every contact without
+    the ellipsoid, where the array is empty) takes the plain :func:`contact_tangent_basis`.
+    """
+    if c >= 0 and c < frame_normal.shape[0]:
+        return contact_patch_tangent_basis(n, frame_normal[c])
+    return contact_tangent_basis(n)
 
 
 @wp.func
@@ -276,6 +293,8 @@ def _prepare(
     patches.weight[c] = 0.0
     patches.next_contact[c] = -1
     patches.phi[c] = wp.vec2(0.0)
+    if c < patches.frame_normal.shape[0]:
+        patches.frame_normal[c] = wp.vec3(0.0)
     if count[0] > shape0.shape[0] or c >= count[0] or c >= shape0.shape[0]:
         return
     if recovery_phi and wp.isinf(recovery_phi[c]):
@@ -1524,6 +1543,12 @@ def _build(
                 kappa = _span_over_mean_radius(
                     frame, member_start, member_stop, location0, location1, frame.normal[seed]
                 )
+        # Both anchors of a coupled patch take the tangent pair of the first anchor's row normal.
+        frame_reference = wp.vec3(0.0)
+        if kappa > 0.0:
+            frame_reference = frame.normal[first]
+            if frame.flipped[first] != 0:
+                frame_reference = -frame_reference
         for aidx in range(anchors):
             c = first
             if aidx == 1:
@@ -1698,6 +1723,7 @@ def _build(
             patches.weight[c] = 1.0 / float(anchors)
             if patches.ellipsoid != 0:
                 patches.kappa[c] = kappa
+                patches.frame_normal[c] = frame_reference
             patches.share[c] = share0
             if aidx == 1:
                 patches.share[c] = share1
@@ -1710,7 +1736,7 @@ def _build(
                 n = -n
             patches.point_a[c] = pa
             patches.point_b[c] = pb
-            t0, t1 = contact_tangent_basis(n)
+            t0, t1 = patch_tangent_basis(patches.frame_normal, c, n)
             if frame.flipped[c] != 0:
                 error = -error
             patches.phi[c] = wp.vec2(wp.dot(t0, error), wp.dot(t1, error))
@@ -2225,6 +2251,7 @@ class _FrictionPatchState:
         self.view.weight = wp.zeros(n, dtype=float, device=device)
         self.view.share = wp.zeros(n, dtype=float, device=device)
         self.view.kappa = wp.zeros(n if self.view.ellipsoid else 0, dtype=float, device=device)
+        self.view.frame_normal = wp.zeros(n if self.view.ellipsoid else 0, dtype=wp.vec3, device=device)
         self.view.next_contact = wp.full(n, -1, dtype=int, device=device)
         self.view.point_a = wp.zeros(n, dtype=wp.vec3, device=device)
         self.view.point_b = wp.zeros(n, dtype=wp.vec3, device=device)
@@ -2309,8 +2336,10 @@ class _FrictionPatchState:
         _add(self.view, "share", wp.float32, 4)
         if self.view.ellipsoid:
             _add(self.view, "kappa", wp.float32, 4)
+            _add(self.view, "frame_normal", wp.vec3, 12)
         else:
             self.view.kappa = wp.zeros(0, dtype=float, device=device)
+            self.view.frame_normal = wp.zeros(0, dtype=wp.vec3, device=device)
         _add(self.view, "next_contact", wp.int32, 4, init_byte=0xFF)
         _add(self.view, "point_a", wp.vec3, 12)
         _add(self.view, "point_b", wp.vec3, 12)
@@ -3050,6 +3079,7 @@ def seed_patch_impulses(
     art_articulated: wp.array[wp.int32],
     dt: float,
     history: wp.array[float],
+    frame_normal: wp.array[wp.vec3],
 ):
     """Transport cached patch impulses and project every anchor's seed onto its patch cone.
 
@@ -3073,7 +3103,7 @@ def seed_patch_impulses(
         if frame.flipped[c] != 0:
             n = -n
             tangent = -tangent
-        t0, t1 = contact_tangent_basis(n)
+        t0, t1 = patch_tangent_basis(frame_normal, c, n)
         value = wp.vec2(wp.dot(tangent, t0), wp.dot(tangent, t1))
     radius = wp.max(mu[w, s + 1] * patch_normal_load(parents, impulses, w, s), 0.0)
     partner = coupled_patch_partner(parents, mu, w, s)
@@ -3116,12 +3146,13 @@ def _anchor_friction_power(
     impulses: wp.array2d[float],
     w: int,
     s: int,
+    frame_normal: wp.array[wp.vec3],
 ):
     """Return an anchor's solved tangent impulse dotted with its slip velocity, as :func:`finish_patch_impulses`."""
     n = frame.normal[c]
-    t0, t1 = contact_tangent_basis(n)
     if frame.flipped[c] != 0:
-        t0, t1 = contact_tangent_basis(-n)
+        n = -n
+    t0, t1 = patch_tangent_basis(frame_normal, c, n)
     tangent = impulses[w, s + 1] * t0 + impulses[w, s + 2] * t1
     if frame.flipped[c] != 0:
         tangent = -tangent
@@ -3207,6 +3238,7 @@ def store_pressure_centers(
                     impulses,
                     w,
                     slot[member],
+                    patches.frame_normal,
                 )
         member = patches.next_contact[member]
         steps += 1
@@ -3260,6 +3292,7 @@ def finish_patch_impulses(
     mu: wp.array2d[float],
     impulses: wp.array2d[float],
     dt: float,
+    frame_normal: wp.array[wp.vec3],
 ):
     """Cache solved friction and release saturated anchors with tangential motion.
 
@@ -3287,9 +3320,9 @@ def finish_patch_impulses(
         # Friction was filtered, but its normal rows still prove support.
         return
     n = frame.normal[c]
-    t0, t1 = contact_tangent_basis(n)
     if frame.flipped[c] != 0:
-        t0, t1 = contact_tangent_basis(-n)
+        n = -n
+    t0, t1 = patch_tangent_basis(frame_normal, c, n)
     tangent = impulses[w, s + 1] * t0 + impulses[w, s + 2] * t1
     if frame.flipped[c] != 0:
         tangent = -tangent

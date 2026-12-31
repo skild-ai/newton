@@ -2008,6 +2008,7 @@ def test_contact_force_kernel_reads_only_rigid_rows(test, device):
             row_count,
             10.0,
             rigid_capacity,
+            wp.zeros(0, dtype=wp.vec3, device=device),
         ],
         outputs=[contact_f],
         device=device,

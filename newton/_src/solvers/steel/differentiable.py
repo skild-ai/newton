@@ -54,6 +54,7 @@ from .friction_patches import (
     coupled_patch_partner,
     finish_patch_impulses,
     link_patch_rows,
+    patch_tangent_basis,
 )
 from .kernels import (
     MATERIAL_COMBINE_MAX,
@@ -2279,6 +2280,7 @@ class DifferentiableStep:
                     solver._free_rigid_mu_rolling,
                     fric_shared,
                     p_int,
+                    c.patch_view.frame_normal,
                     patch_pa,
                     patch_pb,
                     c.patch_local_a,
@@ -4520,7 +4522,7 @@ class DifferentiableStep:
             )
         view = solver._friction_patches.view
         # Taped kernels read per-step copies: the next step's build rewrites the solver's patch arrays.
-        for name in ("weight", "next_contact", "point_a", "point_b", "phi"):
+        for name in ("weight", "next_contact", "point_a", "point_b", "phi", "frame_normal"):
             wp.copy(getattr(c.patch_view, name), getattr(view, name))
         wp.copy(c.patch_source, solver._friction_patches.current.source)
         self._record_patch_history(b, c, state_in, contacts)
@@ -4712,7 +4714,14 @@ class DifferentiableStep:
                 wp.launch(
                     _taped_compute_contact_spatial_force_from_impulses,
                     dim=contact_f.shape[0],
-                    inputs=[c.count, c.normal, *_contact_force_inputs(c), inv_dt, contacts.rigid_contact_max],
+                    inputs=[
+                        c.count,
+                        c.normal,
+                        *_contact_force_inputs(c),
+                        inv_dt,
+                        contacts.rigid_contact_max,
+                        c.patch_view.frame_normal,
+                    ],
                     outputs=[force],
                     device=device,
                 )
@@ -4924,6 +4933,7 @@ class DifferentiableStep:
                     c.row_mu,
                     c.impulses[-1],
                     dt,
+                    solver._friction_patches.view.frame_normal,
                 ],
                 device=model.device,
                 record_tape=False,
@@ -5271,6 +5281,7 @@ class DifferentiableStep:
                 solver._free_rigid_mu_rolling,
                 int(solver._contact_friction_shared_anchor),
                 int(patches),
+                c.patch_view.frame_normal,
                 c.patch_view.point_a if patches else c.patch_local_a,
                 c.patch_view.phi if patches else c.patch_phi_unused,
                 c.patch_source if patches else route.slot,
@@ -5320,6 +5331,7 @@ class DifferentiableStep:
                     solver._free_rigid_mu_rolling,
                     int(solver._contact_friction_shared_anchor),
                     int(patches),
+                    c.patch_view.frame_normal,
                     c.patch_view.point_a if patches else c.patch_local_a,
                     c.patch_view.point_b if patches else c.patch_local_b,
                     c.patch_local_a,
@@ -5921,7 +5933,7 @@ class _ContactBuffers:
         patch_view = solver._friction_patches.view
         self.patch_view = FrictionPatches()
         self.patch_view.enabled = patch_view.enabled
-        for name in ("weight", "next_contact", "point_a", "point_b", "phi"):
+        for name in ("weight", "next_contact", "point_a", "point_b", "phi", "frame_normal"):
             setattr(self.patch_view, name, wp.empty_like(getattr(patch_view, name), requires_grad=False))
         patch_capacity = patch_view.point_a.shape[0]
         self.patch_source = zeros(patch_capacity, wp.int32, False)
@@ -7585,6 +7597,7 @@ def _dense_contact_friction_rows(
     free_rigid_mu_rolling: wp.array[float],
     contact_friction_shared_anchor: int,
     patches: int,
+    patch_frame_normal: wp.array[wp.vec3],
     patch_point: wp.array[wp.vec3],
     patch_phi: wp.array[wp.vec2],
     patch_source: wp.array[int],
@@ -7614,6 +7627,8 @@ def _dense_contact_friction_rows(
             )
             anchor = 0.5 * (point_a + point_b)
             t0, t1 = contact_tangent_basis(normal)
+            # The sliding pair follows a coupled patch's frame; the free-rigid angular rows keep the plain pair.
+            s0, s1 = patch_tangent_basis(patch_frame_normal, c, normal)
             friction_a = point_a
             friction_b = point_b
             if contact_shared_anchor != 0 or contact_friction_shared_anchor != 0:
@@ -7627,11 +7642,11 @@ def _dense_contact_friction_rows(
                 if patch_source[c] >= 0:
                     # Zero-valued; carries the carried displacement's derivative (_patch_history_delta).
                     delta = patch_delta_row[c]
-                    spring += wp.vec2(wp.dot(t0, delta), wp.dot(t1, delta))
+                    spring += wp.vec2(wp.dot(s0, delta), wp.dot(s1, delta))
             for k in range(2):
-                tangent = t0
+                tangent = s0
                 if k == 1:
-                    tangent = t1
+                    tangent = s1
                 row = slot + 1 + k
                 row_phi[world, row] = spring[k]
                 row_target_velocity[world, row] = prescribed_relative_contact_target(
@@ -7738,6 +7753,7 @@ def _dense_contact_jacobian(
     free_rigid_mu_rolling: wp.array[float],
     contact_friction_shared_anchor: int,
     patches: int,
+    patch_frame_normal: wp.array[wp.vec3],
     patch_point_a: wp.array[wp.vec3],
     patch_point_b: wp.array[wp.vec3],
     patch_local_a: wp.array[wp.vec3],
@@ -7783,6 +7799,7 @@ def _dense_contact_jacobian(
             b_matches = art_b >= 0 and articulation_response_dof_count[art_b] == target_size
             row_total = 1
             t0, t1 = contact_tangent_basis(normal)
+            s0, s1 = patch_tangent_basis(patch_frame_normal, c, normal)
             if slots_needed[c] >= 3:
                 row_total = 3
             torsional, rolling = free_rigid_angular_friction_coefficients(
@@ -7809,9 +7826,9 @@ def _dense_contact_jacobian(
             for k in range(row_total):
                 direction = normal
                 if k == 1:
-                    direction = t0
+                    direction = s0
                 elif k == 2:
-                    direction = t1
+                    direction = s1
                 row_a = point_a
                 row_b = point_b
                 if k > 0:
@@ -7903,6 +7920,7 @@ def _dense_contact_jacobian_adj(
     free_rigid_mu_rolling: wp.array[float],
     contact_friction_shared_anchor: int,
     patches: int,
+    patch_frame_normal: wp.array[wp.vec3],
     patch_point_a: wp.array[wp.vec3],
     patch_point_b: wp.array[wp.vec3],
     patch_local_a: wp.array[wp.vec3],
@@ -7958,6 +7976,7 @@ def _dense_contact_jacobian_adj(
         fric_pt_b = _patch_point(body_q, patch_q0, body_b, patch_point_b[c], patch_local_b[c])
 
     t0, t1 = contact_tangent_basis(normal)
+    s0, s1 = patch_tangent_basis(patch_frame_normal, c, normal)
     row_total = 3 if n_slots >= 3 else 1
     if n_slots > 3:
         torsional, rolling = free_rigid_angular_friction_coefficients(
@@ -8007,9 +8026,9 @@ def _dense_contact_jacobian_adj(
     for k in range(row_total):
         direction = normal
         if k == 1:
-            direction = t0
+            direction = s0
         elif k == 2:
-            direction = t1
+            direction = s1
         ra_pt = fric_pt_a if k > 0 else row_pt_a
         rb_pt = fric_pt_b if k > 0 else row_pt_b
         r_a = ra_pt - orig_a

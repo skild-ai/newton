@@ -27,6 +27,36 @@ def contact_tangent_basis(n: wp.vec3):
 
 
 @wp.func
+def contact_patch_tangent_basis(n: wp.vec3, reference: wp.vec3):
+    """Return the tangent pair of ``n`` that follows the pair of a coupled patch's ``reference`` normal.
+
+    :func:`contact_tangent_basis` is a fixed field on the sphere, so it must turn fast near its poles (``n = +/-x``):
+    two nearly parallel normals there can get tangent pairs that point in opposite directions. The ellipsoid limit
+    surface adds the two anchors' tangent impulses as if they share one frame, so such a pair reads a slide as a
+    couple. Both anchors of a coupled patch therefore take the pair of the same reference normal, projected on their
+    own tangent plane: their frames then differ only by the small turn between their normals, wherever they point.
+
+    A zero ``reference`` (no coupled patch) gives :func:`contact_tangent_basis` of ``n``. The reference side is
+    chosen by the sign of ``n . reference``, so ``contact_patch_tangent_basis(-n, m)`` is ``(-t0, t1)`` as for the
+    plain basis. A normal equal to the reference (on its side) keeps the plain basis bit for bit.
+    """
+    if reference[0] == 0.0 and reference[1] == 0.0 and reference[2] == 0.0:
+        return contact_tangent_basis(n)
+    side = reference
+    if wp.dot(n, reference) < 0.0:
+        side = -reference
+    if side[0] == n[0] and side[1] == n[1] and side[2] == n[2]:
+        return contact_tangent_basis(n)
+    reference0, _reference1 = contact_tangent_basis(side)
+    tangent0 = reference0 - n * wp.dot(n, reference0)
+    if wp.length_sq(tangent0) < 1.0e-6:
+        return contact_tangent_basis(n)
+    tangent0 = wp.normalize(tangent0)
+    tangent1 = wp.normalize(wp.cross(n, tangent0))
+    return tangent0, tangent1
+
+
+@wp.func
 def friction_pair_candidate(
     a: float, c: float, d: float, residual: wp.vec2, old: wp.vec2, radius: float, omega: float
 ) -> wp.vec2:

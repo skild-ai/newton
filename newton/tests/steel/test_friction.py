@@ -2499,6 +2499,7 @@ class TestFrictionPatchHistory(unittest.TestCase):
             mu,
             impulses,
             0.005,
+            wp.zeros(0, dtype=wp.vec3, device=_DEVICE),
         ]
         impulses.zero_()
         wp.launch(finish_patch_impulses, dim=1, inputs=args, device=_DEVICE)
@@ -2710,6 +2711,7 @@ class TestFrictionPatchHistory(unittest.TestCase):
                 wp.zeros(1, dtype=wp.int32, device=_DEVICE),
                 1.0,
                 wp.zeros(1, dtype=float, device=_DEVICE),
+                wp.zeros(0, dtype=wp.vec3, device=_DEVICE),
             ],
             device=_DEVICE,
         )
@@ -2761,6 +2763,7 @@ class TestFrictionPatchHistory(unittest.TestCase):
                         wp.zeros(1, dtype=wp.int32, device=_DEVICE),
                         1.0,
                         wp.zeros(1, dtype=float, device=_DEVICE),
+                        wp.zeros(0, dtype=wp.vec3, device=_DEVICE),
                     ],
                     device=_DEVICE,
                 )
@@ -3942,6 +3945,93 @@ def test_ellipsoid_anchors_in_opposite_body_orders(test, device):
             test.assertAlmostEqual(yaw_between, yaw_first, delta=1.0e-2)
 
 
+def _axis_rotation(axis, angle):
+    """Rotation matrix of ``angle`` [rad] about the unit vector along ``axis``."""
+    axis = np.asarray(axis, dtype=float) / np.linalg.norm(axis)
+    k = np.array([[0.0, -axis[2], axis[1]], [axis[2], 0.0, -axis[0]], [-axis[1], axis[0], 0.0]])
+    return np.eye(3) + math.sin(angle) * k + (1.0 - math.cos(angle)) * (k @ k)
+
+
+def _matrix_quat(r):
+    """The unit quaternion of the proper rotation matrix ``r``."""
+    w = math.sqrt(max(0.0, 1.0 + r[0, 0] + r[1, 1] + r[2, 2])) / 2.0
+    x = math.copysign(math.sqrt(max(0.0, 1.0 + r[0, 0] - r[1, 1] - r[2, 2])) / 2.0, r[2, 1] - r[1, 2])
+    y = math.copysign(math.sqrt(max(0.0, 1.0 - r[0, 0] + r[1, 1] - r[2, 2])) / 2.0, r[0, 2] - r[2, 0])
+    z = math.copysign(math.sqrt(max(0.0, 1.0 - r[0, 0] - r[1, 1] + r[2, 2])) / 2.0, r[1, 0] - r[0, 1])
+    return wp.quat(x, y, z, w)
+
+
+def _turned_capsule_patch_rates(device, rotations, twist, offsets=(-1.0e-6, 1.0e-6)):
+    """Deceleration of a two-sphere body on a capsule (mu 0.5, ``"ellipsoid"``), one world per rotation.
+
+    In the unturned world the capsule (radius 0.07 m) lies along y and gravity is along -x, so both contact normals
+    are near +x, the pole of the plain tangent basis. The spheres (0.04 m, at y = -/+0.04) sit ``offsets`` along z,
+    so the two normals lie on either side of that pole. Each world turns the whole scene, gravity and the start
+    velocity by its rotation. The body starts sliding along the capsule at 1 m/s, or spinning about the normal at
+    2 rad/s when ``twist``. Returns the loss of speed [m/s^2] or spin [rad/s^2] over one 120 Hz step, per world.
+    """
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.5, mu_torsional=0.0, mu_rolling=0.0, density=1000.0)
+    along_y = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]])
+    for r in rotations:
+        builder.begin_world()
+        capsule = wp.transform(wp.vec3(0.0), _matrix_quat(r @ along_y))
+        builder.add_shape_capsule(-1, xform=capsule, radius=0.07, half_height=0.3, cfg=cfg)
+        body = builder.add_body(xform=wp.transform(wp.vec3(*(r @ (0.11, 0.0, 0.0))), _matrix_quat(r)))
+        for y, z in zip((-0.04, 0.04), offsets, strict=True):
+            builder.add_shape_sphere(
+                body, xform=wp.transform(wp.vec3(0.0, y, z), wp.quat_identity()), radius=0.04, cfg=cfg
+            )
+        builder.end_world()
+    model = builder.finalize(device=device)
+    model.set_gravity(np.array([r @ (-9.81, 0.0, 0.0) for r in rotations], dtype=np.float32))
+    solver = SolverSteel(model, iterations=64, friction_patch_limit_surface="ellipsoid")
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    states = [model.state(), model.state()]
+    axis = np.array([1.0, 0.0, 0.0] if twist else [0.0, 1.0, 0.0])
+    speed = 2.0 if twist else 1.0
+    qd = np.zeros((len(rotations), 6), dtype=np.float32)
+    for i, r in enumerate(rotations):
+        qd[i, 3 * int(twist) : 3 * int(twist) + 3] = speed * (r @ axis)
+    states[0].joint_qd.assign(qd.reshape(-1))
+    newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+    dt = 1.0 / 120.0
+    pipeline.collide(states[0], contacts)
+    states[0].clear_forces()
+    solver.step(states[0], states[1], model.control(), contacts, dt)
+    final = states[1].body_qd.numpy()[:, 3 * int(twist) : 3 * int(twist) + 3]
+    return np.array([(speed - float(final[i] @ (r @ axis))) / dt for i, r in enumerate(rotations)])
+
+
+def test_ellipsoid_patch_friction_is_the_same_in_every_direction(test, device):
+    """A coupled patch keeps its sliding and twisting friction for every orientation of the scene.
+
+    The scene of :func:`_turned_capsule_patch_rates` turns about four axes in 1 degree steps (0 to 359), so its
+    normals cross the plain tangent basis's poles at +/-x from every side. Sliding must lose ``mu g`` (4.905 m/s^2);
+    twisting must lose the same spin in every direction as a patch far from any pole (normals along +y, offsets on one
+    side). Before both anchors took one patch frame, normals on either side of a pole got opposite tangents: the
+    ellipsoid read a slide as a couple (about 3.1 m/s^2) and a twist partly as a slide (about 50 % more spin loss).
+    """
+    angles = np.radians(np.arange(360.0))
+    rotations = [
+        _axis_rotation(axis, angle)
+        for axis in ((0.0, 0.0, 1.0), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0), (0.3, 0.5, 0.81))
+        for angle in angles
+    ]
+    slide = _turned_capsule_patch_rates(device, rotations, twist=False)
+    worst = int(np.argmax(np.abs(slide - 4.905)))
+    test.assertAlmostEqual(float(slide[worst]), 4.905, delta=1.0e-2, msg=f"rotation {worst // 360}, {worst % 360} deg")
+    reference = _turned_capsule_patch_rates(
+        device, [_axis_rotation((0.0, 0.0, 1.0), 0.5 * math.pi)], twist=True, offsets=(1.0e-6, 1.0e-6)
+    )[0]
+    spin = _turned_capsule_patch_rates(device, rotations, twist=True)
+    worst = int(np.argmax(np.abs(spin - reference)))
+    test.assertAlmostEqual(
+        float(spin[worst]), reference, delta=1.0e-3 * reference, msg=f"rotation {worst // 360}, {worst % 360} deg"
+    )
+
+
 def _jointed_box(device, axes):
     """A 0.16 x 0.08 x 0.1 m box on a D6 joint with the linear ``axes`` free, resting on the ground (mu 0.5)."""
     builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
@@ -4131,6 +4221,7 @@ for _fn in (
     test_ellipsoid_sliding_spinning_box_stops_both_motions_together,
     test_ellipsoid_holds_a_box_jointed_without_a_tangent,
     test_ellipsoid_anchors_in_opposite_body_orders,
+    test_ellipsoid_patch_friction_is_the_same_in_every_direction,
     test_ellipsoid_without_anchors_warns,
     test_patch_ellipsoid_solve_bounds_friction_with_a_null_direction,
     test_patch_ellipsoid_solve_matches_a_reference,
