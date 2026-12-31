@@ -3183,6 +3183,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     friction_anchor_beta = _ConstructionOption()
     friction_patch_limit_surface = _ConstructionOption()
     friction_patch_center_of_pressure = _ConstructionOption()
+    friction_patch_refresh = _ConstructionOption()
     friction_history_compact = _ConstructionOption()
     friction_locations_max = _ConstructionOption()
     reuse_kinematics = _ConstructionOption()
@@ -3524,6 +3525,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         friction_anchor_beta: float | None = None,
         friction_patch_limit_surface: Literal["anchors", "ellipsoid"] = "anchors",
         friction_patch_center_of_pressure: Literal["com", "solved"] = "com",
+        friction_patch_refresh: bool = False,
         friction_history_compact: bool = False,
         friction_locations_max: int | None = None,
         contact_regularization: float = 0.0,
@@ -3994,6 +3996,14 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ``friction_patch_limit_surface="ellipsoid"``: the region's limit surface is then centered there and
                 does not depend on which footprint diagonal holds the anchors. With ``friction_anchor_beta=0`` the
                 option has no effect.
+            friction_patch_refresh: With ``substeps > 1``, let the later substeps of a step move the friction patches of
+                nearly still body pairs with their bodies instead of building them again. A pair qualifies while both
+                bodies turned by less than 5e-3 rad and their relative motion is below 1e-3 of the smaller body's
+                radius since the step's first substep, and while none of its anchors was released on its own. Every
+                other pair is rebuilt as without the option. Refreshed anchors differ from rebuilt ones only by terms
+                of that motion, so results are close but not bitwise equal. No effect with ``substeps=1``, with
+                ``enable_sleeping``, with mesh contact recovery, or on propagation steps that build the patches once.
+                Not supported with ``friction_history_compact`` or ``friction_patch_center_of_pressure="solved"``.
             friction_history_compact: Carry the friction-anchor history as a packed table of the
                 live friction locations (the carried fields only, in key order) instead of
                 mirroring the whole contact frame. While no record is dropped the carried history,
@@ -5063,6 +5073,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._substeps > 1 and differentiable:
             raise ValueError("substeps > 1 does not support differentiable=True")
         self._substep_state = model.state() if self._substeps > 1 else None
+        # True for the later substeps of one step: they solve the contact set the first substep solved.
+        self._substep_same_contacts = False
         self._temporal_iterations = bool(temporal_iterations)
         if local_d6 == "islands" and (virtual_memory_buffers or model._has_rod_joints):
             raise ValueError("local_d6='islands' is incompatible with virtual memory or rod joints")
@@ -5309,6 +5321,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 "(friction_history_compact=False): released anchors carry the center"
             )
         self._friction_history_compact = bool(friction_history_compact)
+        if friction_patch_refresh and (friction_history_compact or self._friction_patch_solved_pressure):
+            raise NotImplementedError(
+                "friction_patch_refresh supports neither friction_history_compact nor "
+                'friction_patch_center_of_pressure="solved"'
+            )
+        self._friction_patch_refresh = bool(friction_patch_refresh)
         self._friction_locations_max = None if friction_locations_max is None else int(friction_locations_max)
         if self._friction_locations_max is not None and not self._friction_history_compact:
             raise ValueError("friction_locations_max needs friction_history_compact=True")
@@ -12363,6 +12381,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             compact=self._friction_history_compact,
             pressure=self._friction_patch_solved_pressure,
             history_max=self._friction_locations_max,
+            refresh=self._friction_patch_refresh and self._substeps > 1,
             virtual_memory=patch_vmm,
             initial_capacity=65536 if self._virtual_memory_initial_rows is not None else None,
             world_count=self._world_count,
@@ -14772,6 +14791,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 )
                 for remaining in range(self._substeps, 0, -1):
                     output = target if remaining % 2 else scratch
+                    self._substep_same_contacts = remaining != self._substeps
                     self._advance(
                         current,
                         output,
@@ -14792,6 +14812,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._clear_double_buffer()
             raise
         finally:
+            self._substep_same_contacts = False
             self._profile_stage(None)
         if observables is not None and observables.is_requested(SolverBase.ObservableKind.CONTACT_F):
             # Rows are built only for articulated models; without articulations every contact reports zero.
@@ -19711,6 +19732,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     contact_count=self._vmm_step_contact_count(contacts),
                     allow_partial_capture=self._vmm_step_clamped,
                     capturing=self._vmm_step_capturing,
+                    same_contacts=self._substep_same_contacts,
                 )
 
             wp.launch(

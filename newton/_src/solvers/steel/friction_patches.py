@@ -257,14 +257,22 @@ def _prepare(
     recovery_phi: wp.array[float],
     key_shift: int,
     extent: wp.array[int],
+    keep_order: int,
+    pair_first: wp.array[int],
     frame: _PatchFrame,
     patches: FrictionPatches,
 ):
     c = wp.tid()
     if c >= wp.max(count[0], extent[0]):
         return
-    frame.indices[c] = c
-    frame.keys[c] = wp.int64(0x7FFFFFFFFFFFFFFF)
+    if pair_first and c < count[0]:
+        # :func:`_refresh_calm_patches` already wrote this contact, unless it asked for its pair's rebuild.
+        if frame.carry_failed[pair_first[c]] == 0:
+            return
+    # ``keep_order`` keeps the sorted keys and indices of the same contact set; the keys depend on it alone.
+    if keep_order == 0:
+        frame.indices[c] = c
+        frame.keys[c] = wp.int64(0x7FFFFFFFFFFFFFFF)
     frame.owner[c] = -1
     frame.valid[c] = 0
     frame.used[c] = 0
@@ -272,7 +280,8 @@ def _prepare(
     frame.partner[c] = -1
     frame.eligible[c] = 0
     frame.tangent_impulse[c] = wp.vec3(0.0)
-    frame.carry_failed[c] = 0
+    if not pair_first:
+        frame.carry_failed[c] = 0
     patches.weight[c] = 0.0
     patches.next_contact[c] = -1
     patches.phi[c] = wp.vec2(0.0)
@@ -325,7 +334,8 @@ def _prepare(
         sa = sb
         sb = t
         n = -n
-    frame.keys[c] = (wp.int64(ka) << wp.int64(key_shift)) | wp.int64(kb)
+    if keep_order == 0:
+        frame.keys[c] = (wp.int64(ka) << wp.int64(key_shift)) | wp.int64(kb)
     frame.body_a[c] = a
     frame.body_b[c] = b
     frame.shape_a[c] = sa
@@ -1716,6 +1726,224 @@ def _build(
             patches.phi[c] = wp.vec2(wp.dot(t0, error), wp.dot(t1, error))
 
 
+_CALM_MOTION = wp.constant(1.0e-3)
+"""Relative motion of a body pair since the step's first patch build, as a fraction of the smaller body's radius, up to
+which its patches are refreshed instead of rebuilt."""
+
+_CALM_ROTATION = wp.constant(5.0e-3)
+"""Rotation of either body since the step's first patch build [rad] up to which the pair's patches are refreshed.
+
+Contact normals stay fixed in the world during a step, so a common rotation also tilts the footprint against them."""
+
+
+@wp.kernel(enable_backward=False)
+def _index_pairs(count: wp.array[int], frame: _PatchFrame, pair_first: wp.array[int]):
+    """Store for each contact the sorted index of its body pair's first contact."""
+    i = wp.tid()
+    end = wp.min(count[0], frame.center.shape[0])
+    if i >= end:
+        return
+    key = frame.keys[i]
+    lo = int(0)
+    hi = i
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if frame.keys[mid] < key:
+            lo = mid + 1
+        else:
+            hi = mid
+    pair_first[frame.indices[i]] = lo
+
+
+@wp.func
+def _rotation_angle(r0: wp.quat, r1: wp.quat):
+    """Small-angle rotation from ``r0`` to ``r1`` [rad]; larger rotations return at least 2."""
+    delta = r1 * wp.quat_inverse(r0)
+    if wp.abs(delta[3]) < 0.5:
+        return float(2.0)
+    return 2.0 * wp.length(wp.vec3(delta[0], delta[1], delta[2]))
+
+
+@wp.func
+def _pair_calm(
+    q: wp.array[wp.transform],
+    first_q: wp.array[wp.transform],
+    body_radius: wp.array[float],
+    a: int,
+    b: int,
+    radius: float,
+):
+    """Whether a pair barely moved since the poses ``first_q``. Every contact of the pair computes the same answer."""
+    small = a
+    other = b
+    if a < 0 or (b >= 0 and body_radius[b] < body_radius[a]):
+        small = b
+        other = a
+    if small < 0:
+        return False
+    x = wp.transform_get_translation(q[small])
+    x0 = wp.transform_get_translation(first_q[small])
+    r = wp.transform_get_rotation(q[small])
+    r0 = wp.transform_get_rotation(first_q[small])
+    if not (_rotation_angle(r0, r) <= _CALM_ROTATION):
+        return False
+    if other >= 0:
+        turned = _rotation_angle(wp.transform_get_rotation(first_q[other]), wp.transform_get_rotation(q[other]))
+        if not (turned <= _CALM_ROTATION):
+            return False
+        inverse = wp.transform_inverse(q[other])
+        inverse0 = wp.transform_inverse(first_q[other])
+        x = wp.transform_point(inverse, x)
+        x0 = wp.transform_point(inverse0, x0)
+        r = wp.transform_get_rotation(inverse) * r
+        r0 = wp.transform_get_rotation(inverse0) * r0
+    # The smaller body's bounding sphere holds the pair's contacts, so this bounds the relative motion at each.
+    return wp.length(x - x0) + _rotation_angle(r0, r) * radius <= _CALM_MOTION * radius
+
+
+@wp.kernel(enable_backward=False)
+def _refresh_calm_patches(
+    count: wp.array[int],
+    shape0: wp.array[int],
+    shape1: wp.array[int],
+    point0: wp.array[wp.vec3],
+    point1: wp.array[wp.vec3],
+    contact_normal: wp.array[wp.vec3],
+    margin0: wp.array[float],
+    margin1: wp.array[float],
+    shape_body: wp.array[int],
+    body_radius: wp.array[float],
+    q: wp.array[wp.transform],
+    previous_q: wp.array[wp.transform],
+    first_q: wp.array[wp.transform],
+    contact_gap_limit: float,
+    friction_gap_limit: float,
+    contact_surface_velocity: wp.array[wp.vec3],
+    dt: float,
+    pair_first: wp.array[int],
+    frame: _PatchFrame,
+    prev: _PatchFrame,
+    patches: FrictionPatches,
+):
+    """Advance the patches of nearly still body pairs one substep over an unchanged contact set, one thread per contact.
+
+    A calm pair keeps its regions, anchor members and budget shares. Its anchors move with the two bodies, as the
+    contact centers do, and each takes its own history with the same transport, twist fit and pose motion as
+    :func:`_build`. A pair that moved, or whose discrete state may change (an anchor pair released on one side only, a
+    gap filter that switches, a spring past the matching gate), is flagged in ``frame.carry_failed`` at its first
+    sorted contact: :func:`_prepare` and :func:`_build` then rebuild it from ``prev`` and overwrite what this wrote.
+    A flag holds until the next full build.
+    """
+    c = wp.tid()
+    if c >= count[0] or c >= shape0.shape[0]:
+        return
+    first = pair_first[c]
+    if frame.carry_failed[first] != 0:
+        return
+    a = frame.body_a[c]
+    b = frame.body_b[c]
+    r = frame.radius[c]
+    if not _pair_calm(q, first_q, body_radius, a, b, r):
+        frame.carry_failed[first] = 1
+        return
+    limit = wp.min(contact_gap_limit, friction_gap_limit)
+    if wp.isfinite(limit):
+        ba = int(-1)
+        bb = int(-1)
+        if shape0[c] >= 0:
+            ba = shape_body[shape0[c]]
+        if shape1[c] >= 0:
+            bb = shape_body[shape1[c]]
+        outward = -contact_normal[c]
+        separation = _world_point(q, ba, point0[c]) - _world_point(q, bb, point1[c])
+        gap = wp.dot(separation, outward) - margin0[c] - margin1[c]
+        if (gap <= limit) != (frame.gap[c] <= limit):
+            frame.carry_failed[first] = 1
+            return
+    weight = patches.weight[c]
+    carried = prev.valid[c] != 0
+    if weight == 0.0:
+        # Friction-filtered regions carry anchors without rows; only a rebuild handles them.
+        if carried:
+            frame.carry_failed[first] = 1
+        return
+    mate = int(-1)
+    if weight < 1.0:
+        mate = patches.next_contact[c]
+        while mate != c and patches.weight[mate] == 0.0:
+            mate = patches.next_contact[mate]
+        if mate == c or carried != (prev.valid[mate] != 0):
+            frame.carry_failed[first] = 1
+            return
+    n = frame.normal[c]
+    center = 0.5 * (_world_point(q, a, prev.anchor_a[c]) + _world_point(q, b, prev.anchor_b[c]))
+    error = wp.vec3(0.0)
+    impulse = wp.vec3(0.0)
+    source = int(-1)
+    partner = int(-1)
+    if carried:
+        source = c
+        motion = _pose_motion(q, previous_q, a, center) - _pose_motion(q, previous_q, b, center)
+        error = _carried_displacement(q, prev, c, n)
+        drift = error + motion
+        drift -= n * wp.dot(drift, n)
+        if not (wp.length_sq(drift) <= 0.01 * r * r):
+            frame.carry_failed[first] = 1
+            return
+        if mate >= 0:
+            mate_normal = prev.normal[mate]
+            if a >= 0:
+                mate_normal = wp.transform_vector(q[a], mate_normal)
+            gap = wp.dot(_world_point(q, a, prev.surface_a[c]) - _world_point(q, b, prev.surface_b[c]), n)
+            mate_gap = wp.dot(_world_point(q, a, prev.surface_a[mate]) - _world_point(q, b, prev.surface_b[mate]), n)
+            if (
+                wp.dot(mate_normal, n) >= 0.995
+                and mate_gap <= wp.max(gap, frame.support_gap_limit[c]) + 1.0e-5 * r
+                and not (gap > _TOUCH_TOLERANCE * r and mate_gap < gap - _TOUCH_TOLERANCE * r)
+            ):
+                mate_center = 0.5 * (_world_point(q, a, prev.anchor_a[mate]) + _world_point(q, b, prev.anchor_b[mate]))
+                span = mate_center - center
+                span -= n * wp.dot(span, n)
+                span_sq = wp.length_sq(span)
+                if span_sq > 1.0e-8 * r * r:
+                    partner = mate
+                    mate_error = _carried_displacement(q, prev, mate, n)
+                    spin = wp.dot(mate_error - error, wp.cross(n, span)) / span_sq
+                    error = 0.5 * (error + mate_error) - 0.5 * spin * wp.cross(n, span)
+        error += motion
+        error -= n * wp.dot(error, n)
+        impulse = prev.tangent_impulse[c]
+    stored_error = error
+    if contact_surface_velocity:
+        surface_motion = contact_surface_velocity[c] * dt
+        if frame.flipped[c] == 0:
+            surface_motion = -surface_motion
+        stored_error += surface_motion - n * wp.dot(surface_motion, n)
+    if a >= 0:
+        stored_error = wp.transform_vector(wp.transform_inverse(q[a]), stored_error)
+    frame.displacement[c] = stored_error
+    frame.source[c] = source
+    frame.partner[c] = partner
+    frame.anchor_a[c] = _local_point(q, a, center)
+    frame.anchor_b[c] = _local_point(q, b, center)
+    # The collision margins are the only pose-dependent part of the surface witnesses.
+    if frame.flipped[c] == 0:
+        frame.surface_a[c] = _surface_point(q, a, point0[c], n, -margin0[c])
+        frame.surface_b[c] = _surface_point(q, b, point1[c], n, margin1[c])
+    else:
+        frame.surface_a[c] = _surface_point(q, a, point1[c], -n, margin1[c])
+        frame.surface_b[c] = _surface_point(q, b, point0[c], -n, -margin0[c])
+    frame.tangent_impulse[c] = impulse
+    frame.valid[c] = 1
+    patches.point_a[c] = center
+    patches.point_b[c] = center
+    if frame.flipped[c] != 0:
+        n = -n
+        error = -error
+    t0, t1 = contact_tangent_basis(n)
+    patches.phi[c] = wp.vec2(wp.dot(t0, error), wp.dot(t1, error))
+
+
 @wp.func
 def _pair_frozen(frozen_bodies: wp.array[int], frame: _PatchFrame, index: int):
     """Whether either body of the pair of sorted contact ``index`` is frozen; a pair's contacts share their bodies."""
@@ -2180,6 +2408,7 @@ class _FrictionPatchState:
         initial_capacity: int | None = None,
         world_count: int = 1,
         pack_pairs: bool = False,
+        refresh: bool = False,
     ):
         self.view = FrictionPatches()
         self.view.enabled = int(enabled)
@@ -2210,6 +2439,15 @@ class _FrictionPatchState:
         self._vmm_world_count = max(int(world_count), 1)
         self._vmm_peak_demand = 0
         self._history_snapshot = None
+        # What the sorted keys of the current frame were built from; see ``build(same_contacts=...)``.
+        self._order_token = None
+        # Later substeps refresh nearly still pairs instead of rebuilding them; see ``_refresh_calm_patches``.
+        self.refresh = bool(refresh) and bool(enabled)
+        if self.refresh:
+            self._pair_first = wp.zeros(capacity, dtype=int, device=device)
+            self._first_q = wp.zeros(model.body_count, dtype=wp.transform, device=device)
+            self._every_body = wp.ones(model.body_count, dtype=int, device=device)
+            self._refresh_ready = False
 
         self.view.ellipsoid = int(bool(ellipsoid) and enabled)
         # Carry each region's solved center of pressure (``friction_patch_center_of_pressure="solved"``).
@@ -2280,6 +2518,7 @@ class _FrictionPatchState:
             launched_warps = (max(capacity, 1) + 31) // 32
             self._build_warps = min(4 * device.sm_count, launched_warps) if device.is_cuda else launched_warps
             self._build_threads = 32 * launched_warps
+        self._no_pair_first = wp.zeros(0, dtype=int, device=device)
         self._no_frozen_bodies = wp.zeros(0, dtype=int, device=device)
         self._no_body_com = wp.zeros(0, dtype=wp.vec3, device=device)
         self._split_bodies = self._contact_held_bodies(model, device)
@@ -2499,6 +2738,7 @@ class _FrictionPatchState:
     def update_geometry(self, model):
         """Refresh body radii and retire history whose geometry changed, on the device."""
         self._refresh_body_radius(model)
+        self._order_token = None
         shape_count = model.shape_body.shape[0]
         if shape_count == 0:
             return
@@ -2596,6 +2836,7 @@ class _FrictionPatchState:
         contact_count=None,
         allow_partial_capture: bool = False,
         capturing: bool | None = None,
+        same_contacts: bool = False,
     ):
         """Build this step's friction patches.
 
@@ -2604,6 +2845,11 @@ class _FrictionPatchState:
         per-shape friction modes that enable the rows. Such
         contacts then share a patch only if their pair coefficients match.
         ``record_tape=False`` keeps the build off an active :class:`warp.Tape`; the patches are stop-gradient.
+        ``same_contacts=True`` says that ``contacts`` holds the contact set of the previous build, with no collision
+        pass between, as for the later substeps of one step. The pair keys and their sort depend on that set alone,
+        so the build then keeps the sorted keys and indices of the previous build and skips the sort. The result is
+        bitwise equal. The build sorts again when the buffer, the capacity or the recovery input differ from the
+        previous build, and on the CPU when the buffer's ``contact_generation`` changed.
         """
         if self.compact and frozen_bodies is not None and frozen_bodies.shape[0] > 0:
             raise NotImplementedError("compact friction history does not support frozen (sleeping) body pairs yet")
@@ -2621,6 +2867,40 @@ class _FrictionPatchState:
                 self.ensure_capacity(n_contacts)
         cc = contact_count if contact_count is not None else contacts.rigid_contact_count
         cap = self._active_capacity
+        token = self._contact_order_token(contacts, cc, cap, recovery_phi, model)
+        keep_order = bool(same_contacts) and token is not None and token == self._order_token
+        self._order_token = token
+        refresh = keep_order and self.refresh and self._refresh_ready and frozen_bodies is None
+        if refresh:
+            wp.launch(
+                _refresh_calm_patches,
+                dim=cap,
+                inputs=[
+                    cc,
+                    contacts.rigid_contact_shape0,
+                    contacts.rigid_contact_shape1,
+                    contacts.rigid_contact_point0,
+                    contacts.rigid_contact_point1,
+                    contacts.rigid_contact_normal,
+                    contacts.rigid_contact_margin0,
+                    contacts.rigid_contact_margin1,
+                    model.shape_body,
+                    self.body_radius,
+                    state.body_q,
+                    self.previous_q,
+                    self._first_q,
+                    contact_gap_limit,
+                    friction_gap_limit,
+                    contacts.rigid_contact_surface_velocity,
+                    dt,
+                    self._pair_first,
+                    self.current,
+                    self.previous,
+                    self.view,
+                ],
+                device=model.device,
+                record_tape=record_tape,
+            )
         wp.launch(
             _prepare,
             dim=cap,
@@ -2651,6 +2931,8 @@ class _FrictionPatchState:
                 recovery_phi,
                 self._key_shift,
                 self._current_extent,
+                int(keep_order),
+                self._pair_first if refresh else self._no_pair_first,
                 self.current,
                 self.view,
             ],
@@ -2658,7 +2940,14 @@ class _FrictionPatchState:
             record_tape=record_tape,
         )
         wp.launch(_record_extent, dim=1, inputs=[cc, cap, self._current_extent], device=model.device)
-        wp.utils.radix_sort_pairs(self.current.keys, self.current.indices, cap, 0, self._sort_end_bit)
+        if not keep_order:
+            wp.utils.radix_sort_pairs(self.current.keys, self.current.indices, cap, 0, self._sort_end_bit)
+        if self.refresh and not refresh:
+            # Recovery contacts change their keys with the pose, so only a repeatable order can be refreshed.
+            self._refresh_ready = token is not None and frozen_bodies is None
+            if self._refresh_ready:
+                wp.launch(_index_pairs, dim=cap, inputs=[cc, self.current, self._pair_first], device=model.device)
+                wp.copy(self._first_q, state.body_q)
         if frozen_bodies is not None:
             wp.launch(
                 _check_frozen_carry,
@@ -2674,6 +2963,10 @@ class _FrictionPatchState:
                 device=model.device,
                 record_tape=record_tape,
             )
+        skip_bodies = frozen_bodies if frozen_bodies is not None else self._no_frozen_bodies
+        if refresh:
+            # The refreshed pairs count as carried, like frozen ones; the flagged pairs are rebuilt.
+            skip_bodies = self._every_body
         # The warp-per-pair flood matches the serial one exactly; the switch exists so
         # tests can compare them.
         flooded = model.device.is_cuda and getattr(self, "device_flood", True)
@@ -2684,7 +2977,7 @@ class _FrictionPatchState:
                 dim=cap,
                 inputs=[
                     cc,
-                    frozen_bodies if frozen_bodies is not None else self._no_frozen_bodies,
+                    skip_bodies,
                     self.current,
                     self._pair_end,
                     _FLOOD_MIN_CONTACTS,
@@ -2704,7 +2997,7 @@ class _FrictionPatchState:
                     cc,
                     self.current.keys,
                     _FLOOD_MIN_CONTACTS,
-                    frozen_bodies if frozen_bodies is not None else self._no_frozen_bodies,
+                    skip_bodies,
                     self.current,
                     self._flood_pair_list,
                     self._flood_pair_count,
@@ -2764,13 +3057,38 @@ class _FrictionPatchState:
                 self._pair_end,
                 self._pair_start,
                 self._build_warps,
-                frozen_bodies if frozen_bodies is not None else self._no_frozen_bodies,
+                skip_bodies,
                 self.body_radius,
                 self.body_regions,
             ],
             block_dim=32 if self._pack_pairs else 256,
             device=model.device,
             record_tape=record_tape,
+        )
+
+    def _contact_order_token(self, contacts, count, capacity, recovery_phi, model):
+        """Host values the sorted pair keys depend on besides the contact data, or ``None`` if keys can't be kept.
+
+        Recovery contacts drop rows by a pose test, so their keys change between substeps. On the CPU the token
+        also holds the buffer's collision generation, read from host memory without a device sync.
+        """
+        if recovery_phi is not None:
+            return None
+        generation = None
+        if not self._device.is_cuda:
+            source = getattr(contacts, "contact_generation", None)
+            if source is None:
+                return None
+            generation = int(source.numpy()[0])
+        return (
+            id(contacts),
+            count.ptr,
+            capacity,
+            getattr(self, "_vmm_generation", 0),
+            model.shape_body.ptr,
+            contacts.rigid_contact_shape0.ptr,
+            contacts.rigid_contact_shape1.ptr,
+            generation,
         )
 
     def reserve_history_snapshot(self):

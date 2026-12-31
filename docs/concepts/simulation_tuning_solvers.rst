@@ -306,7 +306,9 @@ repository examples spend tuning effort, not a shared solver API.
        ``friction_locations_max`` caps that table and ``friction_history_status()`` reports
        its high-water mark and any records dropped past it; the table is packed in key order,
        so an overflowing budget drops the highest keys first and the last worlds lose their
-       history before the first. A small
+       history before the first. With ``substeps > 1``, ``friction_patch_refresh=True`` moves
+       the patches of nearly still body pairs with their bodies on the later substeps and
+       rebuilds only the pairs that moved; this is faster when most contacts rest. A small
        ``contact_regularization`` (for example ``0.02``) makes the
        normal-force split of redundant contacts unique and helps stacks hold at
        low iteration counts, at the cost of a small resting sag; it requires

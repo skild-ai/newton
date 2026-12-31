@@ -1,0 +1,1 @@
+Keep the sorted friction-patch pair keys of `newton.solvers.SolverSteel` across the later substeps of one step (`substeps > 1`), which solve the same contact set, and skip their radix sort. The results are bitwise equal to a full build.

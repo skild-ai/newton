@@ -1,0 +1,1 @@
+Add `friction_patch_refresh` to `newton.solvers.SolverSteel`: with `substeps > 1`, later substeps move the friction patches of nearly still body pairs with their bodies and rebuild only the pairs that moved. Off by default.
