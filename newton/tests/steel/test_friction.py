@@ -3698,6 +3698,42 @@ def test_end_loaded_anchor_shares_follow_the_center_of_pressure(test, device):
     np.testing.assert_array_equal(solver._friction_patches.view.share.numpy()[:count][weights > 0.0], [0.5, 0.5])
 
 
+def test_line_contact_shares_follow_the_center_of_pressure_at_every_heading(test, device):
+    """A capsule lying on its side, its center of mass 0.249 m along its 0.4 m half segment, splits its region's budget
+    by the lever rule at every heading: its line contact has no width across the anchor line, and the rounding of a
+    turned frame must not move the center of mass off that line."""
+    expected = np.array([0.5 - 0.249 / 0.8, 0.5 + 0.249 / 0.8])
+    for yaw in (0.0, 37.0, 45.0, 90.0, 123.0, 270.0):
+        with test.subTest(yaw=yaw):
+            builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+            cfg = newton.ModelBuilder.ShapeConfig(mu=0.5)
+            builder.add_ground_plane(cfg=cfg)
+            turn = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), math.radians(yaw))
+            body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.05), turn))
+            side = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.5 * math.pi)
+            builder.add_shape_capsule(
+                body, xform=wp.transform(wp.vec3(0.0), side), radius=0.05, half_height=0.4, cfg=cfg
+            )
+            model = builder.finalize(device=device)
+            com = model.body_com.numpy()
+            com[0] = (0.249, 0.0, 0.0)
+            model.body_com.assign(com)
+            solver = newton.solvers.SolverSteel(model, friction_anchor_beta=0.2)
+            pipeline = newton.CollisionPipeline(model)
+            contacts = pipeline.contacts()
+            states = [model.state(), model.state()]
+            newton.eval_fk(model, model.joint_q, model.joint_qd, states[0])
+            for _ in range(5):
+                pipeline.collide(states[0], contacts)
+                solver.step(states[0], states[1], model.control(), contacts, 1.0 / 60.0)
+                states.reverse()
+                count = int(contacts.rigid_contact_count.numpy()[0])
+                weights = solver._friction_patches.view.weight.numpy()[:count]
+                shares = np.sort(solver._friction_patches.view.share.numpy()[:count][weights > 0.0])
+                # Equal shares (0.5, 0.5) here put the friction resultant 0.249 m from the center of mass.
+                np.testing.assert_allclose(shares, expected, atol=1.0e-3)
+
+
 class TestSteelFrictionAnchorLoadSplit(unittest.TestCase):
     pass
 
@@ -3706,6 +3742,7 @@ for _fn in (
     test_end_loaded_body_slides_without_turning,
     test_end_loaded_body_holds_on_a_slope,
     test_end_loaded_anchor_shares_follow_the_center_of_pressure,
+    test_line_contact_shares_follow_the_center_of_pressure_at_every_heading,
 ):
     add_function_test(TestSteelFrictionAnchorLoadSplit, _fn.__name__, _fn, devices=get_test_devices())
 

@@ -1434,11 +1434,13 @@ def _build(
                             relative = com - middle
                             along = wp.dot(relative, span)
                             aside = wp.dot(relative, across)
+                            # The same slack as above: a line contact has no width across the span, and
+                            # the rounding of a turned frame must not reject a center of mass on it.
                             if (
-                                along >= along_low
-                                and along <= along_high
-                                and aside >= across_low
-                                and aside <= across_high
+                                along >= along_low - slack * wp.sqrt(span_sq)
+                                and along <= along_high + slack * wp.sqrt(span_sq)
+                                and aside >= across_low - slack
+                                and aside <= across_high + slack
                             ):
                                 pressure_point = com
                 relative = pressure_point - middle
@@ -1500,8 +1502,16 @@ def _build(
                 aside = wp.dot(offset, across)
                 # A center of mass beyond the footprint (a body rocking on an edge) gives no estimate. One within
                 # _SHARE_TOLERANCE of the span from the midpoint and from the anchor line keeps equal shares and
-                # the anchors in place, so symmetric loads are unchanged bit for bit.
-                if along >= along_low and along <= along_high and aside >= across_low and aside <= across_high:
+                # the anchors in place, so symmetric loads are unchanged bit for bit. The footprint test allows the
+                # same _SHARE_TOLERANCE of the span: a line contact (a capsule or a cylinder's side) has no width
+                # across it, and the rounding of a turned frame must not reject its center of mass there.
+                tolerance = _SHARE_TOLERANCE * wp.sqrt(span_sq)
+                if (
+                    along >= along_low - tolerance * wp.sqrt(span_sq)
+                    and along <= along_high + tolerance * wp.sqrt(span_sq)
+                    and aside >= across_low - tolerance
+                    and aside <= across_high + tolerance
+                ):
                     along = along / span_sq
                     if wp.abs(along) > _SHARE_TOLERANCE:
                         share1 = wp.clamp(0.5 + along, 0.0, 1.0)
